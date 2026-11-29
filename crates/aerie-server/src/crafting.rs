@@ -17,6 +17,9 @@ use aerie_protocol::wire::Wire;
 use crate::inventory::Inventory;
 use crate::messages::Msg;
 
+mod diagram;
+pub use diagram::{Diagram, ItemCategory};
+
 pub const BENCHES: &str = "benches";
 /// The pocket window's bench id.
 pub const FIELDCRAFT: &str = "Fieldcraft";
@@ -46,10 +49,57 @@ pub struct Bench {
     /// Structural benches: header categories, block group cycling,
     /// inventory hints always shown.
     pub header_categories: Vec<String>,
+    /// Diagram benches: the item categories of the categories.
+    pub item_categories: Vec<ItemCategory>,
+    /// Tier levels in order, the sounds of an upgrade (0 for none) and,
+    /// for the bench of an open window, its current level.
+    pub tiers: Vec<Tier>,
+    pub upgrade_sound: i32,
+    pub upgraded_sound: i32,
+    pub tier: i32,
     pub cycling: bool,
     pub always_hints: bool,
     /// Processing benches: their asset (spec 16).
     pub processing: Option<crate::processing::Config>,
+}
+
+/// One tier level of a bench.
+#[derive(Clone, Debug, Default)]
+pub struct Tier {
+    /// The share of a recipe's time a bench at the next level saves.
+    pub reduction: f64,
+    /// What upgrading from this level takes, and how long it runs.
+    pub materials: Vec<(String, i32)>,
+    pub seconds: f32,
+}
+
+impl Bench {
+    /// The bench's level (the first without anything saved).
+    pub fn level(&self) -> i32 {
+        self.tier.max(1)
+    }
+
+    /// What upgrading the bench from its level takes (nothing: it cannot
+    /// be upgraded) and for how long.
+    pub fn upgrade_cost(&self) -> Option<(&[(String, i32)], f32)> {
+        let t = self.tiers.get(usize::try_from(self.level() - 1).ok()?)?;
+        (!t.materials.is_empty()).then_some((t.materials.as_slice(), t.seconds))
+    }
+
+    /// The share of a recipe's time the bench's level saves.
+    pub fn time_saved(&self) -> f64 {
+        match usize::try_from(self.level() - 2) {
+            Ok(i) => self.tiers.get(i).map_or(0.0, |t| t.reduction),
+            Err(_) => 0.0,
+        }
+    }
+}
+
+/// An upgrade a player's bench is running.
+#[derive(Clone, Debug)]
+pub struct Upgrade {
+    pub seconds: f32,
+    pub done: f32,
 }
 
 /// `BenchType` numbers.
@@ -67,6 +117,11 @@ impl Data {
             Some(x) => x.1 = value,
             None => self.0.push((key.to_owned(), value)),
         }
+    }
+
+    /// Takes `key` away (its place is lost).
+    pub fn remove(&mut self, key: &str) {
+        self.0.retain(|(k, _)| k != key);
     }
 
     pub fn text(&self) -> String {
@@ -87,6 +142,8 @@ pub enum Kind {
     Simple,
     /// A `StructuralCrafting` bench (builder's bench).
     Structural,
+    /// A `DiagramCrafting` bench (armory).
+    Diagram,
     /// A `Processing` bench (furnace, campfire; spec 16).
     Processing,
     /// A block that holds items (a chest; spec 21).
@@ -114,6 +171,8 @@ pub struct Window {
     pub input: crate::inventory::Slot,
     pub options: Vec<(crate::inventory::Stack, String)>,
     pub selected: i32,
+    /// Diagram windows: the diagram and what is in its slots.
+    pub diagram: Option<Diagram>,
     /// Processing windows: the bench's fuel, input and output slots as
     /// last sent.
     pub slots: Vec<crate::inventory::Slot>,
@@ -144,6 +203,7 @@ impl Window {
             input: None,
             options: Vec::new(),
             selected: 0,
+            diagram: None,
             slots,
             last_progress: 0.0,
             last_progress_at: None,
@@ -173,6 +233,7 @@ impl Window {
             input: None,
             options: Vec::new(),
             selected: 0,
+            diagram: None,
             slots: Vec::new(),
             last_progress: 0.0,
             last_progress_at: None,
@@ -183,7 +244,12 @@ impl Window {
     /// as the official server does (a change of 5 %, half a second, done,
     /// going back, or the first time).
     pub fn progress(&mut self, p: f32) {
-        self.data.set("progress", fmt_f32(p));
+        self.progress_of("progress", p);
+    }
+
+    /// [`Window::progress`] for the key of the upgrade or the craft.
+    pub fn progress_of(&mut self, key: &str, p: f32) {
+        self.data.set(key, fmt_f32(p));
         if self.last_progress != p {
             let now = std::time::Instant::now();
             let long = self
@@ -204,6 +270,13 @@ impl Window {
             return Some(proto::InventorySection {
                 items: Some(crate::inventory::section_items(&self.slots)),
                 capacity: self.slots.len() as i16,
+            });
+        }
+        if let Some(d) = &self.diagram {
+            let slots = d.slots();
+            return Some(proto::InventorySection {
+                capacity: slots.len() as i16,
+                items: Some(crate::inventory::section_items(&slots)),
             });
         }
         if self.kind != Kind::Structural {
@@ -239,6 +312,8 @@ pub struct Job {
     pub seconds: f32,
     /// Inputs come from the structural window's input slot.
     pub from_input: bool,
+    /// Inputs come from the diagram window's slots, each its own.
+    pub ordered: bool,
     /// What each started unit took, to give back if cancelled.
     pub taken: Vec<Vec<(String, i32)>>,
 }
@@ -247,6 +322,8 @@ pub struct Job {
 #[derive(Clone, Debug, Default)]
 pub struct Queue {
     pub jobs: std::collections::VecDeque<Job>,
+    /// The bench is being upgraded (crafts wait).
+    pub upgrade: Option<Upgrade>,
 }
 
 impl Queue {
@@ -560,6 +637,39 @@ impl Book {
                 ["H", block, cat] => {
                     if let Some(b) = book.benches.get_mut(block) {
                         b.header_categories.push(cat.to_owned());
+                    }
+                }
+                ["D", block, cat, item, icon, diagram, slots, special] => {
+                    if let Some(b) = book.benches.get_mut(block) {
+                        b.item_categories.push(ItemCategory {
+                            category: dash(cat),
+                            id: dash(item),
+                            icon: dash(icon),
+                            diagram: dash(diagram),
+                            slots: slots.parse().unwrap_or(1),
+                            special: special == "1",
+                        });
+                    }
+                }
+                ["K", block, up, done] => {
+                    if let Some(b) = book.benches.get_mut(block) {
+                        b.upgrade_sound = up.parse().unwrap_or(0);
+                        b.upgraded_sound = done.parse().unwrap_or(0);
+                    }
+                }
+                ["T", block, reduction, seconds, mats] => {
+                    if let Some(b) = book.benches.get_mut(block) {
+                        b.tiers.push(Tier {
+                            reduction: reduction.parse().unwrap_or(0.0),
+                            seconds: seconds.parse().unwrap_or(0.0),
+                            materials: mats
+                                .split(',')
+                                .filter_map(|m| {
+                                    let (item, n) = m.split_once(':')?;
+                                    Some((item.to_owned(), n.parse().ok()?))
+                                })
+                                .collect(),
+                        });
                     }
                 }
                 ["F", block, cycling, hints] => {
@@ -900,6 +1010,7 @@ impl Book {
         let kind = match proto::BenchType(bench.kind) {
             proto::BenchType::CRAFTING => Kind::Simple,
             proto::BenchType::STRUCTURAL_CRAFTING => Kind::Structural,
+            proto::BenchType::DIAGRAM_CRAFTING => Kind::Diagram,
             _ => return None,
         };
         let name = self.item_name(block);
@@ -908,10 +1019,10 @@ impl Book {
         d.set("id", json(&bench.id));
         d.set("name", json(&name));
         d.set("blockItemId", json(block));
-        d.set("tierLevel", "1".into());
+        d.set("tierLevel", bench.level().to_string());
         d.set("grantedAugmentTags", "[]".into());
         match kind {
-            Kind::Simple => {
+            Kind::Simple | Kind::Diagram => {
                 let cats: Vec<String> = bench
                     .categories
                     .iter()
@@ -921,12 +1032,25 @@ impl Book {
                             .iter()
                             .map(|r| json(r))
                             .collect();
+                        // Only a category some recipe names has recipes.
+                        let listed = if recipes.is_empty() {
+                            String::new()
+                        } else {
+                            format!(",\"craftableRecipes\":[{}]", recipes.join(","))
+                        };
+                        let items = if bench.item_categories.iter().any(|i| i.category == *cid) {
+                            format!(
+                                ",\"itemCategories\":{}",
+                                self.item_categories_json(bench, cid)
+                            )
+                        } else {
+                            String::new()
+                        };
                         format!(
-                            "{{\"id\":{},\"name\":{},\"icon\":{},\"craftableRecipes\":[{}]}}",
+                            "{{\"id\":{},\"name\":{},\"icon\":{}{listed}{items}}}",
                             json(cid),
                             json(n),
                             json(icon),
-                            recipes.join(",")
                         )
                     })
                     .collect();
@@ -939,6 +1063,9 @@ impl Book {
             }
             Kind::Pocket | Kind::Processing | Kind::Container => {}
         }
+        let diagram = (kind == Kind::Diagram)
+            .then(|| self.diagram_first(bench))
+            .flatten();
         d.set("worldMemoriesLevel", MEMORIES_LEVEL.to_string());
         d.set("nearbyChestCount", "0".into());
         d.set("maxChestCount", MAX_CHEST_COUNT.to_string());
@@ -961,6 +1088,7 @@ impl Book {
             input: None,
             options: Vec::new(),
             selected: 0,
+            diagram,
             slots: Vec::new(),
             last_progress: 0.0,
             last_progress_at: None,
@@ -1033,6 +1161,7 @@ impl Book {
             input: None,
             options: Vec::new(),
             selected: 0,
+            diagram: None,
             slots: state.slots(),
             last_progress: 0.0,
             last_progress_at: None,
@@ -1190,12 +1319,19 @@ impl Book {
     }
 
     /// Whether recipe `id` can be made at bench (`kind`, `bench`) (spec 09).
-    pub fn allowed(&self, id: &str, kind: i32, bench: &str, known: &Known) -> Result<(), Refused> {
+    pub fn allowed(
+        &self,
+        id: &str,
+        kind: i32,
+        bench: &str,
+        tier: i32,
+        known: &Known,
+    ) -> Result<(), Refused> {
         let r = self.recipes.get(id).ok_or(Refused::Unknown)?;
         let at_bench = r.bench_requirement.iter().flatten().any(|b| {
             b.r#type.0 == kind
                 && b.id == bench
-                && b.required_tier_level <= 1
+                && b.required_tier_level <= tier
                 && b.required_augment_tags
                     .as_ref()
                     .is_none_or(|t| t.is_empty())
@@ -1664,6 +1800,44 @@ mod tests {
     }
 
     #[test]
+    fn tiers_set_the_upgrade_and_the_time_saved() {
+        let tier = |reduction, mats: &[(&str, i32)], seconds| Tier {
+            reduction,
+            materials: mats.iter().map(|(i, n)| (i.to_string(), *n)).collect(),
+            seconds,
+        };
+        let mut bench = Bench {
+            tiers: vec![
+                tier(0.0, &[("Bar", 30)], 5.0),
+                tier(0.15, &[("Gem", 3)], 10.0),
+                tier(0.3, &[], 0.0),
+            ],
+            ..Default::default()
+        };
+        // A bench nobody upgraded is at level 1.
+        assert_eq!(bench.level(), 1);
+        assert_eq!(
+            bench.upgrade_cost(),
+            Some((&[("Bar".to_string(), 30)][..], 5.0))
+        );
+        assert_eq!(bench.time_saved(), 0.0);
+        bench.tier = 2;
+        assert_eq!(bench.upgrade_cost().map(|c| c.1), Some(10.0));
+        assert_eq!(
+            bench.time_saved(),
+            0.0,
+            "level 2 saves what the first entry says"
+        );
+        bench.tier = 3;
+        assert_eq!(
+            bench.upgrade_cost(),
+            None,
+            "the last level cannot be upgraded"
+        );
+        assert_eq!(bench.time_saved(), 0.15);
+    }
+
+    #[test]
     fn item_names_carry_their_arguments() {
         let mut b = book();
         b.items.insert(
@@ -1710,11 +1884,11 @@ mod tests {
         );
         assert_eq!(inv.get(-1, 0), Some(Stack::new("Log", 1, 0.0)));
         assert_eq!(
-            b.allowed("Bench_Recipe", 0, "Workbench", &Known::default()),
+            b.allowed("Bench_Recipe", 0, "Workbench", 1, &Known::default()),
             Err(Refused::WrongBench)
         );
         assert_eq!(
-            b.allowed("Nope", 0, FIELDCRAFT, &Known::default()),
+            b.allowed("Nope", 0, FIELDCRAFT, 1, &Known::default()),
             Err(Refused::Unknown)
         );
         assert_eq!(b.outputs("Bench_Recipe", 2), vec![("Bench".into(), 2)]);
