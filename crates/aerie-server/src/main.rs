@@ -505,8 +505,9 @@ async fn main() -> Result<()> {
                 seed: settings.seed,
                 palette,
             };
+            let settings = settings.clone();
             std::thread::spawn(move || {
-                crate::join::warm_terrain(&generator);
+                crate::join::warm_terrain(&generator, &|b| settings.hub.opaque(b));
             });
         }
     }
