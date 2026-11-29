@@ -565,6 +565,8 @@ pub trait Host {
     fn update_page(&self, id: i32, page: &proto::CustomPage);
     /// Closes the page a player has open.
     fn close_page(&self, id: i32);
+    /// Whether the player holds a permission node.
+    fn may(&self, id: i32, node: &str) -> bool;
     /// A notification (the pop-up at the side of the screen).
     fn notify(&self, id: i32, m: Msg);
     /// The highest block that is not see-through in a column.
@@ -1199,7 +1201,9 @@ impl State {
         if let Some(name) = m.get("Warp").and_then(|v| v.as_str()) {
             self.search.lock().unwrap().remove(&me);
             h.close_page(me);
-            self.warp_go(h, me, name);
+            if h.may(me, "hytale.command.warp.go") {
+                self.warp_go(h, me, name);
+            }
         } else if let Some(q) = m.get("@SearchQuery").and_then(|v| v.as_str()) {
             self.search
                 .lock()
@@ -1375,6 +1379,9 @@ mod tests {
         }
         fn close_page(&self, id: i32) {
             self.said.borrow_mut().push((id, "close".into()));
+        }
+        fn may(&self, _id: i32, _node: &str) -> bool {
+            true
         }
         fn top(&self, _x: i32, _z: i32) -> Option<i32> {
             Some(60)

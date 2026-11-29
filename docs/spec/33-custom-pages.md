@@ -84,7 +84,7 @@ list. The search text is the page's own, so each opening starts with none.
 
 **Picking a warp.** A data event `{"Warp": name}` closes the page (a
 `SetPage` for no page) and then runs the warp (spec 31) as if the player had
-typed `/warp go name`, if the player has the permission for it: the same
+typed `/warp go name`, if the player holds the permission node of `/warp go` (the page closes either way): the same
 history entry, teleport and "warped to" line, with the name as the button
 sent it. A name that is no longer a warp answers with the "unknown warp"
 line.
@@ -105,8 +105,6 @@ its events; `commands.rs` builds the `/help` page with the same builder.
 - The page key: the official server sends the name of the class that built
   the page; Aerie sends `WarpListPage` (and `CommandListPage` for `/help`).
   The client has not shown any use for it.
-- The permission check on picking a warp: Aerie has no permissions yet, so
-  every player may pick.
 - A page open when the player walks away or leaves: Aerie forgets it only
   on dismissal, replacement by a window, or leaving (the state goes with
   the player).

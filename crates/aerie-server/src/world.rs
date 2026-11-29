@@ -14,6 +14,8 @@ use tracing::{debug, info, warn};
 use crate::inventory::{self, Inventory, Stack};
 use crate::messages::Msg;
 
+mod admin;
+
 /// Packet ids used here (gen/packets.tsv).
 pub mod id {
     pub const SET_GAME_MODE: u32 = 101;
@@ -138,6 +140,9 @@ struct Entry {
     stats_to_clear: Vec<i32>,
     /// The hotbar slot its last interaction chain named.
     hotbar_slot: i32,
+    /// Ticks of its recent refused `SetActiveSlot` requests (spec 14's
+    /// safety net).
+    slot_strikes: Vec<u64>,
     /// The held and utility items at the last recalculation.
     last_held: (Option<String>, Option<String>),
     /// What clients were last told it wears and holds (armor, right hand,
@@ -287,6 +292,12 @@ impl inventory::Items for ItemsView<'_> {
     }
 }
 
+/// The safety net lets a client be refused this many times within
+/// `SAFETY_WINDOW_TICKS` (10 s) before it is let go as the official server
+/// does at once.
+const SAFETY_MAX_STRIKES: usize = 20;
+const SAFETY_WINDOW_TICKS: u64 = 300;
+
 #[derive(Default)]
 pub struct Hub {
     inner: Mutex<Inner>,
@@ -326,6 +337,9 @@ pub struct Hub {
     /// New players start in creative (`--game-mode creative`; adventure by
     /// default, as the official server).
     creative: bool,
+    /// Refused requests that the official server ends the connection for
+    /// are answered and logged instead (`Aerie.SafetyNet`, spec 25).
+    safety_net: bool,
     /// The stat types (spec 17).
     stat_types: crate::stats::Types,
     /// Interactions and root interactions as the server runs them.
@@ -335,6 +349,16 @@ pub struct Hub {
     tp: crate::teleport::State,
     /// Game mode types (spec 30).
     gamemodes: crate::gamemode::Types,
+    /// Who may run which command (spec 25); unset, everyone may.
+    access: std::sync::OnceLock<crate::permissions::Access>,
+    /// `--allow-op`: `/op self` works.
+    allow_op: bool,
+    /// How many players may be in at once; zero or less means no limit.
+    max_players: std::sync::atomic::AtomicI32,
+    /// `/stop` was run: woken once, the server then shuts down.
+    pub stop: tokio::sync::Notify,
+    /// `/stop --crash`: the process ends with a failure status.
+    pub stop_crash: std::sync::atomic::AtomicBool,
 }
 
 /// Who gets a player's component update.
@@ -1549,8 +1573,29 @@ impl Hub {
         Ok(())
     }
 
+    pub fn with_access(self, a: crate::permissions::Access, allow_op: bool) -> Self {
+        let _ = self.access.set(a);
+        Self { allow_op, ..self }
+    }
+
+    pub fn with_max_players(self, n: i32) -> Self {
+        self.max_players
+            .store(n, std::sync::atomic::Ordering::Relaxed);
+        self
+    }
+
+    /// How many players may be in at once; zero or less means no limit.
+    pub fn max_players(&self) -> i32 {
+        self.max_players.load(std::sync::atomic::Ordering::Relaxed)
+    }
+
     pub fn with_creative(mut self, on: bool) -> Self {
         self.creative = on;
+        self
+    }
+
+    pub fn with_safety_net(mut self, on: bool) -> Self {
+        self.safety_net = on;
         self
     }
 
@@ -1700,6 +1745,7 @@ impl Hub {
                     mods_dirty: true,
                     stats_to_clear: Vec::new(),
                     hotbar_slot: slots[0],
+                    slot_strikes: Vec::new(),
                     last_held: (None, None),
                     equipment: None,
                     equipment_pending: None,
@@ -2366,23 +2412,90 @@ impl Hub {
 
     /// `SetActiveSlot` (spec 14): the utility or tools slot in use. The
     /// hotbar only changes through interactions, so asking for it ends the
-    /// connection, as does a slot out of range or the one already active.
-    pub fn set_active_slot(&self, id: i32, payload: &[u8]) -> Result<bool> {
+    /// connection, as do an unknown section, a slot out of range and the
+    /// slot already active, each with the official reason. With the safety
+    /// net on, the client is told its slot again (or the request is
+    /// dropped) and only a client that keeps doing it is let go.
+    pub fn set_active_slot(&self, id: i32, payload: &[u8]) -> Result<()> {
         let (m, _) = proto::SetActiveSlot::decode(payload, 0)?;
+        let section = m.inventory_section_id;
         let mut g = self.inner.lock().unwrap();
+        let tick = g.tick;
         let Some(e) = g.players.get_mut(&id) else {
-            return Ok(true);
+            return Ok(());
         };
-        let (slot, cap) = match m.inventory_section_id {
-            inventory::UTILITY => (&mut e.utility_slot, 4),
-            -8 => (&mut e.tools_slot, 23),
-            _ => return Ok(false),
+        let refused = match section {
+            inventory::HOTBAR => Some((
+                Msg::key("server.general.disconnect.hotbarChangeWithoutInteraction"),
+                Some(e.hotbar_slot),
+            )),
+            inventory::UTILITY | inventory::TOOLS => {
+                let (slot, cap) = if section == inventory::UTILITY {
+                    (&mut e.utility_slot, 4)
+                } else {
+                    (&mut e.tools_slot, 23)
+                };
+                if m.active_slot < -1 || m.active_slot >= cap {
+                    Some((
+                        Msg::key("server.general.disconnect.hotbarSlotOutOfRange")
+                            .int("inventorySectionId", section),
+                        Some(*slot),
+                    ))
+                } else if m.active_slot == *slot {
+                    Some((
+                        Msg::key("server.general.disconnect.hotbarSlotAlreadySelected"),
+                        None,
+                    ))
+                } else {
+                    *slot = m.active_slot;
+                    None
+                }
+            }
+            _ => Some((
+                Msg::key("server.general.disconnect.invalidInventorySection")
+                    .int("inventorySectionId", section),
+                None,
+            )),
         };
-        if m.active_slot < -1 || m.active_slot >= cap || m.active_slot == *slot {
-            return Ok(false);
+        let Some((reason, current)) = refused else {
+            return Ok(());
+        };
+        let name = e.name.clone();
+        let end = !self.safety_net || {
+            e.slot_strikes.retain(|&t| t + SAFETY_WINDOW_TICKS > tick);
+            e.slot_strikes.push(tick);
+            e.slot_strikes.len() > SAFETY_MAX_STRIKES
+        };
+        drop(g);
+        if end {
+            warn!(
+                "{name}: SetActiveSlot {section}/{} refused, disconnecting",
+                m.active_slot
+            );
+            let bye = proto::ServerDisconnect {
+                reason: Some(reason.into_inner()),
+                r#type: proto::DisconnectType::DISCONNECT,
+            };
+            self.send(id, packet(<aerie_protocol::packets::ServerDisconnect as aerie_protocol::packets::Outgoing>::ID, &bye)?);
+        } else {
+            warn!(
+                "{name}: SetActiveSlot {section}/{} refused, kept (safety net)",
+                m.active_slot
+            );
+            if let Some(slot) = current {
+                self.send(
+                    id,
+                    packet(
+                        id::SET_ACTIVE_SLOT,
+                        &proto::SetActiveSlot {
+                            inventory_section_id: section,
+                            active_slot: slot,
+                        },
+                    )?,
+                );
+            }
         }
-        *slot = m.active_slot;
-        Ok(true)
+        Ok(())
     }
 
     /// `SyncPlayerPreferences`: where picked-up items go first.
@@ -5231,7 +5344,7 @@ impl Hub {
     fn command(&self, id: i32, line: &str) -> Result<()> {
         // Words, types and counts are checked by `commands`; what reaches
         // the match below is a valid line (or one of Aerie's own commands).
-        let line = match crate::commands::handle(line, self) {
+        let line = match crate::commands::handle_as(line, self, &|n| self.can(id, n)) {
             crate::commands::Outcome::Replies(v) => {
                 for m in v {
                     self.tell_msg(id, m);
@@ -5254,6 +5367,7 @@ impl Hub {
         let name = words.next().unwrap_or("");
         let args: Vec<&str> = words.collect();
         match (name, args.as_slice()) {
+            ("kick" | "maxplayers" | "stop" | "op", _) => self.admin(id, name, &args),
             ("perf", _) => {
                 let on = self.toggle_perf(id);
                 self.tell(
@@ -5476,6 +5590,15 @@ impl crate::commands::Env for Hub {
         self.names()
     }
 
+    fn name_of(&self, uuid: &str) -> Option<String> {
+        let u = uuid.parse::<uuid::Uuid>().ok()?;
+        let g = self.inner.lock().unwrap();
+        g.players
+            .values()
+            .find(|e| e.uuid == u)
+            .map(|e| e.name.clone())
+    }
+
     fn block_key(&self, name: &str) -> Option<String> {
         if self.keys_by_id.is_empty() {
             return Some(name.to_owned());
@@ -5631,6 +5754,10 @@ impl crate::teleport::Host for Hub {
 
     fn close_page(&self, id: i32) {
         Hub::close_page(self, id);
+    }
+
+    fn may(&self, id: i32, node: &str) -> bool {
+        self.can(id, node)
     }
 
     fn notify(&self, id: i32, m: Msg) {
@@ -5938,6 +6065,57 @@ mod tests {
     }
 
     #[test]
+    fn refused_active_slot_disconnects_unless_the_safety_net_is_on() {
+        let disc =
+            <aerie_protocol::packets::ServerDisconnect as aerie_protocol::packets::Outgoing>::ID;
+        let ask = |hub: &Hub, id: i32, section: i32, slot: i32| {
+            let m = proto::SetActiveSlot {
+                inventory_section_id: section,
+                active_slot: slot,
+            };
+            hub.set_active_slot(id, &packet(id::SET_ACTIVE_SLOT, &m).unwrap().1)
+                .unwrap();
+        };
+        let ids = |r: &mut mpsc::UnboundedReceiver<Packet>| {
+            let mut v = Vec::new();
+            while let Ok((i, _)) = r.try_recv() {
+                v.push(i);
+            }
+            v
+        };
+        // As the official server: the hotbar, out of range, already active.
+        let hub = Hub::default();
+        let (a, mut ra) = hub.join("Ana", uuid::Uuid::from_u128(1));
+        ids(&mut ra);
+        for (section, slot) in [
+            (inventory::HOTBAR, 2),
+            (inventory::UTILITY, 9),
+            (inventory::UTILITY, -1),
+            (-42, 0),
+        ] {
+            ask(&hub, a, section, slot);
+            assert_eq!(ids(&mut ra), vec![disc], "{section}/{slot}");
+        }
+        // A valid change is taken quietly.
+        ask(&hub, a, inventory::UTILITY, 1);
+        assert!(ids(&mut ra).is_empty());
+        // Safety net: told its slot again, or nothing, until it keeps going.
+        let hub = Hub::default().with_safety_net(true);
+        let (b, mut rb) = hub.join("Bia", uuid::Uuid::from_u128(2));
+        ids(&mut rb);
+        ask(&hub, b, inventory::UTILITY, 9);
+        assert_eq!(ids(&mut rb), vec![id::SET_ACTIVE_SLOT]);
+        ask(&hub, b, inventory::UTILITY, -1);
+        assert!(ids(&mut rb).is_empty());
+        for _ in 0..SAFETY_MAX_STRIKES - 2 {
+            ask(&hub, b, inventory::HOTBAR, 3);
+        }
+        assert!(!ids(&mut rb).contains(&disc));
+        ask(&hub, b, inventory::HOTBAR, 3);
+        assert_eq!(ids(&mut rb).last(), Some(&disc));
+    }
+
+    #[test]
     fn movement_reaches_others_once_per_tick_when_it_changed() {
         let hub = Hub::default();
         let (a, mut ra) = hub.join("Ana", uuid::Uuid::from_u128(1));
@@ -6038,6 +6216,119 @@ mod tests {
             ]
         );
         assert_eq!(hub.names(), ["Bia"]);
+    }
+    fn guarded(allow_op: bool) -> Hub {
+        let access = crate::permissions::Access::in_memory(crate::commands::virtual_groups());
+        Hub::default().with_access(access, allow_op)
+    }
+
+    #[test]
+    fn commands_are_refused_without_the_group() {
+        const NO: &str = "server.commands.parsing.error.noPermissionForCommand";
+        let hub = guarded(true);
+        let (a, mut ra) = hub.join("Ana", uuid::Uuid::from_u128(1));
+        texts(&mut ra);
+        for line in ["/block set 1 2 3 Rock_Stone", "/kick Ana", "/gamemode c"] {
+            hub.chat(a, &chat(line)).unwrap();
+            hub.run_commands();
+            assert_eq!(texts(&mut ra), [NO], "{line}");
+        }
+        hub.chat(a, &chat("/who")).unwrap();
+        hub.run_commands();
+        assert_ne!(texts(&mut ra), [NO]);
+        // `/op self` makes her an operator, and the command then runs.
+        hub.chat(a, &chat("/op self")).unwrap();
+        hub.run_commands();
+        assert_eq!(texts(&mut ra), ["server.commands.op.self.added"]);
+        hub.chat(a, &chat("/gamemode c")).unwrap();
+        hub.run_commands();
+        assert_ne!(texts(&mut ra), [NO]);
+        hub.chat(a, &chat("/op self")).unwrap();
+        hub.run_commands();
+        assert_eq!(texts(&mut ra), ["server.commands.op.self.removed"]);
+    }
+
+    #[test]
+    fn op_self_only_explains_without_the_flag() {
+        let hub = guarded(false);
+        let (a, mut ra) = hub.join("Ana", uuid::Uuid::from_u128(1));
+        texts(&mut ra);
+        hub.chat(a, &chat("/op self")).unwrap();
+        hub.run_commands();
+        assert_eq!(
+            texts(&mut ra),
+            [
+                "server.commands.op.self.multiplayerTip launchArg=--allow-op permissionFile=permissions.json uuidCommand=uuid"
+            ]
+        );
+    }
+
+    #[test]
+    fn op_add_remove_and_kick() {
+        let hub = guarded(true);
+        let (a, mut ra) = hub.join("Ana", uuid::Uuid::from_u128(1));
+        let (_b, mut rb) = hub.join("Bia", uuid::Uuid::from_u128(2));
+        let run = |line: &str| {
+            hub.chat(a, &chat(line)).unwrap();
+            hub.run_commands();
+        };
+        run("/op self");
+        texts(&mut ra);
+        texts(&mut rb);
+        run("/op add bia");
+        assert_eq!(texts(&mut ra), ["server.commands.op.added username=[Bia]"]);
+        assert_eq!(texts(&mut rb), ["server.commands.op.added.target"]);
+        run("/op add Bia");
+        assert_eq!(
+            texts(&mut ra),
+            ["server.commands.op.already username=[Bia]"]
+        );
+        run("/op remove Bia");
+        assert_eq!(
+            texts(&mut ra),
+            ["server.commands.op.removed username=[Bia]"]
+        );
+        texts(&mut rb);
+        run("/op remove Bia");
+        assert_eq!(texts(&mut ra), ["server.commands.op.notOp username=[Bia]"]);
+        run("/kick Bia");
+        assert_eq!(
+            texts(&mut ra),
+            ["server.commands.kick.success username=Bia"]
+        );
+        // The kicked player is sent a disconnect.
+        let (i, _) = rb.try_recv().unwrap();
+        assert_eq!(
+            i,
+            <aerie_protocol::packets::ServerDisconnect as aerie_protocol::packets::Outgoing>::ID
+        );
+    }
+
+    #[test]
+    fn maxplayers_tells_and_sets_the_limit() {
+        let hub = guarded(true).with_max_players(20);
+        let (a, mut ra) = hub.join("Ana", uuid::Uuid::from_u128(1));
+        let run = |line: &str| {
+            hub.chat(a, &chat(line)).unwrap();
+            hub.run_commands();
+        };
+        run("/op self");
+        texts(&mut ra);
+        run("/maxplayers");
+        assert_eq!(
+            texts(&mut ra),
+            ["server.commands.maxplayers.get maxPlayers=20"]
+        );
+        run("/maxplayers --amount=3");
+        assert_eq!(
+            texts(&mut ra),
+            ["server.commands.maxplayers.set maxPlayers=3"]
+        );
+        assert_eq!(hub.max_players(), 3);
+        run("/maxplayers --amount=0");
+        assert_eq!(texts(&mut ra), ["server.commands.maxplayers.setInfinite"]);
+        run("/maxplayers");
+        assert_eq!(texts(&mut ra), ["server.commands.maxplayers.getInfinite"]);
     }
 }
 

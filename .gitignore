@@ -16,3 +16,6 @@ __pycache__/
 
 # The server config a test server writes where it starts (spec 25).
 /config.json
+
+# The permissions a test server writes where it starts (spec 25).
+/permissions.json

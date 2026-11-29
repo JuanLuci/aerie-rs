@@ -15,11 +15,16 @@ use aerie_protocol::proto;
 
 use crate::messages::Msg;
 use crate::pages::{Page, js};
+use crate::permissions::{ADMIN, ADVENTURER, BUILDER, WORLD_EDITOR};
 
 /// What the world tells the parser about itself.
 pub trait Env {
     /// The names of the players online.
     fn players(&self) -> Vec<String>;
+    /// The name of the player online with this UUID.
+    fn name_of(&self, _uuid: &str) -> Option<String> {
+        None
+    }
     /// A block type by key (any case); `None` when there is no such block.
     /// A world without a block registry (tests) answers with the input.
     fn block_key(&self, name: &str) -> Option<String>;
@@ -436,6 +441,10 @@ enum Ty {
     Item,
     Quality,
     Player,
+    /// A player's UUID, or the name of one who is online.
+    PlayerUuid,
+    /// The same for a player to be removed: online by name, or a UUID.
+    Connected,
     Mode,
     /// A text that must be an entity stat.
     Stat,
@@ -511,6 +520,16 @@ impl Ty {
                 "server.commands.parsing.argtype.player.usage",
                 &["john_doe", "user123"],
             ),
+            Ty::PlayerUuid => (
+                "server.commands.parsing.argtype.playerUuid.name",
+                "server.commands.parsing.argtype.playerUuid.usage",
+                &["john_doe", "user123"],
+            ),
+            Ty::Connected => (
+                "server.commands.parsing.argtype.playerUuidLookup.name",
+                "server.commands.parsing.argtype.playerUuidLookup.usage",
+                &["john_doe", "user123"],
+            ),
             Ty::Mode => (
                 "server.commands.parsing.argtype.gamemode.name",
                 "server.commands.parsing.argtype.gamemode.usage",
@@ -575,6 +594,13 @@ struct Node {
     subs: Vec<Node>,
     /// Aerie runs this form.
     done: bool,
+    /// The permission node (spec 25): `perm` when set, else the parent's
+    /// node with this name added (a variant has the parent's).
+    node: String,
+    /// The group this command was put into; none means its parent's.
+    group: Option<&'static str>,
+    /// Needs no permission at all.
+    open: bool,
 }
 
 impl Node {
@@ -590,6 +616,9 @@ impl Node {
             variants: vec![],
             subs: vec![],
             done: false,
+            node: String::new(),
+            group: None,
+            open: false,
         }
     }
     fn aliases(mut self, a: &'static [&'static str]) -> Self {
@@ -602,6 +631,16 @@ impl Node {
     }
     fn group(mut self) -> Self {
         self.collection = true;
+        self
+    }
+    /// Puts the command in a permission group (`Builder`, `WorldEditor` …).
+    fn grp(mut self, g: &'static str) -> Self {
+        self.group = Some(g);
+        self
+    }
+    /// Anyone may run it.
+    fn open(mut self) -> Self {
+        self.open = true;
         self
     }
     fn req(mut self, name: &'static str, ty: Ty, desc: &'static str) -> Self {
@@ -704,6 +743,7 @@ fn tree() -> &'static Vec<Node> {
         let block = Node::new("block", "server.commands.block.desc")
             .aliases(&["blocks"])
             .perm("hytale.universe.command.block")
+            .grp(WORLD_EDITOR)
             .group()
             .sub(
                 world(block_pos(Node::new(
@@ -711,6 +751,7 @@ fn tree() -> &'static Vec<Node> {
                     "server.commands.block.set.desc",
                 )))
                 .req("block", Ty::Block, "server.commands.block.set.arg.block")
+                .grp(BUILDER)
                 .done(),
             )
             .sub(
@@ -718,6 +759,7 @@ fn tree() -> &'static Vec<Node> {
                     "setticking",
                     "server.commands.block.setticking.desc",
                 )))
+                .grp(WORLD_EDITOR)
                 .done(),
             )
             .sub(world(block_pos(Node::new(
@@ -735,6 +777,7 @@ fn tree() -> &'static Vec<Node> {
             ))
             .sub(
                 Node::new("bulk", "server.commands.block.bulk.desc")
+                    .grp(WORLD_EDITOR)
                     .group()
                     .sub(
                         Node::new("find", "server.commands.block.find.desc")
@@ -800,16 +843,20 @@ fn tree() -> &'static Vec<Node> {
             )
             .sub(
                 Node::new("inspectphys", "server.commands.block.inspectphys.desc")
+                    .grp(WORLD_EDITOR)
                     .flag("all", "server.commands.block.inspectphys.all.desc"),
             )
-            .sub(Node::new(
-                "inspectfiller",
-                "server.commands.block.inspectfiller.desc",
-            ))
-            .sub(Node::new(
-                "inspectrotation",
-                "server.commands.block.inspectrotation.desc",
-            ))
+            .sub(
+                Node::new("inspectfiller", "server.commands.block.inspectfiller.desc")
+                    .grp(WORLD_EDITOR),
+            )
+            .sub(
+                Node::new(
+                    "inspectrotation",
+                    "server.commands.block.inspectrotation.desc",
+                )
+                .grp(WORLD_EDITOR),
+            )
             .sub(
                 world(block_pos(Node::new(
                     "setstate",
@@ -825,17 +872,21 @@ fn tree() -> &'static Vec<Node> {
         let give = give_opts(
             Node::new("give", "server.commands.give.desc")
                 .perm("hytale.command.give.self")
+                .grp(BUILDER)
                 .req("item", Ty::Item, "server.commands.give.item.desc")
                 .done(),
         )
         .variant(give_opts(
             Node::new("", "server.commands.give.other.desc")
+                .perm("hytale.command.give.other")
+                .grp(WORLD_EDITOR)
                 .req("player", Ty::Player, "server.commands.argtype.player.desc")
                 .req("item", Ty::Item, "server.commands.give.item.desc")
                 .done(),
         ))
         .sub(
             Node::new("armor", "server.commands.givearmor.desc")
+                .grp(BUILDER)
                 .req("search", Ty::Str, "server.commands.givearmor.search.desc")
                 .opt("player", Ty::Str, "server.commands.givearmor.player.desc")
                 .flag("set", "server.commands.givearmor.set.desc"),
@@ -844,6 +895,7 @@ fn tree() -> &'static Vec<Node> {
         let gamemode = Node::new("gamemode", "server.commands.gamemode.desc")
             .aliases(&["gm"])
             .perm("hytale.command.gamemode.self")
+            .grp(BUILDER)
             .req(
                 "gamemode",
                 Ty::Mode,
@@ -852,6 +904,8 @@ fn tree() -> &'static Vec<Node> {
             .done()
             .variant(
                 Node::new("", "server.commands.gamemode.other.desc")
+                    .perm("hytale.command.gamemode.other")
+                    .grp(WORLD_EDITOR)
                     .req(
                         "gamemode",
                         Ty::Mode,
@@ -864,10 +918,12 @@ fn tree() -> &'static Vec<Node> {
             |n: Node| n.req("item", Ty::Item, "server.commands.recipe.learn.item.desc");
         let recipe = Node::new("recipe", "server.commands.recipe.desc")
             .perm("hytale.command.recipe")
+            .grp(WORLD_EDITOR)
             .group()
             .sub(
                 recipe_arg(Node::new("learn", "server.commands.recipe.learn.desc"))
                     .perm("hytale.command.recipe.learn")
+                    .grp(BUILDER)
                     .done()
                     .variant(
                         recipe_arg(Node::new("", "server.commands.recipe.learn.other.desc"))
@@ -880,6 +936,7 @@ fn tree() -> &'static Vec<Node> {
                 Node::new("forget", "server.commands.recipe.forget.desc")
                     .req("item", Ty::Item, "server.commands.recipe.forget.item.desc")
                     .perm("hytale.command.recipe.forget")
+                    .grp(BUILDER)
                     .done()
                     .variant(
                         Node::new("", "server.commands.recipe.forget.other.desc")
@@ -892,6 +949,7 @@ fn tree() -> &'static Vec<Node> {
             .sub(
                 Node::new("list", "server.commands.recipe.list.desc")
                     .perm("hytale.command.recipe.list")
+                    .grp(ADVENTURER)
                     .done()
                     .variant(
                         Node::new("", "server.commands.recipe.list.other.desc")
@@ -903,6 +961,7 @@ fn tree() -> &'static Vec<Node> {
 
         let stat = |n: &'static str, d: &'static str| Node::new(n, d);
         let stats = Node::new("stats", "server.commands.player.stats.desc")
+            .grp(BUILDER)
             .aliases(&["stat"])
             .group()
             .sub(who(stat("add", "server.commands.player.stats.add.desc")
@@ -959,18 +1018,26 @@ fn tree() -> &'static Vec<Node> {
             .done()));
         let player = Node::new("player", "server.commands.player.desc")
             .perm("hytale.system.command.player")
+            .grp(WORLD_EDITOR)
             .group()
-            .sub(who(Node::new("reset", "server.commands.player.reset.desc")))
+            .sub(who(
+                Node::new("reset", "server.commands.player.reset.desc").grp(ADMIN)
+            ))
             .sub(stats)
             .sub(
                 Node::new("effect", "server.commands.player.effect.desc")
+                    .grp(BUILDER)
                     .group()
                     .sub(
                         Node::new("apply", "server.commands.player.effect.apply.desc")
+                            .perm("hytale.command.player.effect.apply.self")
+                            .grp(BUILDER)
                             .req("effect", Ty::Str, "")
                             .dflt("duration", Ty::Double, "100.0", "")
                             .variant(
                                 Node::new("", "")
+                                    .perm("hytale.command.player.effect.apply.other")
+                                    .grp(WORLD_EDITOR)
                                     .req("player", Ty::Player, "")
                                     .req("effect", Ty::Str, "")
                                     .dflt("duration", Ty::Double, "100.0", ""),
@@ -978,15 +1045,29 @@ fn tree() -> &'static Vec<Node> {
                     )
                     .sub(
                         Node::new("clear", "server.commands.player.effect.clear.desc")
-                            .variant(Node::new("", "").req("player", Ty::Player, "")),
+                            .perm("hytale.command.player.effect.clear.self")
+                            .grp(BUILDER)
+                            .variant(
+                                Node::new("", "")
+                                    .perm("hytale.command.player.effect.clear.other")
+                                    .grp(WORLD_EDITOR)
+                                    .req("player", Ty::Player, ""),
+                            ),
                     ),
             )
             .sub(
                 Node::new("respawn", "server.commands.player.respawn.desc")
-                    .variant(Node::new("", "").req("player", Ty::Player, "")),
+                    .grp(BUILDER)
+                    .variant(
+                        Node::new("", "")
+                            .perm("hytale.command.player.respawn.other")
+                            .grp(WORLD_EDITOR)
+                            .req("player", Ty::Player, ""),
+                    ),
             )
             .sub(
                 Node::new("lives", "server.commands.player.lives.desc")
+                    .grp(WORLD_EDITOR)
                     .group()
                     .sub(who(Node::new("get", "")))
                     .sub(who(Node::new("set", "").req("count", Ty::Int, "")))
@@ -1014,7 +1095,9 @@ fn tree() -> &'static Vec<Node> {
                         .flag("blocks", "")
                         .flag("bypass", ""))),
             )
-            .sub(who(Node::new("zone", "server.commands.player.zone.desc")));
+            .sub(who(
+                Node::new("zone", "server.commands.player.zone.desc").grp(BUILDER)
+            ));
 
         // Teleport (spec 31). The rotation options are listed in the order
         // the official usage prints them.
@@ -1029,6 +1112,7 @@ fn tree() -> &'static Vec<Node> {
         let tp = Node::new("tp", "server.commands.tp.desc")
             .aliases(&["teleport"])
             .perm("hytale.teleport.command.tp")
+            .grp(WORLD_EDITOR)
             .group()
             .variant(
                 Node::new("", "server.commands.teleport.otherToPlayer.desc")
@@ -1073,17 +1157,29 @@ fn tree() -> &'static Vec<Node> {
                     "all",
                     "server.commands.tpall.desc",
                 ))))))
+                .perm("hytale.command.teleport.all")
+                .grp(ADMIN)
                 .done(),
             )
-            .sub(Node::new("home", "server.commands.home.desc").done())
-            .sub(Node::new("top", "server.commands.top.desc").done())
+            .sub(
+                Node::new("home", "server.commands.home.desc")
+                    .perm("hytale.command.teleport.home")
+                    .done(),
+            )
+            .sub(
+                Node::new("top", "server.commands.top.desc")
+                    .perm("hytale.command.teleport.top")
+                    .done(),
+            )
             .sub(
                 Node::new("back", "server.commands.teleport.recent.desc")
+                    .perm("hytale.command.teleport.back")
                     .opt("count", Ty::Int, "server.commands.teleport.back.count.desc")
                     .done(),
             )
             .sub(
                 Node::new("forward", "server.commands.teleport.next.desc")
+                    .perm("hytale.command.teleport.forward")
                     .opt(
                         "count",
                         Ty::Int,
@@ -1091,13 +1187,19 @@ fn tree() -> &'static Vec<Node> {
                     )
                     .done(),
             )
-            .sub(Node::new("history", "server.commands.teleport.dump.desc").done())
+            .sub(
+                Node::new("history", "server.commands.teleport.dump.desc")
+                    .perm("hytale.command.teleport.history")
+                    .done(),
+            )
             .sub(
                 who(Node::new("world", "server.commands.worldport.desc").req(
                     "worldName",
                     Ty::World,
                     "server.commands.worldport.worldName.desc",
                 ))
+                .perm("hytale.command.teleport.world")
+                .grp(WORLD_EDITOR)
                 .done(),
             );
         let spawn_index =
@@ -1105,15 +1207,18 @@ fn tree() -> &'static Vec<Node> {
         let spawn = spawn_index(
             Node::new("spawn", "server.commands.spawn.desc")
                 .perm("hytale.command.spawn.self")
+                .grp(BUILDER)
                 .done(),
         )
         .variant(spawn_index(
             Node::new("", "server.commands.spawn.other.desc")
+                .perm("hytale.command.spawn.other")
                 .req("player", Ty::Player, "server.commands.argtype.player.desc")
                 .done(),
         ))
         .sub(
             world(Node::new("set", "server.commands.spawn.set.desc"))
+                .grp(WORLD_EDITOR)
                 .dflt(
                     "rotation",
                     Ty::Rot3,
@@ -1126,26 +1231,34 @@ fn tree() -> &'static Vec<Node> {
                     "server.commands.spawn.set.position.desc",
                 ),
         )
-        .sub(world(Node::new(
-            "default",
-            "server.commands.spawn.set.default.desc",
-        )));
+        .sub(
+            world(Node::new(
+                "default",
+                "server.commands.spawn.set.default.desc",
+            ))
+            .grp(ADMIN),
+        );
         let name = |n: Node, d: &'static str| n.req("name", Ty::Str, d);
         let warp = Node::new("warp", "server.commands.warp.desc")
             .perm("hytale.teleport.command.warp")
             .group()
             .variant(
                 Node::new("", "server.commands.warp.go.desc")
+                    .perm("hytale.command.warp.go")
                     .req("warpName", Ty::Str, "server.commands.warp.warpName.desc")
                     .done(),
             )
             .sub(
                 Node::new("go", "server.commands.warp.go.desc")
+                    .perm("hytale.command.warp.go")
+                    .grp(BUILDER)
                     .req("warpName", Ty::Str, "server.commands.warp.warpName.desc")
                     .done(),
             )
             .sub(
                 Node::new("list", "server.commands.warp.list.desc")
+                    .perm("hytale.command.warp.list")
+                    .grp(BUILDER)
                     .opt("page", Ty::Int, "server.commands.warp.list.page.desc")
                     .done(),
             )
@@ -1155,20 +1268,27 @@ fn tree() -> &'static Vec<Node> {
                     "server.commands.warp.remove.name.desc",
                 )
                 .flag("force", "server.commands.warp.remove.force.desc")
+                .perm("hytale.command.warp.remove")
                 .done(),
             )
-            .sub(Node::new("reload", "server.commands.warp.reload.desc").done())
+            .sub(
+                Node::new("reload", "server.commands.warp.reload.desc")
+                    .perm("hytale.command.warp.reload")
+                    .done(),
+            )
             .sub(
                 name(
                     Node::new("set", "server.commands.warp.set.desc"),
                     "server.commands.warp.set.name.desc",
                 )
                 .flag("force", "server.commands.warp.set.force.desc")
+                .perm("hytale.command.warp.set")
                 .done(),
             );
         let help = Node::new("help", "server.commands.help.desc")
             .aliases(&["?"])
             .perm("hytale.system.command.help")
+            .grp(ADVENTURER)
             .done()
             .variant(
                 Node::new("", "server.commands.help.command.desc")
@@ -1177,11 +1297,107 @@ fn tree() -> &'static Vec<Node> {
             );
         let who_cmd = Node::new("who", "server.commands.who.desc")
             .perm("hytale.system.command.who")
+            .grp(ADVENTURER)
             .done();
-        vec![
-            block, gamemode, give, help, player, recipe, spawn, tp, warp, who_cmd,
-        ]
+        // The server-management commands (spec 25). None is put into a
+        // group, so only a player holding `*` (the admin group) may use them.
+        let kick = Node::new("kick", "server.commands.kick.desc")
+            .perm("hytale.system.command.kick")
+            .req("player", Ty::Connected, "server.commands.kick.desc")
+            .done();
+        let maxplayers = Node::new("maxplayers", "server.commands.maxplayers.desc")
+            .perm("hytale.system.command.maxplayers")
+            .opt("amount", Ty::Int, "server.commands.maxplayers.amount.desc")
+            .done();
+        let stop = Node::new("stop", "server.commands.stop.desc")
+            .perm("hytale.system.command.stop")
+            .aliases(&["shutdown"])
+            .flag("crash", "server.commands.stop.crash.desc")
+            .done();
+        let op = Node::new("op", "server.commands.op.desc")
+            .perm("hytale.system.command.op")
+            .open()
+            .group()
+            .sub(
+                Node::new("self", "server.commands.op.self.desc")
+                    .open()
+                    .done(),
+            )
+            .sub(
+                Node::new("add", "server.commands.op.add.desc")
+                    .perm("hytale.command.op.add")
+                    .req(
+                        "player",
+                        Ty::PlayerUuid,
+                        "server.commands.op.add.player.desc",
+                    )
+                    .done(),
+            )
+            .sub(
+                Node::new("remove", "server.commands.op.remove.desc")
+                    .perm("hytale.command.op.remove")
+                    .req(
+                        "player",
+                        Ty::PlayerUuid,
+                        "server.commands.op.remove.player.desc",
+                    )
+                    .done(),
+            );
+        let mut all = vec![
+            block, gamemode, give, help, kick, maxplayers, op, player, recipe, spawn, stop, tp,
+            warp, who_cmd,
+        ];
+        for n in &mut all {
+            finalize(n, None);
+        }
+        all
     })
+}
+
+/// Fills in each node's permission node from its parent's (spec 25).
+fn finalize(n: &mut Node, parent: Option<&str>) {
+    n.node = if !n.perm.is_empty() {
+        n.perm.to_owned()
+    } else {
+        match parent {
+            Some(p) if n.name.is_empty() => p.to_owned(),
+            Some(p) => format!("{p}.{}", n.name),
+            None => String::new(),
+        }
+    };
+    let me = n.node.clone();
+    for c in n.subs.iter_mut().chain(n.variants.iter_mut()) {
+        finalize(c, Some(&me));
+    }
+}
+
+/// The nodes each group gets from the commands: a command belongs to the
+/// group it names, or else to its parent's own group (one level only, not
+/// the grandparent's); variants are never listed (the permission module adds
+/// these to the group's own nodes).
+pub fn virtual_groups() -> crate::permissions::Virtual {
+    fn walk(n: &Node, parent: Option<&str>, out: &mut crate::permissions::Virtual) {
+        if let (Some(g), false) = (n.group.or(parent), n.open) {
+            out.entry(g.to_owned()).or_default().insert(n.node.clone());
+        }
+        for c in &n.subs {
+            walk(c, n.group, out);
+        }
+    }
+    let mut out = crate::permissions::Virtual::new();
+    for n in tree() {
+        walk(n, None, &mut out);
+    }
+    out
+}
+
+/// Whether a player may run this node: it needs its own permission, and
+/// its parent's too unless it was put into a group of its own.
+fn allowed(n: &Node, up: Option<bool>, can: &dyn Fn(&str) -> bool) -> bool {
+    if n.open {
+        return true;
+    }
+    can(&n.node) && (up.is_none() || n.group.is_some() || up == Some(true))
 }
 
 fn find_command(name: &str) -> Option<&'static Node> {
@@ -1279,7 +1495,16 @@ fn one_liner_opt(o: &Opt) -> Msg {
 }
 
 /// The short usage of a command (`fully` writes the whole name).
-fn usage_short(n: &Node, fqn: &str, depth: usize, fully: bool) -> Msg {
+fn usage_short(
+    n: &Node,
+    fqn: &str,
+    depth: usize,
+    fully: bool,
+    can: &dyn Fn(&str) -> bool,
+    up: Option<bool>,
+) -> Msg {
+    // Only what the player may use is listed (spec 25).
+    let me = allowed(n, up, can);
     let indent = " ".repeat(depth);
     if n.subs.is_empty() && n.variants.is_empty() {
         let name = if fully { fqn } else { n.name };
@@ -1298,41 +1523,62 @@ fn usage_short(n: &Node, fqn: &str, depth: usize, fully: bool) -> Msg {
         indent.clone()
     };
     let mut m = Msg::raw(&prefix).child(Msg::raw(n.name));
-    for v in &n.variants {
+    let mut any = false;
+    for v in n.variants.iter().filter(|v| allowed(v, Some(me), can)) {
+        any = true;
         m = m
             .child(Msg::raw("\n "))
             .child(Msg::raw(&indent))
-            .child(usage_short(v, fqn, depth + 1, fully));
+            .child(usage_short(v, fqn, depth + 1, fully, can, Some(me)));
     }
-    for s in &n.subs {
+    for s in n.subs.iter().filter(|s| allowed(s, Some(me), can)) {
+        any = true;
         let sub_fqn = format!("{fqn} {}", s.name);
         m = m
             .child(Msg::raw("\n "))
             .child(Msg::raw(&indent))
-            .child(usage_short(s, &sub_fqn, depth + 1, fully));
+            .child(usage_short(s, &sub_fqn, depth + 1, fully, can, Some(me)));
+    }
+    if !any {
+        m = m
+            .child(Msg::raw("\n "))
+            .child(Msg::key("server.commands.help.noPermissibleSubCommand"));
     }
     m
 }
 
 /// What a group answers when called with nothing.
-fn group_usage(n: &Node, fqn: &str, depth: usize) -> Msg {
+fn group_usage(
+    n: &Node,
+    fqn: &str,
+    depth: usize,
+    can: &dyn Fn(&str) -> bool,
+    up: Option<bool>,
+) -> Msg {
     Msg::key("server.commands.help.usage")
         .child(Msg::raw(":"))
         .child(Msg::raw("  ("))
         .child(Msg::key("server.commands.help.useHelpOnAnySubCommand"))
         .child(Msg::raw(")"))
         .child(Msg::raw("\n"))
-        .child(usage_short(n, fqn, depth, false))
+        .child(usage_short(n, fqn, depth, false, can, up))
 }
 
-fn wrong_count(n: &Node, fqn: &str, depth: usize, actual: usize) -> Msg {
+fn wrong_count(
+    n: &Node,
+    fqn: &str,
+    depth: usize,
+    actual: usize,
+    can: &dyn Fn(&str) -> bool,
+    up: Option<bool>,
+) -> Msg {
     Msg::key("server.commands.parsing.error.wrongNumberRequiredParameters")
         .int("expected", n.total() as i32)
         .int("actual", actual as i32)
         .child(Msg::raw("\n"))
         .child(
             Msg::key("server.commands.help.usagecolon")
-                .msg("usage", usage_short(n, fqn, depth, true)),
+                .msg("usage", usage_short(n, fqn, depth, true, can, up)),
         )
         .child(Msg::raw("\n"))
         .child(Msg::key("server.commands.help.useHelpToLearnMore").text("command", fqn))
@@ -1378,6 +1624,23 @@ fn parse_coord(s: &str) -> bool {
             None => return false,
         }
     }
+}
+
+/// The player online whose name is equal (any case), else the shortest one
+/// it begins.
+fn player_named(env: &dyn Env, w: &str) -> Option<String> {
+    let lw = w.to_lowercase();
+    let names = env.players();
+    names
+        .iter()
+        .find(|n| n.to_lowercase() == lw)
+        .or_else(|| {
+            names
+                .iter()
+                .filter(|n| n.to_lowercase().starts_with(&lw))
+                .min_by_key(|n| n.len())
+        })
+        .cloned()
 }
 
 /// Checks `words` as a `ty`; the text to run with, or the replies.
@@ -1450,23 +1713,35 @@ fn check(ty: Ty, words: &[&str], env: &dyn Env) -> Result<Vec<String>, Vec<Msg>>
             Some(k) => one(k),
             None => Err(not_found("Item", w, &env.item_keys())),
         },
-        Ty::Player => {
-            // The name that is equal, else the shortest one it begins.
-            let lw = w.to_lowercase();
-            let names = env.players();
-            let hit = names.iter().find(|n| n.to_lowercase() == lw).or_else(|| {
-                names
-                    .iter()
-                    .filter(|n| n.to_lowercase().starts_with(&lw))
-                    .min_by_key(|n| n.len())
-            });
-            match hit {
-                Some(n) => one(n.clone()),
-                None => Err(vec![
-                    Msg::key("server.commands.errors.noSuchPlayer").text("username", w),
-                ]),
+        Ty::Player => match player_named(env, w) {
+            Some(n) => one(n),
+            None => Err(vec![
+                Msg::key("server.commands.errors.noSuchPlayer").text("username", w),
+            ]),
+        },
+        Ty::PlayerUuid => {
+            if w.parse::<uuid::Uuid>().is_ok() {
+                one(w.to_lowercase())
+            } else {
+                match player_named(env, w) {
+                    Some(n) => one(n),
+                    None => Err(vec![
+                        Msg::key("server.commands.parsing.argtype.playerUuid.fail")
+                            .text("input", w),
+                    ]),
+                }
             }
         }
+        // A player online by name; anything else would be looked up in the
+        // profile service, which Aerie does not have: the official server
+        // without a login answers the same.
+        Ty::Connected => match env.name_of(w).or_else(|| player_named(env, w)) {
+            Some(n) => one(n),
+            None => Err(vec![
+                Msg::key("server.commands.parsing.argtype.playerUuidLookup.noAuth")
+                    .text("input", w),
+            ]),
+        },
         Ty::Mode => {
             let l = w.to_lowercase();
             if matches!(l.as_str(), "a" | "c" | "adventure" | "creative") {
@@ -1496,7 +1771,13 @@ fn check(ty: Ty, words: &[&str], env: &dyn Env) -> Result<Vec<String>, Vec<Msg>>
 // Running a line
 
 /// Parses and checks one command line (without the `/`).
+#[cfg(test)]
 pub fn handle(line: &str, env: &dyn Env) -> Outcome {
+    handle_as(line, env, &|_| true)
+}
+
+/// The same for a player who has the permission nodes `can` says (spec 25).
+pub fn handle_as(line: &str, env: &dyn Env, can: &dyn Fn(&str) -> bool) -> Outcome {
     let name = line.split(' ').next().unwrap_or("").to_lowercase();
     let Some(cmd) = find_command(&name) else {
         if OTHER.contains(&name.as_str()) {
@@ -1514,10 +1795,20 @@ pub fn handle(line: &str, env: &dyn Env) -> Outcome {
         Ok(c) => c,
         Err(m) => return Outcome::Replies(vec![m]),
     };
-    match run(cmd, cmd.name.to_owned(), 0, 1, &ctx, &tokens, env) {
+    match run(
+        cmd,
+        cmd.name.to_owned(),
+        0,
+        1,
+        &ctx,
+        &tokens,
+        env,
+        can,
+        None,
+    ) {
         Step::Fail(m) => Outcome::Replies(m),
         Step::Unavailable => Outcome::Unavailable,
-        Step::Valid(path, words) => finish(cmd, &path, words, env),
+        Step::Valid(path, words) => finish(cmd, &path, words, env, can),
     }
 }
 
@@ -1536,14 +1827,19 @@ fn run(
     ctx: &Line,
     tokens: &[String],
     env: &dyn Env,
+    can: &dyn Fn(&str) -> bool,
+    up: Option<bool>,
 ) -> Step {
     let have = ctx.words(at);
+    // Whether this node may be used; judged where the walk stops (below),
+    // but handed to the nodes under it.
+    let me = allowed(n, up, can);
     // A sub-command by the first word, else a variant by the word count.
     if !n.subs.is_empty() {
         if let Some(first) = ctx.first(at) {
             if let Some(s) = n.find_sub(first) {
                 let f = format!("{fqn} {}", s.name);
-                return match run(s, f, depth + 1, at + 1, ctx, tokens, env) {
+                return match run(s, f, depth + 1, at + 1, ctx, tokens, env, can, Some(me)) {
                     Step::Valid(mut p, w) => {
                         p.insert(0, s.name);
                         Step::Valid(p, w)
@@ -1555,7 +1851,7 @@ fn run(
     }
     if n.total() != have {
         if let Some(v) = n.variants.iter().find(|v| v.total() == have) {
-            return match run(v, fqn, depth + 1, at, ctx, tokens, env) {
+            return match run(v, fqn, depth + 1, at, ctx, tokens, env, can, Some(me)) {
                 Step::Valid(mut p, w) => {
                     p.insert(0, "");
                     Step::Valid(p, w)
@@ -1563,6 +1859,11 @@ fn run(
                 other => other,
             };
         }
+    }
+    if !me {
+        return Step::Fail(vec![Msg::key(
+            "server.commands.parsing.error.noPermissionForCommand",
+        )]);
     }
     if n.collection && have != 0 {
         let first = ctx.first(at).unwrap_or("");
@@ -1585,10 +1886,10 @@ fn run(
         return Step::Unavailable;
     }
     if n.total() != have {
-        return Step::Fail(vec![wrong_count(n, &fqn, depth, have)]);
+        return Step::Fail(vec![wrong_count(n, &fqn, depth, have, can, up)]);
     }
     if n.collection {
-        return Step::Fail(vec![group_usage(n, &fqn, depth)]);
+        return Step::Fail(vec![group_usage(n, &fqn, depth, can, up)]);
     }
     // Required words.
     let mut words: Vec<String> = Vec::new();
@@ -1679,12 +1980,18 @@ fn run(
 }
 
 /// The line the world runs.
-fn finish(cmd: &Node, path: &[&str], words: Vec<String>, env: &dyn Env) -> Outcome {
+fn finish(
+    cmd: &Node,
+    path: &[&str],
+    words: Vec<String>,
+    env: &dyn Env,
+    can: &dyn Fn(&str) -> bool,
+) -> Outcome {
     match cmd.name {
         "help" => {
             return match words.first() {
-                None => Outcome::Page(help_page(None)),
-                Some(c) => Outcome::Page(help_page(Some(c))),
+                None => Outcome::Page(help_page(None, can)),
+                Some(c) => Outcome::Page(help_page(Some(c), can)),
             };
         }
         "who" => return Outcome::Replies(vec![who_list(&env.players())]),
@@ -1845,7 +2152,19 @@ fn type_order(n: &Node) -> Vec<Ty> {
     v
 }
 
-fn select(p: &mut Page, n: &Node) {
+fn select(p: &mut Page, n: &Node, can: &dyn Fn(&str) -> bool) {
+    // What the player may use of this command (spec 25).
+    let top = allowed(n, None, can);
+    let subs: Vec<&Node> = n
+        .subs
+        .iter()
+        .filter(|s| allowed(s, Some(top), can))
+        .collect();
+    let variants: Vec<&Node> = n
+        .variants
+        .iter()
+        .filter(|v| allowed(v, Some(top), can))
+        .collect();
     p.set_ui("#CommandName.TextSpans", &raw(n.name));
     // Sub-command cards, three to a row.
     p.clear("#SubcommandCards");
@@ -1853,7 +2172,7 @@ fn select(p: &mut Page, n: &Node) {
         p.show("#SubcommandSection.Visible", false);
     } else {
         p.show("#SubcommandSection.Visible", true);
-        for (i, s) in n.subs.iter().enumerate() {
+        for (i, s) in subs.iter().enumerate() {
             let (row, col) = (i / 3, i % 3);
             if col == 0 {
                 p.cmd(
@@ -1899,7 +2218,7 @@ fn select(p: &mut Page, n: &Node) {
         p.show("#VariantsSection.Visible", false);
     } else {
         p.show("#VariantsSection.Visible", true);
-        for (i, v) in n.variants.iter().enumerate() {
+        for (i, v) in variants.iter().enumerate() {
             p.append(Some("#VariantsList"), "Pages/VariantCard.ui");
             p.set_ui(
                 &format!("#VariantsList[{i}] #VariantUsage.TextSpans"),
@@ -2029,8 +2348,8 @@ fn select(p: &mut Page, n: &Node) {
 
 /// The page `/help` opens, with `first` (a command or alias) selected when
 /// it is one of the commands listed.
-fn help_page(first: Option<&str>) -> proto::CustomPage {
-    let mut names: Vec<&Node> = tree().iter().collect();
+fn help_page(first: Option<&str>, can: &dyn Fn(&str) -> bool) -> proto::CustomPage {
+    let mut names: Vec<&Node> = tree().iter().filter(|n| allowed(n, None, can)).collect();
     names.sort_by_key(|n| n.name);
     let mut p = Page::default();
     p.append(None, "Pages/CommandListPage.ui");
@@ -2052,7 +2371,9 @@ fn help_page(first: Option<&str>) -> proto::CustomPage {
         .and_then(find_command)
         .and_then(|c| names.iter().position(|n| n.name == c.name))
         .unwrap_or(0);
-    select(&mut p, names[pick]);
+    if let Some(n) = names.get(pick) {
+        select(&mut p, n, can);
+    }
     p.set(
         &format!("#CommandList[{pick}].Style"),
         "{\"$Document\": \"Pages/BasicTextButton.ui\", \"@Value\": \"SelectedLabelStyle\"}".into(),
@@ -2223,5 +2544,169 @@ mod tests {
             ["server.commands.parsing.error.wrongNumberRequiredParameters"]
         );
         assert!(keys(handle("who", &W)).len() == 1);
+    }
+    /// A player of the given group, as `permissions` would judge them.
+    fn can_of(group: &'static str) -> impl Fn(&str) -> bool {
+        use crate::permissions::Permissions;
+        let virt = virtual_groups();
+        let mut p = Permissions::default();
+        let id = uuid::Uuid::from_u128(7);
+        if group != crate::permissions::ADVENTURER {
+            p.add_to_group(id, group);
+        }
+        move |n| p.has(id, n, &virt)
+    }
+
+    #[test]
+    fn commands_need_their_group() {
+        use crate::permissions::{ADMIN, ADVENTURER, BUILDER, WORLD_EDITOR};
+        let denied = ["server.commands.parsing.error.noPermissionForCommand"];
+        let adv = can_of(ADVENTURER);
+        assert_eq!(keys(handle_as("who", &W, &adv)).len(), 1);
+        assert_eq!(keys(handle_as("help", &W, &adv)), ["page"]);
+        assert_eq!(keys(handle_as("block", &W, &adv)), denied);
+        assert_eq!(keys(handle_as("gm c", &W, &adv)), denied);
+        assert_eq!(keys(handle_as("give Rock_Stone", &W, &adv)), denied);
+        assert_eq!(keys(handle_as("kick Ana", &W, &adv)), denied);
+        // The permission check comes before the word count.
+        assert_eq!(keys(handle_as("block set 1", &W, &adv)), denied);
+        // `/op self` is open to everyone, `/op add` is not.
+        assert_eq!(keys(handle_as("op self", &W, &adv)), ["run op self"]);
+        assert_eq!(keys(handle_as("op add Ana", &W, &adv)), denied);
+
+        let builder = can_of(BUILDER);
+        assert_eq!(keys(handle_as("gm c", &W, &builder)), ["run gamemode c"]);
+        assert_eq!(
+            keys(handle_as("block set 1 2 3 Rock_Stone", &W, &builder)).len(),
+            1
+        );
+        assert_ne!(
+            keys(handle_as("block set 1 2 3 Rock_Stone", &W, &builder)),
+            denied
+        );
+        // The group of `block` is above the builder's.
+        assert_eq!(
+            keys(handle_as("block setticking 1 2 3", &W, &builder)),
+            denied
+        );
+        assert_eq!(keys(handle_as("give Ana Rock_Stone", &W, &builder)), denied);
+        // A variant is in no group, even for the group it names: only `*`.
+        assert_eq!(
+            keys(handle_as("give Ana Rock_Stone", &W, &can_of(WORLD_EDITOR))),
+            denied
+        );
+        assert_eq!(
+            keys(handle_as("give Rock_Stone", &W, &builder)),
+            ["run give @s Rock_Stone"]
+        );
+
+        let editor = can_of(WORLD_EDITOR);
+        assert_ne!(
+            keys(handle_as("block setticking 1 2 3", &W, &editor)),
+            denied
+        );
+        assert_eq!(keys(handle_as("player reset", &W, &editor)), denied);
+        assert_eq!(keys(handle_as("kick Ana", &W, &editor)), denied);
+
+        let admin = can_of(ADMIN);
+        assert_eq!(keys(handle_as("kick Ana", &W, &admin)), ["run kick Ana"]);
+        assert_eq!(
+            keys(handle_as("op add Ana", &W, &admin)),
+            ["run op add Ana"]
+        );
+        assert_eq!(
+            keys(handle_as("maxplayers", &W, &admin)),
+            ["run maxplayers"]
+        );
+        assert_eq!(
+            keys(handle_as("stop --crash", &W, &admin)),
+            ["run stop --crash"]
+        );
+    }
+
+    #[test]
+    fn teleport_spawn_warp_and_recipe_groups() {
+        use crate::permissions::{ADMIN, ADVENTURER, BUILDER, WORLD_EDITOR};
+        let v = virtual_groups();
+        let has = |g: &str, n: &str| v.get(g).is_some_and(|s| s.contains(n));
+        assert!(has(WORLD_EDITOR, "hytale.teleport.command.tp"));
+        assert!(has(WORLD_EDITOR, "hytale.command.teleport.home"));
+        assert!(has(ADMIN, "hytale.command.teleport.all"));
+        assert!(has(BUILDER, "hytale.command.spawn.self"));
+        assert!(
+            has(WORLD_EDITOR, "hytale.command.spawn.set")
+                || has(WORLD_EDITOR, "hytale.command.spawn.self.set")
+        );
+        assert!(has(BUILDER, "hytale.command.warp.go"));
+        assert!(has(BUILDER, "hytale.command.warp.list"));
+        // warp itself, remove, reload and set are in no group.
+        assert!(v.values().all(|s| !s.contains("hytale.command.warp.set")));
+        assert!(
+            v.values()
+                .all(|s| !s.contains("hytale.teleport.command.warp"))
+        );
+        assert!(has(WORLD_EDITOR, "hytale.command.recipe"));
+        assert!(has(BUILDER, "hytale.command.recipe.learn"));
+        assert!(has(ADVENTURER, "hytale.command.recipe.list"));
+    }
+
+    #[test]
+    fn usage_lists_only_what_may_be_used() {
+        let adv = can_of(crate::permissions::ADVENTURER);
+        let text = |o: Outcome| match o {
+            Outcome::Replies(v) => v
+                .into_iter()
+                .map(|m| format!("{:?}", m.into_inner()))
+                .collect::<String>(),
+            _ => String::new(),
+        };
+        let seen = text(handle_as("op", &W, &adv));
+        assert!(seen.contains("self") && !seen.contains("remove"));
+        let all = text(handle_as("op", &W, &|_| true));
+        assert!(all.contains("remove"));
+    }
+
+    #[test]
+    fn every_command_is_in_the_group_its_definition_names() {
+        let v = virtual_groups();
+        let has = |g: &str, n: &str| v.get(g).is_some_and(|s| s.contains(n));
+        assert!(has(
+            crate::permissions::ADVENTURER,
+            "hytale.system.command.who"
+        ));
+        assert!(has(
+            crate::permissions::BUILDER,
+            "hytale.universe.command.block.set"
+        ));
+        assert!(has(
+            crate::permissions::WORLD_EDITOR,
+            "hytale.universe.command.block"
+        ));
+        assert!(!has(
+            crate::permissions::WORLD_EDITOR,
+            "hytale.command.gamemode.other"
+        ));
+        // Only the parent's own group is inherited, not the grandparent's.
+        assert!(
+            !v.values()
+                .any(|s| s.contains("hytale.system.command.player.camera.reset"))
+        );
+        assert!(has(
+            crate::permissions::BUILDER,
+            "hytale.command.player.effect.apply.self"
+        ));
+        assert!(has(
+            crate::permissions::ADMIN,
+            "hytale.system.command.player.reset"
+        ));
+        // Management commands are in no group, and `/op self` needs nothing.
+        assert!(
+            v.values()
+                .all(|s| !s.contains("hytale.system.command.kick"))
+        );
+        assert!(
+            v.values()
+                .all(|s| !s.contains("hytale.system.command.op.self"))
+        );
     }
 }
