@@ -129,6 +129,9 @@ answers every failure above. A valid line is handed to `world.rs` with the
 main spelling of the command, players by their real names and the options
 Aerie understands. `/help` opens the page for the commands in the tree.
 
+The page builder `/help` uses is shared with the other custom pages
+(spec 33).
+
 `world settings gameplayconfig` (current value, `set`, `reset`) runs; the
 other settings are in the tree (usage, wrong counts and types are answered)
 but answer "not available". Only `settings` is in the tree of `world`.

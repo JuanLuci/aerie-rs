@@ -14,6 +14,7 @@ use aerie_assets::chm::java_hash;
 use aerie_protocol::proto;
 
 use crate::messages::Msg;
+use crate::pages::{Page, js};
 use crate::permissions::{ADMIN, ADVENTURER, BUILDER, WORLD_EDITOR};
 
 /// What the world tells the parser about itself.
@@ -2259,10 +2260,6 @@ enum Ui {
     IdWith(String, Vec<(&'static str, Ui)>, Vec<(&'static str, String)>),
 }
 
-fn js(s: &str) -> String {
-    serde_json::to_string(s).unwrap_or_default()
-}
-
 impl Ui {
     fn json(&self) -> String {
         match self {
@@ -2323,61 +2320,14 @@ fn usage_simple(n: &Node, fqn: &str) -> Ui {
     Ui::Raw("/".to_owned(), ch)
 }
 
-struct Page {
-    cmds: Vec<proto::CustomUICommand>,
-    binds: Vec<proto::CustomUIEventBinding>,
+/// Putting a message on a page.
+trait SetUi {
+    fn set_ui(&mut self, sel: &str, m: &Ui);
 }
 
-impl Page {
-    fn cmd(
-        &mut self,
-        t: proto::CustomUICommandType,
-        sel: Option<&str>,
-        data: Option<String>,
-        text: Option<&str>,
-    ) {
-        self.cmds.push(proto::CustomUICommand {
-            r#type: t,
-            selector: sel.map(str::to_owned),
-            data,
-            text: text.map(str::to_owned),
-        });
-    }
-    fn set(&mut self, sel: &str, json: String) {
-        self.cmd(
-            proto::CustomUICommandType::SET,
-            Some(sel),
-            Some(format!("{{\"0\": {json}}}")),
-            None,
-        );
-    }
+impl SetUi for Page {
     fn set_ui(&mut self, sel: &str, m: &Ui) {
         self.set(sel, m.json());
-    }
-    fn show(&mut self, sel: &str, on: bool) {
-        self.set(sel, on.to_string());
-    }
-    fn clear(&mut self, sel: &str) {
-        self.cmd(proto::CustomUICommandType::CLEAR, Some(sel), None, None);
-    }
-    fn append(&mut self, sel: Option<&str>, file: &str) {
-        self.cmd(proto::CustomUICommandType::APPEND, sel, None, Some(file));
-    }
-    fn bind(&mut self, t: proto::CustomUIEventBindingType, sel: &str, data: String, locks: bool) {
-        self.binds.push(proto::CustomUIEventBinding {
-            r#type: t,
-            selector: Some(sel.to_owned()),
-            data: Some(data),
-            locks_interface: locks,
-        });
-    }
-    fn click(&mut self, sel: &str, key: &str, value: &str) {
-        self.bind(
-            proto::CustomUIEventBindingType::ACTIVATING,
-            sel,
-            format!("{{{}: {}}}", js(key), js(value)),
-            true,
-        );
     }
 }
 
@@ -2607,10 +2557,7 @@ fn select(p: &mut Page, n: &Node, can: &dyn Fn(&str) -> bool) {
 fn help_page(first: Option<&str>, can: &dyn Fn(&str) -> bool) -> proto::CustomPage {
     let mut names: Vec<&Node> = tree().iter().filter(|n| allowed(n, None, can)).collect();
     names.sort_by_key(|n| n.name);
-    let mut p = Page {
-        cmds: vec![],
-        binds: vec![],
-    };
+    let mut p = Page::default();
     p.append(None, "Pages/CommandListPage.ui");
     p.bind(
         proto::CustomUIEventBindingType::VALUE_CHANGED,
@@ -2637,14 +2584,7 @@ fn help_page(first: Option<&str>, can: &dyn Fn(&str) -> bool) -> proto::CustomPa
         &format!("#CommandList[{pick}].Style"),
         "{\"$Document\": \"Pages/BasicTextButton.ui\", \"@Value\": \"SelectedLabelStyle\"}".into(),
     );
-    proto::CustomPage {
-        key: Some("CommandListPage".into()),
-        is_initial: true,
-        clear: true,
-        lifetime: proto::CustomPageLifetime::CAN_DISMISS,
-        commands: Some(p.cmds),
-        event_bindings: Some(p.binds),
-    }
+    p.finish("CommandListPage", true)
 }
 
 #[cfg(test)]

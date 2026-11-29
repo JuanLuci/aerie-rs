@@ -73,8 +73,8 @@ answer even when the player is the sender.
 `go`, `list`, `remove`, `reload` and `set` are refused as names), `NAME` or
 `go NAME` goes there, `remove NAME`, `reload` re-reads the file, and
 `list --page=N` prints eight warps a page, newest first, with page number
-checks. Names compare without case. `list` with no page opens a window
-for a player.
+checks. Names compare without case. `list` with no page opens a
+window for a player (spec 33).
 
 ## In Aerie
 
@@ -89,9 +89,6 @@ The spawn point is the built world's (16, 66, 16) facing 3 pi / 2.
 
 ## Not done yet
 
-- **`/warp list` without a page** opens a window on the official server;
-  Aerie answers with a line pointing at `--page=1`. Needs the window
-  system for custom pages.
 - **Ground height (`_`, `/tp top`)** is the height of Aerie's own terrain,
   so the numbers differ from the official world's. The rule is the same.
 - **The spawn teleport at join** carries no rotation in Aerie (join, #73).

@@ -35,6 +35,7 @@ mod join;
 mod login;
 mod messages;
 mod movement;
+mod pages;
 mod perf;
 mod permissions;
 mod playerlist;
