@@ -1,0 +1,33 @@
+# Compared on the official server and on Aerie: the same commands, then the
+# clock over a minute (tools/diff/time.py prints what each server sent).
+cmd /time set midnight
+cmd /time
+cmd /time set noon
+cmd /time set 6
+cmd /time set 5.5
+cmd /time dawn
+cmd /time day
+cmd /time dusk
+cmd /time night
+cmd /time midday
+cmd /time 13.5
+cmd /time set 24
+cmd /time set 25
+cmd /time set -1
+cmd /time set abc
+cmd /time dilation 0
+cmd /time dilation 4.5
+cmd /time dilation abc
+cmd /time dilation 2
+cmd /time dilation 1
+cmd /time pause
+sleep 3
+cmd /time
+cmd /time stop
+cmd /world settings timepaused
+cmd /world settings timepaused set true
+sleep 2
+cmd /world settings timepaused reset
+cmd /time set 12
+sleep 60
+cmd /time
