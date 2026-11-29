@@ -9,6 +9,7 @@ mod input;
 mod menu;
 mod mesh;
 mod net;
+mod platform;
 mod setup;
 mod text;
 mod world;

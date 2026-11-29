@@ -6,7 +6,7 @@
 //! the package's SHA-256, checked after the download.
 
 use std::path::Path;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use serde::Deserialize;
 use sha2::{Digest, Sha256};
@@ -104,8 +104,28 @@ pub fn download_client() -> reqwest::Client {
 /// Progress of a download: bytes on disk, and the total once known.
 pub type Progress<'a> = &'a mut (dyn FnMut(u64, Option<u64>) + Send);
 
-/// How many times a dropped download is resumed before giving up.
-const ATTEMPTS: u32 = 8;
+/// How a dropped download is retried: the person's phone loses its network
+/// whenever the app goes to the background or the screen turns off, so the
+/// download waits and resumes rather than failing.
+#[derive(Clone, Copy, Debug)]
+pub struct Patience {
+    /// The first wait before a new attempt; each failure in a row adds one.
+    pub step: Duration,
+    /// The longest wait between attempts.
+    pub max_wait: Duration,
+    /// Give up when this long has passed with no new byte on disk.
+    pub give_up_after: Duration,
+}
+
+impl Default for Patience {
+    fn default() -> Self {
+        Self {
+            step: Duration::from_secs(2),
+            max_wait: Duration::from_secs(15),
+            give_up_after: Duration::from_secs(15 * 60),
+        }
+    }
+}
 
 /// Downloads a manifest's package to `dest`, resuming from what an earlier
 /// attempt left in `dest.part`, then checks its SHA-256. Each attempt asks
@@ -117,12 +137,14 @@ pub async fn download(
     dest: &Path,
     progress: Progress<'_>,
 ) -> Result<()> {
-    download_from(
+    download_with(
         http,
         || signed_url(http, oauth, &manifest.download_url),
         manifest.sha256.as_deref(),
         dest,
         progress,
+        &mut || {},
+        Patience::default(),
     )
     .await
 }
@@ -131,7 +153,7 @@ pub async fn download(
 /// for each attempt. The file is checked against `sha256` when it is given.
 pub async fn download_from<F, Fut>(
     http: &reqwest::Client,
-    mut link: F,
+    link: F,
     sha256: Option<&str>,
     dest: &Path,
     progress: Progress<'_>,
@@ -140,18 +162,58 @@ where
     F: FnMut() -> Fut,
     Fut: std::future::Future<Output = Result<String>>,
 {
+    download_with(
+        http,
+        link,
+        sha256,
+        dest,
+        progress,
+        &mut || {},
+        Patience::default(),
+    )
+    .await
+}
+
+/// `download_from` with a say in the waiting: `lost` is called each time the
+/// connection is lost and a new attempt is about to wait (the next
+/// `progress` call means it is back), and `patience` sets how long to keep
+/// trying. An answer that is not a connection problem (the package is
+/// refused, a bad checksum) ends it at once.
+pub async fn download_with<F, Fut>(
+    http: &reqwest::Client,
+    mut link: F,
+    sha256: Option<&str>,
+    dest: &Path,
+    progress: Progress<'_>,
+    lost: &mut (dyn FnMut() + Send),
+    patience: Patience,
+) -> Result<()>
+where
+    F: FnMut() -> Fut,
+    Fut: std::future::Future<Output = Result<String>>,
+{
     let part = dest.with_extension("part");
-    let mut attempt = 0;
+    let size = |p: &Path| std::fs::metadata(p).map(|m| m.len()).unwrap_or(0);
+    let mut stalled_since = Instant::now();
+    let mut failures = 0u32;
     loop {
-        attempt += 1;
+        let before = size(&part);
         match fetch_into(http, link().await, &part, progress).await {
             Ok(()) => break,
-            Err(e) if attempt < ATTEMPTS && retryable(&e) => {
-                warn!(
-                    "download interrupted ({e}); resuming, attempt {}",
-                    attempt + 1
-                );
-                tokio::time::sleep(Duration::from_secs(2 * attempt as u64)).await;
+            Err(e) if retryable(&e) => {
+                // Bytes that arrived before the failure count as progress.
+                if size(&part) > before {
+                    stalled_since = Instant::now();
+                    failures = 0;
+                }
+                if stalled_since.elapsed() >= patience.give_up_after {
+                    return Err(e);
+                }
+                failures += 1;
+                warn!("download interrupted ({e}); waiting to resume");
+                lost();
+                let wait = (patience.step * failures).min(patience.max_wait);
+                tokio::time::sleep(wait).await;
             }
             Err(e) => return Err(e),
         }
@@ -170,11 +232,8 @@ where
 }
 
 fn retryable(e: &Error) -> bool {
-    match e {
-        Error::Http(_) | Error::Io(_) => true,
-        Error::Status { status, .. } => *status >= 500 || *status == 403,
-        _ => false,
-    }
+    // 403: the signed link expired; the next attempt asks for a new one.
+    e.is_transient() || matches!(e, Error::Status { status: 403, .. })
 }
 
 async fn fetch_into(
@@ -344,6 +403,113 @@ mod tests {
         assert_eq!(tokio::fs::read(&dest).await.unwrap(), body);
         assert_eq!(last, (body.len() as u64, Some(body.len() as u64)));
         assert!(!dest.with_extension("part").exists());
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// A server that closes the first `refuse` connections without a word
+    /// (no network), then serves the file, cutting the next answer short.
+    async fn serve_after_outage(body: Vec<u8>, refuse: usize) -> String {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let mut n = 0;
+            loop {
+                let (mut s, _) = listener.accept().await.unwrap();
+                n += 1;
+                if n <= refuse {
+                    continue; // dropped
+                }
+                let mut buf = vec![0u8; 4096];
+                let k = tokio::io::AsyncReadExt::read(&mut s, &mut buf)
+                    .await
+                    .unwrap();
+                let req = String::from_utf8_lossy(&buf[..k]).to_ascii_lowercase();
+                let from = req
+                    .lines()
+                    .find_map(|l| l.strip_prefix("range: bytes="))
+                    .and_then(|r| r.trim_end_matches('-').parse::<usize>().ok());
+                let rest = &body[from.unwrap_or(0)..];
+                let head = match from {
+                    Some(f) => format!(
+                        "HTTP/1.1 206 Partial Content\r\nContent-Length: {}\r\nContent-Range: bytes {f}-{}/{}\r\n\r\n",
+                        rest.len(),
+                        body.len() - 1,
+                        body.len()
+                    ),
+                    None => format!("HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n", rest.len()),
+                };
+                s.write_all(head.as_bytes()).await.unwrap();
+                let send = if n == refuse + 1 {
+                    rest.len() / 2
+                } else {
+                    rest.len()
+                };
+                s.write_all(&rest[..send]).await.unwrap();
+                s.flush().await.unwrap();
+            }
+        });
+        format!("http://{addr}/package.zip")
+    }
+
+    fn quick() -> Patience {
+        Patience {
+            step: Duration::from_millis(20),
+            max_wait: Duration::from_millis(50),
+            give_up_after: Duration::from_secs(30),
+        }
+    }
+
+    #[tokio::test]
+    async fn waits_out_a_lost_connection_and_resumes() {
+        let body: Vec<u8> = (0..300_000u32).map(|i| (i * 11 % 241) as u8).collect();
+        // Three refused connections, then a cut answer, then the rest.
+        let url = serve_after_outage(body.clone(), 3).await;
+        let dir = test_dir("outage");
+        let dest = dir.join("package.zip");
+        let http = reqwest::Client::builder().no_proxy().build().unwrap();
+        let mut lost = 0;
+        download_with(
+            &http,
+            || {
+                let u = url.clone();
+                async move { Ok(u) }
+            },
+            None,
+            &dest,
+            &mut |_, _| {},
+            &mut || lost += 1,
+            quick(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(tokio::fs::read(&dest).await.unwrap(), body);
+        assert_eq!(lost, 4);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[tokio::test]
+    async fn gives_up_when_nothing_arrives_for_too_long() {
+        let url = serve_after_outage(vec![1u8; 10], usize::MAX).await;
+        let dir = test_dir("giveup");
+        let dest = dir.join("package.zip");
+        let http = reqwest::Client::builder().no_proxy().build().unwrap();
+        let r = download_with(
+            &http,
+            || {
+                let u = url.clone();
+                async move { Ok(u) }
+            },
+            None,
+            &dest,
+            &mut |_, _| {},
+            &mut || {},
+            Patience {
+                give_up_after: Duration::from_millis(300),
+                ..quick()
+            },
+        )
+        .await;
+        assert!(matches!(r, Err(Error::Http(_))));
         std::fs::remove_dir_all(&dir).unwrap();
     }
 

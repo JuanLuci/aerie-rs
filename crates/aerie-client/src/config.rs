@@ -35,7 +35,7 @@ pub const USAGE: &str = "aerie-client [--server HOST:PORT] [--assets Assets.zip]
 
   --server      join this server at once; without it the menus ask for sign-in, download and server
   --data        the folder for the account, Assets.zip and the last server (a private folder by default)
-  --screen      with --screenshot: draw a menu screen (signin, download, unpacking, server, keys, failed)
+  --screen      with --screenshot: draw a menu screen (signin, download, retrying, unpacking, server, keys, failed)
   --at          where the camera starts (yaw and pitch in radians; yaw 0 looks toward -Z)
   --screenshot  connect, wait for the terrain, save one frame as a PNG and exit (no window needed)
   desktop: WASD fly, Space/Shift up/down, Ctrl fast, wheel speed, click grabs the mouse, Esc releases

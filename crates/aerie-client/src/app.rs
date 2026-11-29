@@ -24,6 +24,7 @@ use crate::input::Controls;
 use crate::menu::{Action, Menu, Screen, with_port};
 use crate::mesh::{self, Mesh};
 use crate::net::{self, Event, Pose};
+use crate::platform;
 use crate::setup::{self, Setup};
 use crate::world::{Dirty, Section, World, with_neighbours};
 
@@ -243,11 +244,24 @@ fn demo_menu(name: &str) -> Result<Menu> {
         m.apply(Setup::Code {
             code: "ABCD-1234".into(),
             link: "https://oauth.example.invalid/device".into(),
+            open_link: "https://oauth.example.invalid/device?user_code=ABCD-1234".into(),
             minutes: 15,
         })
     };
     match name {
-        "signin" => code(&mut m),
+        "signin" => {
+            code(&mut m);
+            // The phone's buttons, so the layout can be looked at on a desktop.
+            m.can_copy = true;
+        }
+        "retrying" => {
+            m.apply(Setup::SignedIn("Player".into()));
+            m.apply(Setup::Progress {
+                done: 640_000_000,
+                total: Some(1_900_000_000),
+            });
+            m.apply(Setup::Retrying);
+        }
         "download" | "unpacking" => {
             m.apply(Setup::SignedIn("Player".into()));
             m.apply(Setup::Progress {
@@ -430,6 +444,20 @@ impl App {
                 self.menu.restart();
                 self.setup_rx = Some(setup::start(self.data.clone()));
             }
+            Action::OpenLink(link) => {
+                if let Err(e) = platform::open_link(&link) {
+                    log::warn!("could not open the sign-in page: {e}");
+                    self.menu
+                        .say("Could not open the browser: open the page above by hand.");
+                }
+            }
+            Action::CopyCode(code) => match platform::copy_text(&code) {
+                Ok(()) => self.menu.say("Code copied."),
+                Err(e) => {
+                    log::warn!("could not copy the code: {e}");
+                    self.menu.say("Could not copy the code.");
+                }
+            },
             Action::Join(address) => {
                 let mut cfg = self.cfg.clone();
                 cfg.server = with_port(&address);
@@ -449,6 +477,12 @@ impl App {
     }
 
     fn frame(&mut self, event_loop: &ActiveEventLoop) {
+        // The sign-in and the download run on their own thread and go on
+        // while the app is in the background; what they say is taken in
+        // here, whether or not there is a window to draw it in.
+        while let Some(e) = self.setup_rx.as_ref().and_then(|rx| rx.try_recv().ok()) {
+            self.menu.apply(e);
+        }
         let (Some(window), Some(g)) = (self.window.clone(), self.gfx.as_mut()) else {
             return;
         };
@@ -457,9 +491,6 @@ impl App {
         self.last = now;
         let size = window.inner_size();
         let fsize = (size.width as f32, size.height as f32);
-        while let Some(e) = self.setup_rx.as_ref().and_then(|rx| rx.try_recv().ok()) {
-            self.menu.apply(e);
-        }
         if let Some(s) = self.session.as_mut() {
             s.pump();
         }
@@ -556,6 +587,7 @@ impl App {
 impl ApplicationHandler for App {
     fn resumed(&mut self, event_loop: &ActiveEventLoop) {
         // Android: the window is new every time the app comes back.
+        log::info!("back in the foreground");
         let window =
             match event_loop.create_window(Window::default_attributes().with_title("Aerie")) {
                 Ok(w) => Arc::new(w),
@@ -581,6 +613,7 @@ impl ApplicationHandler for App {
     }
 
     fn suspended(&mut self, _: &ActiveEventLoop) {
+        log::info!("in the background: the sign-in and the download go on");
         // The surface goes with the window; the device stays.
         if let Some(g) = self.gfx.as_mut() {
             g.suspend();
@@ -685,6 +718,11 @@ impl ApplicationHandler for App {
     }
 
     fn about_to_wait(&mut self, _: &ActiveEventLoop) {
+        if self.window.is_none() {
+            while let Some(e) = self.setup_rx.as_ref().and_then(|rx| rx.try_recv().ok()) {
+                self.menu.apply(e);
+            }
+        }
         if let Some(w) = &self.window {
             w.request_redraw();
         }
