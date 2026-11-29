@@ -8,6 +8,7 @@
 
 pub mod chm;
 pub mod contained;
+pub mod npc_expr;
 pub mod ctx;
 pub mod pack;
 pub mod registries;
