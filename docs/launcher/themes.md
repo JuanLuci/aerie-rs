@@ -90,7 +90,16 @@ version = "1.2.0"
 description = "Soft clouds and round buttons."
 user_tokens = ["accent", "glass"]   # quick-theme settings this pack honours
 changes = ["colors", "fonts", "layout"]  # shown as chips in the pack list
+platforms = ["android", "desktop"]  # where its layout was made for
 ```
+
+Phone and desktop lay the same components out differently (the desktop
+home also shows `.server-list` under the destination card), so a layout
+made for one rarely fits the other. A pack covers both by scoping its
+layout rules with `[data-platform]` or `@media`. On a platform not in
+`platforms`, the launcher applies only the pack's tokens, fonts and
+`@font-face` rules and keeps the default layout, and the pack list says
+"Made for phone" or "Made for PC". Leaving `platforms` out means both.
 
 Limits, checked on import; a pack that breaks one is refused with the
 reason:
