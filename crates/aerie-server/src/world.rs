@@ -288,6 +288,8 @@ pub struct Hub {
     save: Option<std::path::PathBuf>,
     /// Block damage and drops.
     gather: crate::gather::Table,
+    /// The gameplay configuration the world is set to (spec 15, 28).
+    gameplay: Mutex<crate::gameplay::Gameplay>,
     /// Block id → key as written.
     keys_by_id: HashMap<i32, String>,
     /// Recipes, materials and benches.
@@ -552,6 +554,48 @@ impl Hub {
     pub fn with_gather(mut self, t: crate::gather::Table) -> Self {
         self.gather = t;
         self
+    }
+
+    pub fn with_gameplay(mut self, g: crate::gameplay::Gameplay) -> Self {
+        self.gameplay = Mutex::new(g);
+        self
+    }
+
+    /// What a player joining now is sent of the gameplay configuration.
+    pub fn gameplay_config(&self) -> crate::gameplay::Config {
+        self.gameplay.lock().unwrap().config()
+    }
+
+    /// `/world settings gameplayconfig [set NAME | reset]` (spec 28): the
+    /// name is only stored; the rules follow at once, and the time settings
+    /// reach the players with the next tick.
+    fn gameplay_command(&self, id: i32, args: &[&str]) {
+        use crate::gameplay::{DEFAULT_NAME, changed_msg, current_msg};
+        let mut g = self.gameplay.lock().unwrap();
+        let reply = match args {
+            [] => current_msg(g.name()),
+            ["set", name] => changed_msg(name, &g.set(name, &self.gather), false),
+            ["reset"] => changed_msg(DEFAULT_NAME, &g.set(DEFAULT_NAME, &self.gather), true),
+            _ => return,
+        };
+        drop(g);
+        self.tell_msg(id, reply);
+    }
+
+    /// The time settings every player in the world gets when the gameplay
+    /// configuration changed them (checked at the start of a tick).
+    fn gameplay_step(&self, g: &Inner, out: &mut Outgoing) {
+        let Some(b) = self.gameplay.lock().unwrap().time_to_send() else {
+            return;
+        };
+        for (pid, e) in g.players.iter() {
+            if e.in_world {
+                out.to.push((
+                    *pid,
+                    (crate::join::settings_id::UPDATE_TIME_SETTINGS, b.clone()),
+                ));
+            }
+        }
     }
 
     /// The ground the world is made of (set once, by the first join).
@@ -4729,7 +4773,7 @@ impl Hub {
             // The world's gameplay configuration may forbid placing (spec
             // 15): the item goes back and the block is resent, without a
             // message.
-            if !hub.gather.world.placement {
+            if !hub.gameplay.lock().unwrap().rules().placement {
                 fail(g, out);
                 return;
             }
@@ -5197,7 +5241,10 @@ impl Hub {
                         );
                         let change = self.gamemodes.on_change(creative);
                         self.inner.lock().unwrap().markers.push((id, creative));
-                        if let Some(m) = change.movement {
+                        // The movement of the world's gameplay configuration
+                        // now in effect (spec 15).
+                        let movement = self.gameplay.lock().unwrap().movement(creative);
+                        if let Some(m) = movement.or(change.movement) {
                             self.send(id, crate::gamemode::movement_packet(m));
                         }
                         let name = if creative { "creative" } else { "adventure" };
@@ -5214,6 +5261,9 @@ impl Hub {
                     }
                     None => self.tell(id, "Usage: /gamemode <creative|adventure>"),
                 }
+            }
+            ("world", ["settings", "gameplayconfig", rest @ ..]) => {
+                self.gameplay_command(id, rest);
             }
             _ => self.tell(id, &format!("Unknown command /{name}; try /help")),
         }
@@ -5488,6 +5538,60 @@ mod tests {
         hub.run_commands();
         assert_eq!(texts(&mut ra).len(), 1);
         assert!(texts(&mut rb).is_empty());
+    }
+
+    #[test]
+    fn the_gameplay_command_switches_rules_and_tells_players_the_time() {
+        const WORLD: &str = "worldName=default";
+        let table = crate::gather::Table::parse("W Default 1 1 1 -\nW Hub 0 0 0 -\n");
+        let extras = [
+            ("time_settings:Default".to_owned(), vec![1]),
+            ("time_settings:Hub".to_owned(), vec![2]),
+        ];
+        let gameplay = crate::gameplay::Gameplay::new(&extras, "Default", &table);
+        let hub = Hub::default().with_gather(table).with_gameplay(gameplay);
+        let (a, mut ra) = hub.join("Ana", uuid::Uuid::from_u128(1));
+        let (_b, mut rb) = hub.join("Bia", uuid::Uuid::from_u128(2));
+        hub.inner
+            .lock()
+            .unwrap()
+            .players
+            .get_mut(&a)
+            .unwrap()
+            .in_world = true;
+        texts(&mut ra);
+        texts(&mut rb);
+        assert!(hub.gameplay.lock().unwrap().rules().placement);
+        let run = |line: &str| {
+            hub.chat(a, &chat(line)).unwrap();
+            hub.run_commands();
+        };
+        run("/world settings gameplayconfig set hub");
+        // Stored as typed, answered to the sender only, rules at once.
+        let reply = texts(&mut ra);
+        assert_eq!(reply.len(), 1);
+        assert!(reply[0].contains(WORLD) && reply[0].contains("newValue=hub"));
+        assert!(reply[0].contains("oldValue=Default"));
+        assert!(texts(&mut rb).is_empty());
+        assert!(!hub.gameplay.lock().unwrap().rules().placement);
+        // The time settings go to the players in the world, once.
+        let mut out = Outgoing::default();
+        hub.gameplay_step(&hub.inner.lock().unwrap(), &mut out);
+        assert_eq!(out.to.len(), 1);
+        assert_eq!(
+            out.to[0].1,
+            (crate::join::settings_id::UPDATE_TIME_SETTINGS, vec![2])
+        );
+        let mut out = Outgoing::default();
+        hub.gameplay_step(&hub.inner.lock().unwrap(), &mut out);
+        assert!(out.to.is_empty());
+        run("/world settings gameplayconfig");
+        assert!(texts(&mut ra)[0].contains("currentValue=hub"));
+        run("/world settings gameplayconfig reset");
+        let reply = texts(&mut ra);
+        assert!(reply[0].contains("newValue=Default") && reply[0].contains("oldValue=hub"));
+        assert!(reply[0].starts_with("server.commands.world.settings.displaySetDefault"));
+        assert!(hub.gameplay.lock().unwrap().rules().placement);
     }
 
     #[test]
@@ -5960,7 +6064,7 @@ impl crate::chains::Host for ChainHost<'_> {
     ) -> bool {
         // The world's gameplay configuration may forbid gathering and
         // breaking (spec 12): the chain fails.
-        let world = &self.hub.gather.world;
+        let world = self.hub.gameplay.lock().unwrap().rules().clone();
         if !(if harvest {
             world.gathering
         } else {
@@ -6685,6 +6789,7 @@ impl Hub {
             None => crate::items::DT,
         };
         self.world_step(|hub, g, ground, out| {
+            hub.gameplay_step(g, out);
             hub.send_player_updates(g, out);
             g.in_tick = true;
             // Effects tick before the chains that may add new ones; their

@@ -27,6 +27,7 @@ mod effects;
 mod falling;
 mod fetch;
 mod gamemode;
+mod gameplay;
 mod gather;
 mod inventory;
 mod items;
@@ -407,10 +408,15 @@ async fn main() -> Result<()> {
                 .iter()
                 .find(|(n, _)| n == gather::TABLE)
                 .map(|(_, b)| gather::Table::parse(&String::from_utf8_lossy(b)))
-                .unwrap_or_default()
-                .for_gameplay(gameplay.as_deref().unwrap_or("Default"));
+                .unwrap_or_default();
+            let gameplay = gameplay::Gameplay::new(
+                &extras,
+                gameplay.as_deref().unwrap_or(gameplay::DEFAULT_NAME),
+                &gather,
+            );
             let hub = world::Hub::with_names(blocks, block_names)
                 .with_gather(gather)
+                .with_gameplay(gameplay)
                 .with_perf_hud(args.iter().any(|a| a == "--perf-hud"))
                 .with_stats(stats::Types::parse(
                     &extras
@@ -696,11 +702,19 @@ fn build_registries(assets: Option<String>, capture: Option<&[(u32, Vec<u8>)]>) 
     }
     // World settings for the built world, from the gameplay configuration:
     // the default one, and each named one (`world_gameplay_config:NAME`,
-    // for a world set to another configuration, `--gameplay NAME`).
+    // for a world set to another configuration, `--gameplay NAME` or the
+    // world settings command).
     let mut configs: Vec<(String, Option<String>)> = vec![(String::new(), None)];
     for n in registries::world_config::names(&ctx).unwrap_or_default() {
         configs.push((format!(":{n}"), Some(n)));
     }
+    // The built-in configuration, for a world set to a name that is no
+    // asset (`/world settings gameplayconfig set`, spec 15): no asset has
+    // the name `*`, so it is built from the schema's defaults.
+    configs.push((
+        format!(":{}", gameplay::BUILTIN),
+        Some(gameplay::BUILTIN.into()),
+    ));
     for (suffix, name) in configs {
         let g = match &name {
             None => registries::world_config::config(&ctx),

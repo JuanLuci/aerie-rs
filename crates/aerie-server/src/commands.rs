@@ -427,6 +427,8 @@ enum Ty {
     Int,
     Double,
     Str,
+    /// `true` or `false`; any other text reads as `false`.
+    Bool,
     /// Three words: x y z, each a number or `~` relative.
     Pos,
     /// One such word.
@@ -467,6 +469,11 @@ impl Ty {
                     "\"Numbers work 2!\"",
                     "\"If you can type it...\"",
                 ],
+            ),
+            Ty::Bool => (
+                "server.commands.parsing.argtype.boolean.name",
+                "server.commands.parsing.argtype.boolean.usage",
+                &["true", "false"],
             ),
             Ty::Pos => (
                 "server.commands.parsing.argtype.relativeBlockPosition.name",
@@ -947,10 +954,209 @@ fn tree() -> &'static Vec<Node> {
                     .req("command", Ty::Str, "server.commands.help.command.name.desc")
                     .done(),
             );
+        // `world settings`: one sub-command per world setting, each with its
+        // `set` and `reset` forms. Only the gameplay configuration runs.
+        let setting = |name: &'static str, desc: &'static str, ty: Ty, run: bool| {
+            let n = |n: Node| n.opt("world", Ty::World, "server.commands.worldthread.arg.desc");
+            let set = n(Node::new("set", "server.commands.world.settings.set.desc")).req(
+                "value",
+                ty,
+                "server.commands.world.settings.value.desc",
+            );
+            let reset = n(Node::new(
+                "reset",
+                "server.commands.world.settings.reset.desc",
+            ));
+            let (set, reset) = if run {
+                (set.done(), reset.done())
+            } else {
+                (set, reset)
+            };
+            let top = n(Node::new(name, desc)).sub(set).sub(reset);
+            if run { top.done() } else { top }
+        };
+        let region = |name: &'static str, desc: &'static str| {
+            let n = |n: Node| n.opt("world", Ty::World, "server.commands.worldthread.arg.desc");
+            n(Node::new(name, desc))
+                .sub(
+                    n(Node::new("set", "server.commands.world.settings.set.desc"))
+                        .req(
+                            "minX",
+                            Ty::Double,
+                            "server.commands.world.settings.box2d.minX.desc",
+                        )
+                        .req(
+                            "minZ",
+                            Ty::Double,
+                            "server.commands.world.settings.box2d.minZ.desc",
+                        )
+                        .req(
+                            "maxX",
+                            Ty::Double,
+                            "server.commands.world.settings.box2d.maxX.desc",
+                        )
+                        .req(
+                            "maxZ",
+                            Ty::Double,
+                            "server.commands.world.settings.box2d.maxZ.desc",
+                        ),
+                )
+                .sub(n(Node::new(
+                    "reset",
+                    "server.commands.world.settings.reset.desc",
+                )))
+        };
+        let list_of = |name: &'static str, desc: &'static str| {
+            let n = |n: Node| n.opt("world", Ty::World, "server.commands.worldthread.arg.desc");
+            n(Node::new(name, desc))
+                .sub(
+                    n(Node::new(
+                        "add",
+                        "server.commands.world.settings.set.add.desc",
+                    ))
+                    .req(
+                        "value",
+                        Ty::Str,
+                        "server.commands.world.settings.set.add.value.desc",
+                    ),
+                )
+                .sub(
+                    n(Node::new(
+                        "remove",
+                        "server.commands.world.settings.set.remove.desc",
+                    ))
+                    .req(
+                        "value",
+                        Ty::Str,
+                        "server.commands.world.settings.set.remove.value.desc",
+                    ),
+                )
+                .sub(n(Node::new(
+                    "clear",
+                    "server.commands.world.settings.set.clear.desc",
+                )))
+        };
+        let settings = Node::new("settings", "server.commands.world.settings.desc")
+            .aliases(&["ws"])
+            .group()
+            .sub(setting(
+                "worldgentype",
+                "server.commands.world.settings.worldgentype.desc",
+                Ty::Str,
+                false,
+            ))
+            .sub(setting(
+                "worldmaptype",
+                "server.commands.world.settings.worldmaptype.desc",
+                Ty::Str,
+                false,
+            ))
+            .sub(setting(
+                "chunkstoragetype",
+                "server.commands.world.settings.chunkstoragetype.desc",
+                Ty::Str,
+                false,
+            ))
+            .sub(setting(
+                "ticking",
+                "server.commands.world.settings.ticking.desc",
+                Ty::Bool,
+                false,
+            ))
+            .sub(setting(
+                "blockticking",
+                "server.commands.world.settings.blockticking.desc",
+                Ty::Bool,
+                false,
+            ))
+            .sub(setting(
+                "pvp",
+                "server.commands.world.settings.pvp.desc",
+                Ty::Bool,
+                false,
+            ))
+            .sub(setting(
+                "timepaused",
+                "server.commands.world.settings.timepaused.desc",
+                Ty::Bool,
+                false,
+            ))
+            .sub(setting(
+                "spawningnpc",
+                "server.commands.world.settings.spawningnpc.desc",
+                Ty::Bool,
+                false,
+            ))
+            .sub(setting(
+                "spawnmarkers",
+                "server.commands.world.settings.spawnmarkers.desc",
+                Ty::Bool,
+                false,
+            ))
+            .sub(setting(
+                "freezeallnpcs",
+                "server.commands.world.settings.freezeallnpcs.desc",
+                Ty::Bool,
+                false,
+            ))
+            .sub(setting(
+                "compassupdating",
+                "server.commands.world.settings.compassupdating.desc",
+                Ty::Bool,
+                false,
+            ))
+            .sub(setting(
+                "playersaving",
+                "server.commands.world.settings.playersaving.desc",
+                Ty::Bool,
+                false,
+            ))
+            .sub(setting(
+                "chunksaving",
+                "server.commands.world.settings.chunkSaving.desc",
+                Ty::Bool,
+                false,
+            ))
+            .sub(setting(
+                "chunkunloading",
+                "server.commands.world.settings.chunkUnload.desc",
+                Ty::Bool,
+                false,
+            ))
+            .sub(setting(
+                "gamemode",
+                "server.commands.world.settings.gamemode.desc",
+                Ty::Mode,
+                false,
+            ))
+            .sub(setting(
+                "gameplayconfig",
+                "server.commands.world.settings.gameplayconfig.desc",
+                Ty::Str,
+                true,
+            ))
+            .sub(region(
+                "pregenerate",
+                "server.commands.world.settings.pregenerate.desc",
+            ))
+            .sub(region(
+                "keeploaded",
+                "server.commands.world.settings.keeploaded.desc",
+            ))
+            .sub(list_of(
+                "disabledfluidtickers",
+                "server.commands.world.settings.disabledfluidtickers.desc",
+            ));
+        // Only `settings` is here of the sub-commands of `world`.
+        let world_cmd = Node::new("world", "server.commands.world.desc")
+            .aliases(&["worlds"])
+            .perm("hytale.universe.command.world")
+            .group()
+            .sub(settings);
         let who_cmd = Node::new("who", "server.commands.who.desc")
             .perm("hytale.system.command.who")
             .done();
-        vec![block, gamemode, give, help, player, who_cmd]
+        vec![block, gamemode, give, help, player, who_cmd, world_cmd]
     })
 }
 
@@ -1173,7 +1379,7 @@ fn check(ty: Ty, words: &[&str], env: &dyn Env) -> Result<Vec<String>, Vec<Msg>>
                 ])
             }
         }
-        Ty::Str | Ty::Quality => one(w.to_owned()),
+        Ty::Str | Ty::Quality | Ty::Bool => one(w.to_owned()),
         Ty::Stat => one(w.to_owned()),
         Ty::Pos | Ty::Coord => {
             for x in words {
