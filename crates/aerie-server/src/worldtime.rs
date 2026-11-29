@@ -287,6 +287,54 @@ impl WorldTime {
         }
     }
 
+    /// How much of the sky's light reaches the ground now, from 0 to 1:
+    /// a sine of the time since the sun rose, raised by 0.2 and clamped
+    /// (spawn rules scale the sky light by it).
+    pub fn sunlight_factor(&self) -> f64 {
+        let day = 0.6f32 * SECONDS_PER_DAY as f32;
+        let half_night = (SECONDS_PER_DAY as f32 - day) * 0.5;
+        let since_dawn = (self.second_of_day() as f32 - half_night) / SECONDS_PER_DAY as f32;
+        let s = crate::trig::sin(std::f32::consts::TAU * since_dawn) as f64;
+        (s + 0.2).clamp(0.0, 1.0)
+    }
+
+    /// The direction the sunlight travels, a unit vector: the sun circles
+    /// at a speed that depends on the part of the day (half a turn over
+    /// the day part, half over the night part), by day it shines down and
+    /// across, and it is bent 35 % of the way towards straight down.
+    pub fn sun_direction(&self) -> [f64; 3] {
+        let hours = HOURS_PER_DAY as f32;
+        let time = self.day_progress() * hours;
+        let day = 0.6f32 * hours;
+        let night = hours - day;
+        let half_night = night * 0.5;
+        let turn = std::f32::consts::TAU;
+        let angle = if time < half_night {
+            let inv = 1.0 / (night * 2.0);
+            wrap_angle((time * inv - half_night * inv) * turn)
+        } else if time > hours - half_night {
+            let inv = 1.0 / (night * 2.0);
+            wrap_angle((time * inv - (hours + half_night) * inv) * turn)
+        } else {
+            let half_day = day * 0.5;
+            let inv = 1.0 / (day * 2.0);
+            wrap_angle((time * inv - (hours * 0.5 - half_day) * inv) * turn)
+        };
+        let (c, s) = (
+            crate::trig::cos(angle) as f64,
+            crate::trig::sin(angle) as f64,
+        );
+        let (mut x, mut y, mut z) = (c, (s as f32 * 2.0) as f64, s);
+        let len2 = x.mul_add(x, y.mul_add(y, z * z));
+        let k = 1.0 / len2.sqrt();
+        (x, y, z) = (x * k, y * k, z * k);
+        if y + 0.2f32 as f64 > 0.0 {
+            (x, y, z) = (-x, -y, -z);
+        }
+        let t = 0.35f32 as f64;
+        [x + t * (0.0 - x), y + t * (-1.0 - y), z + t * (0.0 - z)]
+    }
+
     /// The moon phase (0 up to `phases - 1`): one phase per day of the year,
     /// counted in a cycle; the morning half of a day still shows the
     /// previous day's phase.
@@ -450,6 +498,18 @@ pub fn hour_fraction(hour: f32) -> f64 {
     (hour / HOURS_PER_DAY as f32) as f64
 }
 
+/// The angle brought into -pi (excluded) to pi, in float arithmetic.
+fn wrap_angle(angle: f32) -> f32 {
+    let turn = std::f32::consts::TAU;
+    let mut a = angle % turn;
+    if a <= -std::f32::consts::PI {
+        a += turn;
+    } else if a > std::f32::consts::PI {
+        a -= turn;
+    }
+    a
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -590,6 +650,29 @@ mod tests {
         // Day 12 starting at midnight: index 1, morning shows 0.
         let t = WorldTime::at(ZERO_YEAR + 11 * 86_400 + 10, 0);
         assert_eq!(t.moon_phase(5), 0);
+    }
+
+    #[test]
+    fn sunlight_follows_the_sun() {
+        let at = |h: i64| WorldTime::at(ZERO_YEAR + h * 3600, 0).sunlight_factor();
+        // Dark in the middle of the night, full at midday, and the dawn
+        // hour (04:48) is where the sine starts to rise from 0.2.
+        assert_eq!(at(0), 0.0);
+        assert!((at(12) - 1.0).abs() < 1e-9);
+        let dawn = WorldTime::at(ZERO_YEAR + 4 * 3600 + 48 * 60, 0).sunlight_factor();
+        assert!((dawn - 0.2).abs() < 0.01, "{dawn}");
+    }
+
+    #[test]
+    fn sun_direction_is_a_unit_vector_pointing_down_by_day() {
+        for h in 0..24 {
+            let d = WorldTime::at(ZERO_YEAR + h * 3600, 0).sun_direction();
+            let len = (d[0] * d[0] + d[1] * d[1] + d[2] * d[2]).sqrt();
+            // Bent towards straight down, so a little shorter than one.
+            assert!(len > 0.6 && len <= 1.0 + 1e-9, "{h}: {len}");
+        }
+        let noon = WorldTime::at(ZERO_YEAR + 12 * 3600, 0).sun_direction();
+        assert!(noon[1] < -0.9, "{noon:?}");
     }
 
     #[test]

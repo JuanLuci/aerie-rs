@@ -113,14 +113,11 @@ than or equal to 0.0`, `less than or equal to 24.0`, `greater than 0.01`,
   (no command sets them) and the time interpolation that trigger volumes
   and portals use (`startDayTimeInterpolation`) are not there. Sleeping in
   a bed, which sets the time, is not there either (beds are not).
-- The sunlight factor and the sun direction (the sky) are not computed:
-  they need the table sine of the official math library; they belong with
-  light.
 - `/world config pausetime` (the same toggle under another command) is not
   in the command tree.
 - Nothing reads the clock yet (creature spawning, M4).
-- Light: sky light from the height map, block light from emitting blocks,
-  what chunks carry and when it changes.
+- The sunlight factor and the sun direction are written (spec 38) but
+  not compared: nothing on the wire shows them.
 
 ## Checked against the official server
 

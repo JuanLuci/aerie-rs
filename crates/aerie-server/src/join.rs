@@ -732,6 +732,7 @@ fn column(
     generator: Option<&crate::terrain::Generator>,
     overlay: Overlay,
     opaque: &dyn Fn(i32) -> bool,
+    light: &dyn crate::light::Source,
 ) -> Result<Vec<Out>> {
     let mut sections = Vec::new();
     for cy in 0..BUILT_SECTIONS {
@@ -767,21 +768,27 @@ fn column(
         &proto::SetColumn {
             x: cx,
             z: cz,
-            heightmap,
+            heightmap: heightmap.clone(),
             tintmap: uniform_tint(GRASS_TINT),
         },
     )?];
     for (cy, section) in sections.into_iter().enumerate() {
         let cy = cy as i32;
         let data = section.encode();
+        // One zero byte, unless a block changed in or above the section
+        // (spec 37).
+        let local_light = if light.lit(cx, cy, cz) {
+            crate::light::section_light(&section.blocks, &heightmap, cy, light)
+        } else {
+            vec![0]
+        };
         out.push(Out::new(
             id::SET_CHUNK,
             &proto::SetChunk {
                 x: cx,
                 y: cy,
                 z: cz,
-                // As the official server sends it (one zero byte).
-                local_light: Some(vec![0]),
+                local_light: Some(local_light.into_iter().map(|b| b as i8).collect()),
                 global_light: None,
                 data: data.map(|d| d.into_iter().map(|b| b as i8).collect()),
             },
@@ -956,9 +963,10 @@ fn terrain_column(
     generator: Option<&crate::terrain::Generator>,
     overlay: Overlay,
     opaque: &dyn Fn(i32) -> bool,
+    light: &dyn crate::light::Source,
     damage: &dyn Fn(i32, i32) -> Vec<(u32, Vec<u8>)>,
 ) -> Result<Vec<Out>> {
-    let mut out = column(cx, cz, layers, generator, overlay, opaque)?;
+    let mut out = column(cx, cz, layers, generator, overlay, opaque, light)?;
     out.extend(
         damage(cx, cz)
             .into_iter()
@@ -1441,6 +1449,7 @@ async fn in_world(
                 generator.as_ref(),
                 &overlay,
                 &|b| hub.opaque(b),
+                hub,
                 &|x, z| hub.damage_packets(x, z),
             )?;
             build_t += t0.elapsed();
@@ -1508,7 +1517,15 @@ async fn in_world(
                     todo.sort_by_key(|(x, z)| (x - pcx).pow(2) + (z - pcz).pow(2));
                     for (cx, cz) in todo.into_iter().take(STREAM_PER_ROUND) {
                         let overlay = |x, y, z| hub.changes_in(x, y, z);
-                        for p in column(cx, cz, &layers, generator.as_ref(), &overlay, &|b| hub.opaque(b))? {
+                        for p in column(
+                            cx,
+                            cz,
+                            &layers,
+                            generator.as_ref(),
+                            &overlay,
+                            &|b| hub.opaque(b),
+                            hub,
+                        )? {
                             let mut wire = Vec::new();
                             frame::encode(p.id, &p.payload, &mut wire)?;
                             streams.chunks.write_all(&wire).await?;
@@ -1622,6 +1639,7 @@ mod tests {
                     None,
                     &|_, _, _| Vec::new(),
                     &|_| true,
+                    &crate::light::Dark,
                     &|_, _| Vec::new(),
                 )
                 .unwrap()
