@@ -246,8 +246,7 @@ impl Parser {
 
     fn expr(&mut self, min: u8) -> Result<Expr, String> {
         let mut lhs = self.unary()?;
-        loop {
-            let Some(Tok::Op(op)) = self.peek().cloned() else { break };
+        while let Some(Tok::Op(op)) = self.peek().cloned() {
             let Some((prec, rtl)) = precedence(op) else { break };
             if prec < min {
                 break;
