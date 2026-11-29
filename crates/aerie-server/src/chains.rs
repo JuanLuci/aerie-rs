@@ -1097,8 +1097,12 @@ pub trait Host {
     ) -> bool;
     /// A door is used: it opens or closes; false when it is blocked.
     fn door(&mut self, pos: Pos, horizontal: bool) -> bool;
-    /// A type the server does not run itself starts a step.
-    fn other(&mut self, ty: &str, ctx: &Ctx);
+    /// A type the server does not run itself starts a step; false when
+    /// the step fails (a recipe already known).
+    fn other(&mut self, ty: &str, ctx: &Ctx) -> bool {
+        let _ = (ty, ctx);
+        true
+    }
     fn cancel(&mut self, chain: i32, fork: Option<p::ForkedChainId>);
     fn set_active_slot(&mut self, section: i32, slot: i32);
     /// The entity's active hotbar slot changes.
@@ -3199,7 +3203,9 @@ impl Manager {
             }
             self.block_step(book, host, chain, e, x, &client);
             if chain.entries[e].state() != St::FAILED {
-                host.other(&x.ty, &chain.ctx);
+                if !host.other(&x.ty, &chain.ctx) {
+                    chain.entries[e].server.lock().unwrap().state = St::FAILED;
+                }
                 if let Some(c) = client.filter(|c| c.state != St::NOT_FINISHED) {
                     chain.entries[e].server.lock().unwrap().state = c.state;
                 }
@@ -3211,8 +3217,8 @@ impl Manager {
             }
             return;
         }
-        if first {
-            host.other(&x.ty, &chain.ctx);
+        if first && !host.other(&x.ty, &chain.ctx) {
+            chain.entries[e].server.lock().unwrap().state = St::FAILED;
         }
         // Where the client waits for the server there is nothing to
         // follow.

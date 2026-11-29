@@ -166,8 +166,36 @@ the next tick sends it.
 If several tools menu assets exist, the official order between assets is
 its hash map order; Aerie sorts by asset name (the stock game has one).
 
-Core abilities leaving their slot take their line's supports along;
-nothing else is known to differ.
+The official server's `SetActiveSlot` disconnect on invalid requests is
+still ignored (decision for the owner). A stack's metadata (display name,
+stored block state) and quality override are not kept, stacked on or sent
+(the quality is always sent as -1, no metadata): this is its own issue.
+Nothing else is known to differ.
+
+## Core abilities leaving their slot
+
+Before a move touches a core slot of the abilities section (slots 0 and 3,
+the first of each line of three) the server checks the supports on that
+line. For a move into a core slot (from another section, or from a
+support slot's swap) the incoming stack must be a core that is not the
+core of another line, else the check ends there and the normal move rules
+refuse or allow it. For a move out of a core slot, the stack that would
+come back (if any) must be such a core as well. The supports of the line
+that do not fit the new core (all of them when the slot ends up empty)
+are then sent, one by one, to the rune bag, the storage and the hotbar
+in that order, each container taking what it can through its filters.
+The move only goes on if the empty slots of those three sections are at
+least as many as the supports to send (counted as empty slots only); if
+not, nothing moves and the sections involved and the abilities are sent
+again unchanged.
+
+The same check runs before a drop and before a smart move that is not the
+double-click kind, with the slot as a plain removal (every support leaves).
+A swap of two core slots of the abilities section only leaves the line
+alone when they are the same slot.
+
+In Aerie: `Inventory::prepare_core_change`, called from the world's
+inventory packet handler before the move, drop or smart move.
 
 ## Checked against the official server
 
@@ -186,6 +214,13 @@ actions give the same inventory packets and window updates on both
 servers, in the same order: quick stack, sort, take all, put all (empty
 storage and moving items), quick stack with nothing matching, take all
 joining stacks and filling empty slots, and sorting an empty chest.
+
+Core abilities (`tools/diff/abilities.txt`, `tools/diff/inventory.py`): a core
+with its support in the abilities section, then another core swapped onto
+the first one's slot: the support goes to the rune bag and the first core
+to the hotbar slot the new one came from. Inventory packets and final
+inventories are the same on both servers. Without room for the supports
+(refused move) is covered by a unit test only.
 
 Joining, on both servers: the join inventory packet is byte for byte the
 same (six tools in slots 0 to 5, capacity 23), the following tools-only
