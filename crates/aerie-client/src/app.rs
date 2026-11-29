@@ -447,8 +447,10 @@ impl App {
             Action::OpenLink(link) => {
                 if let Err(e) = platform::open_link(&link) {
                     log::warn!("could not open the sign-in page: {e}");
-                    self.menu
-                        .say("Could not open the browser: open the page above by hand.");
+                    let why: String = e.chars().take(120).collect();
+                    self.menu.say(format!(
+                        "Could not open the browser ({why}): open the page above by hand."
+                    ));
                 }
             }
             Action::CopyCode(code) => match platform::copy_text(&code) {

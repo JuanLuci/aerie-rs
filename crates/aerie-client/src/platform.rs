@@ -30,7 +30,20 @@ mod imp {
     use jni::objects::{JObject, JValue};
     use jni::{JavaVM, jni_sig, jni_str};
 
-    /// Runs `f` with the JNI environment of this thread and the activity.
+    /// What an error says, for the screen and the log: a Java exception comes with its class and
+    /// message (the JNI layer has already cleared it, so the VM carries on); the rest by its text.
+    fn describe(e: &jni::errors::Error) -> String {
+        match e {
+            jni::errors::Error::CaughtJavaException { name, msg, .. } => {
+                format!("{name}: {msg}")
+            }
+            other => format!("{other}"),
+        }
+    }
+
+    /// Runs `f` with the JNI environment of this thread and the context. The context that
+    /// `ndk_context` holds is the application (not the activity), so a call that needs an
+    /// activity task has to ask for a new one (see `open_link`).
     fn with_activity<T>(
         f: impl FnOnce(&mut jni::Env, &JObject) -> jni::errors::Result<T>,
     ) -> Result<T, String> {
@@ -42,11 +55,11 @@ mod imp {
         let vm =
             JavaVM::singleton().unwrap_or_else(|_| unsafe { JavaVM::from_raw(ctx.vm().cast()) });
         vm.attach_current_thread(|env| {
-            // SAFETY: the context is a global reference to the activity.
+            // SAFETY: the context is a global reference to the application (android-activity makes it).
             let activity = unsafe { JObject::from_raw(env, ctx.context().cast()) };
             f(env, &activity)
         })
-        .map_err(|e| format!("{e}"))
+        .map_err(|e| describe(&e))
     }
 
     pub fn open_link(url: &str) -> Result<(), String> {
@@ -65,6 +78,13 @@ mod imp {
                 jni_str!("android/content/Intent"),
                 jni_sig!((action: java.lang.String, uri: android.net.Uri) -> void),
                 &[JValue::Object(&action), JValue::Object(&uri)],
+            )?;
+            // The context is the application: without a task of its own the system refuses.
+            env.call_method(
+                &intent,
+                jni_str!("addFlags"),
+                jni_sig!((flags: int) -> android.content.Intent),
+                &[JValue::Int(0x1000_0000)], // FLAG_ACTIVITY_NEW_TASK
             )?;
             env.call_method(
                 activity,
