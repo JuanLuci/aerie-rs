@@ -15,6 +15,7 @@ use crate::inventory::{self, Inventory, Stack};
 use crate::messages::Msg;
 
 mod admin;
+mod npcs;
 
 /// Packet ids used here (gen/packets.tsv).
 pub mod id {
@@ -367,6 +368,8 @@ pub struct Hub {
     stat_types: crate::stats::Types,
     /// Interactions and root interactions as the server runs them.
     chains: crate::chains::Book,
+    /// NPC roles and their models (spec 36).
+    npc_book: crate::npc::Book,
     effects: crate::effects::Book,
     /// The teleport history of each player and the warps (spec 31).
     tp: crate::teleport::State,
@@ -499,6 +502,8 @@ struct Inner {
     /// Inside a world tick (items made now start moving the next tick).
     in_tick: bool,
     next_item: i32,
+    /// Creatures made from NPC roles (spec 36).
+    npcs: BTreeMap<i32, crate::npc::Npc>,
 }
 
 impl Hub {
@@ -5133,6 +5138,7 @@ impl Hub {
                 thickness: ITEM_THICKNESS,
             });
         }
+        self.npc_subjects(g, &mut v);
         v
     }
 
@@ -5742,6 +5748,7 @@ impl Hub {
         let args: Vec<&str> = words.collect();
         match (name, args.as_slice()) {
             ("kick" | "maxplayers" | "stop" | "op", _) => self.admin(id, name, &args),
+            ("npc", _) => self.npc_command(id, &args),
             ("perf", _) => {
                 let on = self.toggle_perf(id);
                 self.tell(
@@ -8972,6 +8979,7 @@ impl Hub {
             }
             g.flights.insert(fid, f);
         }
+        self.npcs_step(g, dt, &mut updates);
         // What clients see of the falling blocks.
         let falling_moved = std::mem::take(&mut g.falling_moved);
         for (nid, f) in g.falling.iter_mut() {
@@ -9192,6 +9200,9 @@ impl Hub {
         }
         if let Some(d) = g.items.get(&id) {
             return Some(item_entity(id, &d.stack(), d.pos));
+        }
+        if let Some(full) = self.npc_full(g, id) {
+            return Some(full);
         }
         g.flights.get(&id).map(|f| flight_entity(id, f))
     }
