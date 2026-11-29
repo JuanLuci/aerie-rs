@@ -155,7 +155,79 @@ and the items spent on upgrading it, nothing of a window: a restart keeps
 no contents either (read in the reference; the official server cannot be
 restarted from the probe, so this part is not compared live).
 
-Diagram benches, tier upgrades and chests near benches are not done yet.
+Tier upgrades and chests near benches are not done yet.
+
+### Diagram benches
+
+A `DiagramCrafting` bench (the armory) opens a `DiagramCrafting` window.
+Its data has the common bench keys, `categories` (each with its
+`craftableRecipes` only when some recipe names that exact category: the
+diagram benches' recipes name `category.itemcategory`, so theirs have none,
+and a category nobody names has no key at all; then `itemCategories`: `id`,
+`icon`, `diagram`, `slots`, `specialSlot`, a missing icon or diagram as
+null), the open keys and, last, `slots`. A diagram (item category) has
+`slots` input slots, one more when it has the special slot, and the first
+input slot before them; the window's own slots are those inputs and then
+one output slot. A window opens on the first category's first item
+category.
+
+`slots` is a list with one entry per input slot, each with `inventoryHints`
+(only for an empty slot) and `requiredAmount`, while the slots can still
+become a recipe; with none, a single entry with the hints of the first
+slot, taken over every recipe of the diagram. Hints are indexes over the
+hotbar then the storage of the stacks some candidate recipe takes in that
+slot (as the structural bench's). `requiredAmount` is the quantity the
+recipe asks of that slot when exactly one recipe is left, else -1.
+
+The candidate recipes are the bench's recipes in the diagram's category
+whose input count is the number of input slots (or one fewer with the
+special slot), that need no knowledge the player lacks (checked against the
+recipe's own id here, not its output), and whose inputs match, slot by
+slot, every slot that holds something (an empty slot matches anything).
+Without a special slot, a recipe also needs the last slot filled. With
+exactly one candidate (and no empty last slot where it is needed) the output
+slot shows that recipe's first output; otherwise it is empty. The first slot
+empty means no candidate at all.
+
+Slot rules: the output takes and gives nothing. While the first slot is
+empty no other input slot takes anything; once it holds something, the
+filled input slots and the first empty one take items, the other empty ones
+do not. Every input slot can be emptied. Emptying the first slot (taking
+its stack out, or a craft using it up) returns whatever the other input
+slots hold to the player.
+
+The client's actions: `UpdateCategoryAction{category, itemCategory}` gives
+the input stacks back to the player and shows an empty diagram of that
+category (an unknown one answers `server.ui.diagramcraftingwindow.invalidCategory`
+and closes the window); `CancelCraftingAction` cancels the queue;
+`CraftItemAction` answers `server.ui.diagramcraftingwindow.noOutputItem` (a
+chat line) when the output is empty,
+`server.ui.diagramcraftingwindow.failedVerifyRecipy` when the slots do not
+make exactly one recipe, else queues one craft of that recipe (the same bench
+checks as any bench; timed or not, always through the queue), bumps
+`queueSize`, switches the block to `CraftCompleted` (`CraftCompletedInstant`
+for a recipe without time), plays the bench's completed sound at the block
+and then makes the player learn the recipe's own id (so `/recipe list` shows
+ids like `Weapon_Club_Copper_Recipe_Generated_0`, and the known-recipes
+packet goes out when the id was new) before the window update.
+
+When a queued unit starts it takes each recipe input from the slot of the
+same position (the first input from the first slot...), whole units only:
+the slot needs the quantity (for a resource type enough items to make it
+without overshooting); one slot short takes nothing and the job is dropped
+with the missing-ingredient notification. The window's extra resources are
+sent again with that update. Leftover stacks stay in their slots. The output
+goes to the player's inventory when the time has passed, as any queue's.
+
+The player's inventory and the window tell each other's changes separately:
+when the last thing that changed was the inventory (an item taken out of the
+window, a craft's output, a pickup) the data's `slots` only keeps the first
+slot's hints until a window slot changes again, while the output slot keeps
+what it showed. Closing returns the input stacks (before the queue is
+cancelled).
+
+A block's state change made when a queue ends (back to `default`) goes out
+with that tick's block changes.
 
 ## Items used up by an interaction
 

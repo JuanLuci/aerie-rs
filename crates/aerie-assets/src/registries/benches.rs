@@ -7,7 +7,9 @@
 //! `CompletedSoundEventId` and `FailedSoundEventId`, 0 for none), per category in order `C block id
 //! icon name` (`-` for none; structural benches list names only), `H block
 //! category` per header category, `F block cycling hints` (structural
-//! benches' `AllowBlockGroupCycling` and `AlwaysShowInventoryHints`), and
+//! benches' `AllowBlockGroupCycling` and `AlwaysShowInventoryHints`), per
+//! item category of a diagram bench `D block category itemcategory icon
+//! diagram slots special`, and
 //! `S name index` for the sounds crafting plays outside benches.
 //!
 //! Processing benches (spec 16) add `P block maxFuel fuelDropItem
@@ -81,6 +83,31 @@ pub fn table(ctx: &Ctx) -> Result<String> {
         }
         for h in b.strings("HeaderCategories").unwrap_or_default() {
             out += &format!("H {k} {}\n", or_dash(Some(h)));
+        }
+        // Diagram benches: each category's item categories (the diagrams
+        // with their input slots).
+        for c in b
+            .get("Categories")
+            .and_then(Value::as_array)
+            .into_iter()
+            .flatten()
+        {
+            for i in c
+                .get("ItemCategories")
+                .and_then(Value::as_array)
+                .into_iter()
+                .flatten()
+            {
+                out += &format!(
+                    "D {k} {} {} {} {} {} {}\n",
+                    or_dash(c.str_at("Id")),
+                    or_dash(i.str_at("Id")),
+                    or_dash(i.str_at("Icon")),
+                    or_dash(i.str_at("Diagram")),
+                    i.i32_or("Slots", 1),
+                    i.bool_or("SpecialSlot", true) as u8,
+                );
+            }
         }
         out += &format!(
             "F {k} {} {}\n",

@@ -17,6 +17,9 @@ use aerie_protocol::wire::Wire;
 use crate::inventory::Inventory;
 use crate::messages::Msg;
 
+mod diagram;
+pub use diagram::{Diagram, ItemCategory};
+
 pub const BENCHES: &str = "benches";
 /// The pocket window's bench id.
 pub const FIELDCRAFT: &str = "Fieldcraft";
@@ -45,6 +48,8 @@ pub struct Bench {
     /// Structural benches: header categories, block group cycling,
     /// inventory hints always shown.
     pub header_categories: Vec<String>,
+    /// Diagram benches: the item categories of the categories.
+    pub item_categories: Vec<ItemCategory>,
     pub cycling: bool,
     pub always_hints: bool,
     /// Processing benches: their asset (spec 16).
@@ -86,6 +91,8 @@ pub enum Kind {
     Simple,
     /// A `StructuralCrafting` bench (builder's bench).
     Structural,
+    /// A `DiagramCrafting` bench (armory).
+    Diagram,
     /// A `Processing` bench (furnace, campfire; spec 16).
     Processing,
     /// A block that holds items (a chest; spec 21).
@@ -113,6 +120,8 @@ pub struct Window {
     pub input: crate::inventory::Slot,
     pub options: Vec<(crate::inventory::Stack, String)>,
     pub selected: i32,
+    /// Diagram windows: the diagram and what is in its slots.
+    pub diagram: Option<Diagram>,
     /// Processing windows: the bench's fuel, input and output slots as
     /// last sent.
     pub slots: Vec<crate::inventory::Slot>,
@@ -143,6 +152,7 @@ impl Window {
             input: None,
             options: Vec::new(),
             selected: 0,
+            diagram: None,
             slots,
             last_progress: 0.0,
             last_progress_at: None,
@@ -172,6 +182,7 @@ impl Window {
             input: None,
             options: Vec::new(),
             selected: 0,
+            diagram: None,
             slots: Vec::new(),
             last_progress: 0.0,
             last_progress_at: None,
@@ -203,6 +214,13 @@ impl Window {
             return Some(proto::InventorySection {
                 items: Some(crate::inventory::section_items(&self.slots)),
                 capacity: self.slots.len() as i16,
+            });
+        }
+        if let Some(d) = &self.diagram {
+            let slots = d.slots();
+            return Some(proto::InventorySection {
+                capacity: slots.len() as i16,
+                items: Some(crate::inventory::section_items(&slots)),
             });
         }
         if self.kind != Kind::Structural {
@@ -238,6 +256,8 @@ pub struct Job {
     pub seconds: f32,
     /// Inputs come from the structural window's input slot.
     pub from_input: bool,
+    /// Inputs come from the diagram window's slots, each its own.
+    pub ordered: bool,
     /// What each started unit took, to give back if cancelled.
     pub taken: Vec<Vec<(String, i32)>>,
 }
@@ -531,6 +551,18 @@ impl Book {
                         b.header_categories.push(cat.to_owned());
                     }
                 }
+                ["D", block, cat, item, icon, diagram, slots, special] => {
+                    if let Some(b) = book.benches.get_mut(block) {
+                        b.item_categories.push(ItemCategory {
+                            category: dash(cat),
+                            id: dash(item),
+                            icon: dash(icon),
+                            diagram: dash(diagram),
+                            slots: slots.parse().unwrap_or(1),
+                            special: special == "1",
+                        });
+                    }
+                }
                 ["F", block, cycling, hints] => {
                     if let Some(b) = book.benches.get_mut(block) {
                         b.cycling = cycling == "1";
@@ -804,6 +836,7 @@ impl Book {
         let kind = match proto::BenchType(bench.kind) {
             proto::BenchType::CRAFTING => Kind::Simple,
             proto::BenchType::STRUCTURAL_CRAFTING => Kind::Structural,
+            proto::BenchType::DIAGRAM_CRAFTING => Kind::Diagram,
             _ => return None,
         };
         let name = self.item_name(block);
@@ -815,7 +848,7 @@ impl Book {
         d.set("tierLevel", "1".into());
         d.set("grantedAugmentTags", "[]".into());
         match kind {
-            Kind::Simple => {
+            Kind::Simple | Kind::Diagram => {
                 let cats: Vec<String> = bench
                     .categories
                     .iter()
@@ -825,12 +858,25 @@ impl Book {
                             .iter()
                             .map(|r| json(r))
                             .collect();
+                        // Only a category some recipe names has recipes.
+                        let listed = if recipes.is_empty() {
+                            String::new()
+                        } else {
+                            format!(",\"craftableRecipes\":[{}]", recipes.join(","))
+                        };
+                        let items = if bench.item_categories.iter().any(|i| i.category == *cid) {
+                            format!(
+                                ",\"itemCategories\":{}",
+                                self.item_categories_json(bench, cid)
+                            )
+                        } else {
+                            String::new()
+                        };
                         format!(
-                            "{{\"id\":{},\"name\":{},\"icon\":{},\"craftableRecipes\":[{}]}}",
+                            "{{\"id\":{},\"name\":{},\"icon\":{}{listed}{items}}}",
                             json(cid),
                             json(n),
                             json(icon),
-                            recipes.join(",")
                         )
                     })
                     .collect();
@@ -843,6 +889,9 @@ impl Book {
             }
             Kind::Pocket | Kind::Processing | Kind::Container => {}
         }
+        let diagram = (kind == Kind::Diagram)
+            .then(|| self.diagram_first(bench))
+            .flatten();
         d.set("worldMemoriesLevel", MEMORIES_LEVEL.to_string());
         d.set("nearbyChestCount", "0".into());
         d.set("maxChestCount", MAX_CHEST_COUNT.to_string());
@@ -865,6 +914,7 @@ impl Book {
             input: None,
             options: Vec::new(),
             selected: 0,
+            diagram,
             slots: Vec::new(),
             last_progress: 0.0,
             last_progress_at: None,
@@ -937,6 +987,7 @@ impl Book {
             input: None,
             options: Vec::new(),
             selected: 0,
+            diagram: None,
             slots: state.slots(),
             last_progress: 0.0,
             last_progress_at: None,

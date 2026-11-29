@@ -15,6 +15,7 @@ use crate::inventory::{self, Inventory, Stack};
 use crate::messages::Msg;
 
 mod admin;
+mod diagram;
 
 /// Packet ids used here (gen/packets.tsv).
 pub mod id {
@@ -185,6 +186,9 @@ struct ItemsView<'a> {
     )>,
     /// An open container: every slot takes and gives anything.
     container: bool,
+    /// An open diagram window: which of its slots take an item (the last
+    /// slot, the output, takes and gives nothing).
+    diagram: Option<Vec<bool>>,
 }
 
 /// The item facts processing needs (spec 16).
@@ -252,6 +256,13 @@ impl inventory::Items for ItemsView<'_> {
         if self.container {
             return true;
         }
+        if let Some(open) = &self.diagram {
+            return usize::try_from(slot)
+                .ok()
+                .and_then(|i| open.get(i))
+                .copied()
+                .unwrap_or(false);
+        }
         if let Some((cfg, recipes)) = self.processing {
             let pi = ProcItems {
                 book: self.book,
@@ -280,6 +291,9 @@ impl inventory::Items for ItemsView<'_> {
                 .is_some_and(|b| !self.book.structural_options(b, item).0.is_empty())
     }
     fn window_remove(&self, slot: i32) -> bool {
+        if let Some(open) = &self.diagram {
+            return usize::try_from(slot).is_ok_and(|i| i + 1 < open.len());
+        }
         self.container || self.processing.is_some() || slot == 0
     }
     fn output_start(&self) -> i32 {
@@ -2240,6 +2254,11 @@ impl Hub {
             .as_ref()
             .map(|(_, _, b)| self.book.processing_recipes(b, 1))
             .unwrap_or_default();
+        // A diagram bench's window: its input slots and the output.
+        let diag = e.window.as_ref().and_then(|w| {
+            let d = w.diagram.as_ref()?;
+            Some((w.id, d.slots(), d.accepts(), d.input.len()))
+        });
         let bench = window.as_ref().map(|(_, _, b)| b.clone());
         let proc_bench = proc_at.as_ref().map(|(_, _, b)| b.clone());
         let items = ItemsView {
@@ -2250,8 +2269,13 @@ impl Hub {
                 .as_ref()
                 .and_then(|b| Some((b.processing.as_ref()?, recipes.as_slice()))),
             container: cont_at.is_some(),
+            diagram: diag.as_ref().map(|d| d.2.clone()),
         };
         let mut wid = window.as_ref().map(|(i, _, _)| *i);
+        if let Some((did, slots, _, _)) = &diag {
+            e.inv.attach(*did, slots.clone());
+            wid = Some(*did);
+        }
         if let Some((cid, at)) = &cont_at
             && let Some(slots) = containers.get(at)
         {
@@ -2301,6 +2325,17 @@ impl Hub {
             if let Some(w) = e.window.as_mut() {
                 w.slots = st.slots();
                 w.dirty = true;
+            }
+        } else if let Some((did, _, _, n)) = &diag {
+            let slots = e.inv.detach(*did).unwrap_or_default();
+            let inventory_last = touched.last().is_some_and(|s| *s < 0);
+            let input: Vec<_> = slots.into_iter().take(*n).collect();
+            if let Some(d) = e.window.as_mut().and_then(|w| w.diagram.as_mut())
+                && d.input != input
+            {
+                d.input = input;
+                // What does not fit back is not dropped here yet (spec 09).
+                self.diagram_changed(e, id, &mut Outgoing::default(), inventory_last);
             }
         } else if let Some(wid) = wid {
             let slots = e.inv.detach(wid).unwrap_or_default();
@@ -2414,6 +2449,7 @@ impl Hub {
                 0 => w.input.clone(),
                 _ => w.options.get(i - 1).map(|(s, _)| s.clone()),
             },
+            crate::crafting::Kind::Diagram => w.diagram.as_ref()?.slots().get(i)?.clone(),
             _ => None,
         }
     }
@@ -2631,11 +2667,11 @@ impl Hub {
         let window_type = match proto::BenchType(bench.kind) {
             proto::BenchType::STRUCTURAL_CRAFTING => proto::WindowType::STRUCTURAL_CRAFTING,
             proto::BenchType::CRAFTING => proto::WindowType::BASIC_CRAFTING,
+            proto::BenchType::DIAGRAM_CRAFTING => proto::WindowType::DIAGRAM_CRAFTING,
             proto::BenchType::PROCESSING if bench.processing.is_some() => {
                 return self.open_processing(id, &key, bench, at);
             }
             _ => {
-                // Diagram benches: not done yet (PARITY).
                 info!("{key} ({}) cannot be opened yet", bench.id);
                 return Ok(true);
             }
@@ -2656,6 +2692,7 @@ impl Hub {
                 let hints = self.book.inventory_hints(&bench, &e.inv);
                 w.data.set("inventoryHints", json_ints(&hints));
             }
+            self.diagram_open(e, &mut w);
             e.window = Some(w.clone());
             w
         };
@@ -2828,6 +2865,7 @@ impl Hub {
                 bench: None,
                 processing: None,
                 container: false,
+                diagram: None,
             };
             let order = e.prefs.order_for(inventory::Items::kind(&view, &item));
             let left = e.inv.add_to(&view, &order, &st);
@@ -3549,6 +3587,9 @@ impl Hub {
         let Some(w) = e.window.take() else {
             return;
         };
+        if let Some(d) = w.diagram.clone() {
+            self.diagram_close(e, d, out, id);
+        }
         let refunded = self.cancel_crafting(e);
         let input = w.input.clone();
         if w.kind == crate::crafting::Kind::Container {
@@ -3817,6 +3858,7 @@ impl Hub {
                         }
                     }
                 }
+                (a, Kind::Diagram) => hub.diagram_action(g, ground, id, a, out),
                 (proto::WindowAction::SetActiveAction(a), Kind::Processing) => {
                     // On needs fuel; a refusal resends the window.
                     let Some((_, at)) = w.block.clone() else {
@@ -3954,6 +3996,7 @@ impl Hub {
             seconds_done: 0.0,
             seconds: self.book.seconds(recipe),
             from_input,
+            ordered: false,
             taken: Vec::new(),
         });
         true
@@ -4062,7 +4105,7 @@ impl Hub {
                     if job.started < job.quantity && job.started <= job.completed {
                         job.started += 1;
                         if !creative {
-                            match self.take_job_unit(e, &job) {
+                            match self.take_job_unit(e, &job, pid, out) {
                                 Some(t) => job.taken.push(t),
                                 None => {
                                     self.missing_ingredient(pid, &job.recipe.clone(), out);
@@ -4147,6 +4190,12 @@ impl Hub {
                 w.data.set("inventoryHints", json_ints(&hints));
                 w.dirty = true;
             }
+            if (e.inv_dirty.contains(&inventory::HOTBAR)
+                || e.inv_dirty.contains(&inventory::STORAGE))
+                && e.window.as_ref().is_some_and(|w| w.diagram.is_some())
+            {
+                self.diagram_inventory_changed(e);
+            }
             if !e.inv_dirty.is_empty() {
                 if e.inv_dirty.contains(&inventory::ARMOR) {
                     e.mods_dirty = true;
@@ -4182,7 +4231,12 @@ impl Hub {
         &self,
         e: &mut Entry,
         job: &crate::crafting::Job,
+        pid: i32,
+        out: &mut Outgoing,
     ) -> Option<Vec<(String, i32)>> {
+        if job.ordered {
+            return self.diagram_take(e, pid, out, &job.recipe);
+        }
         if !job.from_input {
             let before = e.inv.clone();
             let t = self.book.take_unit(&mut e.inv, &job.recipe)?;
@@ -5445,6 +5499,7 @@ impl Hub {
                         bench: None,
                         processing: None,
                         container: false,
+                        diagram: None,
                     };
                     let order = e.prefs.order_for(inventory::Items::kind(&items, &key));
                     let before = e.inv.clone();
@@ -7531,13 +7586,15 @@ impl Hub {
             // this tick's block changes, ahead of its window.
             hub.processing_step(g, ground, dt, out);
             hub.falling_step(g, ground, dt, out);
+            // The queues too: a bench's block state they change goes out
+            // with the tick's block changes.
+            hub.crafting_step(g, ground, dt, out);
             hub.flush(g, ground, out);
             hub.health_step(g, dt, out);
             hub.stats_step(g, dt);
             hub.nameplate_step(g);
             hub.movement_step(g);
             hub.items_step(g, ground, dt, out);
-            hub.crafting_step(g, ground, dt, out);
             hub.send_player_updates(g, out);
             hub.playerlist_step(g, dt, out);
             g.in_tick = false;
@@ -8195,6 +8252,7 @@ impl Hub {
                     bench: None,
                     processing: None,
                     container: false,
+                    diagram: None,
                 };
                 let order = e.prefs.order_for(inventory::Items::kind(&items, &it.item));
                 let left = e.inv.add_to(&items, &order, &it.stack());
