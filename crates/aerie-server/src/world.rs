@@ -9475,9 +9475,9 @@ impl Hub {
                 x: sec.0,
                 y: sec.1,
                 z: sec.2,
-                // The section just changed, so its light is being worked
-                // out again (spec 37): none is sent.
-                local_light: None,
+                // Not measured on the official server yet (spec 38, "Not
+                // done yet"): the empty form, as before.
+                local_light: Some(vec![0]),
                 global_light: None,
                 data: s.encode().map(|d| d.into_iter().map(|b| b as i8).collect()),
             },

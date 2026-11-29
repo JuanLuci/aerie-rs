@@ -137,8 +137,8 @@ spawn rules and plant growth), and the direction of the sunlight:
 - Whether a section is "loaded" is taken as always (all 10 sections of
   every column exist).
 - The light of a section when a whole-section update goes out (1024 or
-  more changes) is sent as out of date (null): the official one depends
-  on how far the background work got, and was not measured.
+  more changes) is not measured on the official server (it depends on how
+  far its background work got); Aerie keeps sending the empty form there.
 - Global light (what spawning rules read) is not made; it is the local
   light spread across section borders.
 - Block changes by `/fill`-style commands, fluid changes and loading a
