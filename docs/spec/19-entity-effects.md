@@ -90,8 +90,9 @@ tick is due and spins the rest, like the official one.
 
 Damage over time (needs damage); model changes; invulnerability is kept
 but nothing reads it yet; effects on other targets than the entity
-running the chain (owner, target); effects are not saved with the player
-nor sent to a viewer that starts seeing the entity; creatures.
+running the chain (owner, target); effects are not sent to a viewer that
+starts seeing the entity (they are saved with the player: spec 35);
+creatures.
 
 ## Checked against the official server
 

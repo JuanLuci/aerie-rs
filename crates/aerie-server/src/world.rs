@@ -79,6 +79,15 @@ pub fn packet<T: Wire>(id: u32, p: &T) -> Result<Packet> {
     Ok((id, payload))
 }
 
+/// What the join takes from a player's saved data (spec 35).
+pub struct JoinData {
+    pub creative: bool,
+    /// The body and head rotation it left with, if it was here before.
+    pub facing: Option<(proto::Direction, proto::Direction)>,
+    /// Its active effects, for its first entity update.
+    pub effects: Vec<proto::EntityEffectUpdate>,
+}
+
 struct Entry {
     name: String,
     uuid: uuid::Uuid,
@@ -131,6 +140,10 @@ struct Entry {
     tools_slot: i32,
     /// The inventory and active slots as last written to the save.
     saved_carry: Option<(String, [i32; 3])>,
+    /// Its game mode, facing and effects as last written (spec 35), and
+    /// the way it faced when it left, for the spawn teleport.
+    saved_data: String,
+    spawn_facing: Option<(proto::Direction, proto::Direction)>,
     /// The recipes it has learned (spec 09).
     known: crate::crafting::Known,
     /// Its stats (spec 17) and what regeneration asks about it.
@@ -1395,6 +1408,74 @@ impl Hub {
         Ok(())
     }
 
+    fn data_file(&self, uuid: uuid::Uuid) -> Option<std::path::PathBuf> {
+        Some(
+            self.save
+                .as_ref()?
+                .with_file_name("player")
+                .join(format!("{uuid}.txt")),
+        )
+    }
+
+    /// What a player kept besides inventory, stats and recipes (spec 35).
+    fn saved_data(&self, uuid: uuid::Uuid) -> crate::playerdata::PlayerData {
+        self.data_file(uuid)
+            .and_then(|f| std::fs::read_to_string(f).ok())
+            .map(|t| crate::playerdata::PlayerData::parse(&t))
+            .unwrap_or_default()
+    }
+
+    fn player_data(&self, e: &Entry) -> crate::playerdata::PlayerData {
+        let f = |d: &Option<proto::Direction>| d.as_ref().map(|d| [d.yaw, d.pitch, d.roll]);
+        crate::playerdata::PlayerData {
+            creative: Some(e.creative),
+            body: f(&e.body),
+            look: f(&e.look),
+            effects: e.effects.saved(&self.effects),
+        }
+    }
+
+    fn write_data(&self, uuid: uuid::Uuid, text: &str) {
+        let Some(f) = self.data_file(uuid) else {
+            return;
+        };
+        let r = std::fs::create_dir_all(f.parent().unwrap()).and_then(|_| std::fs::write(&f, text));
+        if let Err(e) = r {
+            tracing::warn!("saving player data failed: {e}");
+        }
+    }
+
+    fn save_data(&self, e: &Entry) {
+        self.write_data(e.uuid, &self.player_data(e).text());
+    }
+
+    /// What the join needs of a player's saved data: its game mode, the
+    /// way it faces and its active effects as the entity update lists them.
+    pub fn join_data(&self, id: i32) -> Option<JoinData> {
+        let g = self.inner.lock().unwrap();
+        let e = g.players.get(&id)?;
+        Some(JoinData {
+            creative: e.creative,
+            facing: e.spawn_facing.clone(),
+            effects: e.effects.init().entity_effect_updates,
+        })
+    }
+
+    /// The teleport that puts a joining player where it starts, facing the
+    /// way it did when it left (if it has been here before).
+    pub fn spawn_teleport(&self, id: i32, to: proto::Position) -> Result<()> {
+        let facing = self
+            .inner
+            .lock()
+            .unwrap()
+            .players
+            .get(&id)
+            .and_then(|e| e.spawn_facing.clone());
+        self.teleport_inner(id, to, facing)?;
+        self.validate_window(id);
+        Ok(())
+    }
+
     fn saved_stats(&self, uuid: uuid::Uuid) -> Option<String> {
         std::fs::read_to_string(self.stats_file(uuid)?).ok()
     }
@@ -1858,6 +1939,12 @@ impl Hub {
                 }
             }
             let slots = self.saved_slots(uuid).unwrap_or([0, -1, -1]);
+            let data = self.saved_data(uuid);
+            let dir = |f: [f32; 3]| proto::Direction {
+                yaw: f[0],
+                pitch: f[1],
+                roll: f[2],
+            };
             g.players.insert(
                 id,
                 Entry {
@@ -1876,10 +1963,12 @@ impl Hub {
                         inv.set_tools(&self.tool_stacks());
                         inv
                     },
-                    creative: self.creative,
+                    creative: data.creative.unwrap_or(self.creative),
                     view: None,
-                    body: None,
-                    look: None,
+                    body: data.body.map(dir),
+                    look: data.look.map(dir),
+                    spawn_facing: data.body.zip(data.look).map(|(b, l)| (dir(b), dir(l))),
+                    saved_data: String::new(),
                     sent: None,
                     pages: Default::default(),
                     window: None,
@@ -1914,7 +2003,11 @@ impl Hub {
                     no_physics: false,
                     placed_ops: Default::default(),
                     chains: Default::default(),
-                    effects: Default::default(),
+                    effects: {
+                        let mut c = crate::effects::Controller::default();
+                        c.restore(&self.effects, &data.effects);
+                        c
+                    },
                     movement: Default::default(),
                     view_chunks: crate::visibility::DEFAULT_CLIENT_CHUNKS,
                     view_blocks: crate::visibility::CHUNK
@@ -1962,6 +2055,7 @@ impl Hub {
             self.save_inventory(e.uuid, &e.inv);
             self.save_slots(e.uuid, [e.hotbar_slot, e.utility_slot, e.tools_slot]);
             self.save_stats(e.uuid, &e.stats);
+            self.save_data(e);
             if let Some(p) = &e.position {
                 self.save_position(e.uuid, p);
             }
@@ -2110,6 +2204,7 @@ impl Hub {
             self.save_inventory(e.uuid, &e.inv);
             self.save_slots(e.uuid, [e.hotbar_slot, e.utility_slot, e.tools_slot]);
             self.save_stats(e.uuid, &e.stats);
+            self.save_data(&e);
             if let Some(p) = &e.position {
                 self.save_position(e.uuid, p);
             }
@@ -4684,6 +4779,14 @@ impl Hub {
                 self.save_slots(e.uuid, slots);
                 e.saved_carry = Some((text, slots));
             }
+            // Stats, game mode, facing and effects change all the time:
+            // written when they did.
+            let data = self.player_data(e).text();
+            if e.saved_data != data {
+                self.save_stats(e.uuid, &e.stats);
+                self.write_data(e.uuid, &data);
+                e.saved_data = data;
+            }
         }
         let mut text = String::new();
         for (at, st) in &g.processing {
@@ -4859,6 +4962,10 @@ impl Hub {
         // components, every stat, effects.
         {
             use proto::ComponentUpdate as C;
+            // The effects it came with have run one tick by now.
+            self.effects_tick_player(e, 1.0 / 30.0);
+            e.effects.take_changes();
+            let fx = e.effects.init();
             let all = e.stats.init(&self.stat_types, true);
             let rank = |c: &C| match c {
                 C::ModelUpdate(_) => Some(0),
@@ -4881,6 +4988,7 @@ impl Hub {
                 .into_iter()
                 .map(|(_, c)| match c {
                     C::EntityStatsUpdate(_) => C::EntityStatsUpdate(Box::new(all.clone())),
+                    C::EntityEffectsUpdate(_) => C::EntityEffectsUpdate(Box::new(fx.clone())),
                     c => c,
                 })
                 .collect();
@@ -4903,8 +5011,10 @@ impl Hub {
         let mut view = view;
         let shared = e.stats.init(&self.stat_types, false);
         for c in view.updates.iter_mut().flatten() {
-            if let proto::ComponentUpdate::EntityStatsUpdate(s) = c {
-                **s = shared.clone();
+            match c {
+                proto::ComponentUpdate::EntityStatsUpdate(s) => **s = shared.clone(),
+                proto::ComponentUpdate::EntityEffectsUpdate(f) => **f = e.effects.init(),
+                _ => {}
             }
         }
         sort_for_viewers(&mut view);
@@ -5455,13 +5565,12 @@ impl Hub {
     }
 
     /// Moves a player (a `ClientTeleport` with a new id).
-    pub fn teleport(&self, id: i32, to: proto::Position) -> Result<()> {
-        self.teleport_inner(id, to)?;
-        self.validate_window(id);
-        Ok(())
-    }
-
-    fn teleport_inner(&self, id: i32, to: proto::Position) -> Result<()> {
+    fn teleport_inner(
+        &self,
+        id: i32,
+        to: proto::Position,
+        facing: Option<(proto::Direction, proto::Direction)>,
+    ) -> Result<()> {
         let teleport_id = {
             let mut g = self.inner.lock().unwrap();
             let Some(e) = g.players.get_mut(&id) else {
@@ -5471,7 +5580,14 @@ impl Hub {
             e.position = Some(to.clone());
             e.teleport_id
         };
-        self.send(id, teleport_packet(teleport_id, to)?);
+        let mut p = teleport_packet(teleport_id, to)?;
+        if let Some((body, look)) = facing {
+            let (mut t, _) = proto::ClientTeleport::decode(&p.1, 0)?;
+            t.model_transform.body_orientation = Some(body);
+            t.model_transform.look_orientation = Some(look);
+            p = packet(id::CLIENT_TELEPORT, &t)?;
+        }
+        self.send(id, p);
         Ok(())
     }
 
@@ -8104,37 +8220,45 @@ impl Hub {
     /// Every player's effects run one tick (spec 19): their stat changes,
     /// the ones that end, and the updates for viewers.
     fn effects_step(&self, g: &mut Inner, dt: f32) {
+        for e in g.players.values_mut() {
+            // Effects run once the player is in the world.
+            if e.view.is_some() {
+                self.effects_tick_player(e, dt);
+            }
+        }
+    }
+
+    fn effects_tick_player(&self, e: &mut Entry, dt: f32) {
         use crate::stats::Predictable::All;
         let types = &self.stat_types;
-        for e in g.players.values_mut() {
-            if !e.effects.is_empty() {
-                let who = StatWho {
-                    creative: e.creative,
-                    sprinting: e.sprinting,
-                    gliding: e.gliding,
+        if e.effects.is_empty() {
+            return;
+        }
+        let who = StatWho {
+            creative: e.creative,
+            sprinting: e.sprinting,
+            gliding: e.gliding,
+        };
+        let Entry { effects, stats, .. } = e;
+        let mut changes = Vec::new();
+        let left = effects.tick(
+            &self.effects,
+            dt,
+            |x| stats.met(types, &who, &x.conditions),
+            |list, percent| changes.push((list.to_vec(), percent)),
+        );
+        for (list, percent) in changes {
+            for (i, amount) in list {
+                let Ok(i) = usize::try_from(i) else { continue };
+                let amount = match (percent, stats.max(i), stats.min(i)) {
+                    (true, Some(max), Some(min)) => amount * (max - min) / 100.0,
+                    _ => amount,
                 };
-                let Entry { effects, stats, .. } = e;
-                let mut changes = Vec::new();
-                let left = effects.tick(
-                    &self.effects,
-                    dt,
-                    |x| stats.met(types, &who, &x.conditions),
-                    |list, percent| changes.push((list.to_vec(), percent)),
-                );
-                for (list, percent) in changes {
-                    for (i, amount) in list {
-                        let Ok(i) = usize::try_from(i) else { continue };
-                        let amount = match (percent, stats.max(i), stats.min(i)) {
-                            (true, Some(max), Some(min)) => amount * (max - min) / 100.0,
-                            _ => amount,
-                        };
-                        stats.add(types, i, amount, All);
-                    }
-                }
-                if left {
-                    e.mods_dirty = true;
-                }
+                stats.add(types, i, amount, All);
             }
+        }
+        if left {
+            e.mods_dirty = true;
         }
     }
 

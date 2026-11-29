@@ -39,6 +39,7 @@ mod movement;
 mod pages;
 mod perf;
 mod permissions;
+mod playerdata;
 mod playerlist;
 mod probe;
 mod processing;
