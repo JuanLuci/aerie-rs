@@ -5923,10 +5923,11 @@ impl ChainHost<'_> {
 
     /// A `LearnRecipe` step (spec 09): learns what the held item teaches
     /// and tells the player, as `/recipe learn` does.
-    fn learn_recipe(&mut self, ctx: &crate::chains::Ctx) {
+    /// False (the step fails) when nothing was learned.
+    fn learn_recipe(&mut self, ctx: &crate::chains::Ctx) -> bool {
         let hub = self.hub;
         let Some(e) = self.g.players.get_mut(&self.pid) else {
-            return;
+            return false;
         };
         let learned = ctx.held.as_deref().and_then(|h| hub.book.learns(h));
         let (msg, changed) = crate::crafting::learn_reply(&hub.book, &mut e.known, learned);
@@ -5944,6 +5945,7 @@ impl ChainHost<'_> {
         if let Ok(p) = msg.packet() {
             let _ = e.outbox.send(p);
         }
+        changed
     }
 }
 
@@ -6099,10 +6101,9 @@ impl crate::chains::Host for ChainHost<'_> {
             .use_door(self.g, self.ground, self.out, self.pid, pos, horizontal)
     }
 
-    fn other(&mut self, ty: &str, ctx: &crate::chains::Ctx) {
+    fn other(&mut self, ty: &str, ctx: &crate::chains::Ctx) -> bool {
         if ty == "LearnRecipe" {
-            self.learn_recipe(ctx);
-            return;
+            return self.learn_recipe(ctx);
         }
         // A block's own interaction that opens something: benches.
         if ty.starts_with("Open")
@@ -6110,6 +6111,7 @@ impl crate::chains::Host for ChainHost<'_> {
         {
             self.out.uses.push((self.pid, at));
         }
+        true
     }
 
     fn cancel(&mut self, chain: i32, fork: Option<proto::ForkedChainId>) {

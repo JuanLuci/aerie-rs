@@ -144,6 +144,17 @@ input goes back to the player. The only state a crafting bench block
 keeps is its tier and the items spent on upgrading it (tier upgrades are
 not done yet; processing benches keep their contents, spec 20).
 
+Checked on the official server with a structural bench: an input put in
+its window comes back to the inventory when the window is closed, and
+the window opened again is empty. When the bench block is removed while
+the window is open, the official server closes the window by itself (its
+block windows are validated against the player's distance, at most 7
+blocks, and against the block still being the same bench) and the input
+goes back to the inventory the same way. What the block saves is its tier
+and the items spent on upgrading it, nothing of a window: a restart keeps
+no contents either (read in the reference; the official server cannot be
+restarted from the probe, so this part is not compared live).
+
 Diagram benches, tier upgrades and chests near benches are not done yet.
 
 ## Items used up by an interaction
@@ -178,8 +189,11 @@ learned, and one that makes nothing simply never shows up for the client.
 - An item whose root interaction has a `LearnRecipe` step (the recipe
   pages and scrolls; most name the item to learn, the plain page reads it
   from the held stack's metadata). The step learns the item and sends the
-  same two replies as the command; when it was known already the step
-  fails. The chain's next step then takes the held item away.
+  same two replies as the command; when it was known already, or the
+  item names nothing to learn, the step fails and the chain goes to its
+  failed branch. The chain's next step (the one that takes the held item
+  away) only runs after a success, so a recipe item already known is not
+  used up.
 
 Replies (chat lines, spec 29): learning answers
 `server.modules.learnrecipe.success` (parameter `name`, a message: the
@@ -239,7 +253,8 @@ first list after joining can differ.
 
 The set is part of the player's save: written when the player is saved
 (leaving, and periodically) and read when it joins, before the
-known-recipes packet goes out. A rejoin gets the same set.
+known-recipes packet goes out. A rejoin gets the same set, and so does a
+player after a restart of the server.
 
 ### Crafting with knowledge
 
@@ -259,10 +274,17 @@ with the recipes added in the order of their ids. `/recipe` is in the
 command tree (spec 28); the replies are built in `crafting::recipe_reply`.
 The join sequence takes the packet from the hub (`known_recipes_payload`)
 instead of an empty one. `Book::allowed` takes the player's set.
+The `LearnRecipe` step runs in the hub's chain host (`ChainHost::other`
+returns whether the step succeeded; the chain code fails the step when it
+did not).
 
 ## Not done yet (known recipes)
 
-- The `LearnRecipe` interaction (see the status below).
+- Windows of benches (and of every block window) are not validated: the
+  official server closes them when the player is more than 7 blocks away
+  or the block is no longer that bench, and a structural input goes back
+  to the inventory. Aerie leaves such a window open. This belongs to the
+  window system, not to crafting.
 - Which recipe wins when several of the same registry make an item
   depends on the order the official server loaded the recipes in, which
   Aerie takes as the order of their ids; two ids on the same slot can come
@@ -280,3 +302,29 @@ lines and all the known-recipes packets (145 packets, the last with 71
 entries) are the same; so is the list order after each step. Crafting
 `Food_Pie_Apple` at a cooking bench (needs knowledge) does nothing before
 `/recipe learn` and queues after it, with the same inventory.
+
+Run again after the main branch's join rework and command timing changes:
+the same 71-item list (all packets and chat lines the same) and the
+cooking bench scenario.
+
+The `LearnRecipe` interaction: the recipe page of an apple pie held in
+the hotbar and used (primary) three times. First use: the item is learned
+(known-recipes packet, then the success message) and one page is used up;
+second and third: the already-known message, nothing used up, the chain
+answers the same on both servers (decoded and diffed, `--final` form of
+the chain listing) and the player states match.
+
+Rejoin and restart: with a fixed player id, three recipes learned, a
+second session on the same server lists them in the same order and gets
+the same join packet on both servers. Aerie, restarted with its world
+kept, gives the same list again. The official server writes the set into
+its player save when the player leaves (its file shows the list), which
+is how it comes back after its own restart; that restart was not made.
+
+Bench contents: a structural bench's input put in and the window closed
+gives the item back and a window opened again is empty, on both servers.
+Removing the block with the window open differs (see "Not done yet").
+
+A difference outside this system: `/give` of a recipe page names the item
+with its argument (the learned item's name) on the official server and
+without it on Aerie.
