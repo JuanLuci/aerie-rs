@@ -803,7 +803,12 @@ mod replay {
         let f = |k: &str| c[k].as_f64().unwrap();
         let v3 = |k: &str| [c[k][0].as_f64().unwrap(), c[k][1].as_f64().unwrap(), c[k][2].as_f64().unwrap()];
         let hb = c["hitbox"].as_array().unwrap().iter().map(|x| x.as_f64().unwrap()).collect::<Vec<_>>();
-        let world = Flat { top: c["top"].as_i64().unwrap() as i32, blocks: HashMap::new() };
+        let mut blocks = HashMap::new();
+        for b in c["blocks"].as_array().into_iter().flatten() {
+            let b: Vec<i64> = b.as_array().unwrap().iter().map(|v| v.as_i64().unwrap()).collect();
+            blocks.insert((b[0] as i32, b[1] as i32, b[2] as i32), b[3] as i32);
+        }
+        let world = Flat { top: c["top"].as_i64().unwrap() as i32, blocks };
         let deg = (std::f64::consts::PI / 180.0) as f32;
         let p = Params {
             max_horizontal_speed: f("max_speed"),
@@ -836,6 +841,7 @@ mod replay {
         let mut st = States::default();
         let dt = (1.0f32 / 30.0) as f64;
         w.read_ground(&world);
+        let no_path = c["no_path"].as_bool().unwrap_or(false);
         let first = c["first_tick"].as_i64().unwrap();
         // Official positions per tick (to fit each tick's dt to).
         let official: HashMap<i64, [f64; 4]> = c["official"]
@@ -854,7 +860,7 @@ mod replay {
         let tick = |w: &mut Walk, m: &mut Motion, sensor: &mut Sensor, dt: f64| -> Steering {
             let mut body = Steering::default();
             let mut head = Steering::default();
-            if sensor.matches(Some(&path), w.position) {
+            if !no_path && sensor.matches(Some(&path), w.position) {
                 m.steer(&mut Zero, Some(&path), w.can_steer(), w.position, w.yaw, dt, &mut body);
             } else {
                 body.clear();
@@ -875,7 +881,7 @@ mod replay {
                     let d = [w2.position[0] - o[0], w2.position[1] - o[1], w2.position[2] - o[2]];
                     (d[0] * d[0] + d[1] * d[1] + d[2] * d[2]).sqrt() + (w2.yaw as f64 - o[3]).abs()
                 };
-                let (mut lo, mut hi) = (base, base + 0.01);
+                let (mut lo, mut hi) = (base, base + 0.1);
                 for _ in 0..60 {
                     let m1 = lo + (hi - lo) / 3.0;
                     let m2 = hi - (hi - lo) / 3.0;
