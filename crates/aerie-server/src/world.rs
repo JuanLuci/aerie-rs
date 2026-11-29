@@ -15,6 +15,7 @@ use crate::inventory::{self, Inventory, Stack};
 use crate::messages::Msg;
 
 mod admin;
+mod time;
 
 /// Packet ids used here (gen/packets.tsv).
 pub mod id {
@@ -351,6 +352,8 @@ pub struct Hub {
     eye_height: f64,
     /// When the last world tick ran.
     last_tick: Mutex<Option<std::time::Instant>>,
+    /// The world clock (spec 36).
+    time: Mutex<crate::worldtime::WorldTime>,
     /// Command lines waiting for the next tick (player, line without `/`).
     commands: Mutex<Vec<(i32, String)>>,
     /// What clients sent about their custom pages, run with the commands.
@@ -646,22 +649,6 @@ impl Hub {
         };
         drop(g);
         self.tell_msg(id, reply);
-    }
-
-    /// The time settings every player in the world gets when the gameplay
-    /// configuration changed them (checked at the start of a tick).
-    fn gameplay_step(&self, g: &Inner, out: &mut Outgoing) {
-        let Some(b) = self.gameplay.lock().unwrap().time_to_send() else {
-            return;
-        };
-        for (pid, e) in g.players.iter() {
-            if e.in_world {
-                out.to.push((
-                    *pid,
-                    (crate::join::settings_id::UPDATE_TIME_SETTINGS, b.clone()),
-                ));
-            }
-        }
     }
 
     /// The ground the world is made of (set once, by the first join).
@@ -5994,6 +5981,10 @@ impl Hub {
             ("world", ["settings", "gameplayconfig", rest @ ..]) => {
                 self.gameplay_command(id, rest);
             }
+            ("world", ["settings", "timepaused", rest @ ..]) => {
+                self.time_paused_setting(id, rest);
+            }
+            ("time", rest) => self.time_command(id, rest),
             _ => self.tell(id, &format!("Unknown command /{name}; try /help")),
         }
         Ok(())
@@ -6522,9 +6513,21 @@ mod tests {
     fn the_gameplay_command_switches_rules_and_tells_players_the_time() {
         const WORLD: &str = "worldName=default";
         let table = crate::gather::Table::parse("W Default 1 1 1 -\nW Hub 0 0 0 -\n");
+        let settings = |day: i32| {
+            let mut b = Vec::new();
+            proto::UpdateTimeSettings {
+                daytime_duration_seconds: day,
+                nighttime_duration_seconds: 1152,
+                total_moon_phases: 5,
+                time_paused: false,
+            }
+            .encode(&mut b)
+            .unwrap();
+            b
+        };
         let extras = [
-            ("time_settings:Default".to_owned(), vec![1]),
-            ("time_settings:Hub".to_owned(), vec![2]),
+            ("time_settings:Default".to_owned(), settings(1728)),
+            ("time_settings:Hub".to_owned(), settings(100)),
         ];
         let gameplay = crate::gameplay::Gameplay::new(&extras, "Default", &table);
         let hub = Hub::default().with_gather(table).with_gameplay(gameplay);
@@ -6544,6 +6547,9 @@ mod tests {
             hub.chat(a, &chat(line)).unwrap();
             hub.run_commands();
         };
+        // The clock's first tick takes the settings in effect as the ones
+        // the players have.
+        hub.time_step(&hub.inner.lock().unwrap(), 0.0, &mut Outgoing::default());
         run("/world settings gameplayconfig set hub");
         // Stored as typed, answered to the sender only, rules at once.
         let reply = texts(&mut ra);
@@ -6554,14 +6560,17 @@ mod tests {
         assert!(!hub.gameplay.lock().unwrap().rules().placement);
         // The time settings go to the players in the world, once.
         let mut out = Outgoing::default();
-        hub.gameplay_step(&hub.inner.lock().unwrap(), &mut out);
+        hub.time_step(&hub.inner.lock().unwrap(), 0.0, &mut out);
         assert_eq!(out.to.len(), 1);
         assert_eq!(
             out.to[0].1,
-            (crate::join::settings_id::UPDATE_TIME_SETTINGS, vec![2])
+            (
+                crate::join::settings_id::UPDATE_TIME_SETTINGS,
+                settings(100)
+            )
         );
         let mut out = Outgoing::default();
-        hub.gameplay_step(&hub.inner.lock().unwrap(), &mut out);
+        hub.time_step(&hub.inner.lock().unwrap(), 0.0, &mut out);
         assert!(out.to.is_empty());
         run("/world settings gameplayconfig");
         assert!(texts(&mut ra)[0].contains("currentValue=hub"));
@@ -8183,8 +8192,10 @@ impl Hub {
             Some(t) => (now - t).as_secs_f32(),
             None => crate::items::DT,
         };
+        // `/time dilation` scales the whole tick.
+        let dt = dt * self.time_scale();
         self.world_step(|hub, g, ground, out| {
-            hub.gameplay_step(g, out);
+            hub.time_step(g, dt, out);
             hub.send_player_updates(g, out);
             g.in_tick = true;
             // Effects tick before the chains that may add new ones; their

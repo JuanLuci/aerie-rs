@@ -12,8 +12,8 @@
 //! - what players joining later are sent: the gameplay, time and movement
 //!   packets ([`Config`]);
 //! - what players already in the world are sent: only the time settings,
-//!   and only when they differ from the last ones sent
-//!   ([`Gameplay::time_to_send`]). The gameplay and movement packets are
+//!   and only when they differ from the last ones sent (by the world
+//!   clock, `worldtime`, spec 36). The gameplay and movement packets are
 //!   not repeated to them.
 
 use std::collections::HashMap;
@@ -50,8 +50,6 @@ pub struct Gameplay {
     builtin: Config,
     /// The building rules of the configuration in effect.
     rules: WorldRules,
-    /// The time settings the players were last sent.
-    sent_time: Option<Vec<u8>>,
 }
 
 impl Default for Gameplay {
@@ -61,7 +59,6 @@ impl Default for Gameplay {
             configs: HashMap::new(),
             builtin: Config::default(),
             rules: WorldRules::default(),
-            sent_time: None,
         }
     }
 }
@@ -90,15 +87,12 @@ impl Gameplay {
                 _ => {}
             }
         }
-        let mut g = Self {
+        Self {
             name: name.to_owned(),
             configs,
             builtin,
             rules: table.rules_for(name),
-            sent_time: None,
-        };
-        g.sent_time = g.config().time.clone();
-        g
+        }
     }
 
     /// The name as stored.
@@ -146,17 +140,6 @@ impl Gameplay {
     pub fn set(&mut self, name: &str, table: &Table) -> String {
         self.rules = table.rules_for(name);
         std::mem::replace(&mut self.name, name.to_owned())
-    }
-
-    /// The time settings to send every player in the world, when the ones
-    /// in effect are not the ones they were last sent. Checked every tick.
-    pub fn time_to_send(&mut self) -> Option<Vec<u8>> {
-        let now = self.config().time?;
-        if self.sent_time.as_ref() == Some(&now) {
-            return None;
-        }
-        self.sent_time = Some(now.clone());
-        Some(now)
     }
 }
 
@@ -218,22 +201,5 @@ mod tests {
         assert_eq!(g.set("Nothing", &t), "hUB");
         assert_eq!(g.config().gameplay, Some(vec![7]));
         assert_eq!(g.config().time, Some(vec![8]));
-    }
-
-    #[test]
-    fn players_are_sent_time_settings_only_when_they_change() {
-        let t = Table::default();
-        let mut g = Gameplay::new(&extras(), "Default", &t);
-        assert_eq!(g.time_to_send(), None);
-        g.set("Hub", &t);
-        assert_eq!(g.time_to_send(), Some(vec![6]));
-        assert_eq!(g.time_to_send(), None);
-        g.set("Nothing", &t);
-        assert_eq!(g.time_to_send(), Some(vec![8]));
-        // The same settings under another name: nothing to send.
-        g.set("Other", &t);
-        assert_eq!(g.time_to_send(), None);
-        g.set("Default", &t);
-        assert_eq!(g.time_to_send(), Some(vec![2]));
     }
 }

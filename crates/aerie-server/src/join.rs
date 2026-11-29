@@ -138,6 +138,9 @@ pub struct PlayerParts {
     /// The way it faced when it left, and its saved effects (spec 35).
     facing: Option<(proto::Direction, proto::Direction)>,
     effects: Vec<proto::EntityEffectUpdate>,
+    /// The world clock as it is now: game time (epoch seconds, nanos) and
+    /// the dilation of its tick (spec 36). Unset: the start of a world.
+    clock: Option<((i64, i64), f32)>,
 }
 
 impl PlayerParts {
@@ -147,6 +150,13 @@ impl PlayerParts {
         self.gameplay = c.gameplay.or(self.gameplay.take());
         self.time = c.time.or(self.time.take());
         self.movement = c.creative_movement.or(self.movement.take());
+    }
+
+    /// The world clock now: the time settings (the configuration's, with
+    /// the world's pause), the game time and the tick's dilation.
+    pub fn with_clock(&mut self, settings: Vec<u8>, game_time: (i64, i64), dilation: f32) {
+        self.time = Some(settings);
+        self.clock = Some((game_time, dilation));
     }
 
     pub fn new(registries: &[(u32, Vec<u8>)], extras: &[(String, Vec<u8>)]) -> Self {
@@ -197,6 +207,7 @@ impl PlayerParts {
             known: None,
             facing: None,
             effects: Vec::new(),
+            clock: None,
         }
     }
 
@@ -219,7 +230,9 @@ fn world_settings(parts: &PlayerParts) -> Result<Vec<Out>> {
     let mut v = vec![
         Out::new(
             settings_id::SET_TIME_DILATION,
-            &proto::SetTimeDilation { time_dilation: 1.0 },
+            &proto::SetTimeDilation {
+                time_dilation: parts.clock.map_or(1.0, |c| c.1),
+            },
         )?,
         Out::new(
             settings_id::UPDATE_FEATURES,
@@ -372,15 +385,17 @@ fn hud_and_time(parts: &PlayerParts) -> Result<Vec<Out>> {
             payload: b.clone(),
         });
     }
-    // Game time counts from 0001-01-01 00:00 (the captured clock reads in
-    // those seconds): noon of the first day.
-    const YEAR_ONE: i64 = -62_135_596_800;
+    // Game time counts from 0001-01-01 00:00 UTC (spec 36); a world that
+    // has no clock yet is at the start of a new one.
+    let (seconds, nanos) = parts
+        .clock
+        .map_or((crate::worldtime::START_OF_WORLD, 0), |c| c.0);
     v.push(Out::new(
         settings_id::UPDATE_TIME,
         &proto::UpdateTime {
             game_time: Some(proto::InstantData {
-                seconds: YEAR_ONE + 12 * 3600,
-                nanos: 0,
+                seconds,
+                nanos: nanos as i32,
             }),
         },
     )?);
@@ -1215,6 +1230,8 @@ async fn in_world(
                     // The player's own stats as saved (spec 17).
                     let mut p = settings.player.clone();
                     p.with_gameplay(hub.gameplay_config());
+                    let (settings, at, dilation) = hub.clock_for_join();
+                    p.with_clock(settings, at, dilation);
                     if let Some(s) = hub.stat_values(client_id) {
                         p.stats = s;
                     }
