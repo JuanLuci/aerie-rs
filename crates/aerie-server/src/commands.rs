@@ -59,7 +59,7 @@ pub enum Outcome {
 }
 
 /// Aerie's own commands, outside the tree (see spec 28, "In Aerie").
-const OTHER: &[&str] = &["pos", "perf", "setblock", "fill", "clear", "entity"];
+const OTHER: &[&str] = &["pos", "perf", "setblock", "fill", "clear", "entity", "npc"];
 
 // ---------------------------------------------------------------------
 // Words
@@ -1889,7 +1889,7 @@ fn wrong_count(
         .child(Msg::key("server.commands.help.useHelpToLearnMore").text("command", fqn))
 }
 
-fn not_found(kind: &str, input: &str, choices: &[String]) -> Vec<Msg> {
+pub(crate) fn not_found(kind: &str, input: &str, choices: &[String]) -> Vec<Msg> {
     vec![
         Msg::key("server.commands.notfound")
             .text("type", kind)
