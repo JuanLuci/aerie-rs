@@ -31,9 +31,9 @@ the player is then ticked once before the entity is shown again, so the
 second update has one tick less (about 0.033 s), and nothing else is sent
 for them. From then on they run as usual (a regeneration cycle comes when
 the time since the last cycle reaches the effect's cooldown: a player that
-left 1 s into a 2 s cycle gets its next heal after about 1 s). Nothing of a
-player runs (effects, stat regeneration) until it is in the world, so the
-join itself costs a player no time.
+left 1 s into a 2 s cycle gets its next heal after about 1 s). Effects do
+not run until the player is in the world, so the join itself costs a
+player's effects no time.
 
 ## In Aerie
 
@@ -47,9 +47,9 @@ when something changed); `join.rs` sends the saved game mode, the
 rotations in the entity update and the spawn teleport, and the effects in
 the player's first update.
 
-Effects and stat regeneration only run for a player that is in the world
-(the entity update has been sent): before, regeneration ran during the
-join.
+Effects only run for a player that is in the world (its entity update has
+been sent). Stat regeneration still also runs during the join (not checked
+against the official server).
 
 ## Not done yet
 
@@ -59,6 +59,12 @@ join.
   game mode swap chain with its later cancel. The builder tools sound set
   and tools list are sent to every player on the official server, not only
   creative ones.
+- A creative player that rejoins below full health: the official server
+  has it at exactly its normal maximum (100 for health) in its second
+  entity update, Aerie adds the creative regeneration on top (140 with
+  health 40). It looks like the same creative-join gap as above (the
+  creative effect's maximum modifiers); not looked into further. Rejoining
+  in adventure, or in creative with full health, matches.
 - A new player's spawn rotation (the official one faces yaw 3 pi / 2) and
   the orientation in its spawn teleport (issue 75).
 - Position is still appended to `players.txt` on leave only (not with the

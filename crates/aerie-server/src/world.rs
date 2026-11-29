@@ -1488,12 +1488,11 @@ impl Hub {
                 gliding: e.gliding,
             };
             self.recalculate_modifiers(e);
-            // Nothing regenerates before the player is in the world.
+            // Creative players are invulnerable.
+            e.stats.regenerate(&self.stat_types, &who, dt, e.creative);
             if e.view.is_none() {
                 continue;
             }
-            // Creative players are invulnerable.
-            e.stats.regenerate(&self.stat_types, &who, dt, e.creative);
             let (own, others) = e.stats.take_updates();
             if let Some(u) = own {
                 g.stat_updates.push((
