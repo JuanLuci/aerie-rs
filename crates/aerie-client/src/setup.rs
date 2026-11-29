@@ -1,0 +1,328 @@
+//! Getting ready to play: sign in with the game account, download the game
+//! package and keep the one file the client needs, `Assets.zip`. It runs on
+//! its own thread and reports through a channel; nothing here is drawn.
+//! The login and the download are `aerie-auth`'s (the same as
+//! `aerie-server fetch-game`); only the steps around them are new.
+
+use std::fs::File;
+use std::io;
+use std::path::{Path, PathBuf};
+use std::sync::mpsc;
+use std::time::{Duration, Instant};
+
+use aerie_auth::account::{self, Saved};
+use aerie_auth::game::{self, DEFAULT_PATCHLINE};
+use aerie_auth::oauth::OAuth;
+use anyhow::{Context, Result, anyhow, bail};
+
+/// What the worker tells the screen.
+#[derive(Debug)]
+pub enum Setup {
+    /// A line for the status area.
+    Status(String),
+    /// The person must open `link` and type `code`.
+    Code {
+        code: String,
+        /// The page to show, short enough to type.
+        link: String,
+        /// The page with the code already filled in, for the button that opens it.
+        open_link: String,
+        minutes: u64,
+    },
+    /// The connection is lost (the phone's network goes away while the app is
+    /// in the background); the worker waits and tries again. Any other
+    /// message means it is back.
+    Retrying,
+    SignedIn(String),
+    Progress {
+        done: u64,
+        total: Option<u64>,
+    },
+    Unpacking,
+    /// `Assets.zip` is in place.
+    Ready,
+    Failed(String),
+}
+
+/// Takes the links out of an error text: a signed download link must not
+/// end up on the screen or in the log.
+fn scrub(text: &str) -> String {
+    text.split(' ')
+        .map(|w| {
+            let bare = w.trim_matches(['(', ')', ':', ',', '"']);
+            if bare.starts_with("http://") || bare.starts_with("https://") {
+                w.replace(bare, "<link>")
+            } else {
+                w.to_owned()
+            }
+        })
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+/// How long a step that needs the network keeps trying before it gives up.
+const GIVE_UP: Duration = Duration::from_secs(15 * 60);
+const RETRY_EVERY: Duration = Duration::from_secs(3);
+/// How many times an expired sign-in code is replaced by a new one.
+const CODES: u32 = 4;
+
+/// Runs a request again after a lost connection or a server error, telling
+/// the screen, until it works, is refused for good, or `GIVE_UP` has passed.
+async fn patient<T, F, Fut>(tx: &mpsc::Sender<Setup>, mut f: F) -> aerie_auth::Result<T>
+where
+    F: FnMut() -> Fut,
+    Fut: std::future::Future<Output = aerie_auth::Result<T>>,
+{
+    let began = Instant::now();
+    loop {
+        match f().await {
+            Err(e) if e.is_transient() && began.elapsed() < GIVE_UP => {
+                log::info!(
+                    "connection problem ({}); trying again",
+                    scrub(&e.to_string())
+                );
+                let _ = tx.send(Setup::Retrying);
+                tokio::time::sleep(RETRY_EVERY).await;
+            }
+            r => return r,
+        }
+    }
+}
+
+/// The account file, in the app's private folder.
+pub fn account_file(dir: &Path) -> PathBuf {
+    dir.join("account.json")
+}
+
+pub fn assets_file(dir: &Path) -> PathBuf {
+    dir.join("Assets.zip")
+}
+
+/// Starts the worker for the app folder `dir`.
+pub fn start(dir: PathBuf) -> mpsc::Receiver<Setup> {
+    let (tx, rx) = mpsc::channel();
+    std::thread::spawn(move || {
+        let result = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .map_err(anyhow::Error::from)
+            .and_then(|rt| rt.block_on(run(&dir, &tx)));
+        let last = match result {
+            Ok(_) => Setup::Ready,
+            Err(e) => {
+                let why = scrub(&format!("{e:#}"));
+                log::warn!("setup failed: {why}");
+                Setup::Failed(why)
+            }
+        };
+        let _ = tx.send(last);
+    });
+    rx
+}
+
+async fn run(dir: &Path, tx: &mpsc::Sender<Setup>) -> Result<PathBuf> {
+    let say = |s: Setup| {
+        let _ = tx.send(s);
+    };
+    std::fs::create_dir_all(dir).with_context(|| format!("creating {}", dir.display()))?;
+    let http = aerie_auth::http();
+    let saved = signed_in(&http, dir, tx).await?;
+    say(Setup::SignedIn(saved.profile.username.clone()));
+    let tokens = &saved.tokens;
+
+    say(Setup::Status("Looking for the game version...".into()));
+    let lines = patient(tx, || game::patchlines(&http, tokens)).await?;
+    let name = lines
+        .iter()
+        .find(|l| l.name == DEFAULT_PATCHLINE)
+        .or(lines.first())
+        .map(|l| l.name.clone())
+        .ok_or_else(|| anyhow!("this account cannot download the game (no release channel)"))?;
+    let manifest = patient(tx, || game::manifest(&http, tokens, &name)).await?;
+    log::info!("game version {} on channel {name}", manifest.version);
+
+    let package = dir.join(format!("package-{}.zip", manifest.version));
+    if !package.exists() {
+        let dl = game::download_client();
+        let mut sent = Instant::now() - Duration::from_secs(1);
+        let mut progress = |done: u64, total: Option<u64>| {
+            // The screen needs a few updates a second, not one per chunk.
+            if sent.elapsed() >= Duration::from_millis(200) || Some(done) == total {
+                sent = Instant::now();
+                let _ = tx.send(Setup::Progress { done, total });
+            }
+        };
+        let mut lost = || {
+            let _ = tx.send(Setup::Retrying);
+        };
+        game::download_with(
+            &dl,
+            || game::signed_url(&dl, tokens, &manifest.download_url),
+            manifest.sha256.as_deref(),
+            &package,
+            &mut progress,
+            &mut lost,
+            game::Patience::default(),
+        )
+        .await?;
+    }
+    say(Setup::Unpacking);
+    let (zip, out) = (package.clone(), assets_file(dir));
+    tokio::task::spawn_blocking(move || extract_assets(&zip, &out)).await??;
+    std::fs::remove_file(&package)?;
+    Ok(assets_file(dir))
+}
+
+/// The saved login, renewed; or a new one, with the code shown to the person.
+async fn signed_in(http: &reqwest::Client, dir: &Path, tx: &mpsc::Sender<Setup>) -> Result<Saved> {
+    let path = account_file(dir);
+    let oauth = OAuth::server(http.clone());
+    if let Some(mut saved) = Saved::load(&path).await.ok().flatten() {
+        if !saved.tokens.expires_soon() {
+            return Ok(saved);
+        }
+        let _ = tx.send(Setup::Status("Renewing the sign-in...".into()));
+        match patient(tx, || oauth.refresh(&saved.tokens)).await {
+            Ok(t) => {
+                saved.tokens = t;
+                save_private(&saved, &path).await?;
+                return Ok(saved);
+            }
+            // Refused (revoked, or too old): sign in again. A network
+            // failure is not that, and stops here.
+            Err(aerie_auth::Error::LoginRefused(_) | aerie_auth::Error::Status { .. }) => {
+                log::info!("the saved sign-in no longer works; asking for a new one");
+            }
+            Err(e) => return Err(e.into()),
+        }
+    }
+    // A code the person did not use in time is replaced by a new one (the
+    // app may have been in the background for all of it).
+    let mut round = 0;
+    let tokens = loop {
+        round += 1;
+        let code = patient(tx, || oauth.start()).await?;
+        let _ = tx.send(Setup::Code {
+            code: code.user_code.clone(),
+            link: code.verification_uri.clone(),
+            open_link: code
+                .verification_uri_complete
+                .clone()
+                .unwrap_or_else(|| code.verification_uri.clone()),
+            minutes: code.expires_in / 60,
+        });
+        match oauth.wait(&code).await {
+            Err(aerie_auth::Error::LoginExpired) if round < CODES => continue,
+            r => break r?,
+        }
+    };
+    let profile = patient(tx, || account::profiles(http, &tokens))
+        .await?
+        .into_iter()
+        .next()
+        .ok_or(aerie_auth::Error::NoProfile)?;
+    let saved = Saved { tokens, profile };
+    save_private(&saved, &path).await?;
+    Ok(saved)
+}
+
+/// Saves the login where only this app can read it (the app's own folder on
+/// Android; on a desktop the file is also made owner-only).
+async fn save_private(saved: &Saved, path: &Path) -> Result<()> {
+    saved.save(path).await?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600))?;
+    }
+    Ok(())
+}
+
+/// Takes `Assets.zip` out of the game package (wherever it sits in it) and
+/// writes it to `out`, through a `.part` file so a half-written file is never taken for the real one.
+pub fn extract_assets(package: &Path, out: &Path) -> Result<()> {
+    let mut zip = zip::ZipArchive::new(File::open(package)?)
+        .with_context(|| format!("{} is not a zip file", package.display()))?;
+    let index = (0..zip.len())
+        .find(|&i| {
+            zip.name_for_index(i)
+                .is_some_and(|n| n == "Assets.zip" || n.ends_with("/Assets.zip"))
+        })
+        .ok_or_else(|| anyhow!("Assets.zip is not in the game package"))?;
+    let mut entry = zip.by_index(index)?;
+    let want = entry.size();
+    let part = out.with_extension("part");
+    let mut file = File::create(&part)?;
+    let n = io::copy(&mut entry, &mut file)?;
+    if n != want {
+        bail!("Assets.zip came out with {n} of {want} bytes");
+    }
+    file.sync_all()?;
+    drop(file);
+    // The file must be a zip the client can open.
+    aerie_assets::pack::Pack::open(&part).context("the Assets.zip in the package is not usable")?;
+    std::fs::rename(&part, out)?;
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use std::io::Write;
+
+    use super::*;
+
+    fn temp(name: &str) -> PathBuf {
+        let d = std::env::temp_dir().join(format!("aerie-client-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(&d).unwrap();
+        d
+    }
+
+    fn zip_of(files: &[(&str, &[u8])]) -> Vec<u8> {
+        let mut w = zip::ZipWriter::new(io::Cursor::new(Vec::new()));
+        let o = zip::write::SimpleFileOptions::default()
+            .compression_method(zip::CompressionMethod::Stored);
+        for (n, b) in files {
+            w.start_file(*n, o).unwrap();
+            w.write_all(b).unwrap();
+        }
+        w.finish().unwrap().into_inner()
+    }
+
+    #[test]
+    fn errors_show_no_links() {
+        assert_eq!(
+            scrub("http: error sending request for url (https://a.example/x?sig=1): refused"),
+            "http: error sending request for url (<link>): refused"
+        );
+    }
+
+    #[test]
+    fn takes_assets_out_of_the_package_and_leaves_the_rest() {
+        let dir = temp("extract");
+        let inner = zip_of(&[("Common/x.txt", b"hello")]);
+        let package = dir.join("package.zip");
+        std::fs::write(
+            &package,
+            zip_of(&[("Server/server.jar", b"not wanted"), ("Assets.zip", &inner)]),
+        )
+        .unwrap();
+        let out = assets_file(&dir);
+        extract_assets(&package, &out).unwrap();
+        assert_eq!(std::fs::read(&out).unwrap(), inner);
+        assert!(!out.with_extension("part").exists());
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_package_without_assets_or_with_a_broken_one_is_an_error() {
+        let dir = temp("extract-bad");
+        let package = dir.join("package.zip");
+        std::fs::write(&package, zip_of(&[("Server/server.jar", b"x")])).unwrap();
+        assert!(extract_assets(&package, &assets_file(&dir)).is_err());
+        std::fs::write(&package, zip_of(&[("Assets.zip", b"not a zip")])).unwrap();
+        assert!(extract_assets(&package, &assets_file(&dir)).is_err());
+        assert!(!assets_file(&dir).exists());
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+}

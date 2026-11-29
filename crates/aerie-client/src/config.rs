@@ -6,11 +6,13 @@ use std::path::PathBuf;
 use anyhow::{Result, bail};
 
 /// A screenshot: connect, wait for the terrain, draw one frame, exit.
+#[derive(Clone)]
 pub struct Shot {
     pub file: PathBuf,
     pub size: (u32, u32),
 }
 
+#[derive(Clone)]
 pub struct Config {
     pub server: String,
     pub name: String,
@@ -18,13 +20,22 @@ pub struct Config {
     /// How far the server is asked to send blocks, in blocks.
     pub view: i32,
     pub shot: Option<Shot>,
+    /// `--server` was given: join it at once, with no menus.
+    pub direct: bool,
+    /// The app's private folder: the account, the game files, the last server.
+    pub data: Option<PathBuf>,
+    /// `--screen NAME` with `--screenshot`: draw a menu screen with sample text.
+    pub screen: Option<String>,
     /// Where the camera starts, when not at the server's spawn.
     pub at: Option<([f64; 3], f32, f32)>,
 }
 
-pub const USAGE: &str = "aerie-client [--server HOST:PORT] [--assets Assets.zip] [--name NAME] [--view BLOCKS]
+pub const USAGE: &str = "aerie-client [--server HOST:PORT] [--assets Assets.zip] [--data DIR] [--name NAME] [--view BLOCKS]
              [--at X Y Z YAW PITCH] [--screenshot FILE [--size W H]]
 
+  --server      join this server at once; without it the menus ask for sign-in, download and server
+  --data        the folder for the account, Assets.zip and the last server (a private folder by default)
+  --screen      with --screenshot: draw a menu screen (signin, download, retrying, unpacking, server, keys, failed)
   --at          where the camera starts (yaw and pitch in radians; yaw 0 looks toward -Z)
   --screenshot  connect, wait for the terrain, save one frame as a PNG and exit (no window needed)
   desktop: WASD fly, Space/Shift up/down, Ctrl fast, wheel speed, click grabs the mouse, Esc releases
@@ -38,6 +49,9 @@ impl Config {
             assets: std::env::var_os("AERIE_ASSETS").map(PathBuf::from),
             view: if cfg!(target_os = "android") { 96 } else { 160 },
             shot: None,
+            direct: false,
+            data: std::env::var_os("AERIE_DATA").map(PathBuf::from),
+            screen: None,
             at: None,
         };
         let mut shot_file = None;
@@ -51,7 +65,12 @@ impl Config {
         };
         while let Some(a) = it.next() {
             match a.as_str() {
-                "--server" => c.server = it.next().unwrap_or_default(),
+                "--server" => {
+                    c.server = it.next().unwrap_or_default();
+                    c.direct = true;
+                }
+                "--data" => c.data = it.next().map(PathBuf::from),
+                "--screen" => c.screen = it.next(),
                 "--assets" => c.assets = it.next().map(PathBuf::from),
                 "--name" => c.name = it.next().unwrap_or_default(),
                 "--view" => c.view = num(&mut it, "--view")? as i32,
@@ -78,4 +97,18 @@ impl Config {
         }
         Ok(c)
     }
+}
+
+/// Where a desktop keeps the app's files when `--data` is not given.
+pub fn default_data_dir() -> PathBuf {
+    let var = |k: &str| std::env::var_os(k).map(PathBuf::from);
+    if let Some(d) = var("APPDATA") {
+        return d.join("AerieClient");
+    }
+    if let Some(d) = var("XDG_DATA_HOME") {
+        return d.join("aerie-client");
+    }
+    var("HOME")
+        .map(|h| h.join(".local/share/aerie-client"))
+        .unwrap_or_else(|| PathBuf::from("aerie-client-data"))
 }

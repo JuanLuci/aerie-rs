@@ -50,6 +50,20 @@ pub enum Error {
     Io(#[from] std::io::Error),
 }
 
+impl Error {
+    /// A failure of the connection or of the service, not an answer about
+    /// the request: the same request may well work a little later (the phone
+    /// lost its network while the app was in the background, the answer was
+    /// cut, the service had a bad moment).
+    pub fn is_transient(&self) -> bool {
+        match self {
+            Error::Http(_) | Error::Io(_) => true,
+            Error::Status { status, .. } => *status >= 500 || *status == 408 || *status == 429,
+            _ => false,
+        }
+    }
+}
+
 pub fn http() -> reqwest::Client {
     reqwest::Client::builder()
         .user_agent(USER_AGENT)

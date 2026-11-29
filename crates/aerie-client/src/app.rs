@@ -2,6 +2,7 @@
 //! Android), what the connection says, the meshes, and the frame.
 
 use std::{
+    path::{Path, PathBuf},
     sync::{Arc, Mutex, mpsc},
     time::{Duration, Instant},
 };
@@ -12,16 +13,19 @@ use winit::{
     application::ApplicationHandler,
     event::{DeviceEvent, ElementState, MouseScrollDelta, TouchPhase, WindowEvent},
     event_loop::{ActiveEventLoop, ControlFlow, EventLoop},
-    keyboard::{KeyCode, PhysicalKey},
+    keyboard::{Key, KeyCode, NamedKey, PhysicalKey},
     window::{CursorGrabMode, Window, WindowId},
 };
 
 use crate::blocks::Blocks;
-use crate::config::Config;
+use crate::config::{Config, default_data_dir};
 use crate::gfx::{Gfx, Renderer, render_to_pixels};
 use crate::input::Controls;
+use crate::menu::{Action, Menu, Screen, with_port};
 use crate::mesh::{self, Mesh};
 use crate::net::{self, Event, Pose};
+use crate::platform;
+use crate::setup::{self, Setup};
 use crate::world::{Dirty, Section, World, with_neighbours};
 
 /// The camera is this far above the position the server gives (feet).
@@ -201,12 +205,19 @@ fn as_bytes(v: &[i8]) -> &[u8] {
     bytemuck::cast_slice(v)
 }
 
-pub fn open_assets(cfg: &Config) -> Option<Pack> {
-    let mut candidates: Vec<std::path::PathBuf> = Vec::new();
-    candidates.extend(cfg.assets.clone());
-    candidates.extend(Pack::default_path());
-    candidates.push("Assets.zip".into());
-    for c in candidates {
+/// Where `Assets.zip` may be: named by the person, in the app's folder (where
+/// the download puts it), in an installed game, or next to the program.
+fn asset_candidates(cfg: &Config, data: &Path) -> Vec<PathBuf> {
+    let mut c: Vec<PathBuf> = Vec::new();
+    c.extend(cfg.assets.clone());
+    c.push(setup::assets_file(data));
+    c.extend(Pack::default_path());
+    c.push("Assets.zip".into());
+    c
+}
+
+pub fn open_assets(cfg: &Config, data: &Path) -> Option<Pack> {
+    for c in asset_candidates(cfg, data) {
         match Pack::open(&c) {
             Ok(p) => {
                 log::info!("block textures from {}", c.display());
@@ -221,10 +232,80 @@ pub fn open_assets(cfg: &Config) -> Option<Pack> {
     None
 }
 
+fn data_dir(cfg: &Config) -> PathBuf {
+    cfg.data.clone().unwrap_or_else(default_data_dir)
+}
+
+/// A menu screen with sample text, for `--screenshot --screen NAME`.
+fn demo_menu(name: &str) -> Result<Menu> {
+    let mut m = Menu::new(Screen::SignIn);
+    m.touch = false;
+    let code = |m: &mut Menu| {
+        m.apply(Setup::Code {
+            code: "ABCD-1234".into(),
+            link: "https://oauth.example.invalid/device".into(),
+            open_link: "https://oauth.example.invalid/device?user_code=ABCD-1234".into(),
+            minutes: 15,
+        })
+    };
+    match name {
+        "signin" => {
+            code(&mut m);
+            // The phone's buttons, so the layout can be looked at on a desktop.
+            m.can_copy = true;
+        }
+        "retrying" => {
+            m.apply(Setup::SignedIn("Player".into()));
+            m.apply(Setup::Progress {
+                done: 640_000_000,
+                total: Some(1_900_000_000),
+            });
+            m.apply(Setup::Retrying);
+        }
+        "download" | "unpacking" => {
+            m.apply(Setup::SignedIn("Player".into()));
+            m.apply(Setup::Progress {
+                done: 640_000_000,
+                total: Some(1_900_000_000),
+            });
+            if name == "unpacking" {
+                m.apply(Setup::Unpacking);
+            }
+        }
+        "server" | "keys" => {
+            m.apply(Setup::Ready);
+            m.address = "play.example.org:5540".into();
+            m.touch = name == "keys";
+        }
+        "failed" => m.apply(Setup::Failed(
+            "http: error sending request for url (https://account-data.example.invalid/): connection refused".into(),
+        )),
+        other => anyhow::bail!("no screen named {other}"),
+    }
+    Ok(m)
+}
+
 /// `--screenshot`: no window, one frame.
 pub fn screenshot(cfg: &Config) -> Result<()> {
     let shot = cfg.shot.as_ref().unwrap();
-    let mut s = Session::start(cfg, open_assets(cfg))?;
+    let data = data_dir(cfg);
+    if let Some(name) = &cfg.screen {
+        let mut menu = demo_menu(name)?;
+        let g = Gfx::headless()?;
+        let mut r = Renderer::new(&g.device, wgpu::TextureFormat::Rgba8UnormSrgb);
+        let ui = menu.draw((shot.size.0 as f32, shot.size.1 as f32));
+        let eye = glam::Vec3::new(0.0, 100.0, 0.0);
+        let px = render_to_pixels(&g, &mut r, shot.size, eye, 0.0, -0.3, &ui)?;
+        image::save_buffer(
+            &shot.file,
+            &px,
+            shot.size.0,
+            shot.size.1,
+            image::ColorType::Rgba8,
+        )?;
+        return Ok(());
+    }
+    let mut s = Session::start(cfg, open_assets(cfg, &data))?;
     let g = Gfx::headless()?;
     let mut r = Renderer::new(&g.device, wgpu::TextureFormat::Rgba8UnormSrgb);
     r.fog = (cfg.view as f32 * 0.6, cfg.view as f32);
@@ -262,7 +343,7 @@ pub fn screenshot(cfg: &Config) -> Result<()> {
     );
     // `--at`, or where the server put the player.
     let (eye, yaw, pitch) = (s.controls.eye(), s.controls.yaw, s.controls.pitch);
-    let px = render_to_pixels(&g, &mut r, shot.size, eye, yaw, pitch)?;
+    let px = render_to_pixels(&g, &mut r, shot.size, eye, yaw, pitch, &[])?;
     image::save_buffer(
         &shot.file,
         &px,
@@ -276,16 +357,35 @@ pub fn screenshot(cfg: &Config) -> Result<()> {
 
 pub fn run_window(cfg: Config, event_loop: EventLoop<()>) -> Result<()> {
     event_loop.set_control_flow(ControlFlow::Poll);
-    let assets = open_assets(&cfg);
-    let session = Session::start(&cfg, assets)?;
+    let data = data_dir(&cfg);
+    let mut menu = Menu::new(Screen::SignIn);
+    let (mut session, mut setup_rx) = (None, None);
+    if cfg.direct {
+        session = Some(Session::start(&cfg, open_assets(&cfg, &data))?);
+    } else if asset_candidates(&cfg, &data)
+        .iter()
+        .any(|p| Pack::open(p).is_ok())
+    {
+        menu.screen = Screen::Server;
+    } else {
+        menu.apply(Setup::Status("Starting...".into()));
+        setup_rx = Some(setup::start(data.clone()));
+    }
+    menu.address = std::fs::read_to_string(data.join(SERVER_FILE))
+        .map(|t| t.trim().to_owned())
+        .unwrap_or_default();
     let mut app = App {
         cfg,
+        data,
         display: event_loop.owned_display_handle(),
         window: None,
         gfx: None,
         renderer: None,
         format: None,
         session,
+        menu,
+        setup_rx,
+        cursor: (0.0, 0.0),
         frames: 0,
         fps_at: Instant::now(),
         last: Instant::now(),
@@ -299,14 +399,22 @@ pub fn run_window(cfg: Config, event_loop: EventLoop<()>) -> Result<()> {
     }
 }
 
+/// The last server joined, in the app's folder.
+const SERVER_FILE: &str = "server.txt";
+
 struct App {
     cfg: Config,
+    data: PathBuf,
     display: winit::event_loop::OwnedDisplayHandle,
     window: Option<Arc<Window>>,
     gfx: Option<Gfx>,
     renderer: Option<Renderer>,
     format: Option<wgpu::TextureFormat>,
-    session: Session,
+    /// `None` while the menus are up.
+    session: Option<Session>,
+    menu: Menu,
+    setup_rx: Option<mpsc::Receiver<Setup>>,
+    cursor: (f32, f32),
     frames: u32,
     fps_at: Instant,
     last: Instant,
@@ -329,7 +437,54 @@ impl App {
         }
     }
 
+    /// What the menus asked for.
+    fn act(&mut self, a: Action) {
+        match a {
+            Action::Retry => {
+                self.menu.restart();
+                self.setup_rx = Some(setup::start(self.data.clone()));
+            }
+            Action::OpenLink(link) => {
+                if let Err(e) = platform::open_link(&link) {
+                    log::warn!("could not open the sign-in page: {e}");
+                    let why: String = e.chars().take(120).collect();
+                    self.menu.say(format!(
+                        "Could not open the browser ({why}): open the page above by hand."
+                    ));
+                }
+            }
+            Action::CopyCode(code) => match platform::copy_text(&code) {
+                Ok(()) => self.menu.say("Code copied."),
+                Err(e) => {
+                    log::warn!("could not copy the code: {e}");
+                    self.menu.say("Could not copy the code.");
+                }
+            },
+            Action::Join(address) => {
+                let mut cfg = self.cfg.clone();
+                cfg.server = with_port(&address);
+                match Session::start(&cfg, open_assets(&cfg, &self.data)) {
+                    Ok(s) => {
+                        if let Err(e) = std::fs::write(self.data.join(SERVER_FILE), &address) {
+                            log::warn!("could not remember the server: {e}");
+                        }
+                        self.session = Some(s);
+                        // A new renderer: nothing of an earlier visit stays.
+                        self.renderer = None;
+                    }
+                    Err(e) => self.menu.error = Some(format!("{e:#}")),
+                }
+            }
+        }
+    }
+
     fn frame(&mut self, event_loop: &ActiveEventLoop) {
+        // The sign-in and the download run on their own thread and go on
+        // while the app is in the background; what they say is taken in
+        // here, whether or not there is a window to draw it in.
+        while let Some(e) = self.setup_rx.as_ref().and_then(|rx| rx.try_recv().ok()) {
+            self.menu.apply(e);
+        }
         let (Some(window), Some(g)) = (self.window.clone(), self.gfx.as_mut()) else {
             return;
         };
@@ -338,16 +493,40 @@ impl App {
         self.last = now;
         let size = window.inner_size();
         let fsize = (size.width as f32, size.height as f32);
-        let s = &mut self.session;
-        s.pump();
-        if let Some(why) = &s.closed {
-            self.error = Some(anyhow!("disconnected: {why}"));
-            event_loop.exit();
-            return;
+        if let Some(s) = self.session.as_mut() {
+            s.pump();
         }
-        s.controls.update(dt, fsize);
-        s.publish_pose();
-        s.mesh_for(Duration::from_millis(6));
+        if let Some(why) = self.session.as_ref().and_then(|s| s.closed.clone()) {
+            if self.cfg.direct {
+                self.error = Some(anyhow!("disconnected: {why}"));
+                event_loop.exit();
+                return;
+            }
+            // Back to the server choice, with the reason.
+            self.session = None;
+            self.renderer = None;
+            self.menu.screen = Screen::Server;
+            self.menu.error = Some(format!("Disconnected: {why}"));
+        }
+        let (eye, yaw, pitch, ui) = match self.session.as_mut() {
+            Some(s) => {
+                s.controls.update(dt, fsize);
+                s.publish_pose();
+                s.mesh_for(Duration::from_millis(6));
+                (
+                    s.controls.eye(),
+                    s.controls.yaw,
+                    s.controls.pitch,
+                    s.controls.ui(fsize),
+                )
+            }
+            None => (
+                glam::Vec3::new(0.0, 100.0, 0.0),
+                0.0,
+                -0.3,
+                self.menu.draw(fsize),
+            ),
+        };
         let Some(surface) = g.surface.as_ref() else {
             return;
         };
@@ -358,25 +537,28 @@ impl App {
             self.renderer = Some(r);
             self.format = Some(format);
             // New renderer: every mesh and the atlas go in again.
-            s.atlas_changed = true;
-            let keys: Vec<_> = s.world.sections.keys().copied().collect();
-            for k in keys {
-                s.dirty.add(k);
+            if let Some(s) = self.session.as_mut() {
+                s.atlas_changed = true;
+                let keys: Vec<_> = s.world.sections.keys().copied().collect();
+                for k in keys {
+                    s.dirty.add(k);
+                }
             }
         }
         let r = self.renderer.as_mut().unwrap();
-        s.upload(g, r);
+        if let Some(s) = self.session.as_mut() {
+            s.upload(g, r);
+        }
         if let Some(frame) = g.next_frame() {
             let view = frame.texture.create_view(&Default::default());
-            let ui = s.controls.ui(fsize);
             r.render(
                 &g.device,
                 &g.queue,
                 &view,
                 (size.width.max(1), size.height.max(1)),
-                s.controls.eye(),
-                s.controls.yaw,
-                s.controls.pitch,
+                eye,
+                yaw,
+                pitch,
                 &ui,
             );
             window.pre_present_notify();
@@ -384,18 +566,20 @@ impl App {
             self.frames += 1;
         }
         if self.fps_at.elapsed() >= Duration::from_secs(2) {
-            let fps = self.frames as f32 / self.fps_at.elapsed().as_secs_f32();
-            let p = s.controls.pos;
-            let text = format!(
-                "{fps:.0} fps, {} sections drawn of {}, at {:.0} {:.0} {:.0}",
-                r.drawn,
-                r.mesh_count(),
-                p[0],
-                p[1],
-                p[2]
-            );
-            log::info!("{text}");
-            window.set_title(&format!("Aerie - {text}"));
+            if let Some(s) = &self.session {
+                let fps = self.frames as f32 / self.fps_at.elapsed().as_secs_f32();
+                let p = s.controls.pos;
+                let text = format!(
+                    "{fps:.0} fps, {} sections drawn of {}, at {:.0} {:.0} {:.0}",
+                    r.drawn,
+                    r.mesh_count(),
+                    p[0],
+                    p[1],
+                    p[2]
+                );
+                log::info!("{text}");
+                window.set_title(&format!("Aerie - {text}"));
+            }
             self.frames = 0;
             self.fps_at = Instant::now();
         }
@@ -405,6 +589,7 @@ impl App {
 impl ApplicationHandler for App {
     fn resumed(&mut self, event_loop: &ActiveEventLoop) {
         // Android: the window is new every time the app comes back.
+        log::info!("back in the foreground");
         let window =
             match event_loop.create_window(Window::default_attributes().with_title("Aerie")) {
                 Ok(w) => Arc::new(w),
@@ -430,6 +615,7 @@ impl ApplicationHandler for App {
     }
 
     fn suspended(&mut self, _: &ActiveEventLoop) {
+        log::info!("in the background: the sign-in and the download go on");
         // The surface goes with the window; the device stays.
         if let Some(g) = self.gfx.as_mut() {
             g.suspend();
@@ -445,25 +631,53 @@ impl ApplicationHandler for App {
                     g.resize(size);
                 }
             }
+            WindowEvent::CursorMoved { position, .. } => {
+                self.cursor = (position.x as f32, position.y as f32);
+            }
             WindowEvent::KeyboardInput { event, .. } => {
-                if let PhysicalKey::Code(code) = event.physical_key {
-                    let down = event.state == ElementState::Pressed;
-                    if code == KeyCode::Escape && down {
-                        self.grab(false);
+                let down = event.state == ElementState::Pressed;
+                if let Some(s) = self.session.as_mut() {
+                    if let PhysicalKey::Code(code) = event.physical_key {
+                        if code == KeyCode::Escape && down {
+                            self.grab(false);
+                        } else {
+                            s.controls.key(code, down);
+                        }
                     }
-                    self.session.controls.key(code, down);
+                } else if down {
+                    let mut action = None;
+                    match event.logical_key {
+                        Key::Named(NamedKey::Enter) => action = self.menu.enter(),
+                        Key::Named(NamedKey::Backspace) => self.menu.backspace(),
+                        _ => {
+                            for c in event.text.iter().flat_map(|t| t.chars()) {
+                                self.menu.type_char(c);
+                            }
+                        }
+                    }
+                    if let Some(a) = action {
+                        self.act(a);
+                    }
                 }
             }
             WindowEvent::MouseInput {
                 state: ElementState::Pressed,
                 ..
-            } => self.grab(true),
-            WindowEvent::MouseWheel { delta, .. } => {
+            } => {
+                if self.session.is_some() {
+                    self.grab(true);
+                } else if let Some(a) = self.menu.press(self.cursor) {
+                    self.act(a);
+                }
+            }
+            WindowEvent::MouseWheel { delta, .. } if self.session.is_some() => {
                 let l = match delta {
                     MouseScrollDelta::LineDelta(_, y) => y,
                     MouseScrollDelta::PixelDelta(p) => p.y as f32 / 40.0,
                 };
-                self.session.controls.scroll(l);
+                if let Some(s) = self.session.as_mut() {
+                    s.controls.scroll(l);
+                }
             }
             WindowEvent::Touch(t) => {
                 let size = self
@@ -476,12 +690,20 @@ impl ApplicationHandler for App {
                     TouchPhase::Moved => 1,
                     _ => 2,
                 };
-                self.session.controls.touch(
-                    phase,
-                    t.id,
-                    (t.location.x as f32, t.location.y as f32),
-                    (size.width as f32, size.height as f32),
-                );
+                let at = (t.location.x as f32, t.location.y as f32);
+                match self.session.as_mut() {
+                    Some(s) => {
+                        s.controls
+                            .touch(phase, t.id, at, (size.width as f32, size.height as f32));
+                    }
+                    None if phase == 0 => {
+                        self.menu.touch = true;
+                        if let Some(a) = self.menu.press(at) {
+                            self.act(a);
+                        }
+                    }
+                    None => {}
+                }
             }
             WindowEvent::RedrawRequested => self.frame(event_loop),
             _ => {}
@@ -491,12 +713,18 @@ impl ApplicationHandler for App {
     fn device_event(&mut self, _: &ActiveEventLoop, _: winit::event::DeviceId, event: DeviceEvent) {
         if let DeviceEvent::MouseMotion { delta } = event
             && self.grabbed
+            && let Some(s) = self.session.as_mut()
         {
-            self.session.controls.mouse(delta.0 as f32, delta.1 as f32);
+            s.controls.mouse(delta.0 as f32, delta.1 as f32);
         }
     }
 
     fn about_to_wait(&mut self, _: &ActiveEventLoop) {
+        if self.window.is_none() {
+            while let Some(e) = self.setup_rx.as_ref().and_then(|rx| rx.try_recv().ok()) {
+                self.menu.apply(e);
+            }
+        }
         if let Some(w) = &self.window {
             w.request_redraw();
         }

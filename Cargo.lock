@@ -56,6 +56,7 @@ name = "aerie-client"
 version = "0.0.0"
 dependencies = [
  "aerie-assets",
+ "aerie-auth",
  "aerie-protocol",
  "android_logger",
  "anyhow",
@@ -63,15 +64,19 @@ dependencies = [
  "env_logger",
  "glam",
  "image",
+ "jni",
  "log",
+ "ndk-context",
  "pollster",
  "quinn",
  "rcgen",
+ "reqwest",
  "rustls",
  "tokio",
  "uuid",
  "wgpu",
  "winit",
+ "zip",
 ]
 
 [[package]]
