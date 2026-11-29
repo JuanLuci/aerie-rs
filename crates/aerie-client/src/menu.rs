@@ -1,9 +1,10 @@
 //! The screens before the game: sign in, download, choose a server. Plain
 //! text and boxes (`text.rs`); the real launcher comes later.
 
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use crate::gfx::UiVertex;
+use crate::platform;
 use crate::setup::Setup;
 use crate::text::{Canvas, LINE, Rect, text_width, wrap};
 
@@ -33,6 +34,10 @@ pub enum Screen {
 pub enum Action {
     Join(String),
     Retry,
+    /// Open this link in the browser.
+    OpenLink(String),
+    /// Put this text on the clipboard.
+    CopyCode(String),
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -42,12 +47,29 @@ enum Hit {
     Clear,
     Join,
     Retry,
+    OpenLink,
+    CopyCode,
+}
+
+/// The sign-in code and where to use it.
+#[derive(Clone)]
+struct SignIn {
+    code: String,
+    link: String,
+    open_link: String,
+    minutes: u64,
 }
 
 pub struct Menu {
     pub screen: Screen,
     status: String,
-    code: Option<(String, String, u64)>,
+    code: Option<SignIn>,
+    /// The connection is lost and the worker is waiting to try again.
+    retrying: bool,
+    /// A short message under the sign-in buttons, and until when.
+    note: Option<(String, Instant)>,
+    /// Show the "Copy code" button.
+    pub can_copy: bool,
     user: Option<String>,
     done: u64,
     total: Option<u64>,
@@ -68,6 +90,9 @@ impl Menu {
             screen,
             status: String::new(),
             code: None,
+            retrying: false,
+            note: None,
+            can_copy: platform::CAN_COPY,
             user: None,
             done: 0,
             total: None,
@@ -83,15 +108,24 @@ impl Menu {
 
     /// Takes in what the setup worker says.
     pub fn apply(&mut self, s: Setup) {
+        // Anything but "retrying" means the connection is back.
+        self.retrying = matches!(s, Setup::Retrying);
         match s {
             Setup::Status(t) => self.status = t,
+            Setup::Retrying => {}
             Setup::Code {
                 code,
                 link,
+                open_link,
                 minutes,
             } => {
                 self.screen = Screen::SignIn;
-                self.code = Some((code, link, minutes));
+                self.code = Some(SignIn {
+                    code,
+                    link,
+                    open_link,
+                    minutes,
+                });
             }
             Setup::SignedIn(name) => {
                 self.user = Some(name);
@@ -118,10 +152,12 @@ impl Menu {
 
     /// Starts the steps again (after a failure); a download resumes.
     pub fn restart(&mut self) {
-        let (address, touch) = (std::mem::take(&mut self.address), self.touch);
+        let (address, touch, can_copy) =
+            (std::mem::take(&mut self.address), self.touch, self.can_copy);
         *self = Self::new(Screen::SignIn);
         self.address = address;
         self.touch = touch;
+        self.can_copy = can_copy;
         self.status = "Starting...".into();
     }
 
@@ -156,8 +192,21 @@ impl Menu {
             Hit::Clear => self.address.clear(),
             Hit::Join => return self.enter(),
             Hit::Retry => return Some(Action::Retry),
+            Hit::OpenLink => {
+                let link = self.code.as_ref()?.open_link.clone();
+                return Some(Action::OpenLink(link));
+            }
+            Hit::CopyCode => {
+                let code = self.code.as_ref()?.code.clone();
+                return Some(Action::CopyCode(code));
+            }
         }
         None
+    }
+
+    /// Says something short on the sign-in screen (it fades after a while).
+    pub fn say(&mut self, text: impl Into<String>) {
+        self.note = Some((text.into(), Instant::now() + Duration::from_secs(4)));
     }
 
     pub fn draw(&mut self, size: (f32, f32)) -> Vec<UiVertex> {
@@ -211,42 +260,78 @@ impl Menu {
     fn sign_in(&mut self, c: &mut Canvas, u: f32, mut y: f32, cols: usize) {
         let cx = c.size.0 / 2.0;
         y = Self::heading(c, u, y, "Sign in with your Hytale account");
-        let Some((code, link, minutes)) = self.code.clone() else {
-            let t = if self.status.is_empty() {
+        let Some(SignIn {
+            code,
+            link,
+            minutes,
+            ..
+        }) = self.code.clone()
+        else {
+            let t = if self.retrying {
+                "Connection lost, retrying..."
+            } else if self.status.is_empty() {
                 "Asking for a sign-in code..."
             } else {
                 &self.status
             };
-            Self::lines(c, u, y, t, cols, DIM);
+            Self::lines(c, u, y, t, cols, if self.retrying { GOLD } else { DIM });
             return;
+        };
+        y = Self::lines(c, u, y, "Open this page and type the code:", cols, DIM);
+        y = Self::lines(c, u, y + u, &link, cols, GOLD);
+        y += u * 2.0;
+        let big = u * 3.0;
+        c.text_centered(cx, y, big, &code, WHITE);
+        y += LINE * big + u * 3.0;
+        // Big buttons: the page opens with the code filled in.
+        let mut buttons = vec![("Open sign-in page", Hit::OpenLink)];
+        if self.can_copy {
+            buttons.push(("Copy code", Hit::CopyCode));
+        }
+        let (scale, bh, pad, gap) = (u * 1.4, u * 22.0, u * 8.0, u * 6.0);
+        let widths: Vec<f32> = buttons
+            .iter()
+            .map(|(t, _)| text_width(t, scale) + 2.0 * pad)
+            .collect();
+        let total = widths.iter().sum::<f32>() + gap * (buttons.len() - 1) as f32;
+        let mut x = (cx - total / 2.0).max(u * 2.0);
+        for ((label, hit), w) in buttons.into_iter().zip(widths) {
+            let rect = Rect { x, y, w, h: bh };
+            c.rect(rect, BUTTON);
+            c.text_centered(
+                cx_of(rect),
+                y + (bh - 7.0 * scale) / 2.0,
+                scale,
+                label,
+                WHITE,
+            );
+            self.hits.push((rect, hit));
+            x += w + gap;
+        }
+        y += bh + u * 4.0;
+        if let Some((text, until)) = &self.note
+            && Instant::now() < *until
+        {
+            y = Self::lines(c, u, y, text, cols, GOLD);
+        }
+        let dots = ".".repeat((self.opened.elapsed().as_secs() % 3 + 1) as usize);
+        let waiting = if self.retrying {
+            "Connection lost, retrying...".to_owned()
+        } else {
+            format!("Waiting for you to sign in{dots}")
         };
         y = Self::lines(
             c,
             u,
             y,
-            "On this phone or any other device, open this page:",
+            &waiting,
             cols,
-            DIM,
-        );
-        y = Self::lines(c, u, y + u * 2.0, &link, cols, GOLD);
-        y = Self::lines(c, u, y + u * 4.0, "and type this code:", cols, DIM);
-        y += u * 2.0;
-        let big = u * 3.0;
-        c.text_centered(cx, y, big, &code, WHITE);
-        y += LINE * big + u * 4.0;
-        let dots = ".".repeat((self.opened.elapsed().as_secs() % 3 + 1) as usize);
-        y = Self::lines(
-            c,
-            u,
-            y,
-            &format!("Waiting for you to sign in{dots}"),
-            cols,
-            DIM,
+            if self.retrying { GOLD } else { DIM },
         );
         Self::lines(
             c,
             u,
-            y + u * 2.0,
+            y + u,
             &format!("The code works for {minutes} minutes."),
             cols,
             DIM,
@@ -297,6 +382,16 @@ impl Menu {
             _ => self.status.clone(),
         };
         y = Self::lines(c, u, y, &line, cols, WHITE);
+        if self.retrying {
+            y = Self::lines(
+                c,
+                u,
+                y + u * 2.0,
+                "Connection lost, retrying...",
+                cols,
+                GOLD,
+            );
+        }
         Self::lines(
             c,
             u,
@@ -463,6 +558,10 @@ impl Menu {
     }
 }
 
+fn cx_of(r: Rect) -> f32 {
+    r.x + r.w / 2.0
+}
+
 /// `host` or `host:port` as the connection wants it: the default port added
 /// when there is none.
 pub fn with_port(s: &str) -> String {
@@ -512,11 +611,45 @@ mod tests {
     }
 
     #[test]
+    fn the_sign_in_buttons_open_the_filled_in_page_and_copy_the_code() {
+        let mut m = Menu::new(Screen::SignIn);
+        m.can_copy = true;
+        m.apply(Setup::Code {
+            code: "ABCD".into(),
+            link: "https://example.invalid/x".into(),
+            open_link: "https://example.invalid/x?code=ABCD".into(),
+            minutes: 15,
+        });
+        m.draw((1920.0, 1080.0));
+        let tap = |m: &mut Menu, want: Hit| {
+            let (r, _) = m.hits.iter().find(|(_, h)| *h == want).unwrap().clone();
+            assert!(r.h >= 80.0, "a tap target a finger can hit");
+            m.press((r.x + 1.0, r.y + 1.0))
+        };
+        assert_eq!(
+            tap(&mut m, Hit::OpenLink),
+            Some(Action::OpenLink(
+                "https://example.invalid/x?code=ABCD".into()
+            ))
+        );
+        assert_eq!(
+            tap(&mut m, Hit::CopyCode),
+            Some(Action::CopyCode("ABCD".into()))
+        );
+        // A lost connection shows and clears itself.
+        m.apply(Setup::Retrying);
+        assert!(m.retrying);
+        m.apply(Setup::Status("x".into()));
+        assert!(!m.retrying);
+    }
+
+    #[test]
     fn follows_the_worker_and_taps_land_on_keys() {
         let mut m = Menu::new(Screen::SignIn);
         m.apply(Setup::Code {
             code: "ABCD".into(),
             link: "https://example.invalid/x".into(),
+            open_link: "https://example.invalid/x?code=ABCD".into(),
             minutes: 15,
         });
         assert_eq!(m.screen, Screen::SignIn);

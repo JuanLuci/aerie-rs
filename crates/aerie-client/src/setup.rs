@@ -23,9 +23,16 @@ pub enum Setup {
     /// The person must open `link` and type `code`.
     Code {
         code: String,
+        /// The page to show, short enough to type.
         link: String,
+        /// The page with the code already filled in, for the button that opens it.
+        open_link: String,
         minutes: u64,
     },
+    /// The connection is lost (the phone's network goes away while the app is
+    /// in the background); the worker waits and tries again. Any other
+    /// message means it is back.
+    Retrying,
     SignedIn(String),
     Progress {
         done: u64,
@@ -51,6 +58,35 @@ fn scrub(text: &str) -> String {
         })
         .collect::<Vec<_>>()
         .join(" ")
+}
+
+/// How long a step that needs the network keeps trying before it gives up.
+const GIVE_UP: Duration = Duration::from_secs(15 * 60);
+const RETRY_EVERY: Duration = Duration::from_secs(3);
+/// How many times an expired sign-in code is replaced by a new one.
+const CODES: u32 = 4;
+
+/// Runs a request again after a lost connection or a server error, telling
+/// the screen, until it works, is refused for good, or `GIVE_UP` has passed.
+async fn patient<T, F, Fut>(tx: &mpsc::Sender<Setup>, mut f: F) -> aerie_auth::Result<T>
+where
+    F: FnMut() -> Fut,
+    Fut: std::future::Future<Output = aerie_auth::Result<T>>,
+{
+    let began = Instant::now();
+    loop {
+        match f().await {
+            Err(e) if e.is_transient() && began.elapsed() < GIVE_UP => {
+                log::info!(
+                    "connection problem ({}); trying again",
+                    scrub(&e.to_string())
+                );
+                let _ = tx.send(Setup::Retrying);
+                tokio::time::sleep(RETRY_EVERY).await;
+            }
+            r => return r,
+        }
+    }
 }
 
 /// The account file, in the app's private folder.
@@ -95,14 +131,14 @@ async fn run(dir: &Path, tx: &mpsc::Sender<Setup>) -> Result<PathBuf> {
     let tokens = &saved.tokens;
 
     say(Setup::Status("Looking for the game version...".into()));
-    let lines = game::patchlines(&http, tokens).await?;
+    let lines = patient(tx, || game::patchlines(&http, tokens)).await?;
     let name = lines
         .iter()
         .find(|l| l.name == DEFAULT_PATCHLINE)
         .or(lines.first())
         .map(|l| l.name.clone())
         .ok_or_else(|| anyhow!("this account cannot download the game (no release channel)"))?;
-    let manifest = game::manifest(&http, tokens, &name).await?;
+    let manifest = patient(tx, || game::manifest(&http, tokens, &name)).await?;
     log::info!("game version {} on channel {name}", manifest.version);
 
     let package = dir.join(format!("package-{}.zip", manifest.version));
@@ -116,7 +152,19 @@ async fn run(dir: &Path, tx: &mpsc::Sender<Setup>) -> Result<PathBuf> {
                 let _ = tx.send(Setup::Progress { done, total });
             }
         };
-        game::download(&dl, tokens, &manifest, &package, &mut progress).await?;
+        let mut lost = || {
+            let _ = tx.send(Setup::Retrying);
+        };
+        game::download_with(
+            &dl,
+            || game::signed_url(&dl, tokens, &manifest.download_url),
+            manifest.sha256.as_deref(),
+            &package,
+            &mut progress,
+            &mut lost,
+            game::Patience::default(),
+        )
+        .await?;
     }
     say(Setup::Unpacking);
     let (zip, out) = (package.clone(), assets_file(dir));
@@ -134,7 +182,7 @@ async fn signed_in(http: &reqwest::Client, dir: &Path, tx: &mpsc::Sender<Setup>)
             return Ok(saved);
         }
         let _ = tx.send(Setup::Status("Renewing the sign-in...".into()));
-        match oauth.refresh(&saved.tokens).await {
+        match patient(tx, || oauth.refresh(&saved.tokens)).await {
             Ok(t) => {
                 saved.tokens = t;
                 save_private(&saved, &path).await?;
@@ -148,15 +196,27 @@ async fn signed_in(http: &reqwest::Client, dir: &Path, tx: &mpsc::Sender<Setup>)
             Err(e) => return Err(e.into()),
         }
     }
-    let code = oauth.start().await?;
-    let link = code.verification_uri.clone();
-    let _ = tx.send(Setup::Code {
-        code: code.user_code.clone(),
-        link,
-        minutes: code.expires_in / 60,
-    });
-    let tokens = oauth.wait(&code).await?;
-    let profile = account::profiles(http, &tokens)
+    // A code the person did not use in time is replaced by a new one (the
+    // app may have been in the background for all of it).
+    let mut round = 0;
+    let tokens = loop {
+        round += 1;
+        let code = patient(tx, || oauth.start()).await?;
+        let _ = tx.send(Setup::Code {
+            code: code.user_code.clone(),
+            link: code.verification_uri.clone(),
+            open_link: code
+                .verification_uri_complete
+                .clone()
+                .unwrap_or_else(|| code.verification_uri.clone()),
+            minutes: code.expires_in / 60,
+        });
+        match oauth.wait(&code).await {
+            Err(aerie_auth::Error::LoginExpired) if round < CODES => continue,
+            r => break r?,
+        }
+    };
+    let profile = patient(tx, || account::profiles(http, &tokens))
         .await?
         .into_iter()
         .next()
