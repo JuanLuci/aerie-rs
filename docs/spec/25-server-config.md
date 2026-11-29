@@ -88,22 +88,26 @@ ones.
 
 **Which nodes a group has.** Besides the nodes the file gives it, a group has
 every command that was put into it by the command's definition. A command is
-in the group it names, or the group of the command above it; a command that
-names none is in no group, so only `*` (admin) reaches it. A command's node is
-`hytale.system.command.NAME` for the server's own commands (`hytale.universe.
-command.block` for `block`), the parent's node with `.NAME` added for a
-sub-command, and the parent's node again for a variant; a few commands name
-their node (`hytale.command.give.self`, `.give.other`, `gamemode.self`,
-`.other`, and the effect and respawn forms). The groups the commands Aerie has
-are in:
+in the group it names, or else in the group its parent names (the parent's own,
+not the grandparent's); a command with neither is in no group, so only `*`
+(admin) reaches it. A variant (the same command with other words, such as
+`give <player> <item>`) is never put into any group, whatever it names: only
+`*` reaches it, unless its node is the one of the command it belongs to. A
+command's node is `hytale.system.command.NAME` for the server's own commands
+(`hytale.universe.command.block` for `block`, `hytale.teleport.command.tp`
+and `.warp`), the parent's node with `.NAME` added for a sub-command, and
+the parent's node again for a variant; many commands name their node
+(`hytale.command.give.self`, `.give.other`, `gamemode.self`, `.other`,
+`teleport.all`, `spawn.self`, `warp.go`, `recipe.learn.other` and so on). The
+commands Aerie has are in:
 
 | group | commands |
 |---|---|
-| adventurer | `help`, `who` |
-| builder | `block set`, `gamemode` (self), `give` (self) and `give armor`, `player stats`, `player effect` (self forms), `player respawn` (self), `player zone` |
-| world editor | `block` and the rest of its sub-commands, the `other` forms of `gamemode`, `give`, `player effect`, `player respawn`, `player` and the rest of its tree, `player lives` |
-| admin | `player reset` |
-| none (admin only) | `kick`, `maxplayers`, `stop` and `op add` / `op remove` |
+| adventurer | `help`, `who`, `recipe list` |
+| builder | `block set`, `gamemode` (self), `give` (self) and `give armor`, `player stats`, `player effect` (self forms), `player respawn` (self), `player zone`, `spawn` (self), `warp go`, `warp list`, `recipe learn`, `recipe forget` |
+| world editor | `block` and its sub-commands (under it, one level), `player` and its sub-commands one level down, `player lives`, `tp` and `tp home/top/back/forward/history`, `tp world`, `spawn set`, `recipe` |
+| admin | `player reset`, `tp all`, `spawn default` |
+| none (admin only) | `kick`, `maxplayers`, `stop`, `op add` / `op remove`, `warp` itself, `warp set/remove/reload`, every variant of a command (`give <player> …`, `gamemode … <player>`, `spawn <player>`, `recipe … <player>`) and sub-commands two levels below a command that names a group (`player camera …`, `player viewradius …`) |
 | no permission at all | `op`, `op self` |
 
 **The check.** Asking whether a player has a node goes: the player's own nodes;
@@ -245,6 +249,11 @@ so they need nothing more.
 - `/stop` was run the same way (the private official server was the one
   stopped): the same reply line, the same decoded disconnect packet (the
   stopping key) and both processes ended after saving.
+- Teleport, spawn, warp and recipe commands: a plain player and an operator ran
+  every form (and wrong-word-count forms) on both servers; the chat lines are
+  the same. A builder or world editor could not be tried (the official server
+  has no command to set a group that Aerie has), so the group rules for those
+  are from the reference and unit tests.
 - Not compared: the "no permission" check with a deny node, a custom group or
   a parent set in the file (read from the reference, covered by unit tests
   only), and `/stop --crash`.

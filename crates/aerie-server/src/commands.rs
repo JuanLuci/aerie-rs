@@ -917,10 +917,12 @@ fn tree() -> &'static Vec<Node> {
             |n: Node| n.req("item", Ty::Item, "server.commands.recipe.learn.item.desc");
         let recipe = Node::new("recipe", "server.commands.recipe.desc")
             .perm("hytale.command.recipe")
+            .grp(WORLD_EDITOR)
             .group()
             .sub(
                 recipe_arg(Node::new("learn", "server.commands.recipe.learn.desc"))
                     .perm("hytale.command.recipe.learn")
+                    .grp(BUILDER)
                     .done()
                     .variant(
                         recipe_arg(Node::new("", "server.commands.recipe.learn.other.desc"))
@@ -933,6 +935,7 @@ fn tree() -> &'static Vec<Node> {
                 Node::new("forget", "server.commands.recipe.forget.desc")
                     .req("item", Ty::Item, "server.commands.recipe.forget.item.desc")
                     .perm("hytale.command.recipe.forget")
+                    .grp(BUILDER)
                     .done()
                     .variant(
                         Node::new("", "server.commands.recipe.forget.other.desc")
@@ -945,6 +948,7 @@ fn tree() -> &'static Vec<Node> {
             .sub(
                 Node::new("list", "server.commands.recipe.list.desc")
                     .perm("hytale.command.recipe.list")
+                    .grp(ADVENTURER)
                     .done()
                     .variant(
                         Node::new("", "server.commands.recipe.list.other.desc")
@@ -1107,6 +1111,7 @@ fn tree() -> &'static Vec<Node> {
         let tp = Node::new("tp", "server.commands.tp.desc")
             .aliases(&["teleport"])
             .perm("hytale.teleport.command.tp")
+            .grp(WORLD_EDITOR)
             .group()
             .variant(
                 Node::new("", "server.commands.teleport.otherToPlayer.desc")
@@ -1151,17 +1156,29 @@ fn tree() -> &'static Vec<Node> {
                     "all",
                     "server.commands.tpall.desc",
                 ))))))
+                .perm("hytale.command.teleport.all")
+                .grp(ADMIN)
                 .done(),
             )
-            .sub(Node::new("home", "server.commands.home.desc").done())
-            .sub(Node::new("top", "server.commands.top.desc").done())
+            .sub(
+                Node::new("home", "server.commands.home.desc")
+                    .perm("hytale.command.teleport.home")
+                    .done(),
+            )
+            .sub(
+                Node::new("top", "server.commands.top.desc")
+                    .perm("hytale.command.teleport.top")
+                    .done(),
+            )
             .sub(
                 Node::new("back", "server.commands.teleport.recent.desc")
+                    .perm("hytale.command.teleport.back")
                     .opt("count", Ty::Int, "server.commands.teleport.back.count.desc")
                     .done(),
             )
             .sub(
                 Node::new("forward", "server.commands.teleport.next.desc")
+                    .perm("hytale.command.teleport.forward")
                     .opt(
                         "count",
                         Ty::Int,
@@ -1169,13 +1186,19 @@ fn tree() -> &'static Vec<Node> {
                     )
                     .done(),
             )
-            .sub(Node::new("history", "server.commands.teleport.dump.desc").done())
+            .sub(
+                Node::new("history", "server.commands.teleport.dump.desc")
+                    .perm("hytale.command.teleport.history")
+                    .done(),
+            )
             .sub(
                 who(Node::new("world", "server.commands.worldport.desc").req(
                     "worldName",
                     Ty::World,
                     "server.commands.worldport.worldName.desc",
                 ))
+                .perm("hytale.command.teleport.world")
+                .grp(WORLD_EDITOR)
                 .done(),
             );
         let spawn_index =
@@ -1183,15 +1206,18 @@ fn tree() -> &'static Vec<Node> {
         let spawn = spawn_index(
             Node::new("spawn", "server.commands.spawn.desc")
                 .perm("hytale.command.spawn.self")
+                .grp(BUILDER)
                 .done(),
         )
         .variant(spawn_index(
             Node::new("", "server.commands.spawn.other.desc")
+                .perm("hytale.command.spawn.other")
                 .req("player", Ty::Player, "server.commands.argtype.player.desc")
                 .done(),
         ))
         .sub(
             world(Node::new("set", "server.commands.spawn.set.desc"))
+                .grp(WORLD_EDITOR)
                 .dflt(
                     "rotation",
                     Ty::Rot3,
@@ -1204,26 +1230,34 @@ fn tree() -> &'static Vec<Node> {
                     "server.commands.spawn.set.position.desc",
                 ),
         )
-        .sub(world(Node::new(
-            "default",
-            "server.commands.spawn.set.default.desc",
-        )));
+        .sub(
+            world(Node::new(
+                "default",
+                "server.commands.spawn.set.default.desc",
+            ))
+            .grp(ADMIN),
+        );
         let name = |n: Node, d: &'static str| n.req("name", Ty::Str, d);
         let warp = Node::new("warp", "server.commands.warp.desc")
             .perm("hytale.teleport.command.warp")
             .group()
             .variant(
                 Node::new("", "server.commands.warp.go.desc")
+                    .perm("hytale.command.warp.go")
                     .req("warpName", Ty::Str, "server.commands.warp.warpName.desc")
                     .done(),
             )
             .sub(
                 Node::new("go", "server.commands.warp.go.desc")
+                    .perm("hytale.command.warp.go")
+                    .grp(BUILDER)
                     .req("warpName", Ty::Str, "server.commands.warp.warpName.desc")
                     .done(),
             )
             .sub(
                 Node::new("list", "server.commands.warp.list.desc")
+                    .perm("hytale.command.warp.list")
+                    .grp(BUILDER)
                     .opt("page", Ty::Int, "server.commands.warp.list.page.desc")
                     .done(),
             )
@@ -1233,15 +1267,21 @@ fn tree() -> &'static Vec<Node> {
                     "server.commands.warp.remove.name.desc",
                 )
                 .flag("force", "server.commands.warp.remove.force.desc")
+                .perm("hytale.command.warp.remove")
                 .done(),
             )
-            .sub(Node::new("reload", "server.commands.warp.reload.desc").done())
+            .sub(
+                Node::new("reload", "server.commands.warp.reload.desc")
+                    .perm("hytale.command.warp.reload")
+                    .done(),
+            )
             .sub(
                 name(
                     Node::new("set", "server.commands.warp.set.desc"),
                     "server.commands.warp.set.name.desc",
                 )
                 .flag("force", "server.commands.warp.set.force.desc")
+                .perm("hytale.command.warp.set")
                 .done(),
             );
         let help = Node::new("help", "server.commands.help.desc")
@@ -1331,16 +1371,16 @@ fn finalize(n: &mut Node, parent: Option<&str>) {
 }
 
 /// The nodes each group gets from the commands: a command belongs to the
-/// group it names, or its parent's (the permission module adds them to the
-/// group's own nodes).
+/// group it names, or else to its parent's own group (one level only, not
+/// the grandparent's); variants are never listed (the permission module adds
+/// these to the group's own nodes).
 pub fn virtual_groups() -> crate::permissions::Virtual {
-    fn walk(n: &Node, inherited: Option<&str>, out: &mut crate::permissions::Virtual) {
-        let g = n.group.or(inherited);
-        if let (Some(g), false) = (g, n.open) {
+    fn walk(n: &Node, parent: Option<&str>, out: &mut crate::permissions::Virtual) {
+        if let (Some(g), false) = (n.group.or(parent), n.open) {
             out.entry(g.to_owned()).or_default().insert(n.node.clone());
         }
-        for c in n.subs.iter().chain(n.variants.iter()) {
-            walk(c, g, out);
+        for c in &n.subs {
+            walk(c, n.group, out);
         }
     }
     let mut out = crate::permissions::Virtual::new();
@@ -2610,6 +2650,11 @@ mod tests {
             denied
         );
         assert_eq!(keys(handle_as("give Ana Rock_Stone", &W, &builder)), denied);
+        // A variant is in no group, even for the group it names: only `*`.
+        assert_eq!(
+            keys(handle_as("give Ana Rock_Stone", &W, &can_of(WORLD_EDITOR))),
+            denied
+        );
         assert_eq!(
             keys(handle_as("give Rock_Stone", &W, &builder)),
             ["run give @s Rock_Stone"]
@@ -2620,7 +2665,6 @@ mod tests {
             keys(handle_as("block setticking 1 2 3", &W, &editor)),
             denied
         );
-        assert_ne!(keys(handle_as("give Ana Rock_Stone", &W, &editor)), denied);
         assert_eq!(keys(handle_as("player reset", &W, &editor)), denied);
         assert_eq!(keys(handle_as("kick Ana", &W, &editor)), denied);
 
@@ -2638,6 +2682,32 @@ mod tests {
             keys(handle_as("stop --crash", &W, &admin)),
             ["run stop --crash"]
         );
+    }
+
+    #[test]
+    fn teleport_spawn_warp_and_recipe_groups() {
+        use crate::permissions::{ADMIN, ADVENTURER, BUILDER, WORLD_EDITOR};
+        let v = virtual_groups();
+        let has = |g: &str, n: &str| v.get(g).is_some_and(|s| s.contains(n));
+        assert!(has(WORLD_EDITOR, "hytale.teleport.command.tp"));
+        assert!(has(WORLD_EDITOR, "hytale.command.teleport.home"));
+        assert!(has(ADMIN, "hytale.command.teleport.all"));
+        assert!(has(BUILDER, "hytale.command.spawn.self"));
+        assert!(
+            has(WORLD_EDITOR, "hytale.command.spawn.set")
+                || has(WORLD_EDITOR, "hytale.command.spawn.self.set")
+        );
+        assert!(has(BUILDER, "hytale.command.warp.go"));
+        assert!(has(BUILDER, "hytale.command.warp.list"));
+        // warp itself, remove, reload and set are in no group.
+        assert!(v.values().all(|s| !s.contains("hytale.command.warp.set")));
+        assert!(
+            v.values()
+                .all(|s| !s.contains("hytale.teleport.command.warp"))
+        );
+        assert!(has(WORLD_EDITOR, "hytale.command.recipe"));
+        assert!(has(BUILDER, "hytale.command.recipe.learn"));
+        assert!(has(ADVENTURER, "hytale.command.recipe.list"));
     }
 
     #[test]
@@ -2672,10 +2742,15 @@ mod tests {
             crate::permissions::WORLD_EDITOR,
             "hytale.universe.command.block"
         ));
-        assert!(has(
+        assert!(!has(
             crate::permissions::WORLD_EDITOR,
             "hytale.command.gamemode.other"
         ));
+        // Only the parent's own group is inherited, not the grandparent's.
+        assert!(
+            !v.values()
+                .any(|s| s.contains("hytale.system.command.player.camera.reset"))
+        );
         assert!(has(
             crate::permissions::BUILDER,
             "hytale.command.player.effect.apply.self"
