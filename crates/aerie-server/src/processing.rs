@@ -210,10 +210,9 @@ impl State {
                     if let (Ok(i), Ok(n)) = (slot.parse::<usize>(), n.parse()) {
                         if let Some(s) = slots.get_mut(i) {
                             *s = Some(Stack {
-                                item: item.to_owned(),
-                                n,
                                 durability: durability.parse().unwrap_or(0.0),
                                 max: max.parse().unwrap_or(0.0),
+                                ..Stack::new(item, n, 0.0)
                             });
                         }
                     }

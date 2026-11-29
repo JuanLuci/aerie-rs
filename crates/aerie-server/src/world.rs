@@ -27,6 +27,7 @@ pub mod id {
     pub const CHAT_MESSAGE: u32 = 211;
     pub const CUSTOM_HUD: u32 = 217;
     pub const CUSTOM_PAGE: u32 = 218;
+    pub const CUSTOM_PAGE_EVENT: u32 = 219;
     pub const SYNC_INTERACTION_CHAINS: u32 = 290;
     pub const CANCEL_INTERACTION_CHAIN: u32 = 291;
     pub const PLAY_INTERACTION_FOR: u32 = 292;
@@ -106,6 +107,8 @@ struct Entry {
     /// What viewers were last told of its movement (spec 31); set when it
     /// enters the world.
     sent: Option<crate::movement::Sent>,
+    /// The open custom page and what the client still owes (spec 33).
+    pages: crate::pages::Pages,
     /// The open crafting window.
     window: Option<crate::crafting::Window>,
     /// Queued crafts (spec 09).
@@ -337,6 +340,8 @@ pub struct Hub {
     last_tick: Mutex<Option<std::time::Instant>>,
     /// Command lines waiting for the next tick (player, line without `/`).
     commands: Mutex<Vec<(i32, String)>>,
+    /// What clients sent about their custom pages, run with the commands.
+    page_events: Mutex<Vec<(i32, crate::pages::Event)>>,
     /// New players see the performance panel (`--perf-hud`).
     perf_hud: bool,
     /// New players start in creative (`--game-mode creative`; adventure by
@@ -1876,6 +1881,7 @@ impl Hub {
                     body: None,
                     look: None,
                     sent: None,
+                    pages: Default::default(),
                     window: None,
                     queue: Default::default(),
                     next_window: 0,
@@ -2786,6 +2792,7 @@ impl Hub {
                 w.data.set("inventoryHints", json_ints(&hints));
             }
             e.window = Some(w.clone());
+            e.pages.replaced();
             w
         };
         self.sound_2d(id, bench.open_sound)?;
@@ -3290,6 +3297,7 @@ impl Hub {
                 extra_resources: None,
             };
             e.window = Some(w);
+            e.pages.replaced();
             for p in [
                 packet(self::id::SET_PAGE, &page),
                 packet(self::id::OPEN_WINDOW, &open),
@@ -3425,6 +3433,7 @@ impl Hub {
                 crate::processing::mask(&st.processing_fuel_slots).to_string(),
             );
             e.window = Some(w.clone());
+            e.pages.replaced();
             w
         };
         let page = proto::SetPage {
@@ -4371,7 +4380,11 @@ impl Hub {
             })
             .map(|l| format!("{l}\n"))
             .collect();
-        Some(Inventory::from_text(&text, |i| self.book.max_durability(i)))
+        Some(Inventory::from_text(
+            &text,
+            |i| self.book.max_durability(i),
+            |i| self.book.quality_of(i),
+        ))
     }
 
     /// The active hotbar, utility and tools slots a player left with
@@ -4557,10 +4570,10 @@ impl Hub {
                         && i < slots.len()
                     {
                         slots[i] = Some(Stack {
-                            item: (*item).to_owned(),
-                            n,
                             durability: d.parse().unwrap_or(0.0),
                             max: m.parse().unwrap_or(0.0),
+                            quality: self.book.quality_of(item),
+                            ..Stack::new(item, n, 0.0)
                         });
                     }
                 } else if l.is_empty() {
@@ -5472,6 +5485,59 @@ impl Hub {
                 warn!("command /{line} failed: {e:#}");
             }
         }
+        let events = std::mem::take(&mut *self.page_events.lock().unwrap());
+        for (id, ev) in events {
+            let hit = {
+                let mut g = self.inner.lock().unwrap();
+                g.players.get_mut(&id).and_then(|e| e.pages.event(ev))
+            };
+            if let Some((crate::pages::Active::Warps, data)) = hit {
+                self.tp.page_event(self, id, &data);
+            }
+        }
+    }
+
+    /// What a client sent about its custom page (`CustomPageEvent`); it is
+    /// answered with the commands at the next tick.
+    pub fn custom_page_event(&self, id: i32, payload: &[u8]) {
+        match crate::pages::Event::parse(payload) {
+            Some(ev) => self.page_events.lock().unwrap().push((id, ev)),
+            None => warn!("unreadable page event from {id}"),
+        }
+    }
+
+    /// Opens a custom page for a player (replacing any other).
+    pub fn open_page(&self, id: i32, active: crate::pages::Active, page: &proto::CustomPage) {
+        if let Some(e) = self.inner.lock().unwrap().players.get_mut(&id) {
+            e.pages.open(active);
+        }
+        if let Ok(p) = packet(self::id::CUSTOM_PAGE, page) {
+            self.send(id, p);
+        }
+    }
+
+    /// Changes the page a player has open.
+    pub fn update_page(&self, id: i32, page: &proto::CustomPage) {
+        if let Some(e) = self.inner.lock().unwrap().players.get_mut(&id) {
+            e.pages.update();
+        }
+        if let Ok(p) = packet(self::id::CUSTOM_PAGE, page) {
+            self.send(id, p);
+        }
+    }
+
+    /// Closes whatever page a player has open.
+    pub fn close_page(&self, id: i32) {
+        if let Some(e) = self.inner.lock().unwrap().players.get_mut(&id) {
+            e.pages.replaced();
+        }
+        let none = proto::SetPage {
+            page: proto::Page::NONE,
+            can_close_through_interaction: false,
+        };
+        if let Ok(p) = packet(self::id::SET_PAGE, &none) {
+            self.send(id, p);
+        }
     }
 
     pub fn chat(&self, id: i32, payload: &[u8]) -> Result<()> {
@@ -5544,7 +5610,7 @@ impl Hub {
                 return Ok(());
             }
             crate::commands::Outcome::Page(p) => {
-                self.send(id, packet(id::CUSTOM_PAGE, &p)?);
+                self.open_page(id, crate::pages::Active::Help, &p);
                 return Ok(());
             }
             crate::commands::Outcome::Unavailable => {
@@ -5638,6 +5704,38 @@ impl Hub {
                     self.tell(id, &format!("No item is called {item}"));
                     return Ok(());
                 }
+                let mut stack = self.book.stack(&key, qty);
+                // The document is read before anything is given: a bad
+                // one stops the command.
+                let doc = rest
+                    .iter()
+                    .find_map(|a| a.strip_prefix("--metadata="))
+                    .map(|h| {
+                        let bytes: Vec<u8> = (0..h.len() / 2)
+                            .filter_map(|i| u8::from_str_radix(h.get(i * 2..i * 2 + 2)?, 16).ok())
+                            .collect();
+                        crate::meta::parse(&String::from_utf8_lossy(&bytes))
+                    });
+                match doc {
+                    Some(Ok(d)) => stack = stack.with_metadata(Some(d)),
+                    Some(Err(e)) => {
+                        self.send(
+                            id,
+                            Msg::key("server.commands.give.invalidMetadata")
+                                .text("error", &e)
+                                .packet()?,
+                        );
+                        return Ok(());
+                    }
+                    None => {}
+                }
+                if let Some(q) = rest
+                    .iter()
+                    .find_map(|a| a.strip_prefix("--quality="))
+                    .and_then(|q| self.book.quality_index(q))
+                {
+                    stack = stack.with_quality(q);
+                }
                 let left = {
                     let mut g = self.inner.lock().unwrap();
                     let Some((_, e)) = g.players.iter_mut().find(|(pid, e)| {
@@ -5658,12 +5756,12 @@ impl Hub {
                     };
                     let order = e.prefs.order_for(inventory::Items::kind(&items, &key));
                     let before = e.inv.clone();
-                    let left = e.inv.add_to(&items, &order, &self.book.stack(&key, qty));
+                    let left = e.inv.add_to(&items, &order, &stack);
                     let changed = e.inv.changed_since(&before);
                     e.inv_dirty.extend(changed);
                     left
                 };
-                let name = Msg::key(&self.book.item_name(&key));
+                let name = self.book.item_msg(&key);
                 let msg = if left > 0 {
                     Msg::key("server.commands.give.insufficientInvSpace").int("quantity", qty)
                 } else if own {
@@ -5822,6 +5920,18 @@ impl crate::commands::Env for Hub {
         self.book.known(&key).then_some(key)
     }
 
+    fn quality_key(&self, name: &str) -> Option<String> {
+        let keys = self.book.quality_keys();
+        if keys.is_empty() {
+            return Some(name.to_owned());
+        }
+        keys.into_iter().find(|k| k.eq_ignore_ascii_case(name))
+    }
+
+    fn quality_keys(&self) -> Vec<String> {
+        self.book.quality_keys()
+    }
+
     fn stat_key(&self, name: &str) -> Option<String> {
         self.stat_types
             .types
@@ -5943,6 +6053,22 @@ impl crate::teleport::Host for Hub {
 
     fn say(&self, id: i32, m: Msg) {
         self.tell_msg(id, m);
+    }
+
+    fn open_page(&self, id: i32, page: &proto::CustomPage) {
+        Hub::open_page(self, id, crate::pages::Active::Warps, page);
+    }
+
+    fn update_page(&self, id: i32, page: &proto::CustomPage) {
+        Hub::update_page(self, id, page);
+    }
+
+    fn close_page(&self, id: i32) {
+        Hub::close_page(self, id);
+    }
+
+    fn may(&self, id: i32, node: &str) -> bool {
+        self.can(id, node)
     }
 
     fn notify(&self, id: i32, m: Msg) {

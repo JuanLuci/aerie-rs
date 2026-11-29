@@ -14,6 +14,7 @@ use aerie_assets::chm::java_hash;
 use aerie_protocol::proto;
 
 use crate::messages::Msg;
+use crate::pages::{Page, js};
 use crate::permissions::{ADMIN, ADVENTURER, BUILDER, WORLD_EDITOR};
 
 /// What the world tells the parser about itself.
@@ -29,11 +30,16 @@ pub trait Env {
     fn block_key(&self, name: &str) -> Option<String>;
     /// An item by key.
     fn item_key(&self, name: &str) -> Option<String>;
+    /// An item quality by key (any case); `None` when there is no such one.
+    /// A world without the registry (tests) answers with the input.
+    fn quality_key(&self, name: &str) -> Option<String>;
     /// An entity stat by key (any case).
     fn stat_key(&self, name: &str) -> Option<String>;
     /// Every block key, for the "did you mean" hints.
     fn block_keys(&self) -> Vec<String>;
     fn item_keys(&self) -> Vec<String>;
+    /// Every item quality key, in the official asset map's order.
+    fn quality_keys(&self) -> Vec<String>;
     fn stat_keys(&self) -> Vec<String>;
 }
 
@@ -142,7 +148,7 @@ fn tokenize(input: &str) -> Result<Vec<String>, Msg> {
                 } else {
                     return Err(
                         Msg::key("server.commands.parsing.error.invalidEscapeForSymbol")
-                            .text("symbol", &next.to_string())
+                            .int("symbol", next as i32)
                             .int("index", i as i32 + 1)
                             .text("input", input)
                             .text("command", input),
@@ -1889,7 +1895,11 @@ fn check(ty: Ty, words: &[&str], env: &dyn Env) -> Result<Vec<String>, Vec<Msg>>
                 ])
             }
         }
-        Ty::Str | Ty::Quality | Ty::Bool => one(w.to_owned()),
+        Ty::Quality => match env.quality_key(w) {
+            Some(k) => one(k),
+            None => Err(not_found("ItemQuality", w, &env.quality_keys())),
+        },
+        Ty::Str | Ty::Bool => one(w.to_owned()),
         Ty::Stat => one(w.to_owned()),
         Ty::Pos | Ty::Coord => {
             for x in words {
@@ -2167,7 +2177,15 @@ fn run(
                 Ok(v) => {
                     // Aerie has one world: nothing to pass on.
                     if ty != Ty::World {
-                        opt_words.push(format!("--{}={}", o.name, v.join(" ")));
+                        let text = v.join(" ");
+                        // A document may hold spaces and quotes: the line
+                        // the world runs carries it as hex.
+                        let text = if o.name == "metadata" {
+                            text.bytes().map(|b| format!("{b:02x}")).collect()
+                        } else {
+                            text
+                        };
+                        opt_words.push(format!("--{}={}", o.name, text));
                     }
                 }
                 Err(m) => return Step::Fail(m),
@@ -2277,10 +2295,6 @@ enum Ui {
     IdWith(String, Vec<(&'static str, Ui)>, Vec<(&'static str, String)>),
 }
 
-fn js(s: &str) -> String {
-    serde_json::to_string(s).unwrap_or_default()
-}
-
 impl Ui {
     fn json(&self) -> String {
         match self {
@@ -2341,61 +2355,14 @@ fn usage_simple(n: &Node, fqn: &str) -> Ui {
     Ui::Raw("/".to_owned(), ch)
 }
 
-struct Page {
-    cmds: Vec<proto::CustomUICommand>,
-    binds: Vec<proto::CustomUIEventBinding>,
+/// Putting a message on a page.
+trait SetUi {
+    fn set_ui(&mut self, sel: &str, m: &Ui);
 }
 
-impl Page {
-    fn cmd(
-        &mut self,
-        t: proto::CustomUICommandType,
-        sel: Option<&str>,
-        data: Option<String>,
-        text: Option<&str>,
-    ) {
-        self.cmds.push(proto::CustomUICommand {
-            r#type: t,
-            selector: sel.map(str::to_owned),
-            data,
-            text: text.map(str::to_owned),
-        });
-    }
-    fn set(&mut self, sel: &str, json: String) {
-        self.cmd(
-            proto::CustomUICommandType::SET,
-            Some(sel),
-            Some(format!("{{\"0\": {json}}}")),
-            None,
-        );
-    }
+impl SetUi for Page {
     fn set_ui(&mut self, sel: &str, m: &Ui) {
         self.set(sel, m.json());
-    }
-    fn show(&mut self, sel: &str, on: bool) {
-        self.set(sel, on.to_string());
-    }
-    fn clear(&mut self, sel: &str) {
-        self.cmd(proto::CustomUICommandType::CLEAR, Some(sel), None, None);
-    }
-    fn append(&mut self, sel: Option<&str>, file: &str) {
-        self.cmd(proto::CustomUICommandType::APPEND, sel, None, Some(file));
-    }
-    fn bind(&mut self, t: proto::CustomUIEventBindingType, sel: &str, data: String, locks: bool) {
-        self.binds.push(proto::CustomUIEventBinding {
-            r#type: t,
-            selector: Some(sel.to_owned()),
-            data: Some(data),
-            locks_interface: locks,
-        });
-    }
-    fn click(&mut self, sel: &str, key: &str, value: &str) {
-        self.bind(
-            proto::CustomUIEventBindingType::ACTIVATING,
-            sel,
-            format!("{{{}: {}}}", js(key), js(value)),
-            true,
-        );
     }
 }
 
@@ -2625,10 +2592,7 @@ fn select(p: &mut Page, n: &Node, can: &dyn Fn(&str) -> bool) {
 fn help_page(first: Option<&str>, can: &dyn Fn(&str) -> bool) -> proto::CustomPage {
     let mut names: Vec<&Node> = tree().iter().filter(|n| allowed(n, None, can)).collect();
     names.sort_by_key(|n| n.name);
-    let mut p = Page {
-        cmds: vec![],
-        binds: vec![],
-    };
+    let mut p = Page::default();
     p.append(None, "Pages/CommandListPage.ui");
     p.bind(
         proto::CustomUIEventBindingType::VALUE_CHANGED,
@@ -2655,14 +2619,7 @@ fn help_page(first: Option<&str>, can: &dyn Fn(&str) -> bool) -> proto::CustomPa
         &format!("#CommandList[{pick}].Style"),
         "{\"$Document\": \"Pages/BasicTextButton.ui\", \"@Value\": \"SelectedLabelStyle\"}".into(),
     );
-    proto::CustomPage {
-        key: Some("CommandListPage".into()),
-        is_initial: true,
-        clear: true,
-        lifetime: proto::CustomPageLifetime::CAN_DISMISS,
-        commands: Some(p.cmds),
-        event_bindings: Some(p.binds),
-    }
+    p.finish("CommandListPage", true)
 }
 
 #[cfg(test)]
@@ -2695,9 +2652,27 @@ mod tests {
         fn item_keys(&self) -> Vec<String> {
             self.block_keys()
         }
+        fn quality_key(&self, n: &str) -> Option<String> {
+            Some(n.to_owned())
+        }
+        fn quality_keys(&self) -> Vec<String> {
+            vec![]
+        }
         fn stat_keys(&self) -> Vec<String> {
             vec!["Health".into(), "Mana".into()]
         }
+    }
+
+    #[test]
+    fn metadata_travels_as_hex() {
+        let run = |l: &str| match handle(l, &W) {
+            Outcome::Run(r) => r,
+            _ => panic!("not run"),
+        };
+        assert_eq!(
+            run(r#"give Rock_Stone --metadata="{\"a\": 1}" --quality=Epic"#),
+            "give @s Rock_Stone --metadata=7b2261223a20317d --quality=Epic"
+        );
     }
 
     fn words(s: &str) -> Vec<String> {
