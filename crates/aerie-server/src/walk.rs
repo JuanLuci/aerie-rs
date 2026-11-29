@@ -1931,7 +1931,9 @@ mod tests {
         }
         let mut w = pig([0.5, 64.0, 0.5]);
         walk_north(&mut w, &pen, 60);
-        assert_eq!(w.position[1], 65.0, "{:?}", w.position);
+        // A small jump: up by the step plus the jump height, then down.
+        assert!((w.position[1] - 65.0).abs() < 1.0e-9, "{:?}", w.position);
+        assert!(w.on_ground);
         assert!(w.position[2] < -3.0);
     }
 
