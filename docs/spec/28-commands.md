@@ -121,7 +121,9 @@ tick's end (issue #70).
 `commands.rs` holds the tree for the commands Aerie knows: `block` (all its
 sub-commands, as usage; `set` and `setticking` run), `give` (self form,
 other form, `armor` as usage), `gamemode` (self form), `player` (the whole
-tree as usage; `stats add/get/set/settomax/reset` run), `help`, `who`. It
+tree as usage; `stats add/get/set/settomax/reset` run), `help`, `who`, and
+the management commands `kick`, `maxplayers`, `stop` and `op` (spec 25, which
+also says who may run what). It
 splits the words, finds the command, counts and checks the words and
 answers every failure above. A valid line is handed to `world.rs` with the
 main spelling of the command, players by their real names and the options
@@ -150,7 +152,7 @@ Commands outside the tree (`/pos`, `/perf`, `/setblock`, `/fill`, `/clear`,
   so the lists can differ after the first entries. Item qualities are not
   checked.
 - Everything for `/tp` (spec of the teleport family, issue 33).
-- Permissions: every player may run every command.
+- Permissions: see spec 25. Commands outside the tree are not checked.
 - The other sub-commands of `/world` (`list`, `remove`, `prune`, `load`,
   `add`, `setdefault`, `save`, `pause`, `config`, `perf`, `tps`,
   `rocksdb`), so `/world` alone and a mistyped word list a shorter usage and

@@ -14,6 +14,8 @@ use tracing::{debug, info, warn};
 use crate::inventory::{self, Inventory, Stack};
 use crate::messages::Msg;
 
+mod admin;
+
 /// Packet ids used here (gen/packets.tsv).
 pub mod id {
     pub const SET_GAME_MODE: u32 = 101;
@@ -89,6 +91,8 @@ struct Entry {
     /// Id of the last `ClientTeleport` sent; the client acknowledges it in
     /// `ClientMovement`.
     teleport_id: i8,
+    /// Teleports the client has not acknowledged yet (spec 31).
+    acks: crate::teleport::Acks,
     /// What it carries.
     inv: Inventory,
     /// Creative mode (the built world's default).
@@ -98,6 +102,9 @@ struct Entry {
     view: Option<proto::EntityUpdate>,
     body: Option<proto::Direction>,
     look: Option<proto::Direction>,
+    /// What viewers were last told of its movement (spec 31); set when it
+    /// enters the world.
+    sent: Option<crate::movement::Sent>,
     /// The open crafting window.
     window: Option<crate::crafting::Window>,
     /// Queued crafts (spec 09).
@@ -120,6 +127,8 @@ struct Entry {
     tools_slot: i32,
     /// The inventory and active slots as last written to the save.
     saved_carry: Option<(String, [i32; 3])>,
+    /// The recipes it has learned (spec 09).
+    known: crate::crafting::Known,
     /// Its stats (spec 17) and what regeneration asks about it.
     stats: crate::stats::StatMap,
     /// Its item modifiers must be worked out again (equipment changed).
@@ -321,8 +330,20 @@ pub struct Hub {
     /// Interactions and root interactions as the server runs them.
     chains: crate::chains::Book,
     effects: crate::effects::Book,
+    /// The teleport history of each player and the warps (spec 31).
+    tp: crate::teleport::State,
     /// Game mode types (spec 30).
     gamemodes: crate::gamemode::Types,
+    /// Who may run which command (spec 25); unset, everyone may.
+    access: std::sync::OnceLock<crate::permissions::Access>,
+    /// `--allow-op`: `/op self` works.
+    allow_op: bool,
+    /// How many players may be in at once; zero or less means no limit.
+    max_players: std::sync::atomic::AtomicI32,
+    /// `/stop` was run: woken once, the server then shuts down.
+    pub stop: tokio::sync::Notify,
+    /// `/stop --crash`: the process ends with a failure status.
+    pub stop_crash: std::sync::atomic::AtomicBool,
 }
 
 /// Who gets a player's component update.
@@ -380,6 +401,8 @@ struct Inner {
     /// This tick's component updates of players: (player, who sees it,
     /// the update).
     stat_updates: Vec<(i32, Audience, proto::ComponentUpdate)>,
+    /// This tick's movement of players for their viewers (spec 31).
+    moves: Vec<proto::EntityUpdate>,
     /// Players whose invulnerable marker was set (true) or taken away
     /// since the last tick's updates (spec 30).
     markers: Vec<(i32, bool)>,
@@ -1262,6 +1285,86 @@ impl Hub {
         )
     }
 
+    fn known_file(&self, uuid: uuid::Uuid) -> Option<std::path::PathBuf> {
+        Some(
+            self.save
+                .as_ref()?
+                .with_file_name("recipes")
+                .join(format!("{uuid}.txt")),
+        )
+    }
+
+    fn saved_known(&self, uuid: uuid::Uuid) -> crate::crafting::Known {
+        self.known_file(uuid)
+            .and_then(|f| std::fs::read_to_string(f).ok())
+            .map(|t| crate::crafting::Known::parse(&t))
+            .unwrap_or_default()
+    }
+
+    fn save_known(&self, uuid: uuid::Uuid, known: &crate::crafting::Known) {
+        let Some(f) = self.known_file(uuid) else {
+            return;
+        };
+        let r = std::fs::create_dir_all(f.parent().unwrap())
+            .and_then(|_| std::fs::write(&f, known.text()));
+        if let Err(e) = r {
+            tracing::warn!("saving known recipes failed: {e}");
+        }
+    }
+
+    /// The `UpdateKnownRecipes` payload a joining player gets (spec 09).
+    pub fn known_recipes_payload(&self, id: i32) -> Option<Vec<u8>> {
+        let g = self.inner.lock().unwrap();
+        let e = g.players.get(&id)?;
+        let mut b = Vec::new();
+        proto::UpdateKnownRecipes {
+            known: Some(self.book.known_recipes(&e.known)),
+        }
+        .encode(&mut b)
+        .ok()?;
+        Some(b)
+    }
+
+    /// `/recipe learn|forget|list` (spec 09): the crafting module words the
+    /// replies; a change sends the target its recipes before the reply.
+    fn recipe_command(&self, id: i32, sub: &str, args: &[&str]) -> Result<()> {
+        let (item, target) = match sub {
+            "list" => ("", args.first()),
+            _ => (args.first().copied().unwrap_or(""), args.get(1)),
+        };
+        let reply = {
+            let mut g = self.inner.lock().unwrap();
+            let tid = match target {
+                Some(n) => g
+                    .players
+                    .iter()
+                    .find(|(_, e)| e.name.eq_ignore_ascii_case(n))
+                    .map(|(p, _)| *p),
+                None => Some(id),
+            };
+            let Some(e) = tid.and_then(|t| g.players.get_mut(&t)) else {
+                return Ok(());
+            };
+            let name = e.name.clone();
+            let other = target.map(|_| name.as_str());
+            let (msg, changed) =
+                crate::crafting::recipe_reply(&self.book, &mut e.known, sub, item, other);
+            if changed {
+                self.save_known(e.uuid, &e.known);
+                let p = packet(
+                    crate::join::settings_id::UPDATE_KNOWN_RECIPES,
+                    &proto::UpdateKnownRecipes {
+                        known: Some(self.book.known_recipes(&e.known)),
+                    },
+                )?;
+                let _ = e.outbox.send(p);
+            }
+            msg
+        };
+        self.tell_msg(id, reply);
+        Ok(())
+    }
+
     fn saved_stats(&self, uuid: uuid::Uuid) -> Option<String> {
         std::fs::read_to_string(self.stats_file(uuid)?).ok()
     }
@@ -1497,6 +1600,22 @@ impl Hub {
         Ok(())
     }
 
+    pub fn with_access(self, a: crate::permissions::Access, allow_op: bool) -> Self {
+        let _ = self.access.set(a);
+        Self { allow_op, ..self }
+    }
+
+    pub fn with_max_players(self, n: i32) -> Self {
+        self.max_players
+            .store(n, std::sync::atomic::Ordering::Relaxed);
+        self
+    }
+
+    /// How many players may be in at once; zero or less means no limit.
+    pub fn max_players(&self) -> i32 {
+        self.max_players.load(std::sync::atomic::Ordering::Relaxed)
+    }
+
     pub fn with_creative(mut self, on: bool) -> Self {
         self.creative = on;
         self
@@ -1614,6 +1733,7 @@ impl Hub {
                     outbox: tx,
                     position: None,
                     teleport_id: 0,
+                    acks: Default::default(),
                     inv: {
                         let mut inv = self.saved_inventory(uuid).unwrap_or_default();
                         inv.set_tools(&self.tool_stacks());
@@ -1623,6 +1743,7 @@ impl Hub {
                     view: None,
                     body: None,
                     look: None,
+                    sent: None,
                     window: None,
                     queue: Default::default(),
                     next_window: 0,
@@ -1634,6 +1755,7 @@ impl Hub {
                     utility_slot: slots[1],
                     tools_slot: slots[2],
                     saved_carry: None,
+                    known: self.saved_known(uuid),
                     stats: {
                         let mut m = crate::stats::StatMap::new(&self.stat_types);
                         if let Some(t) = self.saved_stats(uuid) {
@@ -1837,6 +1959,7 @@ impl Hub {
 
     pub fn leave(&self, id: i32) {
         let gone = self.inner.lock().unwrap().players.remove(&id);
+        self.tp.forget(id);
         if let Some(e) = gone {
             self.save_inventory(e.uuid, &e.inv);
             self.save_slots(e.uuid, [e.hotbar_slot, e.utility_slot, e.tools_slot]);
@@ -1912,9 +2035,17 @@ impl Hub {
     /// `SmartMoveItemStack`) and dropping them (`DropItemStack`,
     /// `DropCreativeItem`) in front of the player.
     pub fn inventory_action(&self, id: i32, packet_id: u32, payload: &[u8]) -> Result<()> {
+        self.validate_window(id);
         match packet_id {
             self::id::MOVE_ITEM_STACK => {
                 let (m, _) = proto::MoveItemStack::decode(payload, 0)?;
+                let (from, to) = (
+                    (m.from_section_id, m.from_slot_id),
+                    (m.to_section_id, m.to_slot_id),
+                );
+                if !self.prepare_cores(id, from, Some(to)) {
+                    return Ok(());
+                }
                 if !self.swap_move(id, &m) {
                     self.inventory_move(id, |inv, items, _, _| {
                         inv.move_to_slot(
@@ -1929,6 +2060,16 @@ impl Hub {
             }
             self::id::SMART_MOVE_ITEM_STACK => {
                 let (m, _) = proto::SmartMoveItemStack::decode(payload, 0)?;
+                let from = (m.from_section_id, m.from_slot_id);
+                let has = self
+                    .with_inventory(id, |inv| inv.get(from.0, from.1).is_some())?
+                    .unwrap_or(false);
+                if has
+                    && m.move_type.0 != inventory::EQUIP_OR_MERGE
+                    && !self.prepare_cores(id, from, None)
+                {
+                    return Ok(());
+                }
                 self.inventory_move(id, |inv, items, prefs, window| {
                     inv.smart_move(
                         items,
@@ -1954,6 +2095,9 @@ impl Hub {
             }
             self::id::DROP_ITEM_STACK => {
                 let (m, _) = proto::DropItemStack::decode(payload, 0)?;
+                if !self.prepare_cores(id, (m.inventory_section_id, m.slot_id), None) {
+                    return Ok(());
+                }
                 // All of the quantity or nothing, as the official remove.
                 if let Some(Some(st)) = self.with_inventory(id, |inv| {
                     let have = inv
@@ -1998,6 +2142,27 @@ impl Hub {
             _ => {}
         }
         Ok(())
+    }
+
+    /// Before a move out of or into a core ability slot: evicts the
+    /// supports that no longer fit (spec 14). False when the move must not
+    /// happen; the sections are then sent again unchanged.
+    fn prepare_cores(&self, id: i32, from: (i32, i32), to: Option<(i32, i32)>) -> bool {
+        if from.0 != inventory::ABILITIES && to.is_none_or(|t| t.0 != inventory::ABILITIES) {
+            return true;
+        }
+        let ok = std::cell::Cell::new(true);
+        self.inventory_move(id, |inv, items, _, _| {
+            if !inv.prepare_core_change(items, from, to) {
+                ok.set(false);
+                inv.resync(from.0);
+                if let Some(t) = to {
+                    inv.resync(t.0);
+                }
+                inv.resync(inventory::ABILITIES);
+            }
+        });
+        ok.get()
     }
 
     /// Runs an inventory move with the open structural window's slots
@@ -2967,7 +3132,7 @@ impl Hub {
     }
 
     /// A container block is gone: what it held drops, its windows close.
-    fn drop_container(&self, g: &mut Inner, at: Pos, out: &mut Outgoing) {
+    fn drop_container(&self, g: &mut Inner, ground: &Ground, at: Pos, out: &mut Outgoing) {
         let Some(slots) = g.containers.remove(&at) else {
             return;
         };
@@ -2977,13 +3142,17 @@ impl Hub {
             out.drops
                 .push((stacks, [at.0 as f64 + 0.5, at.1 as f64, at.2 as f64 + 0.5]));
         }
-        for (pid, e) in g.players.iter_mut() {
-            if self.has_container_open(e, at)
-                && let Some(w) = e.window.take()
-                && let Ok(p) = packet(self::id::CLOSE_WINDOW, &proto::CloseWindow { id: w.id })
-            {
-                out.to.push((*pid, p));
+        let open: Vec<(i32, i32)> = g
+            .players
+            .iter()
+            .filter(|(_, e)| self.has_container_open(e, at))
+            .filter_map(|(pid, e)| Some((*pid, e.window.as_ref()?.id)))
+            .collect();
+        for (pid, wid) in open {
+            if let Ok(p) = packet(self::id::CLOSE_WINDOW, &proto::CloseWindow { id: wid }) {
+                out.to.push((pid, p));
             }
+            self.close_steps(g, ground, pid, out);
         }
     }
 
@@ -3067,7 +3236,7 @@ impl Hub {
     /// A processing bench is gone: everything inside falls out at the
     /// block's bottom centre, with the whole seconds of fuel left as the
     /// bench's fuel drop item.
-    fn drop_processing(&self, g: &mut Inner, at: Pos, out: &mut Outgoing) {
+    fn drop_processing(&self, g: &mut Inner, ground: &Ground, at: Pos, out: &mut Outgoing) {
         let Some(mut st) = g.processing.remove(&at) else {
             return;
         };
@@ -3085,15 +3254,21 @@ impl Hub {
                 .push((stacks, [at.0 as f64 + 0.5, at.1 as f64, at.2 as f64 + 0.5]));
         }
         // Windows open on it close.
-        for (pid, e) in g.players.iter_mut() {
-            if e.window.as_ref().is_some_and(|w| {
-                w.kind == crate::crafting::Kind::Processing
-                    && w.block.as_ref().is_some_and(|(_, p)| *p == at)
-            }) && let Some(w) = e.window.take()
-                && let Ok(p) = packet(self::id::CLOSE_WINDOW, &proto::CloseWindow { id: w.id })
-            {
-                out.to.push((*pid, p));
+        let open: Vec<(i32, i32)> = g
+            .players
+            .iter()
+            .filter_map(|(pid, e)| {
+                let w = e.window.as_ref()?;
+                (w.kind == crate::crafting::Kind::Processing
+                    && w.block.as_ref().is_some_and(|(_, p)| *p == at))
+                .then_some((*pid, w.id))
+            })
+            .collect();
+        for (pid, wid) in open {
+            if let Ok(p) = packet(self::id::CLOSE_WINDOW, &proto::CloseWindow { id: wid }) {
+                out.to.push((pid, p));
             }
+            self.close_steps(g, ground, pid, out);
         }
     }
 
@@ -3138,7 +3313,7 @@ impl Hub {
                 .filter(|b| b.processing.is_some())
                 .cloned();
             let Some(bench) = bench else {
-                self.drop_processing(g, at, out);
+                self.drop_processing(g, ground, at, out);
                 continue;
             };
             let cfg = bench.processing.as_ref().unwrap();
@@ -3266,48 +3441,125 @@ impl Hub {
         let (m, _) = proto::CloseWindow::decode(payload, 0)?;
         self.send(id, packet(self::id::CLOSE_WINDOW, &m)?);
         self.world_step(|hub, g, ground, out| {
-            let Some(e) = g.players.get_mut(&id) else {
-                return;
-            };
-            if !e.window.as_ref().is_some_and(|w| w.id == m.id) {
-                return;
-            }
-            let w = e.window.take().unwrap();
-            let refunded = hub.cancel_crafting(e);
-            let input = w.input.clone();
-            if w.kind == crate::crafting::Kind::Container {
-                if let Some((_, at)) = &w.block {
-                    hub.container_closed(g, ground, *at, out);
-                }
-                return;
-            }
-            if let Some((_, at)) = &w.block {
-                hub.set_block_state(g, ground, *at, "default", out);
-            }
-            if refunded
-                && w.bench.failed_sound > 0
-                && let Ok(p) = sound_2d_packet(w.bench.failed_sound)
+            if g.players
+                .get(&id)
+                .is_some_and(|e| e.window.as_ref().is_some_and(|w| w.id == m.id))
             {
-                out.to.push((id, p));
-            }
-            if w.bench.close_sound > 0
-                && let Ok(p) = sound_2d_packet(w.bench.close_sound)
-            {
-                out.to.push((id, p));
-            }
-            if let Some(st) = input
-                && let Some(e) = g.players.get_mut(&id)
-            {
-                let before = e.inv.clone();
-                let left = e.inv.add(&st, hub.book.max_stack(&st.item));
-                let changed = e.inv.changed_since(&before);
-                e.inv_dirty.extend(changed);
-                if left > 0 {
-                    out.throws.push((id, st.with_n(left)));
-                }
+                hub.close_steps(g, ground, id, out);
             }
         });
         Ok(())
+    }
+
+    /// A player's window is closed (by the client, by the checks of
+    /// `validate_window`, or because its block is gone): the window is
+    /// taken away and the close steps run: a container block shown closed
+    /// when no window is left on it, a bench's block back to its default
+    /// state, the queue cancelled, the sounds, a structural input given
+    /// back. The `CloseWindow` packet is the caller's.
+    fn close_steps(&self, g: &mut Inner, ground: &Ground, id: i32, out: &mut Outgoing) {
+        let Some(e) = g.players.get_mut(&id) else {
+            return;
+        };
+        let Some(w) = e.window.take() else {
+            return;
+        };
+        let refunded = self.cancel_crafting(e);
+        let input = w.input.clone();
+        if w.kind == crate::crafting::Kind::Container {
+            if let Some((_, at)) = &w.block {
+                self.container_closed(g, ground, *at, out);
+            }
+            return;
+        }
+        if let Some((_, at)) = &w.block {
+            self.set_block_state(g, ground, *at, "default", out);
+        }
+        if refunded
+            && w.bench.failed_sound > 0
+            && let Ok(p) = sound_2d_packet(w.bench.failed_sound)
+        {
+            out.to.push((id, p));
+        }
+        if w.bench.close_sound > 0
+            && let Ok(p) = sound_2d_packet(w.bench.close_sound)
+        {
+            out.to.push((id, p));
+        }
+        if let Some(st) = input
+            && let Some(e) = g.players.get_mut(&id)
+        {
+            let before = e.inv.clone();
+            let left = e.inv.add(&st, self.book.max_stack(&st.item));
+            let changed = e.inv.changed_since(&before);
+            e.inv_dirty.extend(changed);
+            if left > 0 {
+                out.throws.push((id, st.with_n(left)));
+            }
+        }
+    }
+
+    /// The official window checks (spec 21): a window open on a block
+    /// closes when the player is more than 7 blocks from it (squared
+    /// distance to the block's corner over 49) or the block there is no
+    /// longer the one it was opened on (any interaction state of it
+    /// counts). Run when the player moves, acts in the window or moves
+    /// items in it.
+    pub fn validate_window(&self, id: i32) {
+        self.world_step(|hub, g, ground, out| hub.validate_window_in(g, ground, id, out));
+    }
+
+    fn validate_window_in(&self, g: &mut Inner, ground: &Ground, id: i32, out: &mut Outgoing) {
+        use crate::support::World;
+        let Some(e) = g.players.get(&id) else {
+            return;
+        };
+        let Some(w) = e.window.as_ref() else {
+            return;
+        };
+        let Some((key, at)) = w.block.clone() else {
+            return;
+        };
+        let (wid, pos) = (w.id, e.position.clone());
+        let far = pos.is_some_and(|p| {
+            let (dx, dy, dz) = (p.x - at.0 as f64, p.y - at.1 as f64, p.z - at.2 as f64);
+            dx * dx + dy * dy + dz * dz > 49.0
+        });
+        let (block, _) = View {
+            g,
+            ground,
+            hub_rules: &self.rules,
+        }
+        .block(at.0, at.1, at.2);
+        if !far
+            && crate::windows::same_block(
+                &self.rules_base_key(block),
+                &self.rules_base_key_of(&key),
+            )
+        {
+            return;
+        }
+        if let Ok(p) = packet(self::id::CLOSE_WINDOW, &proto::CloseWindow { id: wid }) {
+            out.to.push((id, p));
+        }
+        self.close_steps(g, ground, id, out);
+    }
+
+    /// The key of a block's base block (its default state), or its own.
+    fn rules_base_key(&self, block: i32) -> String {
+        self.rules
+            .base(block)
+            .map(|b| b.key.clone())
+            .or_else(|| self.keys_by_id.get(&block).cloned())
+            .unwrap_or_default()
+    }
+
+    /// The same for a block named by key.
+    fn rules_base_key_of(&self, key: &str) -> String {
+        self.keys_by_id
+            .iter()
+            .find(|(_, k)| k.as_str() == key)
+            .map_or_else(|| key.to_owned(), |(&id, _)| self.rules_base_key(id))
     }
 
     /// Cancels a player's crafting queue: the running craft's inputs come
@@ -3365,6 +3617,7 @@ impl Hub {
     /// cycling a structural input through its block group.
     pub fn window_action(&self, id: i32, payload: &[u8]) -> Result<()> {
         let (m, _) = proto::SendWindowAction::decode(payload, 0)?;
+        self.validate_window(id);
         let mut unknown = None;
         self.world_step(|hub, g, ground, out| {
             let Some(e) = g.players.get_mut(&id) else {
@@ -3550,7 +3803,7 @@ impl Hub {
         if quantity < 1
             || self
                 .book
-                .allowed(recipe, w.bench.kind, &w.bench.id)
+                .allowed(recipe, w.bench.kind, &w.bench.id, &e.known)
                 .is_err()
         {
             return false;
@@ -3594,7 +3847,7 @@ impl Hub {
     ) -> bool {
         if self
             .book
-            .allowed(recipe, w.bench.kind, &w.bench.id)
+            .allowed(recipe, w.bench.kind, &w.bench.id, &e.known)
             .is_err()
         {
             return false;
@@ -4028,6 +4281,7 @@ impl Hub {
     /// by key, since ids move when the assets change.
     pub fn with_world(mut self, dir: std::path::PathBuf) -> Result<Self> {
         std::fs::create_dir_all(&dir)?;
+        self.tp.open(dir.join("warps.txt"));
         let file = dir.join("blocks.txt");
         if let Ok(text) = std::fs::read_to_string(&file) {
             let mut n = 0;
@@ -4306,18 +4560,31 @@ impl Hub {
 
     /// Reads a `ClientMovement` and keeps the player's position.
     pub fn movement(&self, id: i32, payload: &[u8]) -> Result<()> {
+        self.movement_inner(id, payload)?;
+        self.validate_window(id);
+        Ok(())
+    }
+
+    fn movement_inner(&self, id: i32, payload: &[u8]) -> Result<()> {
         let (m, _) = proto::ClientMovement::decode(payload, 0)?;
         let mut g = self.inner.lock().unwrap();
         let Some(e) = g.players.get_mut(&id) else {
             return Ok(());
         };
-        if let Some(ack) = &m.teleport_ack
-            && ack.teleport_id == e.teleport_id
-        {
-            tracing::debug!("{} acknowledged teleport {}", e.name, ack.teleport_id);
+        // Until the client has confirmed every teleport it was sent, what it
+        // says about where it is and where it looks is about the place it
+        // was moved from (spec 31).
+        if let (Some(ack), Some(p)) = (&m.teleport_ack, &m.absolute_position) {
+            if e.acks.ack(ack.teleport_id, [p.x, p.y, p.z]) {
+                tracing::debug!("{} acknowledged teleport {}", e.name, ack.teleport_id);
+            } else if e.acks.waiting() {
+                tracing::warn!("{} sent a teleport ack that does not fit", e.name);
+            }
         }
+        let held = e.acks.waiting();
         // Absolute, or a delta in 1/10000 of a block.
-        if let Some(p) = m.absolute_position {
+        if held {
+        } else if let Some(p) = m.absolute_position {
             e.position = Some(p);
         } else if let (Some(d), Some(p)) = (&m.relative_position, e.position.as_mut())
             && (d.x, d.y, d.z) != (0, 0, 0)
@@ -4326,7 +4593,7 @@ impl Hub {
             p.y += d.y as f64 / 10000.0;
             p.z += d.z as f64 / 10000.0;
         }
-        if m.body_orientation.is_some() {
+        if m.body_orientation.is_some() && !held {
             e.body = m.body_orientation.clone();
         }
         if let Some(ms) = &m.movement_states {
@@ -4343,45 +4610,10 @@ impl Hub {
             e.gliding = ms.gliding;
             e.movement = ms.clone();
         }
-        if m.look_orientation.is_some() {
+        if m.look_orientation.is_some() && !held {
             e.look = m.look_orientation.clone();
         }
-        if e.view.is_none() {
-            return Ok(());
-        }
-        // Others see it move.
-        let mut parts = vec![proto::ComponentUpdate::TransformUpdate(Box::new(
-            proto::TransformUpdate {
-                transform: proto::ModelTransform {
-                    position: e.position.clone(),
-                    body_orientation: e.body.clone(),
-                    look_orientation: e.look.clone(),
-                },
-            },
-        ))];
-        if let Some(ms) = m.movement_states {
-            parts.push(proto::ComponentUpdate::MovementStatesUpdate(Box::new(
-                proto::MovementStatesUpdate {
-                    movement_states: ms,
-                },
-            )));
-        }
-        let p = packet(
-            id::ENTITY_UPDATES,
-            &proto::EntityUpdates {
-                removed: None,
-                updates: Some(vec![proto::EntityUpdate {
-                    network_id: id,
-                    removed: None,
-                    updates: Some(parts),
-                }]),
-            },
-        )?;
-        for (other, o) in &g.players {
-            if *other != id && o.view.is_some() {
-                let _ = o.outbox.send(p.clone());
-            }
-        }
+        // Others are told at the next tick, if anything changed (spec 31).
         drop(g);
         Ok(())
     }
@@ -4450,6 +4682,7 @@ impl Hub {
         // The view already shows the name plate.
         e.plate.take();
         e.in_world = true;
+        e.sent = Some(sent_of(&view, e));
         e.view = Some(view.clone());
         let mine = packet(
             id::ENTITY_UPDATES,
@@ -4915,6 +5148,12 @@ impl Hub {
 
     /// Moves a player (a `ClientTeleport` with a new id).
     pub fn teleport(&self, id: i32, to: proto::Position) -> Result<()> {
+        self.teleport_inner(id, to)?;
+        self.validate_window(id);
+        Ok(())
+    }
+
+    fn teleport_inner(&self, id: i32, to: proto::Position) -> Result<()> {
         let teleport_id = {
             let mut g = self.inner.lock().unwrap();
             let Some(e) = g.players.get_mut(&id) else {
@@ -5002,7 +5241,7 @@ impl Hub {
     fn command(&self, id: i32, line: &str) -> Result<()> {
         // Words, types and counts are checked by `commands`; what reaches
         // the match below is a valid line (or one of Aerie's own commands).
-        let line = match crate::commands::handle(line, self) {
+        let line = match crate::commands::handle_as(line, self, &|n| self.can(id, n)) {
             crate::commands::Outcome::Replies(v) => {
                 for m in v {
                     self.tell_msg(id, m);
@@ -5025,6 +5264,7 @@ impl Hub {
         let name = words.next().unwrap_or("");
         let args: Vec<&str> = words.collect();
         match (name, args.as_slice()) {
+            ("kick" | "maxplayers" | "stop" | "op", _) => self.admin(id, name, &args),
             ("perf", _) => {
                 let on = self.toggle_perf(id);
                 self.tell(
@@ -5182,35 +5422,12 @@ impl Hub {
                 Some(p) => self.tell(id, &format!("You are at {:.1} {:.1} {:.1}", p.x, p.y, p.z)),
                 None => self.tell(id, "Your position is not known yet"),
             },
-            ("tp", [x, y, z]) => {
-                let here = self.position(id);
-                let coord = |s: &str, base: Option<f64>| -> Option<f64> {
-                    match s.strip_prefix('~') {
-                        Some(rest) => {
-                            let d = if rest.is_empty() {
-                                0.0
-                            } else {
-                                rest.parse().ok()?
-                            };
-                            Some(base? + d)
-                        }
-                        None => s.parse().ok(),
-                    }
-                };
-                let to = (
-                    coord(x, here.as_ref().map(|p| p.x)),
-                    coord(y, here.as_ref().map(|p| p.y)),
-                    coord(z, here.as_ref().map(|p| p.z)),
-                );
-                match to {
-                    (Some(x), Some(y), Some(z)) => {
-                        self.teleport(id, proto::Position { x, y, z })?;
-                        self.tell(id, &format!("Teleported to {x:.1} {y:.1} {z:.1}"));
-                    }
-                    _ => self.tell(id, "Usage: /tp <x> <y> <z> (numbers, or ~ for relative)"),
-                }
+            ("tp" | "spawn" | "warp", _) => {
+                let words: Vec<&str> = std::iter::once(name).chain(args.iter().copied()).collect();
+                self.tp.run(self, id, &words);
             }
             ("player", ["stats", rest @ ..]) => self.stats_command(id, rest)?,
+            ("recipe", [sub, rest @ ..]) => self.recipe_command(id, sub, rest)?,
             ("gamemode", [mode]) => {
                 let m = match mode.to_ascii_lowercase().as_str() {
                     "creative" | "c" | "1" => Some(proto::GameMode::CREATIVE),
@@ -5276,6 +5493,15 @@ impl crate::commands::Env for Hub {
         self.names()
     }
 
+    fn name_of(&self, uuid: &str) -> Option<String> {
+        let u = uuid.parse::<uuid::Uuid>().ok()?;
+        let g = self.inner.lock().unwrap();
+        g.players
+            .values()
+            .find(|e| e.uuid == u)
+            .map(|e| e.name.clone())
+    }
+
     fn block_key(&self, name: &str) -> Option<String> {
         if self.keys_by_id.is_empty() {
             return Some(name.to_owned());
@@ -5322,6 +5548,120 @@ impl crate::commands::Env for Hub {
             .iter()
             .map(|t| t.key.clone())
             .collect()
+    }
+}
+
+impl crate::teleport::Host for Hub {
+    fn find(&self, name: &str) -> Option<i32> {
+        let g = self.inner.lock().unwrap();
+        g.players
+            .iter()
+            .find(|(_, e)| e.name == name)
+            .map(|(&id, _)| id)
+    }
+
+    fn name(&self, id: i32) -> String {
+        let g = self.inner.lock().unwrap();
+        g.players
+            .get(&id)
+            .map(|e| e.name.clone())
+            .unwrap_or_default()
+    }
+
+    fn pose(&self, id: i32) -> Option<crate::teleport::Pose> {
+        let g = self.inner.lock().unwrap();
+        let e = g.players.get(&id)?;
+        let p = e.position.as_ref()?;
+        // A player that has not turned yet faces the spawn's way.
+        let dir = |d: &Option<proto::Direction>| {
+            d.as_ref()
+                .map_or([0.0, crate::teleport::SPAWN_HEAD[1], 0.0], |d| {
+                    [d.pitch, d.yaw, d.roll]
+                })
+        };
+        Some(crate::teleport::Pose {
+            pos: [p.x, p.y, p.z],
+            body: dir(&e.body),
+            head: dir(&e.look),
+        })
+    }
+
+    fn players(&self) -> Vec<i32> {
+        let g = self.inner.lock().unwrap();
+        let mut v: Vec<i32> = g
+            .players
+            .iter()
+            .filter(|(_, e)| e.in_world)
+            .map(|(&id, _)| id)
+            .collect();
+        v.sort_unstable();
+        v
+    }
+
+    fn move_to(&self, id: i32, mv: &crate::teleport::Move) {
+        let Some(from) = crate::teleport::Host::pose(self, id) else {
+            return;
+        };
+        let to = mv.apply(&from);
+        let dir = |r: [f32; 3]| proto::Direction {
+            pitch: r[0],
+            yaw: r[1],
+            roll: r[2],
+        };
+        let position = proto::Position {
+            x: to.pos[0],
+            y: to.pos[1],
+            z: to.pos[2],
+        };
+        let mut g = self.inner.lock().unwrap();
+        let Some(e) = g.players.get_mut(&id) else {
+            return;
+        };
+        e.teleport_id = e.teleport_id.wrapping_add(1);
+        e.acks.queue(e.teleport_id, to.pos);
+        e.position = Some(position.clone());
+        e.body = Some(dir(to.body));
+        e.look = Some(dir(to.head));
+        let transform = proto::ModelTransform {
+            position: Some(position),
+            body_orientation: Some(dir(to.body)),
+            look_orientation: Some(dir(to.head)),
+        };
+        let own = packet(
+            id::CLIENT_TELEPORT,
+            &proto::ClientTeleport {
+                teleport_id: e.teleport_id,
+                ignored_transform_fields: 0,
+                relative_transform_fields: 0,
+                model_transform: transform,
+                reset_velocity: true,
+            },
+        );
+        if let Ok(p) = own {
+            let _ = e.outbox.send(p);
+        }
+        // Others see it where it is now at the next tick (spec 32).
+    }
+
+    fn say(&self, id: i32, m: Msg) {
+        self.tell_msg(id, m);
+    }
+
+    fn notify(&self, id: i32, m: Msg) {
+        let n = proto::Notification {
+            message: Some(m.into_inner()),
+            icon: Some("teleportation".into()),
+            ..Default::default()
+        };
+        if let Ok(p) = packet(id::NOTIFICATION, &n) {
+            self.send(id, p);
+        }
+    }
+
+    fn top(&self, x: i32, z: i32) -> Option<i32> {
+        (0..crate::support::WORLD_HEIGHT)
+            .rev()
+            .find(|&y| self.opaque(self.block_in_world(x, y, z)))
     }
 }
 
@@ -5422,6 +5762,32 @@ fn falling_transform(f: &crate::falling::Falling) -> proto::ComponentUpdate {
             }),
         },
     }))
+}
+
+/// What viewers first learn of a player's movement: what its entity update
+/// (`view`) says, and the movement states it has.
+fn sent_of(view: &proto::EntityUpdate, e: &Entry) -> crate::movement::Sent {
+    let (mut position, mut body, mut look) = (None, None, None);
+    let mut movement = proto::MovementStates::default();
+    for c in view.updates.iter().flatten() {
+        match c {
+            proto::ComponentUpdate::TransformUpdate(t) => {
+                position = t.transform.position.clone();
+                body = t.transform.body_orientation.clone();
+                look = t.transform.look_orientation.clone();
+            }
+            proto::ComponentUpdate::MovementStatesUpdate(m) => {
+                movement = m.movement_states.clone();
+            }
+            _ => {}
+        }
+    }
+    crate::movement::Sent::new(
+        position.or(e.position.clone()),
+        body.or(e.body.clone()),
+        look.or(e.look.clone()),
+        movement,
+    )
 }
 
 fn item_update(st: &Stack) -> proto::ComponentUpdate {
@@ -5595,24 +5961,89 @@ mod tests {
     }
 
     #[test]
-    fn tp_relative_and_pos() {
+    fn tp_moves_the_player_and_relative_words_follow_it() {
         let hub = Hub::default();
         let (a, mut ra) = hub.join("Ana", uuid::Uuid::from_u128(1));
-        hub.chat(a, &chat("/tp ~ 10 ~")).unwrap();
-        hub.run_commands();
-        assert_eq!(
-            texts(&mut ra).last().unwrap(),
-            "Usage: /tp <x> <y> <z> (numbers, or ~ for relative)"
-        );
+        // The player stands somewhere before it is moved.
+        let m = proto::ClientMovement {
+            absolute_position: Some(proto::Position {
+                x: 10.0,
+                y: 20.0,
+                z: 30.0,
+            }),
+            ..Default::default()
+        };
+        hub.movement(a, &packet(id::CLIENT_MOVEMENT, &m).unwrap().1)
+            .unwrap();
+        texts(&mut ra);
+        // Absolute: a `ClientTeleport` and the answer.
         hub.chat(a, &chat("/tp 1 2 3")).unwrap();
         hub.run_commands();
-        assert_eq!(texts(&mut ra), ["#109", "Teleported to 1.0 2.0 3.0"]);
+        let got = texts(&mut ra);
+        assert_eq!(got.len(), 2, "{got:?}");
+        assert_eq!(got[0], "#109");
+        assert!(got[1].starts_with("server.commands.teleport.teleportedToCoordinates"));
+        let p = hub.position(a).unwrap();
+        assert_eq!((p.x, p.y, p.z), (1.0, 2.0, 3.0));
+        // Relative to where the player is now.
         hub.chat(a, &chat("/tp ~5 ~ ~-1")).unwrap();
         hub.run_commands();
-        assert_eq!(texts(&mut ra), ["#109", "Teleported to 6.0 2.0 2.0"]);
+        texts(&mut ra);
+        let p = hub.position(a).unwrap();
+        assert_eq!((p.x, p.y, p.z), (6.0, 2.0, 2.0));
+        // Words that are no coordinates move nobody.
+        hub.chat(a, &chat("/tp 1 abc 3")).unwrap();
+        hub.run_commands();
+        let got = texts(&mut ra);
+        assert_eq!(got.len(), 1, "{got:?}");
+        assert!(got[0].starts_with("server.commands.parsing"));
+        let p = hub.position(a).unwrap();
+        assert_eq!((p.x, p.y, p.z), (6.0, 2.0, 2.0));
+        // `/pos` still answers with the position.
         hub.chat(a, &chat("/pos")).unwrap();
         hub.run_commands();
         assert_eq!(texts(&mut ra), ["You are at 6.0 2.0 2.0"]);
+    }
+
+    #[test]
+    fn movement_reaches_others_once_per_tick_when_it_changed() {
+        let hub = Hub::default();
+        let (a, mut ra) = hub.join("Ana", uuid::Uuid::from_u128(1));
+        let (b, mut rb) = hub.join("Bia", uuid::Uuid::from_u128(2));
+        for who in [a, b] {
+            let view = proto::EntityUpdate {
+                network_id: who,
+                removed: None,
+                updates: Some(Vec::new()),
+            };
+            hub.enter_world(who, view).unwrap();
+        }
+        let go = |x: f64| {
+            let m = proto::ClientMovement {
+                absolute_position: Some(proto::Position { x, y: 70.0, z: 0.0 }),
+                ..Default::default()
+            };
+            hub.movement(a, &packet(id::CLIENT_MOVEMENT, &m).unwrap().1)
+                .unwrap();
+        };
+        let updates = |r: &mut mpsc::UnboundedReceiver<Packet>| {
+            texts(r).iter().filter(|t| *t == "#161").count()
+        };
+        hub.tick();
+        updates(&mut ra);
+        updates(&mut rb);
+        // Three reports in one tick: one update, for the other player only.
+        go(1.0);
+        go(2.0);
+        go(3.0);
+        assert_eq!(updates(&mut rb), 0);
+        hub.tick();
+        assert_eq!(updates(&mut rb), 1);
+        assert_eq!(updates(&mut ra), 0);
+        // The same place again says nothing.
+        go(3.0);
+        hub.tick();
+        assert_eq!(updates(&mut rb), 0);
     }
 
     #[test]
@@ -5675,6 +6106,119 @@ mod tests {
             ]
         );
         assert_eq!(hub.names(), ["Bia"]);
+    }
+    fn guarded(allow_op: bool) -> Hub {
+        let access = crate::permissions::Access::in_memory(crate::commands::virtual_groups());
+        Hub::default().with_access(access, allow_op)
+    }
+
+    #[test]
+    fn commands_are_refused_without_the_group() {
+        const NO: &str = "server.commands.parsing.error.noPermissionForCommand";
+        let hub = guarded(true);
+        let (a, mut ra) = hub.join("Ana", uuid::Uuid::from_u128(1));
+        texts(&mut ra);
+        for line in ["/block set 1 2 3 Rock_Stone", "/kick Ana", "/gamemode c"] {
+            hub.chat(a, &chat(line)).unwrap();
+            hub.run_commands();
+            assert_eq!(texts(&mut ra), [NO], "{line}");
+        }
+        hub.chat(a, &chat("/who")).unwrap();
+        hub.run_commands();
+        assert_ne!(texts(&mut ra), [NO]);
+        // `/op self` makes her an operator, and the command then runs.
+        hub.chat(a, &chat("/op self")).unwrap();
+        hub.run_commands();
+        assert_eq!(texts(&mut ra), ["server.commands.op.self.added"]);
+        hub.chat(a, &chat("/gamemode c")).unwrap();
+        hub.run_commands();
+        assert_ne!(texts(&mut ra), [NO]);
+        hub.chat(a, &chat("/op self")).unwrap();
+        hub.run_commands();
+        assert_eq!(texts(&mut ra), ["server.commands.op.self.removed"]);
+    }
+
+    #[test]
+    fn op_self_only_explains_without_the_flag() {
+        let hub = guarded(false);
+        let (a, mut ra) = hub.join("Ana", uuid::Uuid::from_u128(1));
+        texts(&mut ra);
+        hub.chat(a, &chat("/op self")).unwrap();
+        hub.run_commands();
+        assert_eq!(
+            texts(&mut ra),
+            [
+                "server.commands.op.self.multiplayerTip launchArg=--allow-op permissionFile=permissions.json uuidCommand=uuid"
+            ]
+        );
+    }
+
+    #[test]
+    fn op_add_remove_and_kick() {
+        let hub = guarded(true);
+        let (a, mut ra) = hub.join("Ana", uuid::Uuid::from_u128(1));
+        let (_b, mut rb) = hub.join("Bia", uuid::Uuid::from_u128(2));
+        let run = |line: &str| {
+            hub.chat(a, &chat(line)).unwrap();
+            hub.run_commands();
+        };
+        run("/op self");
+        texts(&mut ra);
+        texts(&mut rb);
+        run("/op add bia");
+        assert_eq!(texts(&mut ra), ["server.commands.op.added username=[Bia]"]);
+        assert_eq!(texts(&mut rb), ["server.commands.op.added.target"]);
+        run("/op add Bia");
+        assert_eq!(
+            texts(&mut ra),
+            ["server.commands.op.already username=[Bia]"]
+        );
+        run("/op remove Bia");
+        assert_eq!(
+            texts(&mut ra),
+            ["server.commands.op.removed username=[Bia]"]
+        );
+        texts(&mut rb);
+        run("/op remove Bia");
+        assert_eq!(texts(&mut ra), ["server.commands.op.notOp username=[Bia]"]);
+        run("/kick Bia");
+        assert_eq!(
+            texts(&mut ra),
+            ["server.commands.kick.success username=Bia"]
+        );
+        // The kicked player is sent a disconnect.
+        let (i, _) = rb.try_recv().unwrap();
+        assert_eq!(
+            i,
+            <aerie_protocol::packets::ServerDisconnect as aerie_protocol::packets::Outgoing>::ID
+        );
+    }
+
+    #[test]
+    fn maxplayers_tells_and_sets_the_limit() {
+        let hub = guarded(true).with_max_players(20);
+        let (a, mut ra) = hub.join("Ana", uuid::Uuid::from_u128(1));
+        let run = |line: &str| {
+            hub.chat(a, &chat(line)).unwrap();
+            hub.run_commands();
+        };
+        run("/op self");
+        texts(&mut ra);
+        run("/maxplayers");
+        assert_eq!(
+            texts(&mut ra),
+            ["server.commands.maxplayers.get maxPlayers=20"]
+        );
+        run("/maxplayers --amount=3");
+        assert_eq!(
+            texts(&mut ra),
+            ["server.commands.maxplayers.set maxPlayers=3"]
+        );
+        assert_eq!(hub.max_players(), 3);
+        run("/maxplayers --amount=0");
+        assert_eq!(texts(&mut ra), ["server.commands.maxplayers.setInfinite"]);
+        run("/maxplayers");
+        assert_eq!(texts(&mut ra), ["server.commands.maxplayers.getInfinite"]);
     }
 }
 
@@ -5940,6 +6484,33 @@ impl ChainHost<'_> {
     fn player(&self) -> Option<&Entry> {
         self.g.players.get(&self.pid)
     }
+
+    /// A `LearnRecipe` step (spec 09): learns what the held item teaches
+    /// and tells the player, as `/recipe learn` does.
+    /// False (the step fails) when nothing was learned.
+    fn learn_recipe(&mut self, ctx: &crate::chains::Ctx) -> bool {
+        let hub = self.hub;
+        let Some(e) = self.g.players.get_mut(&self.pid) else {
+            return false;
+        };
+        let learned = ctx.held.as_deref().and_then(|h| hub.book.learns(h));
+        let (msg, changed) = crate::crafting::learn_reply(&hub.book, &mut e.known, learned);
+        if changed {
+            hub.save_known(e.uuid, &e.known);
+            if let Ok(p) = packet(
+                crate::join::settings_id::UPDATE_KNOWN_RECIPES,
+                &proto::UpdateKnownRecipes {
+                    known: Some(hub.book.known_recipes(&e.known)),
+                },
+            ) {
+                let _ = e.outbox.send(p);
+            }
+        }
+        if let Ok(p) = msg.packet() {
+            let _ = e.outbox.send(p);
+        }
+        changed
+    }
 }
 
 impl crate::chains::Host for ChainHost<'_> {
@@ -6094,13 +6665,17 @@ impl crate::chains::Host for ChainHost<'_> {
             .use_door(self.g, self.ground, self.out, self.pid, pos, horizontal)
     }
 
-    fn other(&mut self, ty: &str, ctx: &crate::chains::Ctx) {
+    fn other(&mut self, ty: &str, ctx: &crate::chains::Ctx) -> bool {
+        if ty == "LearnRecipe" {
+            return self.learn_recipe(ctx);
+        }
         // A block's own interaction that opens something: benches.
         if ty.starts_with("Open")
             && let Some(at) = ctx.target_block
         {
             self.out.uses.push((self.pid, at));
         }
+        true
     }
 
     fn cancel(&mut self, chain: i32, fork: Option<proto::ForkedChainId>) {
@@ -6556,7 +7131,7 @@ impl Hub {
                     .map(|b| b.id.clone())
             };
             if bench_of(id).is_none() || bench_of(id) != bench_of(old) {
-                self.drop_processing(g, (x, y, z), out);
+                self.drop_processing(g, ground, (x, y, z), out);
             }
         }
         // A container replaced by anything but one of its own states
@@ -6564,8 +7139,23 @@ impl Hub {
         if g.containers.contains_key(&(x, y, z)) {
             let base = |b: i32| self.rules.container(b).map(|(_, base)| base.key.clone());
             if base(id).is_none() || base(id) != base(old) {
-                self.drop_container(g, (x, y, z), out);
+                self.drop_container(g, ground, (x, y, z), out);
             }
+        }
+        // Windows open on this block stay only while it is the same block
+        // (spec 21).
+        let watching: Vec<i32> = g
+            .players
+            .iter()
+            .filter(|(_, e)| {
+                e.window
+                    .as_ref()
+                    .is_some_and(|w| w.block.as_ref().is_some_and(|(_, at)| *at == (x, y, z)))
+            })
+            .map(|(pid, _)| *pid)
+            .collect();
+        for pid in watching {
+            self.validate_window_in(g, ground, pid, out);
         }
         // The old block's other parts go (spec 10, fillers).
         if old != 0 {
@@ -6809,6 +7399,7 @@ impl Hub {
             hub.health_step(g, dt, out);
             hub.stats_step(g, dt);
             hub.nameplate_step(g);
+            hub.movement_step(g);
             hub.items_step(g, ground, dt, out);
             hub.crafting_step(g, ground, dt, out);
             hub.send_player_updates(g, out);
@@ -7621,7 +8212,8 @@ impl Hub {
         }
         let stat_updates = std::mem::take(&mut g.stat_updates);
         let marker_gone = std::mem::take(&mut g.marker_gone);
-        if stat_updates.is_empty() && marker_gone.is_empty() {
+        let moves = std::mem::take(&mut g.moves);
+        if stat_updates.is_empty() && marker_gone.is_empty() && moves.is_empty() {
             if (!updates.is_empty() || !gone.is_empty())
                 && let Ok(p) = packet(
                     id::ENTITY_UPDATES,
@@ -7645,6 +8237,8 @@ impl Hub {
             .collect();
         for viewer in viewers {
             let mut mine = updates.clone();
+            // The others' movement, in one update each (never its own).
+            mine.extend(moves.iter().filter(|m| m.network_id != viewer).cloned());
             // A marker joins the next update of its player (spec 30).
             let mut held: Option<(i32, proto::ComponentUpdate)> = None;
             for (pid, audience, u) in &stat_updates {
@@ -7708,6 +8302,29 @@ impl Hub {
                 )
             {
                 out.to.push((viewer, p));
+            }
+        }
+    }
+
+    /// What each player's viewers must be told of its movement this tick:
+    /// only what differs from what they were last told (spec 31).
+    fn movement_step(&self, g: &mut Inner) {
+        for (pid, e) in g.players.iter_mut() {
+            let Some(sent) = e.sent.as_mut() else {
+                continue;
+            };
+            let parts = sent.changes(crate::movement::Now {
+                position: e.position.as_ref(),
+                body: e.body.as_ref(),
+                look: e.look.as_ref(),
+                movement: &e.movement,
+            });
+            if !parts.is_empty() {
+                g.moves.push(proto::EntityUpdate {
+                    network_id: *pid,
+                    removed: None,
+                    updates: Some(parts),
+                });
             }
         }
     }
