@@ -125,7 +125,7 @@ impl Book {
     }
 }
 
-/// An active effect as a player's save keeps it (spec 34).
+/// An active effect as a player's save keeps it (spec 35).
 #[derive(Clone, Debug, PartialEq)]
 pub struct Saved {
     pub name: String,

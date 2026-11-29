@@ -1,5 +1,5 @@
 //! What a player keeps between visits besides its inventory, stats and
-//! recipes (spec 34): game mode, which way it faces and the effects that
+//! recipes (spec 35): game mode, which way it faces and the effects that
 //! are active, in a small text file of its own (`<world>/../player/UUID.txt`).
 //! The official server keeps the same things in the player's save file.
 

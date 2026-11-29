@@ -79,7 +79,7 @@ pub fn packet<T: Wire>(id: u32, p: &T) -> Result<Packet> {
     Ok((id, payload))
 }
 
-/// What the join takes from a player's saved data (spec 34).
+/// What the join takes from a player's saved data (spec 35).
 pub struct JoinData {
     pub creative: bool,
     /// The body and head rotation it left with, if it was here before.
@@ -140,7 +140,7 @@ struct Entry {
     tools_slot: i32,
     /// The inventory and active slots as last written to the save.
     saved_carry: Option<(String, [i32; 3])>,
-    /// Its game mode, facing and effects as last written (spec 34), and
+    /// Its game mode, facing and effects as last written (spec 35), and
     /// the way it faced when it left, for the spawn teleport.
     saved_data: String,
     spawn_facing: Option<(proto::Direction, proto::Direction)>,
@@ -1417,7 +1417,7 @@ impl Hub {
         )
     }
 
-    /// What a player kept besides inventory, stats and recipes (spec 34).
+    /// What a player kept besides inventory, stats and recipes (spec 35).
     fn saved_data(&self, uuid: uuid::Uuid) -> crate::playerdata::PlayerData {
         self.data_file(uuid)
             .and_then(|f| std::fs::read_to_string(f).ok())

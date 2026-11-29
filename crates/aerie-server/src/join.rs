@@ -135,7 +135,7 @@ pub struct PlayerParts {
     movement: Option<Vec<u8>>,
     /// Encoded `UpdateKnownRecipes` of this player, when it knows any.
     known: Option<Vec<u8>>,
-    /// The way it faced when it left, and its saved effects (spec 34).
+    /// The way it faced when it left, and its saved effects (spec 35).
     facing: Option<(proto::Direction, proto::Direction)>,
     effects: Vec<proto::EntityEffectUpdate>,
 }
@@ -200,7 +200,7 @@ impl PlayerParts {
         }
     }
 
-    /// With what the player's saved data says (spec 34).
+    /// With what the player's saved data says (spec 35).
     fn joined(&self, j: Option<&crate::world::JoinData>) -> PlayerParts {
         let mut p = self.clone();
         if let Some(j) = j {
