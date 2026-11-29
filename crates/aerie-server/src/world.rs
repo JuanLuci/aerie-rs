@@ -16,6 +16,7 @@ use crate::messages::Msg;
 
 mod admin;
 mod diagram;
+mod tier;
 
 /// Packet ids used here (gen/packets.tsv).
 pub mod id {
@@ -438,6 +439,9 @@ struct Inner {
     processing: BTreeMap<Pos, crate::processing::State>,
     /// What blocks that hold items hold (spec 21).
     containers: BTreeMap<Pos, Vec<inventory::Slot>>,
+    /// Crafting bench blocks that were upgraded: level and what it took
+    /// (spec 09).
+    benches: BTreeMap<Pos, tier::BenchBlock>,
     /// Block state read from the world save, until its block is first
     /// ticked (spec 20).
     saved_states: BTreeMap<Pos, String>,
@@ -2657,11 +2661,13 @@ impl Hub {
         }
         let found = {
             let b = self.block_in_world(x, y, z);
-            self.keys_by_id
-                .get(&b)
-                .and_then(|key| Some((key.clone(), self.book.bench(key)?.clone(), (x, y, z))))
+            // A bench in one of its states is the bench of its base block.
+            self.keys_by_id.get(&b).and_then(|key| {
+                let key = self.rules.base(b).map_or(key.as_str(), |b| b.key.as_str());
+                Some((key.to_owned(), self.book.bench(key)?.clone(), (x, y, z)))
+            })
         };
-        let Some((key, bench, at)) = found else {
+        let Some((key, mut bench, at)) = found else {
             return Ok(false);
         };
         let window_type = match proto::BenchType(bench.kind) {
@@ -2685,6 +2691,10 @@ impl Hub {
                 return Ok(true);
             }
             e.next_window = e.next_window.max(0) + 1;
+            bench.tier = self.bench_level(&g, at);
+            let Some(e) = g.players.get_mut(&id) else {
+                return Ok(true);
+            };
             let Some(mut w) = self.book.bench_window(e.next_window, &key, at, &bench) else {
                 return Ok(true);
             };
@@ -3598,8 +3608,15 @@ impl Hub {
             }
             return;
         }
+        if let Some(e) = g.players.get_mut(&id) {
+            e.queue.upgrade = None;
+        }
         if let Some((_, at)) = &w.block {
-            self.set_block_state(g, ground, *at, "default", out);
+            let rest = self.rest_state(g, ground, *at);
+            self.set_block_state(g, ground, *at, &rest, out);
+            if rest != "default" {
+                self.resend_cell(g, ground, *at);
+            }
         }
         if refunded
             && w.bench.failed_sound > 0
@@ -3657,11 +3674,9 @@ impl Hub {
             hub_rules: &self.rules,
         }
         .block(at.0, at.1, at.2);
-        if !far
-            && crate::windows::same_block(
-                &self.rules_base_key(block),
-                &self.rules_base_key_of(&key),
-            )
+        let item_of = |b: i32| self.rules.block(b).and_then(|x| x.item.clone());
+        let opened = self.blocks.get(&key.to_lowercase()).copied().unwrap_or(-1);
+        if !far && crate::windows::same_block(item_of(block).as_deref(), item_of(opened).as_deref())
         {
             return;
         }
@@ -3669,23 +3684,6 @@ impl Hub {
             out.to.push((id, p));
         }
         self.close_steps(g, ground, id, out);
-    }
-
-    /// The key of a block's base block (its default state), or its own.
-    fn rules_base_key(&self, block: i32) -> String {
-        self.rules
-            .base(block)
-            .map(|b| b.key.clone())
-            .or_else(|| self.keys_by_id.get(&block).cloned())
-            .unwrap_or_default()
-    }
-
-    /// The same for a block named by key.
-    fn rules_base_key_of(&self, key: &str) -> String {
-        self.keys_by_id
-            .iter()
-            .find(|(_, k)| k.as_str() == key)
-            .map_or_else(|| key.to_owned(), |(&id, _)| self.rules_base_key(id))
     }
 
     /// Cancels a player's crafting queue: the running craft's inputs come
@@ -3845,9 +3843,23 @@ impl Hub {
                             "CraftCompletedInstant"
                         };
                         let at = *at;
+                        use crate::support::World;
+                        let (_, rot) = View {
+                            g,
+                            ground,
+                            hub_rules: &hub.rules,
+                        }
+                        .block(at.0, at.1, at.2);
                         hub.set_block_state(g, ground, at, state, out);
                         if w.bench.completed_sound > 0 {
-                            let center = [at.0 as f64 + 0.5, at.1 as f64 + 0.5, at.2 as f64 + 0.5];
+                            // The centre of the block the window was opened on.
+                            let opened = w
+                                .block
+                                .as_ref()
+                                .and_then(|(k, _)| hub.blocks.get(&k.to_lowercase()))
+                                .copied()
+                                .unwrap_or(0);
+                            let center = hub.block_center(opened, rot, at);
                             if let Ok(p) = sound_3d_packet(
                                 w.bench.completed_sound,
                                 proto::SoundCategory::SFX,
@@ -3859,6 +3871,9 @@ impl Hub {
                     }
                 }
                 (a, Kind::Diagram) => hub.diagram_action(g, ground, id, a, out),
+                (proto::WindowAction::TierUpgradeAction(_), Kind::Simple) => {
+                    hub.tier_upgrade_action(g, ground, id, out)
+                }
                 (proto::WindowAction::SetActiveAction(a), Kind::Processing) => {
                     // On needs fuel; a refusal resends the window.
                     let Some((_, at)) = w.block.clone() else {
@@ -3928,9 +3943,10 @@ impl Hub {
     ) -> bool {
         let quantity = requested.min(self.book.ceiling(recipe));
         if quantity < 1
+            || e.queue.upgrade.is_some()
             || self
                 .book
-                .allowed(recipe, w.bench.kind, &w.bench.id, &e.known)
+                .allowed(recipe, w.bench.kind, &w.bench.id, w.bench.level(), &e.known)
                 .is_err()
         {
             return false;
@@ -3972,10 +3988,11 @@ impl Hub {
         requested: i32,
         from_input: bool,
     ) -> bool {
-        if self
-            .book
-            .allowed(recipe, w.bench.kind, &w.bench.id, &e.known)
-            .is_err()
+        if e.queue.upgrade.is_some()
+            || self
+                .book
+                .allowed(recipe, w.bench.kind, &w.bench.id, w.bench.level(), &e.known)
+                .is_err()
         {
             return false;
         }
@@ -3988,13 +4005,19 @@ impl Hub {
         if quantity < 1 || e.queue.jobs.len() >= 32 {
             return false;
         }
+        let seconds = self.book.seconds(recipe);
+        let seconds = if seconds > 0.0 && w.bench.level() > 1 {
+            seconds - (seconds as f64 * w.bench.time_saved()) as f32
+        } else {
+            seconds
+        };
         e.queue.jobs.push_back(crate::crafting::Job {
             recipe: recipe.to_owned(),
             quantity,
             started: 0,
             completed: 0,
             seconds_done: 0.0,
-            seconds: self.book.seconds(recipe),
+            seconds,
             from_input,
             ordered: false,
             taken: Vec::new(),
@@ -4093,6 +4116,10 @@ impl Hub {
     fn crafting_step(&self, g: &mut Inner, ground: &Ground, dt: f32, out: &mut Outgoing) {
         let ids: Vec<i32> = g.players.keys().copied().collect();
         for pid in ids {
+            // A bench being upgraded does not craft meanwhile.
+            if self.tier_step(g, ground, pid, dt, out) {
+                continue;
+            }
             let mut left_dt = dt;
             let mut emptied = None;
             {
@@ -4219,6 +4246,7 @@ impl Hub {
                     inventory: w.section(),
                     extra_resources: extra,
                 };
+                w.data.remove("needRebuild");
                 if let Ok(p) = packet(self::id::UPDATE_WINDOW, &u) {
                     out.to.push((pid, p));
                 }
@@ -4465,10 +4493,12 @@ impl Hub {
             let mut g = self.inner.lock().unwrap();
             let mut at = None;
             let mut chest: Option<Pos> = None;
+            let mut bench: Option<Pos> = None;
             for l in text.lines() {
                 let w: Vec<&str> = l.split_whitespace().collect();
                 if let ["@", x, y, z, "container", n] = w[..] {
                     at = None;
+                    bench = None;
                     chest = match (x.parse(), y.parse(), z.parse()) {
                         (Ok(x), Ok(y), Ok(z)) => Some((x, y, z)),
                         _ => None,
@@ -4488,11 +4518,33 @@ impl Hub {
                             max: m.parse().unwrap_or(0.0),
                         });
                     }
+                } else if let ["@", x, y, z, "bench"] = w[..] {
+                    chest = None;
+                    at = None;
+                    bench = match (x.parse(), y.parse(), z.parse()) {
+                        (Ok(x), Ok(y), Ok(z)) => Some((x, y, z)),
+                        _ => None,
+                    };
+                    if let Some(b) = bench {
+                        g.benches.insert(
+                            b,
+                            tier::BenchBlock {
+                                level: 1,
+                                items: Vec::new(),
+                            },
+                        );
+                    }
+                } else if let (Some(b), ["level" | "item", ..]) = (bench, &w[..]) {
+                    if let Some(st) = g.benches.get_mut(&b) {
+                        st.load(l);
+                    }
                 } else if l.is_empty() {
                     chest = None;
                     at = None;
+                    bench = None;
                 } else if let ["@", x, y, z, "processing"] = w[..] {
                     chest = None;
+                    bench = None;
                     at = match (x.parse(), y.parse(), z.parse()) {
                         (Ok(x), Ok(y), Ok(z)) => Some((x, y, z)),
                         _ => None,
@@ -4609,6 +4661,9 @@ impl Hub {
         }
         for (at, st) in &g.saved_states {
             text += &format!("@ {} {} {} processing\n{}\n", at.0, at.1, at.2, st);
+        }
+        for (at, b) in &g.benches {
+            text += &format!("@ {} {} {} bench\n{}\n", at.0, at.1, at.2, b.to_text());
         }
         for (at, slots) in &g.containers {
             if slots.iter().all(Option::is_none) {
@@ -7323,6 +7378,14 @@ impl Hub {
             };
             if bench_of(id).is_none() || bench_of(id) != bench_of(old) {
                 self.drop_processing(g, ground, (x, y, z), out);
+            }
+        }
+        // A bench block replaced by anything but one of its own states
+        // drops what upgrading it took (spec 09).
+        if g.benches.contains_key(&(x, y, z)) {
+            let item = |b: i32| self.rules.block(b).and_then(|b| b.item.clone());
+            if item(id).is_none() || item(id) != item(old) {
+                self.drop_bench(g, (x, y, z), out);
             }
         }
         // A container replaced by anything but one of its own states

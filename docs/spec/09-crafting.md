@@ -155,7 +155,7 @@ and the items spent on upgrading it, nothing of a window: a restart keeps
 no contents either (read in the reference; the official server cannot be
 restarted from the probe, so this part is not compared live).
 
-Tier upgrades and chests near benches are not done yet.
+Chests near benches are not done yet.
 
 ### Diagram benches
 
@@ -228,6 +228,48 @@ cancelled).
 
 A block's state change made when a queue ends (back to `default`) goes out
 with that tick's block changes.
+
+### Tier upgrades
+
+A bench block has a level (1 when placed) and the items spent on upgrading
+it, both kept with the block and saved with the world. The window's
+`tierLevel` is that level. A bench's asset lists its levels in order; the
+entry of level `n` holds what upgrading from `n` costs (materials by item and
+the seconds it takes; the last level has none) and a share of recipe time. A
+bench at level `n > 1` crafts a timed recipe in its time minus the share of
+entry `n - 1` (entry 0 for level 2, so the first upgrade saves nothing
+and the second 15 % at the workbench). A recipe needs the bench at its
+`RequiredTierLevel` or higher.
+
+Only the `Crafting` benches' windows upgrade (the diagram and structural
+windows ignore the action). `TierUpgradeAction` starts an upgrade when none
+is running, the bench has a next level with materials, and (outside creative)
+the player's backpack, storage and hotbar hold them; the queue is cancelled
+(the running unit's inputs go back), the block is switched to its
+`BenchUpgrading` state when its asset has one, and the upgrade's sound plays
+in 3D at the centre of the bench's hitbox. While it runs the queue waits and
+the window data carries `tierUpgradeProgress` (0 to 1, sent by the same rule
+as the craft progress: every 5 %, half a second, at the end, when it goes
+back). When the time is up the materials are taken for real (if they are gone
+the level stays), the level goes up, the items spent are added to the block's
+(newest first), the block goes to the `Tier<n>` state found in its base
+block's states, the completed sound plays at the block's cell centre and the
+window gets `tierLevel` and `tierUpgradeProgress` 0, its extra resources again and
+`needRebuild: true` for that one update. Closing the window ends an
+upgrade that has not finished (nothing is taken).
+
+Closing a bench window puts the block in the state of its level (`Tier<n>`
+when its block has such a state, else `default`); at a level above 1 the
+block's cells are sent again even when nothing changed. A queue that runs
+out still returns the block to `default`. A bench block that goes away
+(broken, replaced by something that is not the same item) drops the items
+spent on upgrading it where it stood. A window on a bench block stays open
+through the block's state changes: the official check is that the block now
+there has the same item as the one the window was opened on.
+
+The completed sound of a `Crafting` bench's craft and the upgrade's start
+sound play at the centre of the block's hitbox the window was opened on (so the
+workbench's is half a cell off the cell centre).
 
 ## Items used up by an interaction
 
@@ -400,3 +442,69 @@ Removing the block with the window open differs (see "Not done yet").
 A difference outside this system: `/give` of a recipe page names the item
 with its argument (the learned item's name) on the official server and
 without it on Aerie.
+
+## In Aerie (diagram benches and tiers)
+
+`crafting/diagram.rs` holds the diagram's slots, the rules of what they
+make and the ordered taking of inputs; `world/diagram.rs` the actions and the
+window's changes; `world/tier.rs` the level of bench blocks, the upgrade and
+its save (`block-state.txt`, `@ x y z bench`). The assets table gets `D`
+(item categories), `K` (upgrade sounds) and `T` (levels) lines. Block windows
+are validated by the item of the block (spec 21 had its base key).
+
+## Not done yet (diagram benches and tiers)
+
+- The materials of an upgrade come from the player's inventory only: chests
+  near a bench are not read (`nearbyChestCount` stays 0).
+- Tier upgrades of processing benches (furnace, campfire...) are not done:
+  they keep level 1; the diagram and structural benches have no upgrade.
+- Upgrade materials by resource type are not read (the assets use items).
+- Items that do not fit back into the inventory when a diagram window
+  returns what it held are lost when that happens during a move (a category
+  change or a close drops them).
+- A stack in the diagram's last input slot beyond what the recipe has is
+  matched against nothing (the official server fails there); the case does not
+  arise with the game's recipes.
+- `craftableRecipes` of the workbench lists some recipes in another order
+  than the official server (a few ids in the same hash slot swap: the load order
+  of the recipes is taken as the order of their ids). This is the known
+  limitation of the known-recipes registry and affects every bench window.
+- The block ids of second-level state variants (a bench's `CraftCompleted` at
+  a tier, `**Bench_..._Tier2_State_Definitions_CraftCompleted`) are numbered
+  ten apart from the official registry in `UpdateBlockTypes`, so a client
+  would draw the wrong block for a bench that crafts at a tier above 1.
+  This is the blocks registry, not this system.
+- The progress updates of a running craft or upgrade are sent by the same
+  rule as the official server's but the tick lengths differ, so a few more or
+  fewer updates go out and their values differ in the last digits.
+
+## Checked against the official server (diagram benches and tiers)
+
+Probe scripts on both servers (an armory and a workbench, placed with
+`/block set`, windows used through `use`, `move` and `send` of the window
+actions), the decoded packets of the window, inventory, sound, notification and
+chat streams and the block changes of the bench diffed, and the player states
+compared after every step:
+
+- Armory: opening; picking a diagram; filling the slots one by one (the
+  `slots` data, the output, the slot filters: the special and the third slot
+  refused); taking an item out and the others coming back; a category change
+  with items in the window; the craft of a timed recipe and of one with
+  resource inputs and no time; three crafts queued at once with stacks for
+  two (the third dropped with the notification); a craft with a slot short;
+  a craft with no output; the recipe id learned (`/recipe list`); closing.
+  All the same, except for progress updates of the timed crafts (three more
+  at most on Aerie) and one 2D sound the official server played after an
+  instant craft whose output went into the active hotbar slot (seen once,
+  not looked into).
+- Workbench: an upgrade with the materials in the inventory (the window
+  data and progress updates, the sounds and their positions, the materials
+  taken, the block states, reopening, a second window), a recipe that needs
+  level 2 refused at 1 and made at 2, the second upgrade, a craft at level 3
+  taking 15 % less time (19 progress updates of the same size), breaking
+  the bench dropping the items at the same place. After a restart the bench
+  keeps its level.
+- Block states a queue ends: back to default at the end of a craft and the
+  armory's instant state; both were lost before.
+- Differences left: those listed under "Not done yet", and the items a
+  broken bench drops being picked up with one sound more on Aerie.
