@@ -16,12 +16,14 @@ use crate::messages::Msg;
 
 mod admin;
 mod diagram;
+mod npcs;
 mod tier;
 mod time;
 
 /// Packet ids used here (gen/packets.tsv).
 pub mod id {
     pub const SET_GAME_MODE: u32 = 101;
+    pub const BUILDER_TOOLS_ENABLED_TOOLS: u32 = 432;
     pub const VIEW_RADIUS: u32 = 32;
     pub const CLIENT_MOVEMENT: u32 = 108;
     pub const CLIENT_TELEPORT: u32 = 109;
@@ -85,6 +87,8 @@ pub fn packet<T: Wire>(id: u32, p: &T) -> Result<Packet> {
 /// What the join takes from a player's saved data (spec 35).
 pub struct JoinData {
     pub creative: bool,
+    /// Whether it has been here before (its saved data was found).
+    pub returning: bool,
     /// The body and head rotation it left with, if it was here before.
     pub facing: Option<(proto::Direction, proto::Direction)>,
     /// Its active effects, for its first entity update.
@@ -111,6 +115,8 @@ struct Entry {
     inv: Inventory,
     /// Creative mode (the built world's default).
     creative: bool,
+    /// It has been here before: its saved data was found at the join.
+    returning: bool,
     /// How other players see this one (set on entering the world); its
     /// transform is kept current.
     view: Option<proto::EntityUpdate>,
@@ -367,7 +373,7 @@ pub struct Hub {
     eye_height: f64,
     /// When the last world tick ran.
     last_tick: Mutex<Option<std::time::Instant>>,
-    /// The world clock (spec 36).
+    /// The world clock (spec 37).
     time: Mutex<crate::worldtime::WorldTime>,
     /// Command lines waiting for the next tick (player, line without `/`).
     commands: Mutex<Vec<(i32, String)>>,
@@ -385,6 +391,8 @@ pub struct Hub {
     stat_types: crate::stats::Types,
     /// Interactions and root interactions as the server runs them.
     chains: crate::chains::Book,
+    /// NPC roles and their models (spec 37).
+    npc_book: crate::npc::Book,
     effects: crate::effects::Book,
     /// The teleport history of each player and the warps (spec 31).
     tp: crate::teleport::State,
@@ -522,6 +530,8 @@ struct Inner {
     /// Inside a world tick (items made now start moving the next tick).
     in_tick: bool,
     next_item: i32,
+    /// Creatures made from NPC roles (spec 37).
+    npcs: BTreeMap<i32, crate::npc::Npc>,
 }
 
 impl Hub {
@@ -1463,6 +1473,7 @@ impl Hub {
         let e = g.players.get(&id)?;
         Some(JoinData {
             creative: e.creative,
+            returning: e.returning,
             facing: e.spawn_facing.clone(),
             effects: e.effects.init().entity_effect_updates,
         })
@@ -1971,6 +1982,7 @@ impl Hub {
                         inv
                     },
                     creative: data.creative.unwrap_or(self.creative),
+                    returning: data.creative.is_some(),
                     view: None,
                     body: data.body.map(dir),
                     look: data.look.map(dir),
@@ -2175,6 +2187,17 @@ impl Hub {
             e.list_ready = false;
             let uuid = e.uuid;
             if let Some(p) = crate::playerlist::add(&all, crate::join::WORLD_UUID) {
+                out.to.push((pid, p));
+            }
+            // The builder tools it may use, right after the list: the
+            // assets have no builder tool a survival player could use, so
+            // the list is empty (spec 05).
+            if let Ok(p) = packet(
+                id::BUILDER_TOOLS_ENABLED_TOOLS,
+                &proto::BuilderToolsEnabledTools {
+                    tool_ids: Some(Vec::new()),
+                },
+            ) {
                 out.to.push((pid, p));
             }
             if let Some(me) = all.iter().find(|i| i.uuid == uuid)
@@ -5063,16 +5086,28 @@ impl Hub {
             // The effects it came with have run one tick by now.
             self.effects_tick_player(e, 1.0 / 30.0);
             e.effects.take_changes();
+            // So have its stats: a creative player's health regeneration
+            // fires at once, and the update shows the result.
+            let who = StatWho {
+                creative: e.creative,
+                sprinting: e.sprinting,
+                gliding: e.gliding,
+            };
+            self.recalculate_modifiers(e);
+            e.stats
+                .regenerate(&self.stat_types, &who, 1.0 / 30.0, e.creative);
+            e.stats.take_updates();
             let fx = e.effects.init();
             let all = e.stats.init(&self.stat_types, true);
             let rank = |c: &C| match c {
                 C::ModelUpdate(_) => Some(0),
                 C::NameplateUpdate(_) => Some(1),
-                C::HitboxCollisionUpdate(_) => Some(2),
-                C::EquipmentUpdate(_) => Some(3),
-                C::UIComponentsUpdate(_) => Some(4),
-                C::EntityStatsUpdate(_) => Some(5),
-                C::EntityEffectsUpdate(_) => Some(6),
+                C::InvulnerableUpdate(_) => Some(2),
+                C::HitboxCollisionUpdate(_) => Some(3),
+                C::EquipmentUpdate(_) => Some(4),
+                C::UIComponentsUpdate(_) => Some(5),
+                C::EntityStatsUpdate(_) => Some(6),
+                C::EntityEffectsUpdate(_) => Some(7),
                 _ => None,
             };
             let mut parts: Vec<(i32, C)> = view
@@ -5231,6 +5266,7 @@ impl Hub {
                 thickness: ITEM_THICKNESS,
             });
         }
+        self.npc_subjects(g, &mut v);
         v
     }
 
@@ -5840,6 +5876,7 @@ impl Hub {
         let args: Vec<&str> = words.collect();
         match (name, args.as_slice()) {
             ("kick" | "maxplayers" | "stop" | "op", _) => self.admin(id, name, &args),
+            ("npc", _) => self.npc_command(id, &args),
             ("perf", _) => {
                 let on = self.toggle_perf(id);
                 self.tell(
@@ -6454,14 +6491,15 @@ fn sort_for_viewers(view: &mut proto::EntityUpdate) {
     let rank = |c: &C| match c {
         C::ModelUpdate(_) => 0,
         C::NameplateUpdate(_) => 1,
-        C::HitboxCollisionUpdate(_) => 2,
-        C::EquipmentUpdate(_) => 3,
-        C::UIComponentsUpdate(_) => 4,
-        C::MovementStatesUpdate(_) => 5,
-        C::EntityStatsUpdate(_) => 6,
-        C::EntityEffectsUpdate(_) => 7,
-        C::TransformUpdate(_) => 8,
-        _ => 9,
+        C::InvulnerableUpdate(_) => 2,
+        C::HitboxCollisionUpdate(_) => 3,
+        C::EquipmentUpdate(_) => 4,
+        C::UIComponentsUpdate(_) => 5,
+        C::MovementStatesUpdate(_) => 6,
+        C::EntityStatsUpdate(_) => 7,
+        C::EntityEffectsUpdate(_) => 8,
+        C::TransformUpdate(_) => 9,
+        _ => 10,
     };
     parts.sort_by_key(rank);
 }
@@ -9107,6 +9145,7 @@ impl Hub {
             }
             g.flights.insert(fid, f);
         }
+        self.npcs_step(g, dt, &mut updates);
         // What clients see of the falling blocks.
         let falling_moved = std::mem::take(&mut g.falling_moved);
         for (nid, f) in g.falling.iter_mut() {
@@ -9327,6 +9366,9 @@ impl Hub {
         }
         if let Some(d) = g.items.get(&id) {
             return Some(item_entity(id, &d.stack(), d.pos));
+        }
+        if let Some(full) = self.npc_full(g, id) {
+            return Some(full);
         }
         g.flights.get(&id).map(|f| flight_entity(id, f))
     }
