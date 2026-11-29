@@ -496,6 +496,8 @@ struct Inner {
     touched: std::collections::BTreeSet<Pos>,
     /// Highest non-transparent block per column, once known.
     tops: HashMap<(i32, i32), i32>,
+    /// Sections whose light was calculated (spec 37).
+    lit: crate::light::Lit,
     /// Columns whose height changed this tick: chunk column → indexes.
     heights: BTreeMap<(i32, i32), std::collections::BTreeSet<i32>>,
     /// World ticks so far.
@@ -8209,6 +8211,7 @@ impl Hub {
         } else {
             old_top
         };
+        g.lit.changed((x, y, z), old_top, new_top);
         if new_top != old_top {
             g.tops.insert((x, z), new_top);
             g.heights
@@ -9430,10 +9433,31 @@ impl Hub {
                 x: sec.0,
                 y: sec.1,
                 z: sec.2,
-                local_light: Some(vec![0]),
+                // The section just changed, so its light is being worked
+                // out again (spec 37): none is sent.
+                local_light: None,
                 global_light: None,
                 data: s.encode().map(|d| d.into_iter().map(|b| b as i8).collect()),
             },
         )
+    }
+}
+
+impl crate::light::Source for Hub {
+    fn lit(&self, cx: i32, cy: i32, cz: i32) -> bool {
+        self.inner.lock().unwrap().lit.contains(cx, cy, cz)
+    }
+
+    fn opacity(&self, block: i32) -> u8 {
+        if block == 0 {
+            return crate::light::TRANSPARENT;
+        }
+        self.rules
+            .block(block)
+            .map_or(crate::light::SOLID, |b| b.opacity)
+    }
+
+    fn emission(&self, block: i32) -> [u8; 3] {
+        self.rules.block(block).map_or([0; 3], |b| b.light)
     }
 }

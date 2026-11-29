@@ -10,8 +10,9 @@ and the three arrays end exactly where `data` ends.
 section coordinates `x`, `y`, `z` (block `x * 32` and so on).
 
 - `data`: null for an all-air section; otherwise the three arrays below.
-- `localLight`: one zero byte in every capture (empty light).
-- `globalLight`: null in every capture.
+- `localLight`: one zero byte for a section the server never lit, else
+  the light tree (spec 38).
+- `globalLight`: always null.
 
 ## Block index
 

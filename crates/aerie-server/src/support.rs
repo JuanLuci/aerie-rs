@@ -176,6 +176,10 @@ pub struct Block {
     pub key: String,
     pub transparent: bool,
     pub solid: bool,
+    /// `Opacity` of the block (0 solid … 3 transparent) and the colour it
+    /// lights (spec 37).
+    pub opacity: u8,
+    pub light: [u8; 3],
     pub unknown: bool,
     pub hitbox: i32,
     support: Faces<Req>,
@@ -408,6 +412,11 @@ impl Rules {
                 r.blocks[i] = Some(Block {
                     key: b.name.clone().unwrap_or_default(),
                     transparent: b.opacity == proto::Opacity::TRANSPARENT,
+                    opacity: b.opacity.0 as u8,
+                    light: b
+                        .light
+                        .as_ref()
+                        .map_or([0; 3], |l| [l.red as u8, l.green as u8, l.blue as u8]),
                     solid: b.material == proto::BlockMaterial::SOLID,
                     states: b.states.clone().unwrap_or_default(),
                     connected: b.connected_block_rule_set.clone(),

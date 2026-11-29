@@ -32,6 +32,7 @@ mod gather;
 mod inventory;
 mod items;
 mod join;
+mod light;
 mod login;
 mod messages;
 mod meta;
