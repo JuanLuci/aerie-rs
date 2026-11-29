@@ -577,6 +577,127 @@ impl Inventory {
         Some(rest)
     }
 
+    /// Before a stack leaves or enters a core slot of the abilities section
+    /// (the first of each line of three), the supports on that line that no
+    /// longer fit the line's core are sent to the rune bag, storage and
+    /// hotbar (spec 14). `from` is the slot a stack leaves; `to` the slot
+    /// it goes to (`None`: it just leaves, as a drop or a shift click
+    /// does). `false` when the move must not happen: the evicted supports
+    /// have no room.
+    pub fn prepare_core_change(
+        &mut self,
+        items: &impl Items,
+        from: (i32, i32),
+        to: Option<(i32, i32)>,
+    ) -> bool {
+        let is_core = |at: (i32, i32)| at.0 == ABILITIES && at.1 % ABILITY_LINE == 0;
+        let mut evict = Vec::new();
+        let Some(to) = to else {
+            if !is_core(from) {
+                return true;
+            }
+            self.collect_invalid_supports(items, from.1, None, &mut evict);
+            return self.rehome(items, &evict);
+        };
+        let (to_core, from_core) = (is_core(to), is_core(from));
+        if !to_core && !from_core || to_core && from_core && from.1 == to.1 {
+            return true;
+        }
+        if to_core {
+            let Some(incoming) = self.get(from.0, from.1) else {
+                return true;
+            };
+            let Some(core) = items.ability(&incoming.item).filter(|a| a.core) else {
+                return true;
+            };
+            if self.on_another_line(to.1, &incoming) {
+                return true;
+            }
+            self.collect_invalid_supports(items, to.1, Some(&core), &mut evict);
+        }
+        if from_core {
+            if to.0 == ABILITIES && !to_core {
+                return true;
+            }
+            let mut new_core = None;
+            if let Some(back) = self.get(to.0, to.1) {
+                let Some(core) = items.ability(&back.item).filter(|a| a.core) else {
+                    return true;
+                };
+                if self.on_another_line(from.1, &back) {
+                    return true;
+                }
+                new_core = Some(core);
+            }
+            self.collect_invalid_supports(items, from.1, new_core.as_ref(), &mut evict);
+        }
+        self.rehome(items, &evict)
+    }
+
+    /// Whether a copy of `st` is the core of another line.
+    fn on_another_line(&self, core_slot: i32, st: &Stack) -> bool {
+        (0..self.capacity(ABILITIES) as i32)
+            .step_by(ABILITY_LINE as usize)
+            .any(|i| i != core_slot && self.get(ABILITIES, i).is_some_and(|s| s.item == st.item))
+    }
+
+    /// The supports after a core slot that do not suit `new_core` (any of
+    /// them when there is none).
+    fn collect_invalid_supports(
+        &self,
+        items: &impl Items,
+        core_slot: i32,
+        new_core: Option<&Ability>,
+        out: &mut Vec<i32>,
+    ) {
+        for slot in core_slot + 1..core_slot + ABILITY_LINE {
+            let Some(st) = self.get(ABILITIES, slot) else {
+                continue;
+            };
+            let fits = new_core.is_some_and(|c| {
+                items
+                    .ability(&st.item)
+                    .is_some_and(|a| !a.core && a.supports(c))
+            });
+            if !fits {
+                out.push(slot);
+            }
+        }
+    }
+
+    /// Moves evicted supports to the rune bag, storage and hotbar, one
+    /// container after the other. Needs as many empty slots as stacks
+    /// (nothing is moved otherwise).
+    fn rehome(&mut self, items: &impl Items, slots: &[i32]) -> bool {
+        if slots.is_empty() {
+            return true;
+        }
+        let dest = [RUNE_BAG, STORAGE, HOTBAR];
+        let free: usize = dest
+            .iter()
+            .map(|&d| self.sections_iter(d).filter(|s| s.is_none()).count())
+            .sum();
+        if free < slots.len() {
+            return false;
+        }
+        for &slot in slots {
+            for d in dest {
+                let n = self.get(ABILITIES, slot).map_or(0, |s| s.n);
+                if n == 0 || self.move_into(items, (ABILITIES, slot), n, &[d]) == Some(0) {
+                    break;
+                }
+            }
+        }
+        true
+    }
+
+    /// Asks for a section to be sent again at the end of the tick.
+    pub fn resync(&mut self, sec: i32) {
+        if sec < 0 {
+            self.touch(sec);
+        }
+    }
+
     /// Gathers stacks of the target's kind from `sources` into it (the
     /// official double click): the smallest stacks first (then by place),
     /// until the target is full.
@@ -1191,5 +1312,62 @@ mod tests {
         assert!(axe.worn(-500.0).broken());
         inv.add(&worn, 1);
         assert_eq!(inv.get(HOTBAR, 1), Some(worn));
+    }
+
+    /// Abilities: cores "Fire" (keyword 1) and "Ice" (keyword 2); supports
+    /// "Burn" needs keyword 1, "Chill" needs keyword 2.
+    struct A;
+    impl Items for A {
+        fn max_stack(&self, _item: &str) -> i32 {
+            1
+        }
+        fn ability(&self, item: &str) -> Option<Ability> {
+            let (core, k) = match item {
+                "Fire" => (true, 1),
+                "Ice" => (true, 2),
+                "Burn" => (false, 1),
+                "Chill" => (false, 2),
+                _ => return None,
+            };
+            Some(Ability {
+                core,
+                keywords: if core { vec![k] } else { vec![] },
+                requires_any: (!core).then(|| vec![k]),
+                ..Default::default()
+            })
+        }
+    }
+
+    #[test]
+    fn core_leaving_takes_its_supports() {
+        let mut inv = Inventory::default();
+        inv.set(ABILITIES, 0, s("Fire", 1));
+        inv.set(ABILITIES, 1, s("Burn", 1));
+        inv.set(ABILITIES, 2, s("Burn2", 1));
+        // Dropped or shift clicked: every support leaves, to the rune bag.
+        assert!(inv.prepare_core_change(&A, (ABILITIES, 0), None));
+        assert_eq!(inv.get(ABILITIES, 1), None);
+        assert_eq!(inv.get(RUNE_BAG, 0), s("Burn", 1));
+        // A support slot is not a core slot.
+        inv.set(ABILITIES, 4, s("Chill", 1));
+        assert!(inv.prepare_core_change(&A, (ABILITIES, 4), None));
+        assert_eq!(inv.get(ABILITIES, 4), s("Chill", 1));
+        // Swapping in another core evicts only the supports that no longer fit.
+        inv.set(ABILITIES, 3, s("Ice", 1));
+        inv.set(ABILITIES, 0, None);
+        inv.set(STORAGE, 0, s("Fire", 1));
+        assert!(inv.prepare_core_change(&A, (STORAGE, 0), Some((ABILITIES, 3))));
+        assert_eq!(inv.get(ABILITIES, 4), None);
+        // No room: nothing is evicted and the move is refused.
+        let mut full = Inventory::default();
+        full.set(ABILITIES, 0, s("Fire", 1));
+        full.set(ABILITIES, 1, s("Burn", 1));
+        for sec in [RUNE_BAG, STORAGE, HOTBAR] {
+            for i in 0..full.capacity(sec) as i32 {
+                full.set(sec, i, s("Wood", 1));
+            }
+        }
+        assert!(!full.prepare_core_change(&A, (ABILITIES, 0), None));
+        assert_eq!(full.get(ABILITIES, 1), s("Burn", 1));
     }
 }
