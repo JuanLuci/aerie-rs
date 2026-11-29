@@ -128,12 +128,12 @@ pub fn model(ctx: &Ctx, key: &str, hitbox_override: Option<&Value>) -> Result<Op
         .or(a.get("HitBox"))
         .filter(|h| h.is_object());
     let mut animation_sets = Vec::new();
-    for (name, s) in a
-        .obj("AnimationSets")
-        .and_then(Value::as_object)
-        .into_iter()
-        .flatten()
-    {
+    // Animation sets add up down the parent chain: a child's set replaces
+    // the parent's with the same name and the others stay.
+    let sets = store
+        .combined_map(&k, "AnimationSets")
+        .or_else(|| a.obj("AnimationSets").and_then(Value::as_object).cloned());
+    for (name, s) in sets.iter().flatten() {
         animation_sets.push((name.clone(), animation_set(ctx, name, s)?));
     }
     let detail_boxes = a
