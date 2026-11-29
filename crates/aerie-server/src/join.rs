@@ -1348,6 +1348,16 @@ async fn in_world(
             .iter()
             .position(|p| p.id == id::SET_GAME_MODE)
             .map_or(player_packets.len(), |i| i + 1);
+        // The builder tools' sound set follows the game mode packet, before the
+        // inventory.
+        let split = if player_packets
+            .get(split)
+            .is_some_and(|p| p.id == id::BUILDER_TOOLS_SET_SOUND_SET)
+        {
+            split + 1
+        } else {
+            split
+        };
         let rest = player_packets.split_off(split);
         for p in &player_packets {
             write_out(g, &mut streams, p.id, &p.payload).await?;
