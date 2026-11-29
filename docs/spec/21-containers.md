@@ -56,9 +56,25 @@ Opening is a step of the use chain: the page and the window go out while
 the chain runs, so they come before the chain's own answer in the same
 tick (in Aerie too, since #65).
 
+## A window that stays only while its block does (#81)
+
+A window open on a chest or a bench is checked against its block when the
+player moves or is teleported, acts in the window, moves items, and when
+the block at that position changes. It closes (the `CloseWindow` packet,
+then the usual close steps: container block shown closed, bench block back
+to default, queue cancelled, sounds, a structural input given back) when
+the squared distance from the player's position to the block's corner is
+over 49 (more than 7 blocks), or when the block there is no longer the
+one it was opened on. Another interaction state of the same block counts as
+the same block. A removed block's windows close through the same steps.
+
 ## Checked against the official server
 
 A small chest placed, opened with a recorded use chain, two stones moved
 in, closed (`chest` scenario with `tools/diff/chains.py` and the window
 packets): the same page, window, sounds, block states, inventory and
 window updates, and chain states.
+
+A chest and a workbench each opened, then the block set to `Empty`, to
+stone, and the player sent 20 blocks away (`goto`): the window closes on
+both servers, with the same final player state, block states and chat.
