@@ -1188,10 +1188,12 @@ mod tests {
             }
             true
         });
-        for x in -3..=0 {
-            for z in [-4, -3] {
-                assert!(seen.contains(&(x, 1, z)), "{x} {z}");
-            }
+        // The box spans z −3.9..−3.1 (cell −4); its leading x face goes
+        // −3.1 → −0.1 (cells −4 … −1; −4 from the truncated start cell).
+        for x in -4..=-1 {
+            assert!(seen.contains(&(x, 1, -4)), "{x}");
         }
+        assert!(!seen.contains(&(0, 1, -4)));
+        assert!(!seen.iter().any(|c| c.2 == -3));
     }
 }
