@@ -1,4 +1,4 @@
-//! What the server needs to make a creature from an NPC role (spec 36).
+//! What the server needs to make a creature from an NPC role (spec 37).
 //!
 //! The role files (`Server/NPC/Roles`) are templates: a *variant* names a
 //! parent role (`Reference`), gives values to the parent's parameters

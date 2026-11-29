@@ -1,5 +1,5 @@
 """Writes the probe script that spawns creatures standing still, for
-comparing the official server and Aerie (spec 36):
+comparing the official server and Aerie (spec 37):
 
     python3 tools/diff/npc-script.py X Y Z ROLE[:SCALE] ... [--goto] [--look YAW PITCH]
 

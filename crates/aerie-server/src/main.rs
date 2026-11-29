@@ -54,6 +54,7 @@ mod trig;
 mod visibility;
 mod windows;
 mod world;
+mod worldtime;
 
 use std::{net::SocketAddr, path::PathBuf, sync::Arc};
 
@@ -705,7 +706,7 @@ fn build_registries(assets: Option<String>, capture: Option<&[(u32, Vec<u8>)]>) 
         Ok(t) => extras.push((items::LIFE_TABLE.to_string(), t.into_bytes())),
         Err(e) => warn!("item lifetime table not built: {e}"),
     }
-    // The NPC roles and their models (spec 36).
+    // The NPC roles and their models (spec 37).
     match registries::npc_roles::build(&ctx) {
         Ok((t, models)) => {
             info!(

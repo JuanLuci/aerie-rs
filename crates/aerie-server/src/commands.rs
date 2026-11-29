@@ -437,6 +437,10 @@ impl Line {
 enum Ty {
     Int,
     Double,
+    /// A float of an hour of the day: 0 to 24, both included.
+    Hour,
+    /// A float above 0.01 and at most 4 (the tick scale of `/time dilation`).
+    Dilation,
     Str,
     /// `true` or `false`; any other text reads as `false`.
     Bool,
@@ -487,6 +491,11 @@ impl Ty {
                 "server.commands.parsing.argtype.double.name",
                 "server.commands.parsing.argtype.double.usage",
                 &["-3.14", "0.0", "3.141596"],
+            ),
+            Ty::Hour | Ty::Dilation => (
+                "server.commands.parsing.argtype.float.name",
+                "server.commands.parsing.argtype.float.usage",
+                &["3.14159", "-2.5", "7"],
             ),
             Ty::Str | Ty::Stat => (
                 "server.commands.parsing.argtype.string.name",
@@ -1450,7 +1459,7 @@ fn tree() -> &'static Vec<Node> {
                 "timepaused",
                 "server.commands.world.settings.timepaused.desc",
                 Ty::Bool,
-                false,
+                true,
             ))
             .sub(setting(
                 "spawningnpc",
@@ -1572,9 +1581,76 @@ fn tree() -> &'static Vec<Node> {
                     )
                     .done(),
             );
+        // The clock's commands (spec 36). The periods of the day are
+        // sub-commands of `time` and of `time set`; an hour is the
+        // variant with one word.
+        let period = |name: &'static str, aliases: &'static [&'static str], desc: &'static str| {
+            world(Node::new(name, desc))
+                .aliases(aliases)
+                .grp(WORLD_EDITOR)
+                .done()
+        };
+        let periods = |n: Node| {
+            n.sub(period(
+                "dawn",
+                &["day", "morning"],
+                "server.commands.time.period.dawn.desc",
+            ))
+            .sub(period(
+                "midday",
+                &["noon"],
+                "server.commands.time.period.midday.desc",
+            ))
+            .sub(period(
+                "dusk",
+                &["night"],
+                "server.commands.time.period.dusk.desc",
+            ))
+            .sub(period(
+                "midnight",
+                &[],
+                "server.commands.time.period.midnight.desc",
+            ))
+        };
+        let hour = |n: Node| {
+            world(n)
+                .req("time", Ty::Hour, "server.commands.time.set.timeArg.desc")
+                .grp(WORLD_EDITOR)
+                .done()
+        };
+        let time = periods(
+            world(Node::new("time", "server.commands.time.get.desc"))
+                .aliases(&["daytime"])
+                .perm("hytale.timemodule.command.time")
+                .grp(WORLD_EDITOR)
+                .done()
+                .variant(hour(Node::new("", "server.commands.time.set.desc"))),
+        )
+        .sub(periods(
+            Node::new("set", "server.commands.time.set.desc")
+                .grp(WORLD_EDITOR)
+                .group()
+                .variant(hour(Node::new("", "server.commands.time.set.desc"))),
+        ))
+        .sub(
+            world(Node::new("pause", "server.commands.pausetime.desc"))
+                .aliases(&["stop"])
+                .grp(WORLD_EDITOR)
+                .done(),
+        )
+        .sub(
+            world(Node::new("dilation", "server.commands.time.dilation.desc"))
+                .grp(ADMIN)
+                .req(
+                    "timeDilation",
+                    Ty::Dilation,
+                    "server.commands.time.dilation.timeDilation.desc",
+                )
+                .done(),
+        );
         let mut all = vec![
-            block, gamemode, give, help, kick, maxplayers, op, player, recipe, spawn, stop, tp,
-            warp, who_cmd, world_cmd,
+            block, gamemode, give, help, kick, maxplayers, op, player, recipe, spawn, stop, time,
+            tp, warp, who_cmd, world_cmd,
         ];
         for n in &mut all {
             finalize(n, None);
@@ -1831,6 +1907,20 @@ fn parse_int(s: &str) -> bool {
     s.parse::<i32>().is_ok()
 }
 
+/// A float as Java's `Float.parseFloat` reads it: blanks around it and a
+/// type letter after it are allowed.
+fn parse_float(s: &str) -> Option<f32> {
+    let t = s.trim();
+    let u = t.trim_end_matches(['f', 'F', 'd', 'D']);
+    match t {
+        "NaN" => Some(f32::NAN),
+        "Infinity" | "+Infinity" => Some(f32::INFINITY),
+        "-Infinity" => Some(f32::NEG_INFINITY),
+        _ if !u.is_empty() && !u.contains(['n', 'N', 'i', 'I']) => u.parse::<f32>().ok(),
+        _ => None,
+    }
+}
+
 fn parse_double(s: &str) -> bool {
     let t = s.trim();
     let u = t.trim_end_matches(['f', 'F', 'd', 'D']);
@@ -1895,6 +1985,24 @@ fn check(ty: Ty, words: &[&str], env: &dyn Env) -> Result<Vec<String>, Vec<Msg>>
                 ])
             }
         }
+        Ty::Hour | Ty::Dilation => match parse_float(w) {
+            None => Err(vec![
+                Msg::key("server.commands.parsing.argtype.float.fail").text("input", w),
+            ]),
+            Some(v) => {
+                let fail = |why: &str| Err(vec![Msg::raw(&format!("\tFAIL: {why}\n"))]);
+                let (low, high) = (v.total_cmp(&0.0), v.total_cmp(&24.0));
+                match ty {
+                    Ty::Hour if low.is_lt() => fail("Must be greater than or equal to 0.0"),
+                    Ty::Hour if high.is_gt() => fail("Must be less than or equal to 24.0"),
+                    Ty::Dilation if v.total_cmp(&0.01).is_le() => fail("Must be greater than 0.01"),
+                    Ty::Dilation if v.total_cmp(&4.0).is_gt() => {
+                        fail("Must be less than or equal to 4.0")
+                    }
+                    _ => one(w.to_owned()),
+                }
+            }
+        },
         Ty::Quality => match env.quality_key(w) {
             Some(k) => one(k),
             None => Err(not_found("ItemQuality", w, &env.quality_keys())),

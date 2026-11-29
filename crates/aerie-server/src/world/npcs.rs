@@ -1,4 +1,4 @@
-//! Creatures in the world (spec 36): `/npc spawn`, and what players are
+//! Creatures in the world (spec 37): `/npc spawn`, and what players are
 //! told about them. A child of `world` so it can reach the hub's state;
 //! the creature itself is `crate::npc`.
 

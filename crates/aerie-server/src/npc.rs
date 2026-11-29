@@ -1,4 +1,4 @@
-//! Creatures made from NPC roles (spec 36): what clients are told about
+//! Creatures made from NPC roles (spec 37): what clients are told about
 //! one. The roles and models come from the assets (`aerie-assets`
 //! `npc_roles`); the behaviour of a creature (its instructions, how it
 //! moves) is not here.

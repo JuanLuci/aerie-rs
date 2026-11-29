@@ -1,5 +1,5 @@
 """Lists what one probe was told about the creatures made from NPC roles
-(spec 36): for each creature near the test origin, every update it got,
+(spec 37): for each creature near the test origin, every update it got,
 whole (the model too) as the decoder prints it, with the network id turned
 into an ordinal, positions relative to the origin and the time of each
 update counted in ticks since the creature first appeared.
