@@ -22,6 +22,7 @@ pub const BENCHES: &str = "benches";
 pub const FIELDCRAFT: &str = "Fieldcraft";
 /// Registry packet ids.
 const UPDATE_ITEMS: u32 = 54;
+const UPDATE_ITEM_QUALITIES: u32 = 55;
 const UPDATE_RECIPES: u32 = 60;
 const UPDATE_ITEM_SOUND_SETS: u32 = 43;
 const UPDATE_BLOCK_GROUPS: u32 = 78;
@@ -259,8 +260,12 @@ struct ItemInfo {
     resources: Vec<(String, i32)>,
     tags: Vec<i32>,
     name: Option<String>,
+    /// The arguments of the name's key: name and the key of its value.
+    name_args: Vec<(String, String)>,
     max_stack: i32,
     max_durability: f64,
+    /// The item's own quality index.
+    quality: i32,
     sound_set: i32,
     /// What the inventory moves look at (spec 14).
     armor_slot: Option<i32>,
@@ -333,6 +338,8 @@ pub struct Book {
     in_category: HashMap<(String, String), Vec<String>>,
     /// Item → the item its `LearnRecipe` interaction teaches.
     learns: HashMap<String, String>,
+    /// Item quality keys in index order (spec 14).
+    qualities: Vec<String>,
 }
 
 /// Why a craft did not happen.
@@ -379,6 +386,18 @@ impl Book {
                         book.recipes.extend(r.recipes.into_iter().flatten());
                     }
                 }
+                UPDATE_ITEM_QUALITIES => {
+                    if let Ok((r, _)) = proto::UpdateItemQualities::decode(payload, 0) {
+                        let mut q: Vec<(i32, String)> = r
+                            .item_qualities
+                            .into_iter()
+                            .flatten()
+                            .filter_map(|(i, q)| Some((i, q.id?)))
+                            .collect();
+                        q.sort();
+                        book.qualities = q.into_iter().map(|(_, k)| k).collect();
+                    }
+                }
                 UPDATE_ITEMS => {
                     if let Ok((r, _)) = proto::UpdateItems::decode(payload, 0) {
                         for (k, it) in r.items.into_iter().flatten() {
@@ -392,9 +411,21 @@ impl Book {
                                         .filter_map(|t| Some((t.id?, t.quantity)))
                                         .collect(),
                                     tags: it.tag_indexes.unwrap_or_default(),
-                                    name: it.translation_properties.and_then(|t| t.name),
+                                    name: it
+                                        .translation_properties
+                                        .as_ref()
+                                        .and_then(|t| t.name.clone()),
+                                    name_args: it
+                                        .translation_properties
+                                        .iter()
+                                        .flat_map(|t| t.name_arguments.iter().flatten())
+                                        .filter_map(|(k, v)| {
+                                            Some((k.clone(), v.message_id.clone()?))
+                                        })
+                                        .collect(),
                                     max_stack: it.max_stack,
                                     max_durability: it.durability,
+                                    quality: it.quality_index,
                                     armor_slot: it.armor.as_ref().map(|a| a.armor_slot.0),
                                     usable: it.utility.as_ref().is_some_and(|u| u.usable),
                                     weapon_or_tool: it.weapon.is_some() || it.tool.is_some(),
@@ -738,6 +769,54 @@ impl Book {
         self.items.get(item).map_or(0.0, |i| i.max_durability)
     }
 
+    /// An item's own quality index (0 for an unknown item).
+    pub fn quality_of(&self, item: &str) -> i32 {
+        self.items.get(item).map_or(0, |i| i.quality)
+    }
+
+    /// The index of a quality by key (any case).
+    pub fn quality_index(&self, key: &str) -> Option<i32> {
+        self.qualities
+            .iter()
+            .position(|k| k.eq_ignore_ascii_case(key))
+            .map(|i| i as i32)
+    }
+
+    /// The qualities' keys in the order the official asset map lists
+    /// them (what "did you mean" lists tie-break on): an open hash table
+    /// on the keys lower-cased, 32 slots to start with, read from its last
+    /// slot down.
+    pub fn quality_keys(&self) -> Vec<String> {
+        let mut size = 32usize;
+        fn place<'a>(slots: &mut [Option<&'a String>], k: &'a String, size: usize) {
+            let h = k
+                .chars()
+                .flat_map(|c| c.to_lowercase())
+                .fold(0u32, |h, c| h.wrapping_mul(31).wrapping_add(c as u32));
+            let m = h.wrapping_mul(0x9E37_79B9);
+            let mut pos = ((m ^ (m >> 16)) as usize) & (size - 1);
+            while slots[pos].is_some() {
+                pos = (pos + 1) & (size - 1);
+            }
+            slots[pos] = Some(k);
+        }
+        let mut slots: Vec<Option<&String>> = vec![None; size];
+        let mut count = 0usize;
+        for k in &self.qualities {
+            place(&mut slots, k, size);
+            count += 1;
+            if count >= size * 3 / 4 {
+                let old: Vec<&String> = slots.iter().rev().flatten().copied().collect();
+                size *= 2;
+                slots = vec![None; size];
+                for k in old {
+                    place(&mut slots, k, size);
+                }
+            }
+        }
+        slots.into_iter().rev().flatten().cloned().collect()
+    }
+
     /// Whether there is such an item (anything goes without the item
     /// registry, as in tests).
     pub fn known(&self, item: &str) -> bool {
@@ -754,7 +833,9 @@ impl Book {
     /// A new stack of `item` at full durability, as the official server
     /// makes one from an item id.
     pub fn stack(&self, item: &str, n: i32) -> crate::inventory::Stack {
-        crate::inventory::Stack::new(item, n, self.max_durability(item))
+        let mut s = crate::inventory::Stack::new(item, n, self.max_durability(item));
+        s.quality = self.quality_of(item);
+        s
     }
 
     /// Most of an item in one slot (the official default 100 for an unknown
@@ -773,6 +854,21 @@ impl Book {
             .get(item)
             .and_then(|i| i.name.clone())
             .unwrap_or_else(|| format!("server.items.{item}.name"))
+    }
+
+    /// The item's name as a message with its arguments (a recipe page
+    /// carries the name of what it teaches).
+    pub fn item_msg(&self, item: &str) -> Msg {
+        let mut m = Msg::key(&self.item_name(item));
+        for (k, v) in self
+            .items
+            .get(item)
+            .map(|i| &i.name_args[..])
+            .unwrap_or(&[])
+        {
+            m = m.msg(k, Msg::key(v));
+        }
+        m
     }
 
     /// A sound event index by name, 0 when unknown.
@@ -1568,6 +1664,33 @@ mod tests {
     }
 
     #[test]
+    fn item_names_carry_their_arguments() {
+        let mut b = book();
+        b.items.insert(
+            "Recipe_Bench".into(),
+            ItemInfo {
+                name: Some("server.items.RecipeItem.name".into()),
+                name_args: vec![("itemName".into(), "server.items.Bench.name".into())],
+                ..Default::default()
+            },
+        );
+        let m = b.item_msg("Recipe_Bench").into_inner();
+        assert_eq!(
+            m.message_id.as_deref(),
+            Some("server.items.RecipeItem.name")
+        );
+        let args = m.message_params.unwrap();
+        assert_eq!(args.len(), 1);
+        assert_eq!(args[0].0, "itemName");
+        assert_eq!(
+            args[0].1.message_id.as_deref(),
+            Some("server.items.Bench.name")
+        );
+        // A plain item has none.
+        assert!(b.item_msg("Log").into_inner().message_params.is_none());
+    }
+
+    #[test]
     fn units_resources_and_items() {
         use crate::inventory::Stack;
         let b = book();
@@ -1795,5 +1918,34 @@ mod tests {
         }
         assert_eq!(k.ids(), listed);
         assert_eq!(Known::parse(&k.text()), k);
+    }
+
+    #[test]
+    fn quality_keys_follow_the_asset_map() {
+        let b = Book {
+            qualities: [
+                "Default",
+                "Common",
+                "Debug",
+                "Developer",
+                "Epic",
+                "Junk",
+                "Legendary",
+                "Rare",
+                "Technical",
+                "Template",
+                "Tool",
+                "Uncommon",
+            ]
+            .map(String::from)
+            .to_vec(),
+            ..Default::default()
+        };
+        let k = b.quality_keys();
+        assert_eq!(
+            k[..5],
+            ["Tool", "Technical", "Rare", "Legendary", "Uncommon"]
+        );
+        assert_eq!(b.quality_index("epic"), Some(4));
     }
 }

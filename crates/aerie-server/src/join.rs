@@ -1475,6 +1475,10 @@ fn client_packet(f: &Frame, hub: &Hub, client_id: i32, ready: &mut Ready, seen: 
         world::id::CLIENT_OPEN_WINDOW => Some(hub.client_open_window(client_id, &f.payload)),
         world::id::SEND_WINDOW_ACTION => Some(hub.window_action(client_id, &f.payload)),
         world::id::CLOSE_WINDOW => Some(hub.close_window(client_id, &f.payload)),
+        world::id::CUSTOM_PAGE_EVENT => {
+            hub.custom_page_event(client_id, &f.payload);
+            Some(Ok(()))
+        }
         world::id::SET_CREATIVE_ITEM | world::id::SMART_GIVE_CREATIVE_ITEM => {
             Some(hub.creative_item(client_id, f.id, &f.payload))
         }

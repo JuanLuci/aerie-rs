@@ -173,30 +173,59 @@ pub const PUT_ALL: i32 = 1;
 pub const QUICK_STACK: i32 = 2;
 pub const SORT: i32 = 3;
 
-/// One slot's content: an item, how many, and its durability (the
-/// official `ItemStack`: a new stack starts at the item's
-/// `MaxDurability`; a max of 0 never wears).
+/// One slot's content: an item, how many, its durability (the official
+/// `ItemStack`: a new stack starts at the item's `MaxDurability`; a max of
+/// 0 never wears), its quality and its metadata (spec 14).
 #[derive(Clone, Debug, PartialEq)]
 pub struct Stack {
     pub item: String,
     pub n: i32,
     pub durability: f64,
     pub max: f64,
+    /// The quality index the stack counts as: the override, else the
+    /// item's own. Stacks of different quality do not merge.
+    pub quality: i32,
+    /// The quality was set on the stack itself: only then it is sent (an
+    /// item's own quality is sent as -1).
+    pub quality_set: bool,
+    /// A document kept with the stack (display name, stored block state,
+    /// anything else): stacks merge only when theirs are equal.
+    pub metadata: Option<std::sync::Arc<crate::meta::Doc>>,
 }
 
 impl Stack {
-    /// A new stack at full durability.
+    /// A new stack at full durability, with its item's own quality
+    /// (`quality`) and no metadata.
     pub fn new(item: &str, n: i32, max: f64) -> Self {
         Self {
             item: item.to_owned(),
             n,
             durability: max,
             max,
+            quality: 0,
+            quality_set: false,
+            metadata: None,
         }
     }
 
     pub fn with_n(&self, n: i32) -> Self {
         Self { n, ..self.clone() }
+    }
+
+    /// The same stack with a quality of its own.
+    pub fn with_quality(&self, quality: i32) -> Self {
+        Self {
+            quality,
+            quality_set: true,
+            ..self.clone()
+        }
+    }
+
+    pub fn with_metadata(&self, doc: Option<crate::meta::Doc>) -> Self {
+        Self {
+            metadata: doc.map(std::sync::Arc::new),
+            ..self.clone()
+        }
     }
 
     pub fn unbreakable(&self) -> bool {
@@ -215,9 +244,14 @@ impl Stack {
         }
     }
 
-    /// The official stacking rule: same item, durability and max.
+    /// The official stacking rule: same item, durability, max, quality
+    /// and metadata.
     pub fn stacks_with(&self, o: &Stack) -> bool {
-        self.item == o.item && self.durability == o.durability && self.max == o.max
+        self.item == o.item
+            && self.durability == o.durability
+            && self.max == o.max
+            && self.quality == o.quality
+            && self.metadata == o.metadata
     }
 
     pub fn packet(&self) -> proto::ItemWithAllMetadata {
@@ -226,9 +260,9 @@ impl Stack {
             quantity: self.n,
             durability: self.durability,
             max_durability: self.max,
-            quality: -1,
+            quality: if self.quality_set { self.quality } else { -1 },
             override_dropped_item_animation: false,
-            metadata: None,
+            metadata: self.metadata.as_ref().map(|m| m.to_json()),
         }
     }
 }
@@ -533,7 +567,9 @@ impl Inventory {
                     }
                     let have = here.as_ref().map_or(0, |h| h.n);
                     let k = n.min(max - have);
-                    self.set(sec, i, Some(st.with_n(have + k)));
+                    // Joining a stack keeps that stack's own data.
+                    let base = here.as_ref().unwrap_or(st);
+                    self.set(sec, i, Some(base.with_n(have + k)));
                     n -= k;
                 }
             }
@@ -1080,15 +1116,25 @@ impl Inventory {
         }
     }
 
-    /// Text form for saving: `section slot item quantity durability max`
-    /// per line.
+    /// Text form for saving: `section slot item quantity durability max
+    /// quality metadata` per line (the quality is `-` unless the stack has
+    /// its own, the metadata `-` or the document in its exact text, hex).
     pub fn to_text(&self) -> String {
         let mut s = String::new();
         for (id, v) in &self.sections {
             for (i, x) in v.iter().enumerate() {
                 if let Some(st) = x {
+                    let q = if st.quality_set {
+                        st.quality.to_string()
+                    } else {
+                        "-".to_owned()
+                    };
+                    let m = match &st.metadata {
+                        Some(d) => d.to_exact().bytes().map(|b| format!("{b:02x}")).collect(),
+                        None => "-".to_owned(),
+                    };
                     s += &format!(
-                        "{id} {i} {} {} {} {}\n",
+                        "{id} {i} {} {} {} {} {q} {m}\n",
                         st.item, st.n, st.durability, st.max
                     );
                 }
@@ -1098,8 +1144,13 @@ impl Inventory {
     }
 
     /// Reads [`Self::to_text`]; lines saved before durability was kept get
-    /// the item's full durability from `max_of`.
-    pub fn from_text(text: &str, max_of: impl Fn(&str) -> f64) -> Self {
+    /// the item's full durability from `max_of`, and a stack without its own
+    /// quality gets the item's from `quality_of`.
+    pub fn from_text(
+        text: &str,
+        max_of: impl Fn(&str) -> f64,
+        quality_of: impl Fn(&str) -> i32,
+    ) -> Self {
         let mut inv = Self::default();
         for l in text.lines() {
             let w: Vec<&str> = l.split_whitespace().collect();
@@ -1110,15 +1161,31 @@ impl Inventory {
             let (Ok(sec), Ok(slot), Ok(n)) = (sec.parse(), slot.parse(), n.parse()) else {
                 continue;
             };
-            let st = match w[..] {
-                [_, _, _, _, d, m] => Stack {
-                    item: item.to_owned(),
-                    n,
+            let mut st = match w[..] {
+                [_, _, _, _, d, m, ..] => Stack {
                     durability: d.parse().unwrap_or(0.0),
                     max: m.parse().unwrap_or(0.0),
+                    ..Stack::new(item, n, 0.0)
                 },
                 _ => Stack::new(item, n, max_of(item)),
             };
+            st.quality = quality_of(item);
+            if let [_, _, _, _, _, _, q, m] = w[..] {
+                if let Ok(q) = q.parse() {
+                    st.quality = q;
+                    st.quality_set = true;
+                }
+                if m != "-" {
+                    let bytes: Vec<u8> = (0..m.len() / 2)
+                        .filter_map(|i| u8::from_str_radix(m.get(i * 2..i * 2 + 2)?, 16).ok())
+                        .collect();
+                    if let Ok(text) = String::from_utf8(bytes)
+                        && let Ok(doc) = crate::meta::parse(&text)
+                    {
+                        st.metadata = Some(std::sync::Arc::new(doc));
+                    }
+                }
+            }
             inv.set(sec, slot, Some(st));
         }
         inv
@@ -1292,13 +1359,49 @@ mod tests {
         let mut inv = Inventory::default();
         inv.set(STORAGE, 0, s("Stone", 3));
         inv.set(HOTBAR, 1, s("Wood", 3));
-        assert!(inv.to_text().contains("-2 0 Stone 3 0 0"));
-        let back = Inventory::from_text(&inv.to_text(), |_| 9.0);
+        assert!(inv.to_text().contains("-2 0 Stone 3 0 0 - -"));
+        let back = Inventory::from_text(&inv.to_text(), |_| 9.0, |_| 0);
         assert_eq!(back.get(STORAGE, 0), s("Stone", 3));
-        let old = Inventory::from_text("-1 0 Axe 1\n", |_| 9.0);
+        let old = Inventory::from_text("-1 0 Axe 1\n", |_| 9.0, |_| 0);
         assert_eq!(old.get(HOTBAR, 0), Some(Stack::new("Axe", 1, 9.0)));
         assert_eq!(inv.take(HOTBAR, 1, 10), s("Wood", 3));
         assert_eq!(inv.get(HOTBAR, 1), None);
+    }
+
+    #[test]
+    fn quality_and_metadata_decide_stacking() {
+        let plain = Stack::new("Wood", 1, 0.0);
+        let doc = |t: &str| crate::meta::parse(t).unwrap();
+        let named = plain.with_metadata(Some(doc(r#"{"Name":"x"}"#)));
+        let reordered = plain.with_metadata(Some(doc(r#"{"b":1,"a":2}"#)));
+        let same = plain.with_metadata(Some(doc(r#"{"a":2, "b":1}"#)));
+        assert!(!plain.stacks_with(&named));
+        assert!(reordered.stacks_with(&same));
+        // An override equal to the item's own quality still merges, and is
+        // sent; the item's own quality is not.
+        let own = plain.with_quality(0);
+        assert!(plain.stacks_with(&own));
+        assert_eq!(plain.packet().quality, -1);
+        assert_eq!(own.packet().quality, 0);
+        assert!(!plain.stacks_with(&plain.with_quality(8)));
+        assert_eq!(named.packet().metadata.as_deref(), Some(r#"{"Name": "x"}"#));
+        // Joining a stack keeps what it already holds.
+        let mut inv = Inventory::default();
+        inv.add(&reordered, 100);
+        inv.add_to(&T, &[HOTBAR], &same);
+        assert_eq!(inv.get(HOTBAR, 0).unwrap().n, 2);
+        assert_eq!(inv.get(HOTBAR, 0).unwrap().metadata, reordered.metadata);
+    }
+
+    #[test]
+    fn saves_quality_and_metadata() {
+        let mut inv = Inventory::default();
+        let st = Stack::new("Wood", 3, 0.0)
+            .with_quality(8)
+            .with_metadata(crate::meta::parse(r#"{"a":{"$numberLong":"5"},"n":"x y"}"#).ok());
+        inv.set(STORAGE, 0, Some(st.clone()));
+        let back = Inventory::from_text(&inv.to_text(), |_| 0.0, |_| 0);
+        assert_eq!(back.get(STORAGE, 0), Some(st));
     }
 
     #[test]
