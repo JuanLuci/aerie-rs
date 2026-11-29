@@ -45,6 +45,7 @@ mod teleport;
 mod terrain;
 mod tls;
 mod trig;
+mod windows;
 mod world;
 
 use std::{net::SocketAddr, path::PathBuf, sync::Arc};
