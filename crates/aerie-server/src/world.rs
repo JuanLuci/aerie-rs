@@ -5295,7 +5295,7 @@ impl Hub {
                     e.inv_dirty.extend(changed);
                     left
                 };
-                let name = Msg::key(&self.book.item_name(&key));
+                let name = self.book.item_msg(&key);
                 let msg = if left > 0 {
                     Msg::key("server.commands.give.insufficientInvSpace").int("quantity", qty)
                 } else if own {
