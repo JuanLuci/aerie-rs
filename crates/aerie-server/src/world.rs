@@ -5276,7 +5276,10 @@ impl crate::teleport::Host for Hub {
 
     fn name(&self, id: i32) -> String {
         let g = self.inner.lock().unwrap();
-        g.players.get(&id).map(|e| e.name.clone()).unwrap_or_default()
+        g.players
+            .get(&id)
+            .map(|e| e.name.clone())
+            .unwrap_or_default()
     }
 
     fn pose(&self, id: i32) -> Option<crate::teleport::Pose> {
@@ -5285,10 +5288,10 @@ impl crate::teleport::Host for Hub {
         let p = e.position.as_ref()?;
         // A player that has not turned yet faces the spawn's way.
         let dir = |d: &Option<proto::Direction>| {
-            d.as_ref().map_or(
-                [0.0, crate::teleport::SPAWN_HEAD[1], 0.0],
-                |d| [d.pitch, d.yaw, d.roll],
-            )
+            d.as_ref()
+                .map_or([0.0, crate::teleport::SPAWN_HEAD[1], 0.0], |d| {
+                    [d.pitch, d.yaw, d.roll]
+                })
         };
         Some(crate::teleport::Pose {
             pos: [p.x, p.y, p.z],
@@ -5614,21 +5617,45 @@ mod tests {
     }
 
     #[test]
-    fn tp_relative_and_pos() {
+    fn tp_moves_the_player_and_relative_words_follow_it() {
         let hub = Hub::default();
         let (a, mut ra) = hub.join("Ana", uuid::Uuid::from_u128(1));
-        hub.chat(a, &chat("/tp ~ 10 ~")).unwrap();
-        hub.run_commands();
-        assert_eq!(
-            texts(&mut ra).last().unwrap(),
-            "Usage: /tp <x> <y> <z> (numbers, or ~ for relative)"
-        );
+        // The player stands somewhere before it is moved.
+        let m = proto::ClientMovement {
+            absolute_position: Some(proto::Position {
+                x: 10.0,
+                y: 20.0,
+                z: 30.0,
+            }),
+            ..Default::default()
+        };
+        hub.movement(a, &packet(id::CLIENT_MOVEMENT, &m).unwrap().1)
+            .unwrap();
+        texts(&mut ra);
+        // Absolute: a `ClientTeleport` and the answer.
         hub.chat(a, &chat("/tp 1 2 3")).unwrap();
         hub.run_commands();
-        assert_eq!(texts(&mut ra), ["#109", "Teleported to 1.0 2.0 3.0"]);
+        let got = texts(&mut ra);
+        assert_eq!(got.len(), 2, "{got:?}");
+        assert_eq!(got[0], "#109");
+        assert!(got[1].starts_with("server.commands.teleport.teleportedToCoordinates"));
+        let p = hub.position(a).unwrap();
+        assert_eq!((p.x, p.y, p.z), (1.0, 2.0, 3.0));
+        // Relative to where the player is now.
         hub.chat(a, &chat("/tp ~5 ~ ~-1")).unwrap();
         hub.run_commands();
-        assert_eq!(texts(&mut ra), ["#109", "Teleported to 6.0 2.0 2.0"]);
+        texts(&mut ra);
+        let p = hub.position(a).unwrap();
+        assert_eq!((p.x, p.y, p.z), (6.0, 2.0, 2.0));
+        // Words that are no coordinates move nobody.
+        hub.chat(a, &chat("/tp 1 abc 3")).unwrap();
+        hub.run_commands();
+        let got = texts(&mut ra);
+        assert_eq!(got.len(), 1, "{got:?}");
+        assert!(got[0].starts_with("server.commands.parsing"));
+        let p = hub.position(a).unwrap();
+        assert_eq!((p.x, p.y, p.z), (6.0, 2.0, 2.0));
+        // `/pos` still answers with the position.
         hub.chat(a, &chat("/pos")).unwrap();
         hub.run_commands();
         assert_eq!(texts(&mut ra), ["You are at 6.0 2.0 2.0"]);

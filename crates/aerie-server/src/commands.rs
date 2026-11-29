@@ -974,7 +974,7 @@ fn tree() -> &'static Vec<Node> {
             )
             .sub(who(Node::new("zone", "server.commands.player.zone.desc")));
 
-        // Teleport (spec 30). The rotation options are listed in the order
+        // Teleport (spec 31). The rotation options are listed in the order
         // the official usage prints them.
         let at = |n: Node| {
             n.req("x", Ty::Dbl, "server.commands.teleport.x.desc")
@@ -999,13 +999,15 @@ fn tree() -> &'static Vec<Node> {
                     .done(),
             )
             .variant(
-                roll(yaw(pitch(at(
-                    Node::new("", "server.commands.teleport.toCoordinates.desc").req(
-                        "player",
-                        Ty::Player,
-                        "server.commands.teleport.targetPlayer.desc",
-                    ),
-                ))))
+                roll(yaw(pitch(at(Node::new(
+                    "",
+                    "server.commands.teleport.toCoordinates.desc",
+                )
+                .req(
+                    "player",
+                    Ty::Player,
+                    "server.commands.teleport.targetPlayer.desc",
+                )))))
                 .done(),
             )
             .variant(
@@ -1035,11 +1037,7 @@ fn tree() -> &'static Vec<Node> {
             .sub(Node::new("top", "server.commands.top.desc").done())
             .sub(
                 Node::new("back", "server.commands.teleport.recent.desc")
-                    .opt(
-                        "count",
-                        Ty::Int,
-                        "server.commands.teleport.back.count.desc",
-                    )
+                    .opt("count", Ty::Int, "server.commands.teleport.back.count.desc")
                     .done(),
             )
             .sub(
@@ -1053,16 +1051,15 @@ fn tree() -> &'static Vec<Node> {
             )
             .sub(Node::new("history", "server.commands.teleport.dump.desc").done())
             .sub(
-                who(
-                    Node::new("world", "server.commands.worldport.desc").req(
-                        "worldName",
-                        Ty::World,
-                        "server.commands.worldport.worldName.desc",
-                    ),
-                )
+                who(Node::new("world", "server.commands.worldport.desc").req(
+                    "worldName",
+                    Ty::World,
+                    "server.commands.worldport.worldName.desc",
+                ))
                 .done(),
             );
-        let spawn_index = |n: Node| n.opt("spawnIndex", Ty::Int, "server.commands.spawn.index.desc");
+        let spawn_index =
+            |n: Node| n.opt("spawnIndex", Ty::Int, "server.commands.spawn.index.desc");
         let spawn = spawn_index(
             Node::new("spawn", "server.commands.spawn.desc")
                 .perm("hytale.command.spawn.self")
@@ -1140,15 +1137,7 @@ fn tree() -> &'static Vec<Node> {
             .perm("hytale.system.command.who")
             .done();
         vec![
-            block,
-            gamemode,
-            give,
-            help,
-            player,
-            spawn,
-            tp,
-            warp,
-            who_cmd,
+            block, gamemode, give, help, player, spawn, tp, warp, who_cmd,
         ]
     })
 }

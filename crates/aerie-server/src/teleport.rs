@@ -287,7 +287,11 @@ impl Look {
 
 /// Degrees of a rotation in radians, or of the head when it was NaN.
 fn degrees(r: f32, head: f32) -> f64 {
-    f64::from(if r.is_nan() { head * TO_DEG } else { r * TO_DEG })
+    f64::from(if r.is_nan() {
+        head * TO_DEG
+    } else {
+        r * TO_DEG
+    })
 }
 
 // ---------------------------------------------------------------------
@@ -317,7 +321,11 @@ impl Acks {
         // The client holds positions as 32-bit floats: about half an ulp of
         // each coordinate more than the fixed tolerance.
         let ulp = |v: f64| {
-            let e = if v == 0.0 { -1022 } else { v.abs().log2().floor() as i32 };
+            let e = if v == 0.0 {
+                -1022
+            } else {
+                v.abs().log2().floor() as i32
+            };
             2f64.powi(e - 24)
         };
         let precision = (0..3).map(|i| ulp(at[i]).powi(2)).sum::<f64>().sqrt();
@@ -700,12 +708,14 @@ impl State {
 
     /// Where `x y z` (words `at..at+3`) are for a player at `now`.
     fn place(h: &dyn Host, a: &Args, at: usize, now: &Pose) -> Result<[f64; 3], Msg> {
-        let c = |i: usize| Coord::parse(a.word(at + i)).unwrap_or(Coord {
-            value: 0.0,
-            height: false,
-            relative: false,
-            chunk: false,
-        });
+        let c = |i: usize| {
+            Coord::parse(a.word(at + i)).unwrap_or(Coord {
+                value: 0.0,
+                height: false,
+                relative: false,
+                chunk: false,
+            })
+        };
         let (cx, cy, cz) = (c(0), c(1), c(2));
         let x = cx.xz(now.pos[0]);
         let z = cz.xz(now.pos[2]);
@@ -811,7 +821,11 @@ impl State {
             };
             h.notify(id, n);
         }
-        let raw = |n: &str| a.opt(n).and_then(|v| RelFloat::parse(v).ok()).map_or(0.0, |r| r.value);
+        let raw = |n: &str| {
+            a.opt(n)
+                .and_then(|v| RelFloat::parse(v).ok())
+                .map_or(0.0, |r| r.value)
+        };
         let m = if look.any() {
             Msg::key("server.commands.teleport.teleportEveryoneWithLook")
                 .text("world", WORLD)
@@ -842,10 +856,7 @@ impl State {
         let Some(now) = h.pose(me) else { return };
         let (bx, bz) = (now.pos[0].floor() as i32, now.pos[2].floor() as i32);
         let Some(y) = h.top(bx, bz) else {
-            return h.say(
-                me,
-                Msg::key("server.commands.teleport.top.noSurface"),
-            );
+            return h.say(me, Msg::key("server.commands.teleport.top.noSurface"));
         };
         self.remember(me, now.pos, now.head, "Underground");
         h.move_to(
@@ -869,13 +880,11 @@ impl State {
             return h.say(me, red(Msg::key("server.modules.command.runtimeError")));
         }
         let Some(now) = h.pose(me) else { return };
-        let went = self
-            .history
-            .lock()
-            .unwrap()
-            .entry(me)
-            .or_default()
-            .go(forward, count as usize, (now.pos, now.head));
+        let went = self.history.lock().unwrap().entry(me).or_default().go(
+            forward,
+            count as usize,
+            (now.pos, now.head),
+        );
         match went {
             Went::NotFurther => h.say(
                 me,
@@ -916,13 +925,7 @@ impl State {
     }
 
     fn tp_history(&self, h: &dyn Host, me: i32) {
-        let (b, f) = self
-            .history
-            .lock()
-            .unwrap()
-            .entry(me)
-            .or_default()
-            .sizes();
+        let (b, f) = self.history.lock().unwrap().entry(me).or_default().sizes();
         if b == 0 && f == 0 {
             h.say(me, Msg::key("server.commands.teleport.history.empty"));
         } else {
@@ -1267,7 +1270,9 @@ mod tests {
             self.said.borrow_mut().push((id, key(&m)));
         }
         fn notify(&self, id: i32, m: Msg) {
-            self.said.borrow_mut().push((id, format!("notify {}", key(&m))));
+            self.said
+                .borrow_mut()
+                .push((id, format!("notify {}", key(&m))));
         }
         fn top(&self, _x: i32, _z: i32) -> Option<i32> {
             Some(60)
@@ -1286,7 +1291,10 @@ mod tests {
         let s = State::default();
         let h = Fake::new();
         let said = run(&s, &h, 1, "tp 10 20 30");
-        assert_eq!(said[0].1, "server.commands.teleport.teleportedToCoordinates");
+        assert_eq!(
+            said[0].1,
+            "server.commands.teleport.teleportedToCoordinates"
+        );
         assert_eq!(h.pose(1).unwrap().pos, [10.0, 20.0, 30.0]);
         run(&s, &h, 1, "tp Bia");
         assert_eq!(h.pose(1).unwrap().pos, [0.0; 3]);
@@ -1300,7 +1308,10 @@ mod tests {
         assert_eq!(h.pose(1).unwrap().pos, [10.0, 20.0, 30.0]);
         // Bia to Ana, and the other forms.
         let said = run(&s, &h, 1, "tp Bia Ana");
-        assert_eq!(said[0].1, "server.commands.teleport.teleportedOtherToPlayer");
+        assert_eq!(
+            said[0].1,
+            "server.commands.teleport.teleportedOtherToPlayer"
+        );
         assert_eq!(h.pose(2).unwrap().pos, [10.0, 20.0, 30.0]);
         run(&s, &h, 1, "tp Bia ~1 ~ ~ --yaw=90");
         assert_eq!(h.pose(2).unwrap().pos, [11.0, 20.0, 30.0]);
@@ -1315,14 +1326,32 @@ mod tests {
     fn warps_commands() {
         let s = State::default();
         let h = Fake::new();
-        assert_eq!(run(&s, &h, 1, "warp list --page=1")[0].1, "server.commands.teleport.warp.noWarps");
+        assert_eq!(
+            run(&s, &h, 1, "warp list --page=1")[0].1,
+            "server.commands.teleport.warp.noWarps"
+        );
         run(&s, &h, 1, "warp set Camp");
-        assert_eq!(run(&s, &h, 1, "warp set list")[0].1, "server.commands.teleport.warp.reservedKeyword");
+        assert_eq!(
+            run(&s, &h, 1, "warp set list")[0].1,
+            "server.commands.teleport.warp.reservedKeyword"
+        );
         run(&s, &h, 1, "tp 3 3 3");
-        assert_eq!(run(&s, &h, 1, "warp camp")[0].1, "server.commands.teleport.warp.warpedTo");
+        assert_eq!(
+            run(&s, &h, 1, "warp camp")[0].1,
+            "server.commands.teleport.warp.warpedTo"
+        );
         assert_eq!(h.pose(1).unwrap().pos, [0.0; 3]);
-        assert_eq!(run(&s, &h, 1, "warp list --page=2")[0].1, "server.commands.teleport.warp.pageNumTooHigh");
-        assert_eq!(run(&s, &h, 1, "warp remove CAMP")[0].1, "server.commands.teleport.warp.removedWarp");
-        assert_eq!(run(&s, &h, 1, "warp go camp")[0].1, "server.commands.teleport.warp.unknownWarp");
+        assert_eq!(
+            run(&s, &h, 1, "warp list --page=2")[0].1,
+            "server.commands.teleport.warp.pageNumTooHigh"
+        );
+        assert_eq!(
+            run(&s, &h, 1, "warp remove CAMP")[0].1,
+            "server.commands.teleport.warp.removedWarp"
+        );
+        assert_eq!(
+            run(&s, &h, 1, "warp go camp")[0].1,
+            "server.commands.teleport.warp.unknownWarp"
+        );
     }
 }
