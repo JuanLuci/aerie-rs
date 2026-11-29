@@ -167,10 +167,87 @@ If several tools menu assets exist, the official order between assets is
 its hash map order; Aerie sorts by asset name (the stock game has one).
 
 The official server's `SetActiveSlot` disconnect on invalid requests is
-still ignored (decision for the owner). A stack's metadata (display name,
-stored block state) and quality override are not kept, stacked on or sent
-(the quality is always sent as -1, no metadata): this is its own issue.
-Nothing else is known to differ.
+still ignored (decision for the owner). Stacks that come from a client
+packet (`SetCreativeItem`, `DropCreativeItem`, `SmartGiveCreativeItem`) are
+still rebuilt from the item name and quantity alone: whatever quality or
+metadata the packet carries is dropped. Stacks saved inside containers and
+benches (not in a player's inventory) keep no quality override and no
+metadata. The metadata reader and writer do not cover: the other extended and shell
+forms (binary, regular expression, timestamp, decimal, min and max key,
+symbol, code, `Date(…)`, `UUID(…)` and so on: they fail with a message that
+is not the official one), characters the writer should escape because they are
+unassigned in the Unicode version of the official runtime (only the ones
+listed are escaped), and unpaired surrogate escapes (they become the
+replacement character). `/give --durability` is not read. Nothing else is
+known to differ.
+
+## Quality and metadata of a stack
+
+A stack carries, besides its item, quantity and durability:
+
+- a **quality override**: the index of an item quality set on the stack
+  itself. Without one the stack counts as its item's own quality (the
+  item's `Quality`, index 0 when it names none);
+- a **metadata document**: a BSON document (display name, stored block
+  state, anything a feature writes). It can be absent, which differs from
+  an empty document.
+
+Stacking (every place that merges: moves, adding, double click, sort,
+take/put/quick stack, item entities merging on the ground) requires the
+same item, durability, max durability, effective quality (the override or
+else the item's own: an override equal to the item's own quality still
+merges) and equal metadata. Documents are equal when they hold the same
+names with equal values in any order; values of different kinds differ
+(the integer 1, the long 1 and the double 1.0 are three different values),
+NaN equals NaN, 0.0 differs from -0.0, and absent differs from empty.
+Joining an existing stack keeps that stack's own document and quality.
+
+On the wire (`ItemWithAllMetadata`) the quality is the override, or -1 when
+there is none (even if the item's own quality is not 0), and the metadata is
+the document as one line of relaxed extended JSON, or absent. The writer
+prints names in the order they were first written, `": "` after a name and
+`", "` between entries and array elements; integers as plain numbers, doubles
+as Java prints them (`1.0`, `1.0E-7`, `1.23456785E7`), NaN and infinities as
+`{"$numberDouble": "NaN"}`, dates as `{"$date": "…Z"}` ISO text when between
+the years 1970 and 9999 (milliseconds only when not zero, trailing zeros
+trimmed) and as `{"$date": {"$numberLong": "…"}}` otherwise, object ids
+as `{"$oid": "…"}`, `undefined` as `{"$undefined": true}`. Strings escape
+`"`, `\`, backspace, form feed, newline, carriage return and tab by letter,
+and control, format, line and paragraph separator, private use, unassigned and
+surrogate code units as `\u` plus four lowercase hex digits (so a character
+beyond the basic plane comes as two escapes); other characters, spaces of any
+width included, are written as they are.
+
+### Reading a document (`/give --metadata`)
+
+The reader is the lenient JSON reader of the BSON library: single or double
+quoted strings, unquoted names and words, a comma optional between members
+(but never first or doubled in a document; commas in arrays are skipped
+anywhere), text after the document ignored, numbers read by shape (digits
+only: 32 bit, or 64 bit when too big for that, or a Java parse error
+`For input string: "…"` when too big for 64 bit; a point or exponent:
+double; leading zeros allowed; `Infinity`, `-Infinity` and `NaN` allowed;
+`1.`, `.5`, `+1`, `0x10` are errors), `true`, `false`, `null`,
+`undefined`, the extended forms `$numberInt`, `$numberLong`, `$numberDouble`,
+`$date` (a number, a `$numberLong` or ISO text), `$oid` and `$undefined`, and
+the shell forms `NumberInt(…)`, `NumberLong(…)`, `ISODate("…")`,
+`ObjectId("…")`. A name starting with `$` that is not one of these is an
+ordinary name. A repeated name keeps its first place and takes the last
+value. The messages of a failure are the library's, for example
+`JSON reader was expecting a value but found '}'.`,
+`JSON reader was expecting a name but found '<eof>'.`,
+`JSON reader was expecting ':' but found '<eof>'.`,
+`Invalid JSON number`, `Invalid JSON input. Position: 6. Character: '+'.`
+(the position counts the character), `End of file in JSON string.`, and
+`readStartDocument can only be called when CurrentBSONType is DOCUMENT, not
+when CurrentBSONType is ARRAY.` when the text is not a document (also
+NULL, STRING, INT32, … and END_OF_DOCUMENT for empty text).
+
+In Aerie: `meta.rs` (reader, writer, equality), the stack's fields in
+`inventory.rs`, the item's quality index and the quality names from the
+registries in `crafting.rs`'s book. A saved inventory line ends with the
+quality (`-` when none) and the document in an exact text form (every number
+tagged with its kind), as hex.
 
 ## Core abilities leaving their slot
 
@@ -227,6 +304,16 @@ same (six tools in slots 0 to 5, capacity 23), the following tools-only
 packet has the same slots in the same order, the active slots are the
 same, and after `/gamemode creative` and `/gamemode adventure` the tools
 section is unchanged and no inventory is sent on either.
+
+Quality and metadata (`/give` with `--quality` and `--metadata` followed by
+moves, merges, sorts and a chest's quick stack, take all, put all and sort,
+`the decoded inventory packets compared section by section and slot by slot):
+the same sections, slots, quantities, qualities and metadata text, in the same
+order, on both servers. The
+documents compared: names and order, merging in any key order, integers of all
+three kinds, doubles, NaN and infinities, dates before 1970 and after 9999,
+object ids, unquoted names, single quotes, shell forms, escapes of the
+characters listed above; and every failure message above.
 
 ## Kept between sessions
 

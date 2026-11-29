@@ -24,11 +24,16 @@ pub trait Env {
     fn block_key(&self, name: &str) -> Option<String>;
     /// An item by key.
     fn item_key(&self, name: &str) -> Option<String>;
+    /// An item quality by key (any case); `None` when there is no such one.
+    /// A world without the registry (tests) answers with the input.
+    fn quality_key(&self, name: &str) -> Option<String>;
     /// An entity stat by key (any case).
     fn stat_key(&self, name: &str) -> Option<String>;
     /// Every block key, for the "did you mean" hints.
     fn block_keys(&self) -> Vec<String>;
     fn item_keys(&self) -> Vec<String>;
+    /// Every item quality key, in the official asset map's order.
+    fn quality_keys(&self) -> Vec<String>;
     fn stat_keys(&self) -> Vec<String>;
 }
 
@@ -137,7 +142,7 @@ fn tokenize(input: &str) -> Result<Vec<String>, Msg> {
                 } else {
                     return Err(
                         Msg::key("server.commands.parsing.error.invalidEscapeForSymbol")
-                            .text("symbol", &next.to_string())
+                            .int("symbol", next as i32)
                             .int("index", i as i32 + 1)
                             .text("input", input)
                             .text("command", input),
@@ -1173,7 +1178,11 @@ fn check(ty: Ty, words: &[&str], env: &dyn Env) -> Result<Vec<String>, Vec<Msg>>
                 ])
             }
         }
-        Ty::Str | Ty::Quality => one(w.to_owned()),
+        Ty::Quality => match env.quality_key(w) {
+            Some(k) => one(k),
+            None => Err(not_found("ItemQuality", w, &env.quality_keys())),
+        },
+        Ty::Str => one(w.to_owned()),
         Ty::Stat => one(w.to_owned()),
         Ty::Pos | Ty::Coord => {
             for x in words {
@@ -1387,7 +1396,15 @@ fn run(
                 Ok(v) => {
                     // Aerie has one world: nothing to pass on.
                     if ty != Ty::World {
-                        opt_words.push(format!("--{}={}", o.name, v.join(" ")));
+                        let text = v.join(" ");
+                        // A document may hold spaces and quotes: the line
+                        // the world runs carries it as hex.
+                        let text = if o.name == "metadata" {
+                            text.bytes().map(|b| format!("{b:02x}")).collect()
+                        } else {
+                            text
+                        };
+                        opt_words.push(format!("--{}={}", o.name, text));
                     }
                 }
                 Err(m) => return Step::Fail(m),
@@ -1895,9 +1912,27 @@ mod tests {
         fn item_keys(&self) -> Vec<String> {
             self.block_keys()
         }
+        fn quality_key(&self, n: &str) -> Option<String> {
+            Some(n.to_owned())
+        }
+        fn quality_keys(&self) -> Vec<String> {
+            vec![]
+        }
         fn stat_keys(&self) -> Vec<String> {
             vec!["Health".into(), "Mana".into()]
         }
+    }
+
+    #[test]
+    fn metadata_travels_as_hex() {
+        let run = |l: &str| match handle(l, &W) {
+            Outcome::Run(r) => r,
+            _ => panic!("not run"),
+        };
+        assert_eq!(
+            run(r#"give Rock_Stone --metadata="{\"a\": 1}" --quality=Epic"#),
+            "give @s Rock_Stone --metadata=7b2261223a20317d --quality=Epic"
+        );
     }
 
     fn words(s: &str) -> Vec<String> {

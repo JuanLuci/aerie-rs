@@ -81,6 +81,10 @@ pub struct Item {
     /// The stack's durability and max (kept as it was dropped).
     pub durability: f64,
     pub max: f64,
+    /// Its quality and metadata (spec 14), kept as dropped.
+    pub quality: i32,
+    pub quality_set: bool,
+    pub metadata: Option<std::sync::Arc<crate::meta::Doc>>,
     pub pos: [f64; 3],
     pub vel: [f64; 3],
     pub merge_delay: f32,
@@ -103,6 +107,9 @@ impl Item {
             quantity: stack.n,
             durability: stack.durability,
             max: stack.max,
+            quality: stack.quality,
+            quality_set: stack.quality_set,
+            metadata: stack.metadata.clone(),
             pos,
             vel,
             merge_delay: MERGE_DELAY,
@@ -122,6 +129,9 @@ impl Item {
             n: self.quantity,
             durability: self.durability,
             max: self.max,
+            quality: self.quality,
+            quality_set: self.quality_set,
+            metadata: self.metadata.clone(),
         }
     }
 

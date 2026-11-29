@@ -3901,7 +3901,11 @@ impl Hub {
             })
             .map(|l| format!("{l}\n"))
             .collect();
-        Some(Inventory::from_text(&text, |i| self.book.max_durability(i)))
+        Some(Inventory::from_text(
+            &text,
+            |i| self.book.max_durability(i),
+            |i| self.book.quality_of(i),
+        ))
     }
 
     /// The active hotbar, utility and tools slots a player left with
@@ -4086,10 +4090,10 @@ impl Hub {
                         && i < slots.len()
                     {
                         slots[i] = Some(Stack {
-                            item: (*item).to_owned(),
-                            n,
                             durability: d.parse().unwrap_or(0.0),
                             max: m.parse().unwrap_or(0.0),
+                            quality: self.book.quality_of(item),
+                            ..Stack::new(item, n, 0.0)
                         });
                     }
                 } else if l.is_empty() {
@@ -5100,6 +5104,38 @@ impl Hub {
                     self.tell(id, &format!("No item is called {item}"));
                     return Ok(());
                 }
+                let mut stack = self.book.stack(&key, qty);
+                // The document is read before anything is given: a bad
+                // one stops the command.
+                let doc = rest
+                    .iter()
+                    .find_map(|a| a.strip_prefix("--metadata="))
+                    .map(|h| {
+                        let bytes: Vec<u8> = (0..h.len() / 2)
+                            .filter_map(|i| u8::from_str_radix(h.get(i * 2..i * 2 + 2)?, 16).ok())
+                            .collect();
+                        crate::meta::parse(&String::from_utf8_lossy(&bytes))
+                    });
+                match doc {
+                    Some(Ok(d)) => stack = stack.with_metadata(Some(d)),
+                    Some(Err(e)) => {
+                        self.send(
+                            id,
+                            Msg::key("server.commands.give.invalidMetadata")
+                                .text("error", &e)
+                                .packet()?,
+                        );
+                        return Ok(());
+                    }
+                    None => {}
+                }
+                if let Some(q) = rest
+                    .iter()
+                    .find_map(|a| a.strip_prefix("--quality="))
+                    .and_then(|q| self.book.quality_index(q))
+                {
+                    stack = stack.with_quality(q);
+                }
                 let left = {
                     let mut g = self.inner.lock().unwrap();
                     let Some((_, e)) = g.players.iter_mut().find(|(pid, e)| {
@@ -5120,7 +5156,7 @@ impl Hub {
                     };
                     let order = e.prefs.order_for(inventory::Items::kind(&items, &key));
                     let before = e.inv.clone();
-                    let left = e.inv.add_to(&items, &order, &self.book.stack(&key, qty));
+                    let left = e.inv.add_to(&items, &order, &stack);
                     let changed = e.inv.changed_since(&before);
                     e.inv_dirty.extend(changed);
                     left
@@ -5287,6 +5323,18 @@ impl crate::commands::Env for Hub {
             .cloned()
             .unwrap_or_else(|| name.to_owned());
         self.book.known(&key).then_some(key)
+    }
+
+    fn quality_key(&self, name: &str) -> Option<String> {
+        let keys = self.book.quality_keys();
+        if keys.is_empty() {
+            return Some(name.to_owned());
+        }
+        keys.into_iter().find(|k| k.eq_ignore_ascii_case(name))
+    }
+
+    fn quality_keys(&self) -> Vec<String> {
+        self.book.quality_keys()
     }
 
     fn stat_key(&self, name: &str) -> Option<String> {

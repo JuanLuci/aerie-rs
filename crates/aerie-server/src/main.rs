@@ -33,6 +33,7 @@ mod items;
 mod join;
 mod login;
 mod messages;
+mod meta;
 mod perf;
 mod playerlist;
 mod probe;
