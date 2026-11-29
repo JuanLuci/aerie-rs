@@ -294,7 +294,8 @@ pub struct Renderer {
     pub drawn: usize,
 }
 
-const UI_MAX: u64 = 4096;
+/// Room for the touch controls and a screenful of text.
+const UI_MAX: u64 = 1 << 16;
 
 impl Renderer {
     pub fn new(device: &wgpu::Device, format: wgpu::TextureFormat) -> Self {
@@ -586,6 +587,13 @@ impl Renderer {
         if !ui.is_empty() {
             queue.write_buffer(&self.ui_buf, 0, bytemuck::cast_slice(ui));
         }
+        // The controls and menus need the bind group too: until the real
+        // atlas comes, a single white pixel stands in (and no terrain is drawn).
+        let atlas_ready = self.atlas_tex.is_some();
+        if self.bind.is_none() {
+            self.set_atlas(device, queue, &[255; 4], (1, 1));
+            self.atlas_tex = None;
+        }
         let planes = frustum(&vp);
         let mut enc = device.create_command_encoder(&Default::default());
         {
@@ -620,8 +628,10 @@ impl Renderer {
             });
             self.drawn = 0;
             if let Some(bind) = &self.bind {
-                pass.set_pipeline(&self.pipeline);
                 pass.set_bind_group(0, bind, &[]);
+            }
+            if atlas_ready {
+                pass.set_pipeline(&self.pipeline);
                 for m in self.meshes.values() {
                     // A section's bounding sphere: 16 * sqrt(3).
                     if planes.iter().any(|p| p.dot(m.center.extend(1.0)) < -28.0) {
@@ -632,11 +642,12 @@ impl Renderer {
                     pass.draw_indexed(0..m.count, 0, 0..1);
                     self.drawn += 1;
                 }
-                if !ui.is_empty() {
-                    pass.set_pipeline(&self.ui_pipeline);
-                    pass.set_vertex_buffer(0, self.ui_buf.slice(..));
-                    pass.draw(0..ui.len() as u32, 0..1);
-                }
+            }
+            // The controls and the menus, with or without terrain under them.
+            if !ui.is_empty() {
+                pass.set_pipeline(&self.ui_pipeline);
+                pass.set_vertex_buffer(0, self.ui_buf.slice(..));
+                pass.draw(0..ui.len() as u32, 0..1);
             }
         }
         queue.submit([enc.finish()]);
@@ -679,6 +690,7 @@ pub fn render_to_pixels(
     eye: Vec3,
     yaw: f32,
     pitch: f32,
+    ui: &[UiVertex],
 ) -> Result<Vec<u8>> {
     let format = wgpu::TextureFormat::Rgba8UnormSrgb;
     let tex = g.device.create_texture(&wgpu::TextureDescriptor {
@@ -696,7 +708,7 @@ pub fn render_to_pixels(
         view_formats: &[],
     });
     let view = tex.create_view(&Default::default());
-    r.render(&g.device, &g.queue, &view, size, eye, yaw, pitch, &[]);
+    r.render(&g.device, &g.queue, &view, size, eye, yaw, pitch, ui);
     let row = (size.0 * 4).next_multiple_of(wgpu::COPY_BYTES_PER_ROW_ALIGNMENT);
     let buf = g.device.create_buffer(&wgpu::BufferDescriptor {
         label: Some("readback"),

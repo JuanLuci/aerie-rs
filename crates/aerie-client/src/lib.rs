@@ -6,8 +6,11 @@ mod blocks;
 mod config;
 mod gfx;
 mod input;
+mod menu;
 mod mesh;
 mod net;
+mod setup;
+mod text;
 mod world;
 
 pub use config::{Config, USAGE};
@@ -34,6 +37,7 @@ fn android_main(app: winit::platform::android::activity::AndroidApp) {
             .with_max_level(log::LevelFilter::Info)
             .with_tag("aerie"),
     );
+    // Public to the person (Android/data/<app>/files): the args file, and an Assets.zip put by hand.
     let dir = app.external_data_path();
     let args: Vec<String> = dir
         .as_ref()
@@ -47,8 +51,15 @@ fn android_main(app: winit::platform::android::activity::AndroidApp) {
             return;
         }
     };
+    // The account and the downloaded game files live in the app's private folder.
+    if cfg.data.is_none() {
+        cfg.data = app.internal_data_path();
+    }
     if cfg.assets.is_none() {
-        cfg.assets = dir.as_ref().map(|d| d.join("Assets.zip"));
+        cfg.assets = dir
+            .as_ref()
+            .map(|d| d.join("Assets.zip"))
+            .filter(|p| p.exists());
     }
     let mut b = winit::event_loop::EventLoop::builder();
     b.with_android_app(app);
