@@ -15,10 +15,15 @@ use crate::inventory::{self, Inventory, Stack};
 use crate::messages::Msg;
 
 mod admin;
+mod diagram;
+mod npcs;
+mod tier;
+mod time;
 
 /// Packet ids used here (gen/packets.tsv).
 pub mod id {
     pub const SET_GAME_MODE: u32 = 101;
+    pub const BUILDER_TOOLS_ENABLED_TOOLS: u32 = 432;
     pub const VIEW_RADIUS: u32 = 32;
     pub const CLIENT_MOVEMENT: u32 = 108;
     pub const CLIENT_TELEPORT: u32 = 109;
@@ -82,6 +87,8 @@ pub fn packet<T: Wire>(id: u32, p: &T) -> Result<Packet> {
 /// What the join takes from a player's saved data (spec 35).
 pub struct JoinData {
     pub creative: bool,
+    /// Whether it has been here before (its saved data was found).
+    pub returning: bool,
     /// The body and head rotation it left with, if it was here before.
     pub facing: Option<(proto::Direction, proto::Direction)>,
     /// Its active effects, for its first entity update.
@@ -108,6 +115,8 @@ struct Entry {
     inv: Inventory,
     /// Creative mode (the built world's default).
     creative: bool,
+    /// It has been here before: its saved data was found at the join.
+    returning: bool,
     /// How other players see this one (set on entering the world); its
     /// transform is kept current.
     view: Option<proto::EntityUpdate>,
@@ -209,6 +218,9 @@ struct ItemsView<'a> {
     )>,
     /// An open container: every slot takes and gives anything.
     container: bool,
+    /// An open diagram window: which of its slots take an item (the last
+    /// slot, the output, takes and gives nothing).
+    diagram: Option<Vec<bool>>,
 }
 
 /// The item facts processing needs (spec 16).
@@ -276,6 +288,13 @@ impl inventory::Items for ItemsView<'_> {
         if self.container {
             return true;
         }
+        if let Some(open) = &self.diagram {
+            return usize::try_from(slot)
+                .ok()
+                .and_then(|i| open.get(i))
+                .copied()
+                .unwrap_or(false);
+        }
         if let Some((cfg, recipes)) = self.processing {
             let pi = ProcItems {
                 book: self.book,
@@ -304,6 +323,9 @@ impl inventory::Items for ItemsView<'_> {
                 .is_some_and(|b| !self.book.structural_options(b, item).0.is_empty())
     }
     fn window_remove(&self, slot: i32) -> bool {
+        if let Some(open) = &self.diagram {
+            return usize::try_from(slot).is_ok_and(|i| i + 1 < open.len());
+        }
         self.container || self.processing.is_some() || slot == 0
     }
     fn output_start(&self) -> i32 {
@@ -351,6 +373,8 @@ pub struct Hub {
     eye_height: f64,
     /// When the last world tick ran.
     last_tick: Mutex<Option<std::time::Instant>>,
+    /// The world clock (spec 37).
+    time: Mutex<crate::worldtime::WorldTime>,
     /// Command lines waiting for the next tick (player, line without `/`).
     commands: Mutex<Vec<(i32, String)>>,
     /// What clients sent about their custom pages, run with the commands.
@@ -367,6 +391,8 @@ pub struct Hub {
     stat_types: crate::stats::Types,
     /// Interactions and root interactions as the server runs them.
     chains: crate::chains::Book,
+    /// NPC roles and their models (spec 37).
+    npc_book: crate::npc::Book,
     effects: crate::effects::Book,
     /// The teleport history of each player and the warps (spec 31).
     tp: crate::teleport::State,
@@ -452,6 +478,9 @@ struct Inner {
     processing: BTreeMap<Pos, crate::processing::State>,
     /// What blocks that hold items hold (spec 21).
     containers: BTreeMap<Pos, Vec<inventory::Slot>>,
+    /// Crafting bench blocks that were upgraded: level and what it took
+    /// (spec 09).
+    benches: BTreeMap<Pos, tier::BenchBlock>,
     /// Block state read from the world save, until its block is first
     /// ticked (spec 20).
     saved_states: BTreeMap<Pos, String>,
@@ -499,6 +528,8 @@ struct Inner {
     /// Inside a world tick (items made now start moving the next tick).
     in_tick: bool,
     next_item: i32,
+    /// Creatures made from NPC roles (spec 37).
+    npcs: BTreeMap<i32, crate::npc::Npc>,
 }
 
 impl Hub {
@@ -646,22 +677,6 @@ impl Hub {
         };
         drop(g);
         self.tell_msg(id, reply);
-    }
-
-    /// The time settings every player in the world gets when the gameplay
-    /// configuration changed them (checked at the start of a tick).
-    fn gameplay_step(&self, g: &Inner, out: &mut Outgoing) {
-        let Some(b) = self.gameplay.lock().unwrap().time_to_send() else {
-            return;
-        };
-        for (pid, e) in g.players.iter() {
-            if e.in_world {
-                out.to.push((
-                    *pid,
-                    (crate::join::settings_id::UPDATE_TIME_SETTINGS, b.clone()),
-                ));
-            }
-        }
     }
 
     /// The ground the world is made of (set once, by the first join).
@@ -1456,6 +1471,7 @@ impl Hub {
         let e = g.players.get(&id)?;
         Some(JoinData {
             creative: e.creative,
+            returning: e.returning,
             facing: e.spawn_facing.clone(),
             effects: e.effects.init().entity_effect_updates,
         })
@@ -1964,6 +1980,7 @@ impl Hub {
                         inv
                     },
                     creative: data.creative.unwrap_or(self.creative),
+                    returning: data.creative.is_some(),
                     view: None,
                     body: data.body.map(dir),
                     look: data.look.map(dir),
@@ -2168,6 +2185,17 @@ impl Hub {
             e.list_ready = false;
             let uuid = e.uuid;
             if let Some(p) = crate::playerlist::add(&all, crate::join::WORLD_UUID) {
+                out.to.push((pid, p));
+            }
+            // The builder tools it may use, right after the list: the
+            // assets have no builder tool a survival player could use, so
+            // the list is empty (spec 05).
+            if let Ok(p) = packet(
+                id::BUILDER_TOOLS_ENABLED_TOOLS,
+                &proto::BuilderToolsEnabledTools {
+                    tool_ids: Some(Vec::new()),
+                },
+            ) {
                 out.to.push((pid, p));
             }
             if let Some(me) = all.iter().find(|i| i.uuid == uuid)
@@ -2470,6 +2498,11 @@ impl Hub {
             .as_ref()
             .map(|(_, _, b)| self.book.processing_recipes(b, 1))
             .unwrap_or_default();
+        // A diagram bench's window: its input slots and the output.
+        let diag = e.window.as_ref().and_then(|w| {
+            let d = w.diagram.as_ref()?;
+            Some((w.id, d.slots(), d.accepts(), d.input.len()))
+        });
         let bench = window.as_ref().map(|(_, _, b)| b.clone());
         let proc_bench = proc_at.as_ref().map(|(_, _, b)| b.clone());
         let items = ItemsView {
@@ -2480,8 +2513,13 @@ impl Hub {
                 .as_ref()
                 .and_then(|b| Some((b.processing.as_ref()?, recipes.as_slice()))),
             container: cont_at.is_some(),
+            diagram: diag.as_ref().map(|d| d.2.clone()),
         };
         let mut wid = window.as_ref().map(|(i, _, _)| *i);
+        if let Some((did, slots, _, _)) = &diag {
+            e.inv.attach(*did, slots.clone());
+            wid = Some(*did);
+        }
         if let Some((cid, at)) = &cont_at
             && let Some(slots) = containers.get(at)
         {
@@ -2531,6 +2569,17 @@ impl Hub {
             if let Some(w) = e.window.as_mut() {
                 w.slots = st.slots();
                 w.dirty = true;
+            }
+        } else if let Some((did, _, _, n)) = &diag {
+            let slots = e.inv.detach(*did).unwrap_or_default();
+            let inventory_last = touched.last().is_some_and(|s| *s < 0);
+            let input: Vec<_> = slots.into_iter().take(*n).collect();
+            if let Some(d) = e.window.as_mut().and_then(|w| w.diagram.as_mut())
+                && d.input != input
+            {
+                d.input = input;
+                // What does not fit back is not dropped here yet (spec 09).
+                self.diagram_changed(e, id, &mut Outgoing::default(), inventory_last);
             }
         } else if let Some(wid) = wid {
             let slots = e.inv.detach(wid).unwrap_or_default();
@@ -2644,6 +2693,7 @@ impl Hub {
                 0 => w.input.clone(),
                 _ => w.options.get(i - 1).map(|(s, _)| s.clone()),
             },
+            crate::crafting::Kind::Diagram => w.diagram.as_ref()?.slots().get(i)?.clone(),
             _ => None,
         }
     }
@@ -2851,21 +2901,23 @@ impl Hub {
         }
         let found = {
             let b = self.block_in_world(x, y, z);
-            self.keys_by_id
-                .get(&b)
-                .and_then(|key| Some((key.clone(), self.book.bench(key)?.clone(), (x, y, z))))
+            // A bench in one of its states is the bench of its base block.
+            self.keys_by_id.get(&b).and_then(|key| {
+                let key = self.rules.base(b).map_or(key.as_str(), |b| b.key.as_str());
+                Some((key.to_owned(), self.book.bench(key)?.clone(), (x, y, z)))
+            })
         };
-        let Some((key, bench, at)) = found else {
+        let Some((key, mut bench, at)) = found else {
             return Ok(false);
         };
         let window_type = match proto::BenchType(bench.kind) {
             proto::BenchType::STRUCTURAL_CRAFTING => proto::WindowType::STRUCTURAL_CRAFTING,
             proto::BenchType::CRAFTING => proto::WindowType::BASIC_CRAFTING,
+            proto::BenchType::DIAGRAM_CRAFTING => proto::WindowType::DIAGRAM_CRAFTING,
             proto::BenchType::PROCESSING if bench.processing.is_some() => {
                 return self.open_processing(id, &key, bench, at);
             }
             _ => {
-                // Diagram benches: not done yet (PARITY).
                 info!("{key} ({}) cannot be opened yet", bench.id);
                 return Ok(true);
             }
@@ -2879,6 +2931,10 @@ impl Hub {
                 return Ok(true);
             }
             e.next_window = e.next_window.max(0) + 1;
+            bench.tier = self.bench_level(&g, at);
+            let Some(e) = g.players.get_mut(&id) else {
+                return Ok(true);
+            };
             let Some(mut w) = self.book.bench_window(e.next_window, &key, at, &bench) else {
                 return Ok(true);
             };
@@ -2886,6 +2942,7 @@ impl Hub {
                 let hints = self.book.inventory_hints(&bench, &e.inv);
                 w.data.set("inventoryHints", json_ints(&hints));
             }
+            self.diagram_open(e, &mut w);
             e.window = Some(w.clone());
             e.pages.replaced();
             w
@@ -3059,6 +3116,7 @@ impl Hub {
                 bench: None,
                 processing: None,
                 container: false,
+                diagram: None,
             };
             let order = e.prefs.order_for(inventory::Items::kind(&view, &item));
             let left = e.inv.add_to(&view, &order, &st);
@@ -3782,6 +3840,9 @@ impl Hub {
         let Some(w) = e.window.take() else {
             return;
         };
+        if let Some(d) = w.diagram.clone() {
+            self.diagram_close(e, d, out, id);
+        }
         let refunded = self.cancel_crafting(e);
         let input = w.input.clone();
         if w.kind == crate::crafting::Kind::Container {
@@ -3790,8 +3851,15 @@ impl Hub {
             }
             return;
         }
+        if let Some(e) = g.players.get_mut(&id) {
+            e.queue.upgrade = None;
+        }
         if let Some((_, at)) = &w.block {
-            self.set_block_state(g, ground, *at, "default", out);
+            let rest = self.rest_state(g, ground, *at);
+            self.set_block_state(g, ground, *at, &rest, out);
+            if rest != "default" {
+                self.resend_cell(g, ground, *at);
+            }
         }
         if refunded
             && w.bench.failed_sound > 0
@@ -3849,11 +3917,9 @@ impl Hub {
             hub_rules: &self.rules,
         }
         .block(at.0, at.1, at.2);
-        if !far
-            && crate::windows::same_block(
-                &self.rules_base_key(block),
-                &self.rules_base_key_of(&key),
-            )
+        let item_of = |b: i32| self.rules.block(b).and_then(|x| x.item.clone());
+        let opened = self.blocks.get(&key.to_lowercase()).copied().unwrap_or(-1);
+        if !far && crate::windows::same_block(item_of(block).as_deref(), item_of(opened).as_deref())
         {
             return;
         }
@@ -3861,23 +3927,6 @@ impl Hub {
             out.to.push((id, p));
         }
         self.close_steps(g, ground, id, out);
-    }
-
-    /// The key of a block's base block (its default state), or its own.
-    fn rules_base_key(&self, block: i32) -> String {
-        self.rules
-            .base(block)
-            .map(|b| b.key.clone())
-            .or_else(|| self.keys_by_id.get(&block).cloned())
-            .unwrap_or_default()
-    }
-
-    /// The same for a block named by key.
-    fn rules_base_key_of(&self, key: &str) -> String {
-        self.keys_by_id
-            .iter()
-            .find(|(_, k)| k.as_str() == key)
-            .map_or_else(|| key.to_owned(), |(&id, _)| self.rules_base_key(id))
     }
 
     /// Cancels a player's crafting queue: the running craft's inputs come
@@ -4037,9 +4086,23 @@ impl Hub {
                             "CraftCompletedInstant"
                         };
                         let at = *at;
+                        use crate::support::World;
+                        let (_, rot) = View {
+                            g,
+                            ground,
+                            hub_rules: &hub.rules,
+                        }
+                        .block(at.0, at.1, at.2);
                         hub.set_block_state(g, ground, at, state, out);
                         if w.bench.completed_sound > 0 {
-                            let center = [at.0 as f64 + 0.5, at.1 as f64 + 0.5, at.2 as f64 + 0.5];
+                            // The centre of the block the window was opened on.
+                            let opened = w
+                                .block
+                                .as_ref()
+                                .and_then(|(k, _)| hub.blocks.get(&k.to_lowercase()))
+                                .copied()
+                                .unwrap_or(0);
+                            let center = hub.block_center(opened, rot, at);
                             if let Ok(p) = sound_3d_packet(
                                 w.bench.completed_sound,
                                 proto::SoundCategory::SFX,
@@ -4049,6 +4112,10 @@ impl Hub {
                             }
                         }
                     }
+                }
+                (a, Kind::Diagram) => hub.diagram_action(g, ground, id, a, out),
+                (proto::WindowAction::TierUpgradeAction(_), Kind::Simple) => {
+                    hub.tier_upgrade_action(g, ground, id, out)
                 }
                 (proto::WindowAction::SetActiveAction(a), Kind::Processing) => {
                     // On needs fuel; a refusal resends the window.
@@ -4119,9 +4186,10 @@ impl Hub {
     ) -> bool {
         let quantity = requested.min(self.book.ceiling(recipe));
         if quantity < 1
+            || e.queue.upgrade.is_some()
             || self
                 .book
-                .allowed(recipe, w.bench.kind, &w.bench.id, &e.known)
+                .allowed(recipe, w.bench.kind, &w.bench.id, w.bench.level(), &e.known)
                 .is_err()
         {
             return false;
@@ -4163,10 +4231,11 @@ impl Hub {
         requested: i32,
         from_input: bool,
     ) -> bool {
-        if self
-            .book
-            .allowed(recipe, w.bench.kind, &w.bench.id, &e.known)
-            .is_err()
+        if e.queue.upgrade.is_some()
+            || self
+                .book
+                .allowed(recipe, w.bench.kind, &w.bench.id, w.bench.level(), &e.known)
+                .is_err()
         {
             return false;
         }
@@ -4179,14 +4248,21 @@ impl Hub {
         if quantity < 1 || e.queue.jobs.len() >= 32 {
             return false;
         }
+        let seconds = self.book.seconds(recipe);
+        let seconds = if seconds > 0.0 && w.bench.level() > 1 {
+            seconds - (seconds as f64 * w.bench.time_saved()) as f32
+        } else {
+            seconds
+        };
         e.queue.jobs.push_back(crate::crafting::Job {
             recipe: recipe.to_owned(),
             quantity,
             started: 0,
             completed: 0,
             seconds_done: 0.0,
-            seconds: self.book.seconds(recipe),
+            seconds,
             from_input,
+            ordered: false,
             taken: Vec::new(),
         });
         true
@@ -4283,6 +4359,10 @@ impl Hub {
     fn crafting_step(&self, g: &mut Inner, ground: &Ground, dt: f32, out: &mut Outgoing) {
         let ids: Vec<i32> = g.players.keys().copied().collect();
         for pid in ids {
+            // A bench being upgraded does not craft meanwhile.
+            if self.tier_step(g, ground, pid, dt, out) {
+                continue;
+            }
             let mut left_dt = dt;
             let mut emptied = None;
             {
@@ -4295,7 +4375,7 @@ impl Hub {
                     if job.started < job.quantity && job.started <= job.completed {
                         job.started += 1;
                         if !creative {
-                            match self.take_job_unit(e, &job) {
+                            match self.take_job_unit(e, &job, pid, out) {
                                 Some(t) => job.taken.push(t),
                                 None => {
                                     self.missing_ingredient(pid, &job.recipe.clone(), out);
@@ -4380,6 +4460,12 @@ impl Hub {
                 w.data.set("inventoryHints", json_ints(&hints));
                 w.dirty = true;
             }
+            if (e.inv_dirty.contains(&inventory::HOTBAR)
+                || e.inv_dirty.contains(&inventory::STORAGE))
+                && e.window.as_ref().is_some_and(|w| w.diagram.is_some())
+            {
+                self.diagram_inventory_changed(e);
+            }
             if !e.inv_dirty.is_empty() {
                 if e.inv_dirty.contains(&inventory::ARMOR) {
                     e.mods_dirty = true;
@@ -4403,6 +4489,7 @@ impl Hub {
                     inventory: w.section(),
                     extra_resources: extra,
                 };
+                w.data.remove("needRebuild");
                 if let Ok(p) = packet(self::id::UPDATE_WINDOW, &u) {
                     out.to.push((pid, p));
                 }
@@ -4415,7 +4502,12 @@ impl Hub {
         &self,
         e: &mut Entry,
         job: &crate::crafting::Job,
+        pid: i32,
+        out: &mut Outgoing,
     ) -> Option<Vec<(String, i32)>> {
+        if job.ordered {
+            return self.diagram_take(e, pid, out, &job.recipe);
+        }
         if !job.from_input {
             let before = e.inv.clone();
             let t = self.book.take_unit(&mut e.inv, &job.recipe)?;
@@ -4648,10 +4740,12 @@ impl Hub {
             let mut g = self.inner.lock().unwrap();
             let mut at = None;
             let mut chest: Option<Pos> = None;
+            let mut bench: Option<Pos> = None;
             for l in text.lines() {
                 let w: Vec<&str> = l.split_whitespace().collect();
                 if let ["@", x, y, z, "container", n] = w[..] {
                     at = None;
+                    bench = None;
                     chest = match (x.parse(), y.parse(), z.parse()) {
                         (Ok(x), Ok(y), Ok(z)) => Some((x, y, z)),
                         _ => None,
@@ -4671,11 +4765,33 @@ impl Hub {
                             ..Stack::new(item, n, 0.0)
                         });
                     }
+                } else if let ["@", x, y, z, "bench"] = w[..] {
+                    chest = None;
+                    at = None;
+                    bench = match (x.parse(), y.parse(), z.parse()) {
+                        (Ok(x), Ok(y), Ok(z)) => Some((x, y, z)),
+                        _ => None,
+                    };
+                    if let Some(b) = bench {
+                        g.benches.insert(
+                            b,
+                            tier::BenchBlock {
+                                level: 1,
+                                items: Vec::new(),
+                            },
+                        );
+                    }
+                } else if let (Some(b), ["level" | "item", ..]) = (bench, &w[..]) {
+                    if let Some(st) = g.benches.get_mut(&b) {
+                        st.load(l);
+                    }
                 } else if l.is_empty() {
                     chest = None;
                     at = None;
+                    bench = None;
                 } else if let ["@", x, y, z, "processing"] = w[..] {
                     chest = None;
+                    bench = None;
                     at = match (x.parse(), y.parse(), z.parse()) {
                         (Ok(x), Ok(y), Ok(z)) => Some((x, y, z)),
                         _ => None,
@@ -4800,6 +4916,9 @@ impl Hub {
         }
         for (at, st) in &g.saved_states {
             text += &format!("@ {} {} {} processing\n{}\n", at.0, at.1, at.2, st);
+        }
+        for (at, b) in &g.benches {
+            text += &format!("@ {} {} {} bench\n{}\n", at.0, at.1, at.2, b.to_text());
         }
         for (at, slots) in &g.containers {
             if slots.iter().all(Option::is_none) {
@@ -4965,16 +5084,28 @@ impl Hub {
             // The effects it came with have run one tick by now.
             self.effects_tick_player(e, 1.0 / 30.0);
             e.effects.take_changes();
+            // So have its stats: a creative player's health regeneration
+            // fires at once, and the update shows the result.
+            let who = StatWho {
+                creative: e.creative,
+                sprinting: e.sprinting,
+                gliding: e.gliding,
+            };
+            self.recalculate_modifiers(e);
+            e.stats
+                .regenerate(&self.stat_types, &who, 1.0 / 30.0, e.creative);
+            e.stats.take_updates();
             let fx = e.effects.init();
             let all = e.stats.init(&self.stat_types, true);
             let rank = |c: &C| match c {
                 C::ModelUpdate(_) => Some(0),
                 C::NameplateUpdate(_) => Some(1),
-                C::HitboxCollisionUpdate(_) => Some(2),
-                C::EquipmentUpdate(_) => Some(3),
-                C::UIComponentsUpdate(_) => Some(4),
-                C::EntityStatsUpdate(_) => Some(5),
-                C::EntityEffectsUpdate(_) => Some(6),
+                C::InvulnerableUpdate(_) => Some(2),
+                C::HitboxCollisionUpdate(_) => Some(3),
+                C::EquipmentUpdate(_) => Some(4),
+                C::UIComponentsUpdate(_) => Some(5),
+                C::EntityStatsUpdate(_) => Some(6),
+                C::EntityEffectsUpdate(_) => Some(7),
                 _ => None,
             };
             let mut parts: Vec<(i32, C)> = view
@@ -5133,6 +5264,7 @@ impl Hub {
                 thickness: ITEM_THICKNESS,
             });
         }
+        self.npc_subjects(g, &mut v);
         v
     }
 
@@ -5742,6 +5874,7 @@ impl Hub {
         let args: Vec<&str> = words.collect();
         match (name, args.as_slice()) {
             ("kick" | "maxplayers" | "stop" | "op", _) => self.admin(id, name, &args),
+            ("npc", _) => self.npc_command(id, &args),
             ("perf", _) => {
                 let on = self.toggle_perf(id);
                 self.tell(
@@ -5869,6 +6002,7 @@ impl Hub {
                         bench: None,
                         processing: None,
                         container: false,
+                        diagram: None,
                     };
                     let order = e.prefs.order_for(inventory::Items::kind(&items, &key));
                     let before = e.inv.clone();
@@ -5994,6 +6128,10 @@ impl Hub {
             ("world", ["settings", "gameplayconfig", rest @ ..]) => {
                 self.gameplay_command(id, rest);
             }
+            ("world", ["settings", "timepaused", rest @ ..]) => {
+                self.time_paused_setting(id, rest);
+            }
+            ("time", rest) => self.time_command(id, rest),
             _ => self.tell(id, &format!("Unknown command /{name}; try /help")),
         }
         Ok(())
@@ -6351,14 +6489,15 @@ fn sort_for_viewers(view: &mut proto::EntityUpdate) {
     let rank = |c: &C| match c {
         C::ModelUpdate(_) => 0,
         C::NameplateUpdate(_) => 1,
-        C::HitboxCollisionUpdate(_) => 2,
-        C::EquipmentUpdate(_) => 3,
-        C::UIComponentsUpdate(_) => 4,
-        C::MovementStatesUpdate(_) => 5,
-        C::EntityStatsUpdate(_) => 6,
-        C::EntityEffectsUpdate(_) => 7,
-        C::TransformUpdate(_) => 8,
-        _ => 9,
+        C::InvulnerableUpdate(_) => 2,
+        C::HitboxCollisionUpdate(_) => 3,
+        C::EquipmentUpdate(_) => 4,
+        C::UIComponentsUpdate(_) => 5,
+        C::MovementStatesUpdate(_) => 6,
+        C::EntityStatsUpdate(_) => 7,
+        C::EntityEffectsUpdate(_) => 8,
+        C::TransformUpdate(_) => 9,
+        _ => 10,
     };
     parts.sort_by_key(rank);
 }
@@ -6522,9 +6661,21 @@ mod tests {
     fn the_gameplay_command_switches_rules_and_tells_players_the_time() {
         const WORLD: &str = "worldName=default";
         let table = crate::gather::Table::parse("W Default 1 1 1 -\nW Hub 0 0 0 -\n");
+        let settings = |day: i32| {
+            let mut b = Vec::new();
+            proto::UpdateTimeSettings {
+                daytime_duration_seconds: day,
+                nighttime_duration_seconds: 1152,
+                total_moon_phases: 5,
+                time_paused: false,
+            }
+            .encode(&mut b)
+            .unwrap();
+            b
+        };
         let extras = [
-            ("time_settings:Default".to_owned(), vec![1]),
-            ("time_settings:Hub".to_owned(), vec![2]),
+            ("time_settings:Default".to_owned(), settings(1728)),
+            ("time_settings:Hub".to_owned(), settings(100)),
         ];
         let gameplay = crate::gameplay::Gameplay::new(&extras, "Default", &table);
         let hub = Hub::default().with_gather(table).with_gameplay(gameplay);
@@ -6544,6 +6695,9 @@ mod tests {
             hub.chat(a, &chat(line)).unwrap();
             hub.run_commands();
         };
+        // The clock's first tick takes the settings in effect as the ones
+        // the players have.
+        hub.time_step(&hub.inner.lock().unwrap(), 0.0, &mut Outgoing::default());
         run("/world settings gameplayconfig set hub");
         // Stored as typed, answered to the sender only, rules at once.
         let reply = texts(&mut ra);
@@ -6554,14 +6708,17 @@ mod tests {
         assert!(!hub.gameplay.lock().unwrap().rules().placement);
         // The time settings go to the players in the world, once.
         let mut out = Outgoing::default();
-        hub.gameplay_step(&hub.inner.lock().unwrap(), &mut out);
+        hub.time_step(&hub.inner.lock().unwrap(), 0.0, &mut out);
         assert_eq!(out.to.len(), 1);
         assert_eq!(
             out.to[0].1,
-            (crate::join::settings_id::UPDATE_TIME_SETTINGS, vec![2])
+            (
+                crate::join::settings_id::UPDATE_TIME_SETTINGS,
+                settings(100)
+            )
         );
         let mut out = Outgoing::default();
-        hub.gameplay_step(&hub.inner.lock().unwrap(), &mut out);
+        hub.time_step(&hub.inner.lock().unwrap(), 0.0, &mut out);
         assert!(out.to.is_empty());
         run("/world settings gameplayconfig");
         assert!(texts(&mut ra)[0].contains("currentValue=hub"));
@@ -7939,6 +8096,14 @@ impl Hub {
                 self.drop_processing(g, ground, (x, y, z), out);
             }
         }
+        // A bench block replaced by anything but one of its own states
+        // drops what upgrading it took (spec 09).
+        if g.benches.contains_key(&(x, y, z)) {
+            let item = |b: i32| self.rules.block(b).and_then(|b| b.item.clone());
+            if item(id).is_none() || item(id) != item(old) {
+                self.drop_bench(g, (x, y, z), out);
+            }
+        }
         // A container replaced by anything but one of its own states
         // drops what it held (spec 21).
         if g.containers.contains_key(&(x, y, z)) {
@@ -8183,8 +8348,10 @@ impl Hub {
             Some(t) => (now - t).as_secs_f32(),
             None => crate::items::DT,
         };
+        // `/time dilation` scales the whole tick.
+        let dt = dt * self.time_scale();
         self.world_step(|hub, g, ground, out| {
-            hub.gameplay_step(g, out);
+            hub.time_step(g, dt, out);
             hub.send_player_updates(g, out);
             g.in_tick = true;
             // Effects tick before the chains that may add new ones; their
@@ -8200,13 +8367,15 @@ impl Hub {
             // this tick's block changes, ahead of its window.
             hub.processing_step(g, ground, dt, out);
             hub.falling_step(g, ground, dt, out);
+            // The queues too: a bench's block state they change goes out
+            // with the tick's block changes.
+            hub.crafting_step(g, ground, dt, out);
             hub.flush(g, ground, out);
             hub.health_step(g, dt, out);
             hub.stats_step(g, dt);
             hub.nameplate_step(g);
             hub.movement_step(g);
             hub.items_step(g, ground, dt, out);
-            hub.crafting_step(g, ground, dt, out);
             hub.send_player_updates(g, out);
             hub.playerlist_step(g, dt, out);
             g.in_tick = false;
@@ -8872,6 +9041,7 @@ impl Hub {
                     bench: None,
                     processing: None,
                     container: false,
+                    diagram: None,
                 };
                 let order = e.prefs.order_for(inventory::Items::kind(&items, &it.item));
                 let left = e.inv.add_to(&items, &order, &it.stack());
@@ -8972,6 +9142,7 @@ impl Hub {
             }
             g.flights.insert(fid, f);
         }
+        self.npcs_step(g, dt, &mut updates);
         // What clients see of the falling blocks.
         let falling_moved = std::mem::take(&mut g.falling_moved);
         for (nid, f) in g.falling.iter_mut() {
@@ -9192,6 +9363,9 @@ impl Hub {
         }
         if let Some(d) = g.items.get(&id) {
             return Some(item_entity(id, &d.stack(), d.pos));
+        }
+        if let Some(full) = self.npc_full(g, id) {
+            return Some(full);
         }
         g.flights.get(&id).map(|f| flight_entity(id, f))
     }
