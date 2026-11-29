@@ -1,0 +1,15 @@
+# Core ability leaving its slot (spec 14): run with the probe scripts runner (tools in aerie-re/dev), $PROBE is the player name.
+cmd /give $PROBE Debug_Rune_Frostbolt
+cmd /give $PROBE Rune_Aoe_Up
+cmd /give $PROBE Rune_ChainHook
+wait inventory
+state start
+move hotbar 0 1 abilities 0
+wait inventory
+move hotbar 1 1 abilities 1
+wait inventory
+state lined
+move hotbar 2 1 abilities 0
+wait inventory
+sleep 1
+state swapped

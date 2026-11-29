@@ -1877,6 +1877,13 @@ impl Hub {
         match packet_id {
             self::id::MOVE_ITEM_STACK => {
                 let (m, _) = proto::MoveItemStack::decode(payload, 0)?;
+                let (from, to) = (
+                    (m.from_section_id, m.from_slot_id),
+                    (m.to_section_id, m.to_slot_id),
+                );
+                if !self.prepare_cores(id, from, Some(to)) {
+                    return Ok(());
+                }
                 if !self.swap_move(id, &m) {
                     self.inventory_move(id, |inv, items, _, _| {
                         inv.move_to_slot(
@@ -1891,6 +1898,16 @@ impl Hub {
             }
             self::id::SMART_MOVE_ITEM_STACK => {
                 let (m, _) = proto::SmartMoveItemStack::decode(payload, 0)?;
+                let from = (m.from_section_id, m.from_slot_id);
+                let has = self
+                    .with_inventory(id, |inv| inv.get(from.0, from.1).is_some())?
+                    .unwrap_or(false);
+                if has
+                    && m.move_type.0 != inventory::EQUIP_OR_MERGE
+                    && !self.prepare_cores(id, from, None)
+                {
+                    return Ok(());
+                }
                 self.inventory_move(id, |inv, items, prefs, window| {
                     inv.smart_move(
                         items,
@@ -1916,6 +1933,9 @@ impl Hub {
             }
             self::id::DROP_ITEM_STACK => {
                 let (m, _) = proto::DropItemStack::decode(payload, 0)?;
+                if !self.prepare_cores(id, (m.inventory_section_id, m.slot_id), None) {
+                    return Ok(());
+                }
                 // All of the quantity or nothing, as the official remove.
                 if let Some(Some(st)) = self.with_inventory(id, |inv| {
                     let have = inv
@@ -1960,6 +1980,27 @@ impl Hub {
             _ => {}
         }
         Ok(())
+    }
+
+    /// Before a move out of or into a core ability slot: evicts the
+    /// supports that no longer fit (spec 14). False when the move must not
+    /// happen; the sections are then sent again unchanged.
+    fn prepare_cores(&self, id: i32, from: (i32, i32), to: Option<(i32, i32)>) -> bool {
+        if from.0 != inventory::ABILITIES && to.is_none_or(|t| t.0 != inventory::ABILITIES) {
+            return true;
+        }
+        let ok = std::cell::Cell::new(true);
+        self.inventory_move(id, |inv, items, _, _| {
+            if !inv.prepare_core_change(items, from, to) {
+                ok.set(false);
+                inv.resync(from.0);
+                if let Some(t) = to {
+                    inv.resync(t.0);
+                }
+                inv.resync(inventory::ABILITIES);
+            }
+        });
+        ok.get()
     }
 
     /// Runs an inventory move with the open structural window's slots
