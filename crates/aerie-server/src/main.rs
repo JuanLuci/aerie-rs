@@ -32,10 +32,12 @@ mod gather;
 mod inventory;
 mod items;
 mod join;
+mod light;
 mod login;
 mod messages;
 mod meta;
 mod movement;
+mod npc;
 mod pages;
 mod perf;
 mod permissions;
@@ -53,6 +55,7 @@ mod trig;
 mod visibility;
 mod windows;
 mod world;
+mod worldtime;
 
 use std::{net::SocketAddr, path::PathBuf, sync::Arc};
 
@@ -177,6 +180,7 @@ async fn main() -> Result<()> {
             join::TIME_SETTINGS,
             join::MOVEMENT_SETTINGS,
             gamemode::MOVEMENT_ADVENTURE,
+            join::CREATIVE_SOUND_SET,
         ] {
             let key = format!("{base}:{name}");
             if let Some(b) = extras
@@ -464,6 +468,17 @@ async fn main() -> Result<()> {
                 .with_consume(&consume)
                 .with_lifetimes(&lifetimes)
                 .with_tools(&tools)
+                .with_npcs(
+                    &extras
+                        .iter()
+                        .find(|(n, _)| n == npc::TABLE)
+                        .map(|(_, b)| String::from_utf8_lossy(b).into_owned())
+                        .unwrap_or_default(),
+                    extras
+                        .iter()
+                        .find(|(n, _)| n == npc::MODELS)
+                        .map_or(&[][..], |(_, b)| b.as_slice()),
+                )
                 .with_rules(rules)
                 .with_eye_height(eye_height);
             // Changed blocks are kept on disk (`--world DIR`, default `aerie-world`).
@@ -693,6 +708,19 @@ fn build_registries(assets: Option<String>, capture: Option<&[(u32, Vec<u8>)]>) 
         Ok(t) => extras.push((items::LIFE_TABLE.to_string(), t.into_bytes())),
         Err(e) => warn!("item lifetime table not built: {e}"),
     }
+    // The NPC roles and their models (spec 37).
+    match registries::npc_roles::build(&ctx) {
+        Ok((t, models)) => {
+            info!(
+                "npc roles: {} roles, {} models",
+                t.lines().filter(|l| l.starts_with("R ")).count(),
+                t.lines().filter(|l| l.starts_with("M ")).count()
+            );
+            extras.push((npc::TABLE.to_string(), t.into_bytes()));
+            extras.push((npc::MODELS.to_string(), models));
+        }
+        Err(e) => warn!("npc roles not built: {e}"),
+    }
     // The editor tools players start with.
     match registries::builder_tools::table(&ctx) {
         Ok(t) => extras.push(("tools".to_string(), t.into_bytes())),
@@ -759,6 +787,12 @@ fn build_registries(assets: Option<String>, capture: Option<&[(u32, Vec<u8>)]>) 
                 let mut b = Vec::new();
                 aerie_protocol::wire::Wire::encode(&registries::world_config::time(&g), &mut b)?;
                 extras.push((format!("{}{suffix}", join::TIME_SETTINGS), b));
+                let mut b = Vec::new();
+                aerie_protocol::wire::Wire::encode(
+                    &registries::world_config::creative_sound_set(&ctx, &g)?,
+                    &mut b,
+                )?;
+                extras.push((format!("{}{suffix}", join::CREATIVE_SOUND_SET), b));
                 if let Ok(Some(m)) = registries::world_config::movement(&ctx, &g, false) {
                     let mut b = Vec::new();
                     aerie_protocol::wire::Wire::encode(

@@ -45,6 +45,23 @@ The registries of setup (spec 05) are built from the player's own
   of 1570 sound events (keys sharing a hash bucket swap). Clients only need
   indexes to agree across registries, so Aerie keeps its own deterministic
   order, and the compare tool pins the capture's indexes before comparing.
+- **Contained batches and block ids.** Contained assets are numbered batch
+  by batch (see "Contained assets"). In the block registry the official order
+  is: blocks written inside items and their parents-first passes, then the
+  block states of those blocks (`*<block>_State_Definitions_<name>`), then the
+  states nested inside those states (`**…`), and only then the blocks of item
+  states (`*<item>_State_<name>`, an item's own variants such as a filled
+  bucket). Item states sit one level deep like the first block states, but
+  they load after every level of block states. Getting this wrong shifts
+  the ids of the last states (a workbench's tier 2 and 3 `CraftCompleted`
+  states are 6142 and 6143 officially).
+- **Known residual order noise.** Inside one pass, two assets whose names hash
+  into the same bucket of the loader's waiting map come out in the order they
+  were inserted, and the official loader inserts from parallel decode tasks.
+  Ten adjacent pairs of block ids (seven among the item blocks, three among
+  the item-state blocks) come out swapped in Aerie in every official capture
+  checked, and a few other pairs swap from one official run to the next. Aerie
+  keeps its deterministic order for them; `tools/diff/blockids.py` lists them.
 - The packet's map is index → entry. Its order on the wire is whatever the
   server's hash map produced; clients do not depend on it, so Aerie compares
   registries with captures after sorting by index.
@@ -248,3 +265,16 @@ the top of its module in `crates/aerie-assets/src/registries/`.
 aerie-server probe --upstream 127.0.0.1:5521 --capture <dir>
 cargo run --release -p aerie-assets --example compare -- <dir>
 ```
+
+Block ids: `python3 tools/diff/blockids.py <official> <aerie>` compares the
+whole id to name map of `UpdateBlockTypes` between two captures (`--all` does
+every registry keyed by integer id). Checked on a fresh capture of each
+server: the nested state ids (6138 and up) are identical; the ten swapped
+pairs above remain.
+
+## Not done yet
+
+- Ten pairs of adjacent block ids (see "Known residual order noise") differ
+  from the official numbering, and the same kind of pair differs in entity
+  effects (whose indexes also change from one official run to the next).
+  Root interactions differ almost entirely (issue 4).

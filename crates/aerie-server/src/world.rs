@@ -16,11 +16,14 @@ use crate::messages::Msg;
 
 mod admin;
 mod diagram;
+mod npcs;
 mod tier;
+mod time;
 
 /// Packet ids used here (gen/packets.tsv).
 pub mod id {
     pub const SET_GAME_MODE: u32 = 101;
+    pub const BUILDER_TOOLS_ENABLED_TOOLS: u32 = 432;
     pub const VIEW_RADIUS: u32 = 32;
     pub const CLIENT_MOVEMENT: u32 = 108;
     pub const CLIENT_TELEPORT: u32 = 109;
@@ -84,6 +87,8 @@ pub fn packet<T: Wire>(id: u32, p: &T) -> Result<Packet> {
 /// What the join takes from a player's saved data (spec 35).
 pub struct JoinData {
     pub creative: bool,
+    /// Whether it has been here before (its saved data was found).
+    pub returning: bool,
     /// The body and head rotation it left with, if it was here before.
     pub facing: Option<(proto::Direction, proto::Direction)>,
     /// Its active effects, for its first entity update.
@@ -110,6 +115,8 @@ struct Entry {
     inv: Inventory,
     /// Creative mode (the built world's default).
     creative: bool,
+    /// It has been here before: its saved data was found at the join.
+    returning: bool,
     /// How other players see this one (set on entering the world); its
     /// transform is kept current.
     view: Option<proto::EntityUpdate>,
@@ -366,6 +373,8 @@ pub struct Hub {
     eye_height: f64,
     /// When the last world tick ran.
     last_tick: Mutex<Option<std::time::Instant>>,
+    /// The world clock (spec 37).
+    time: Mutex<crate::worldtime::WorldTime>,
     /// Command lines waiting for the next tick (player, line without `/`).
     commands: Mutex<Vec<(i32, String)>>,
     /// What clients sent about their custom pages, run with the commands.
@@ -382,6 +391,8 @@ pub struct Hub {
     stat_types: crate::stats::Types,
     /// Interactions and root interactions as the server runs them.
     chains: crate::chains::Book,
+    /// NPC roles and their models (spec 37).
+    npc_book: crate::npc::Book,
     effects: crate::effects::Book,
     /// The teleport history of each player and the warps (spec 31).
     tp: crate::teleport::State,
@@ -493,6 +504,8 @@ struct Inner {
     touched: std::collections::BTreeSet<Pos>,
     /// Highest non-transparent block per column, once known.
     tops: HashMap<(i32, i32), i32>,
+    /// Sections whose light was calculated (spec 37).
+    lit: crate::light::Lit,
     /// Columns whose height changed this tick: chunk column → indexes.
     heights: BTreeMap<(i32, i32), std::collections::BTreeSet<i32>>,
     /// World ticks so far.
@@ -517,6 +530,8 @@ struct Inner {
     /// Inside a world tick (items made now start moving the next tick).
     in_tick: bool,
     next_item: i32,
+    /// Creatures made from NPC roles (spec 37).
+    npcs: BTreeMap<i32, crate::npc::Npc>,
 }
 
 impl Hub {
@@ -664,22 +679,6 @@ impl Hub {
         };
         drop(g);
         self.tell_msg(id, reply);
-    }
-
-    /// The time settings every player in the world gets when the gameplay
-    /// configuration changed them (checked at the start of a tick).
-    fn gameplay_step(&self, g: &Inner, out: &mut Outgoing) {
-        let Some(b) = self.gameplay.lock().unwrap().time_to_send() else {
-            return;
-        };
-        for (pid, e) in g.players.iter() {
-            if e.in_world {
-                out.to.push((
-                    *pid,
-                    (crate::join::settings_id::UPDATE_TIME_SETTINGS, b.clone()),
-                ));
-            }
-        }
     }
 
     /// The ground the world is made of (set once, by the first join).
@@ -1474,6 +1473,7 @@ impl Hub {
         let e = g.players.get(&id)?;
         Some(JoinData {
             creative: e.creative,
+            returning: e.returning,
             facing: e.spawn_facing.clone(),
             effects: e.effects.init().entity_effect_updates,
         })
@@ -1982,6 +1982,7 @@ impl Hub {
                         inv
                     },
                     creative: data.creative.unwrap_or(self.creative),
+                    returning: data.creative.is_some(),
                     view: None,
                     body: data.body.map(dir),
                     look: data.look.map(dir),
@@ -2186,6 +2187,17 @@ impl Hub {
             e.list_ready = false;
             let uuid = e.uuid;
             if let Some(p) = crate::playerlist::add(&all, crate::join::WORLD_UUID) {
+                out.to.push((pid, p));
+            }
+            // The builder tools it may use, right after the list: the
+            // assets have no builder tool a survival player could use, so
+            // the list is empty (spec 05).
+            if let Ok(p) = packet(
+                id::BUILDER_TOOLS_ENABLED_TOOLS,
+                &proto::BuilderToolsEnabledTools {
+                    tool_ids: Some(Vec::new()),
+                },
+            ) {
                 out.to.push((pid, p));
             }
             if let Some(me) = all.iter().find(|i| i.uuid == uuid)
@@ -5074,16 +5086,28 @@ impl Hub {
             // The effects it came with have run one tick by now.
             self.effects_tick_player(e, 1.0 / 30.0);
             e.effects.take_changes();
+            // So have its stats: a creative player's health regeneration
+            // fires at once, and the update shows the result.
+            let who = StatWho {
+                creative: e.creative,
+                sprinting: e.sprinting,
+                gliding: e.gliding,
+            };
+            self.recalculate_modifiers(e);
+            e.stats
+                .regenerate(&self.stat_types, &who, 1.0 / 30.0, e.creative);
+            e.stats.take_updates();
             let fx = e.effects.init();
             let all = e.stats.init(&self.stat_types, true);
             let rank = |c: &C| match c {
                 C::ModelUpdate(_) => Some(0),
                 C::NameplateUpdate(_) => Some(1),
-                C::HitboxCollisionUpdate(_) => Some(2),
-                C::EquipmentUpdate(_) => Some(3),
-                C::UIComponentsUpdate(_) => Some(4),
-                C::EntityStatsUpdate(_) => Some(5),
-                C::EntityEffectsUpdate(_) => Some(6),
+                C::InvulnerableUpdate(_) => Some(2),
+                C::HitboxCollisionUpdate(_) => Some(3),
+                C::EquipmentUpdate(_) => Some(4),
+                C::UIComponentsUpdate(_) => Some(5),
+                C::EntityStatsUpdate(_) => Some(6),
+                C::EntityEffectsUpdate(_) => Some(7),
                 _ => None,
             };
             let mut parts: Vec<(i32, C)> = view
@@ -5242,6 +5266,7 @@ impl Hub {
                 thickness: ITEM_THICKNESS,
             });
         }
+        self.npc_subjects(g, &mut v);
         v
     }
 
@@ -5851,6 +5876,7 @@ impl Hub {
         let args: Vec<&str> = words.collect();
         match (name, args.as_slice()) {
             ("kick" | "maxplayers" | "stop" | "op", _) => self.admin(id, name, &args),
+            ("npc", _) => self.npc_command(id, &args),
             ("perf", _) => {
                 let on = self.toggle_perf(id);
                 self.tell(
@@ -6104,6 +6130,10 @@ impl Hub {
             ("world", ["settings", "gameplayconfig", rest @ ..]) => {
                 self.gameplay_command(id, rest);
             }
+            ("world", ["settings", "timepaused", rest @ ..]) => {
+                self.time_paused_setting(id, rest);
+            }
+            ("time", rest) => self.time_command(id, rest),
             _ => self.tell(id, &format!("Unknown command /{name}; try /help")),
         }
         Ok(())
@@ -6461,14 +6491,15 @@ fn sort_for_viewers(view: &mut proto::EntityUpdate) {
     let rank = |c: &C| match c {
         C::ModelUpdate(_) => 0,
         C::NameplateUpdate(_) => 1,
-        C::HitboxCollisionUpdate(_) => 2,
-        C::EquipmentUpdate(_) => 3,
-        C::UIComponentsUpdate(_) => 4,
-        C::MovementStatesUpdate(_) => 5,
-        C::EntityStatsUpdate(_) => 6,
-        C::EntityEffectsUpdate(_) => 7,
-        C::TransformUpdate(_) => 8,
-        _ => 9,
+        C::InvulnerableUpdate(_) => 2,
+        C::HitboxCollisionUpdate(_) => 3,
+        C::EquipmentUpdate(_) => 4,
+        C::UIComponentsUpdate(_) => 5,
+        C::MovementStatesUpdate(_) => 6,
+        C::EntityStatsUpdate(_) => 7,
+        C::EntityEffectsUpdate(_) => 8,
+        C::TransformUpdate(_) => 9,
+        _ => 10,
     };
     parts.sort_by_key(rank);
 }
@@ -6632,9 +6663,21 @@ mod tests {
     fn the_gameplay_command_switches_rules_and_tells_players_the_time() {
         const WORLD: &str = "worldName=default";
         let table = crate::gather::Table::parse("W Default 1 1 1 -\nW Hub 0 0 0 -\n");
+        let settings = |day: i32| {
+            let mut b = Vec::new();
+            proto::UpdateTimeSettings {
+                daytime_duration_seconds: day,
+                nighttime_duration_seconds: 1152,
+                total_moon_phases: 5,
+                time_paused: false,
+            }
+            .encode(&mut b)
+            .unwrap();
+            b
+        };
         let extras = [
-            ("time_settings:Default".to_owned(), vec![1]),
-            ("time_settings:Hub".to_owned(), vec![2]),
+            ("time_settings:Default".to_owned(), settings(1728)),
+            ("time_settings:Hub".to_owned(), settings(100)),
         ];
         let gameplay = crate::gameplay::Gameplay::new(&extras, "Default", &table);
         let hub = Hub::default().with_gather(table).with_gameplay(gameplay);
@@ -6654,6 +6697,9 @@ mod tests {
             hub.chat(a, &chat(line)).unwrap();
             hub.run_commands();
         };
+        // The clock's first tick takes the settings in effect as the ones
+        // the players have.
+        hub.time_step(&hub.inner.lock().unwrap(), 0.0, &mut Outgoing::default());
         run("/world settings gameplayconfig set hub");
         // Stored as typed, answered to the sender only, rules at once.
         let reply = texts(&mut ra);
@@ -6664,14 +6710,17 @@ mod tests {
         assert!(!hub.gameplay.lock().unwrap().rules().placement);
         // The time settings go to the players in the world, once.
         let mut out = Outgoing::default();
-        hub.gameplay_step(&hub.inner.lock().unwrap(), &mut out);
+        hub.time_step(&hub.inner.lock().unwrap(), 0.0, &mut out);
         assert_eq!(out.to.len(), 1);
         assert_eq!(
             out.to[0].1,
-            (crate::join::settings_id::UPDATE_TIME_SETTINGS, vec![2])
+            (
+                crate::join::settings_id::UPDATE_TIME_SETTINGS,
+                settings(100)
+            )
         );
         let mut out = Outgoing::default();
-        hub.gameplay_step(&hub.inner.lock().unwrap(), &mut out);
+        hub.time_step(&hub.inner.lock().unwrap(), 0.0, &mut out);
         assert!(out.to.is_empty());
         run("/world settings gameplayconfig");
         assert!(texts(&mut ra)[0].contains("currentValue=hub"));
@@ -8200,6 +8249,7 @@ impl Hub {
         } else {
             old_top
         };
+        g.lit.changed((x, y, z), old_top, new_top);
         if new_top != old_top {
             g.tops.insert((x, z), new_top);
             g.heights
@@ -8301,8 +8351,10 @@ impl Hub {
             Some(t) => (now - t).as_secs_f32(),
             None => crate::items::DT,
         };
+        // `/time dilation` scales the whole tick.
+        let dt = dt * self.time_scale();
         self.world_step(|hub, g, ground, out| {
-            hub.gameplay_step(g, out);
+            hub.time_step(g, dt, out);
             hub.send_player_updates(g, out);
             g.in_tick = true;
             // Effects tick before the chains that may add new ones; their
@@ -9093,6 +9145,7 @@ impl Hub {
             }
             g.flights.insert(fid, f);
         }
+        self.npcs_step(g, dt, &mut updates);
         // What clients see of the falling blocks.
         let falling_moved = std::mem::take(&mut g.falling_moved);
         for (nid, f) in g.falling.iter_mut() {
@@ -9314,6 +9367,9 @@ impl Hub {
         if let Some(d) = g.items.get(&id) {
             return Some(item_entity(id, &d.stack(), d.pos));
         }
+        if let Some(full) = self.npc_full(g, id) {
+            return Some(full);
+        }
         g.flights.get(&id).map(|f| flight_entity(id, f))
     }
 
@@ -9419,10 +9475,31 @@ impl Hub {
                 x: sec.0,
                 y: sec.1,
                 z: sec.2,
+                // Not measured on the official server yet (spec 38, "Not
+                // done yet"): the empty form, as before.
                 local_light: Some(vec![0]),
                 global_light: None,
                 data: s.encode().map(|d| d.into_iter().map(|b| b as i8).collect()),
             },
         )
+    }
+}
+
+impl crate::light::Source for Hub {
+    fn lit(&self, cx: i32, cy: i32, cz: i32) -> bool {
+        self.inner.lock().unwrap().lit.contains(cx, cy, cz)
+    }
+
+    fn opacity(&self, block: i32) -> u8 {
+        if block == 0 {
+            return crate::light::TRANSPARENT;
+        }
+        self.rules
+            .block(block)
+            .map_or(crate::light::SOLID, |b| b.opacity)
+    }
+
+    fn emission(&self, block: i32) -> [u8; 3] {
+        self.rules.block(block).map_or([0; 3], |b| b.light)
     }
 }
