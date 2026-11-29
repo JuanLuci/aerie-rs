@@ -10,6 +10,8 @@ use std::path::PathBuf;
 use std::sync::Mutex;
 
 use crate::messages::Msg;
+use crate::pages::{Page, js};
+use aerie_protocol::proto;
 
 /// Where the world's players start (and `/spawn`, `/tp home` and
 /// `/tp world` go): the built world's spawn, facing 3 pi / 2.
@@ -497,6 +499,11 @@ impl Warps {
         gone
     }
 
+    /// The lower-cased names.
+    pub fn names(&self) -> Vec<String> {
+        self.map.keys().cloned().collect()
+    }
+
     /// Newest first.
     pub fn newest_first(&self) -> Vec<&Warp> {
         let mut v: Vec<&Warp> = self.map.values().collect();
@@ -552,6 +559,12 @@ pub trait Host {
     fn move_to(&self, id: i32, mv: &Move);
     /// A chat line to one player.
     fn say(&self, id: i32, m: Msg);
+    /// Opens the warp page for a player (spec 33).
+    fn open_page(&self, id: i32, page: &proto::CustomPage);
+    /// Changes the warp page a player has open.
+    fn update_page(&self, id: i32, page: &proto::CustomPage);
+    /// Closes the page a player has open.
+    fn close_page(&self, id: i32);
     /// A notification (the pop-up at the side of the screen).
     fn notify(&self, id: i32, m: Msg);
     /// The highest block that is not see-through in a column.
@@ -602,6 +615,8 @@ impl<'a> Args<'a> {
 pub struct State {
     history: Mutex<HashMap<i32, History>>,
     warps: Mutex<Warps>,
+    /// What each player typed in the search box of its warp page.
+    search: Mutex<HashMap<i32, String>>,
 }
 
 fn red(m: Msg) -> Msg {
@@ -617,6 +632,7 @@ impl State {
     /// A player left: its history goes with it.
     pub fn forget(&self, id: i32) {
         self.history.lock().unwrap().remove(&id);
+        self.search.lock().unwrap().remove(&id);
     }
 
     fn remember(&self, id: i32, pos: [f64; 3], head: [f32; 3], message: &str) {
@@ -1084,12 +1100,12 @@ impl State {
     fn warp_list(&self, h: &dyn Host, me: i32, a: &Args) {
         let warps = self.warps.lock().unwrap();
         let all = warps.newest_first();
-        // Without a page a player gets a window (not done yet).
+        // Without a page a player gets the warp window.
         let Some(page) = a.int("page") else {
-            return h.say(
-                me,
-                Msg::raw("The warp window is not available in Aerie yet: use /warp list --page=1"),
-            );
+            drop(warps);
+            self.search.lock().unwrap().insert(me, String::new());
+            h.open_page(me, &self.warp_page(me, true));
+            return;
         };
         if all.is_empty() {
             return h.say(me, Msg::key("server.commands.teleport.warp.noWarps"));
@@ -1119,6 +1135,77 @@ impl State {
                     .text("name", &w.id)
                     .text("creator", &w.creator),
             );
+        }
+    }
+
+    // -----------------------------------------------------------------
+    // The warp page (spec 33)
+
+    /// The page `/warp list` opens: a search box and one button per warp
+    /// (those whose lower-cased name contains the player's search), sorted
+    /// by name. With `first` false, only the changes to the open page.
+    fn warp_page(&self, me: i32, first: bool) -> proto::CustomPage {
+        let query = self
+            .search
+            .lock()
+            .unwrap()
+            .get(&me)
+            .cloned()
+            .unwrap_or_default();
+        let mut p = Page::default();
+        if first {
+            p.append(None, "Pages/WarpListPage.ui");
+            p.bind(
+                proto::CustomUIEventBindingType::VALUE_CHANGED,
+                "#SearchInput",
+                "{\"@SearchQuery\": \"#SearchInput.Value\"}".into(),
+                true,
+            );
+        }
+        p.clear("#WarpList");
+        let mut names = self.warps.lock().unwrap().names();
+        if names.is_empty() {
+            p.append_inline(
+                "#WarpList",
+                "Label { Text: %server.customUI.warpListPage.noWarps; Style: (Alignment: Center); }",
+            );
+        }
+        names.retain(|n| n.contains(&query));
+        // Java sorts text by UTF-16 code units.
+        names.sort_by(|a, b| a.encode_utf16().cmp(b.encode_utf16()));
+        for (i, n) in names.iter().enumerate() {
+            let at = format!("#WarpList[{i}]");
+            p.append(Some("#WarpList"), "Pages/WarpEntryButton.ui");
+            p.set_text(&format!("{at} #Name.Text"), n);
+            p.set_text(&format!("{at} #World.Text"), WORLD);
+            p.bind(
+                proto::CustomUIEventBindingType::ACTIVATING,
+                &at,
+                format!("{{\"Warp\": {}}}", js(n)),
+                false,
+            );
+        }
+        p.finish("WarpListPage", first)
+    }
+
+    /// The client sent data from the warp page: a warp was picked (the page
+    /// closes and the player goes there), or the search text changed (the
+    /// list is made again).
+    pub fn page_event(&self, h: &dyn Host, me: i32, data: &str) {
+        let Ok(serde_json::Value::Object(m)) = serde_json::from_str::<serde_json::Value>(data)
+        else {
+            return;
+        };
+        if let Some(name) = m.get("Warp").and_then(|v| v.as_str()) {
+            self.search.lock().unwrap().remove(&me);
+            h.close_page(me);
+            self.warp_go(h, me, name);
+        } else if let Some(q) = m.get("@SearchQuery").and_then(|v| v.as_str()) {
+            self.search
+                .lock()
+                .unwrap()
+                .insert(me, q.trim().to_lowercase());
+            h.update_page(me, &self.warp_page(me, false));
         }
     }
 }
@@ -1274,6 +1361,21 @@ mod tests {
                 .borrow_mut()
                 .push((id, format!("notify {}", key(&m))));
         }
+        fn open_page(&self, id: i32, page: &proto::CustomPage) {
+            self.said.borrow_mut().push((
+                id,
+                format!("open {}", page.commands.as_ref().map_or(0, Vec::len)),
+            ));
+        }
+        fn update_page(&self, id: i32, page: &proto::CustomPage) {
+            self.said.borrow_mut().push((
+                id,
+                format!("update {}", page.commands.as_ref().map_or(0, Vec::len)),
+            ));
+        }
+        fn close_page(&self, id: i32) {
+            self.said.borrow_mut().push((id, "close".into()));
+        }
         fn top(&self, _x: i32, _z: i32) -> Option<i32> {
             Some(60)
         }
@@ -1353,5 +1455,58 @@ mod tests {
             run(&s, &h, 1, "warp go camp")[0].1,
             "server.commands.teleport.warp.unknownWarp"
         );
+    }
+
+    fn texts(p: &proto::CustomPage) -> Vec<String> {
+        p.commands
+            .iter()
+            .flatten()
+            .filter_map(|c| c.data.clone().or(c.text.clone()))
+            .collect()
+    }
+
+    #[test]
+    fn warp_page_lists_sorted_and_filtered() {
+        let s = State::default();
+        let h = Fake::new();
+        // Empty: the "no warps" label, even for the first page.
+        let p = s.warp_page(1, true);
+        assert_eq!(p.is_initial, p.clear);
+        assert!(texts(&p).iter().any(|t| t.contains("noWarps")));
+        run(&s, &h, 1, "warp set Beta");
+        run(&s, &h, 1, "warp set alpha");
+        assert_eq!(run(&s, &h, 1, "warp list"), [(1, "open 8".to_owned())]);
+        let p = s.warp_page(1, true);
+        let names: Vec<String> = texts(&p)
+            .into_iter()
+            .filter(|t| t.starts_with("{\"0\""))
+            .collect();
+        assert_eq!(names[0], "{\"0\": \"alpha\"}");
+        assert_eq!(names[2], "{\"0\": \"beta\"}");
+        // A search narrows the list and sends only changes.
+        s.page_event(&h, 1, "{\"@SearchQuery\": \" BE \"}");
+        let p = s.warp_page(1, false);
+        assert!(!p.is_initial && !p.clear);
+        assert_eq!(p.event_bindings.as_ref().unwrap().len(), 1);
+        assert!(texts(&p).iter().any(|t| t.contains("beta")));
+        assert!(!texts(&p).iter().any(|t| t.contains("alpha")));
+    }
+
+    #[test]
+    fn picking_a_warp_closes_the_page_and_goes() {
+        let s = State::default();
+        let h = Fake::new();
+        run(&s, &h, 1, "warp set Camp");
+        run(&s, &h, 1, "tp 3 3 3");
+        h.said.borrow_mut().clear();
+        s.page_event(&h, 1, "{\"Warp\": \"camp\"}");
+        let said = h.said.borrow().clone();
+        assert_eq!(said[0].1, "close");
+        assert_eq!(said[1].1, "server.commands.teleport.warp.warpedTo");
+        assert_eq!(h.pose(1).unwrap().pos, [0.0; 3]);
+        // Nonsense is ignored.
+        s.page_event(&h, 1, "not json");
+        s.page_event(&h, 1, "{}");
+        assert_eq!(h.said.borrow().len(), 2);
     }
 }

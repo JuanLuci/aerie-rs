@@ -105,6 +105,9 @@ answers every failure above. A valid line is handed to `world.rs` with the
 main spelling of the command, players by their real names and the options
 Aerie understands. `/help` opens the page for the commands in the tree.
 
+The page builder `/help` uses is shared with the other custom pages
+(spec 33).
+
 Commands outside the tree (`/pos`, `/perf`, `/setblock`, `/fill`, `/clear`,
 `/tp`, `/entity`) are passed on untouched: the official server answers
 `/pos`, `/perf` and `/setblock` as unknown, and has other commands under
