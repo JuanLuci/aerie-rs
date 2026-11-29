@@ -1018,8 +1018,12 @@ pub async fn run(
     conn: &quinn::Connection,
     settings: &Settings,
     player: &Player,
+    view_blocks: Option<i32>,
 ) -> Result<()> {
     let (client_id, mut outbox) = settings.hub.join(&player.username, player.uuid);
+    if let Some(b) = view_blocks {
+        settings.hub.set_view_radius(client_id, b);
+    }
     let streams = tokio::spawn(client_streams(conn.clone(), player.username.clone()));
     let result = in_world(g, conn, settings, player, client_id, &mut outbox).await;
     streams.abort();
@@ -1432,6 +1436,10 @@ async fn in_world(
 fn client_packet(f: &Frame, hub: &Hub, client_id: i32, ready: &mut Ready, seen: &mut Seen) -> bool {
     seen.record(f);
     let handled = match f.id {
+        world::id::VIEW_RADIUS => Some(match proto::ViewRadius::decode(&f.payload, 0) {
+            Ok((m, _)) => Ok(hub.set_view_radius(client_id, m.value)),
+            Err(e) => Err(e.into()),
+        }),
         world::id::CLIENT_MOVEMENT => Some(hub.movement(client_id, &f.payload)),
         world::id::CHAT_MESSAGE => Some(hub.chat(client_id, &f.payload)),
         world::id::MOVE_ITEM_STACK

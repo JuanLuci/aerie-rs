@@ -499,10 +499,13 @@ async fn setup(
     })
     .await?;
 
+    // The view radius the client asks for in setup (spec 33); the radius
+    // it has until then is the default.
+    let mut view_blocks = None;
     loop {
         match g.next_packet().await? {
             ToServer::RequestAssets(_) => break,
-            ToServer::ViewRadius(_) => {}
+            ToServer::ViewRadius(v) => view_blocks = Some(v.blocks),
             ToServer::ClientDisconnect(_) => return Ok(()),
             other => bail!("expected RequestAssets, got {other:?}"),
         }
@@ -539,11 +542,12 @@ async fn setup(
     loop {
         match g.next_packet().await? {
             ToServer::SetupFinalize => break,
-            ToServer::ViewRadius(_) | ToServer::Other { .. } => {}
+            ToServer::ViewRadius(v) => view_blocks = Some(v.blocks),
+            ToServer::Other { .. } => {}
             ToServer::ClientDisconnect(_) => return Ok(()),
             other => bail!("expected SetupFinalize, got {other:?}"),
         }
     }
     info!("setup finished for {}", player.username);
-    crate::join::run(g, conn, settings, player).await
+    crate::join::run(g, conn, settings, player, view_blocks).await
 }
