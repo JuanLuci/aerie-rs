@@ -173,10 +173,174 @@ the next tick sends it.
 If several tools menu assets exist, the official order between assets is
 its hash map order; Aerie sorts by asset name (the stock game has one).
 
-A stack's metadata (display name,
-stored block state) and quality override are not kept, stacked on or sent
-(the quality is always sent as -1, no metadata): this is its own issue.
-Nothing else is known to differ.
+Stacks that come from a client
+packet (`SetCreativeItem`, `DropCreativeItem`, `SmartGiveCreativeItem`) are
+still rebuilt from the item name and quantity alone: whatever quality or
+metadata the packet carries is dropped. Stacks saved inside containers and
+benches (not in a player's inventory) keep no quality override and no
+metadata. The metadata reader and writer do not cover: the other extended and shell
+forms (binary, regular expression, timestamp, decimal, min and max key,
+symbol, code, `Date(…)`, `UUID(…)` and so on: they fail with a message that
+is not the official one), characters the writer should escape because they are
+unassigned in the Unicode version of the official runtime (only the ones
+listed are escaped), and unpaired surrogate escapes (they become the
+replacement character). `/give --durability` is not read. Nothing else is
+known to differ.
+
+## Quality and metadata of a stack
+
+A stack carries, besides its item, quantity and durability:
+
+- a **quality override**: the index of an item quality set on the stack
+  itself. Without one the stack counts as its item's own quality (the
+  item's `Quality`, index 0 when it names none);
+- a **metadata document**: a BSON document (display name, stored block
+  state, anything a feature writes). It can be absent, which differs from
+  an empty document.
+
+Stacking (every place that merges: moves, adding, double click, sort,
+take/put/quick stack, item entities merging on the ground) requires the
+same item, durability, max durability, effective quality (the override or
+else the item's own: an override equal to the item's own quality still
+merges) and equal metadata. Documents are equal when they hold the same
+names with equal values in any order; values of different kinds differ
+(the integer 1, the long 1 and the double 1.0 are three different values),
+NaN equals NaN, 0.0 differs from -0.0, and absent differs from empty.
+Joining an existing stack keeps that stack's own document and quality.
+
+On the wire (`ItemWithAllMetadata`) the quality is the override, or -1 when
+there is none (even if the item's own quality is not 0), and the metadata is
+the document as one line of relaxed extended JSON, or absent. The writer
+prints names in the order they were first written, `": "` after a name and
+`", "` between entries and array elements; integers as plain numbers, doubles
+as Java prints them (`1.0`, `1.0E-7`, `1.23456785E7`), NaN and infinities as
+`{"$numberDouble": "NaN"}`, dates as `{"$date": "…Z"}` ISO text when between
+the years 1970 and 9999 (milliseconds only when not zero, trailing zeros
+trimmed) and as `{"$date": {"$numberLong": "…"}}` otherwise, object ids
+as `{"$oid": "…"}`, `undefined` as `{"$undefined": true}`. Strings escape
+`"`, `\`, backspace, form feed, newline, carriage return and tab by letter,
+and control, format, line and paragraph separator, private use, unassigned and
+surrogate code units as `\u` plus four lowercase hex digits (so a character
+beyond the basic plane comes as two escapes); other characters, spaces of any
+width included, are written as they are.
+
+### Reading a document (`/give --metadata`)
+
+Written from probes of the official command only (about 280 texts). The
+text is read left to right, once, skipping white space (any Unicode space
+or control white space) between items.
+
+**Items.** A *word* is a letter, `$` or `_` followed by letters, digits,
+`_` or `$`. A *string* is wrapped in `"` or `'` (the same one closes it).
+A *number* starts with `-` or a digit. The other characters that stand
+alone are `{ } [ ] ( ) : ,`. Any other character where an item must begin
+fails with `Invalid JSON input. Position: P. Character: 'C'.`, P being the
+1-based place of the character in UTF-16 units (so `{a.b:1}` fails at 3).
+
+**Strings.** Escapes: `\'`, `\"`, `\\`, `\/`, `\b`, `\f`, `\n`, `\r`, `\t` and
+`\u` plus four characters read as hexadecimal (a sign is tolerated). Any
+other escaped character fails with `Invalid escape sequence in JSON string
+'\q'.` (the character after the backslash). Four characters that are not
+hexadecimal fail with `For input string: "12zz" under radix 16` (the four
+characters, whatever they are); fewer than four left in the text fail with
+`Trying to read past EOF.`. A string that is not closed fails with `End of
+file in JSON string.`. (A backslash that ends the text was not probed.)
+
+**Numbers.** `-`? then digits (leading zeros are fine: `01` is 1, `-0` is
+0), then optionally `.` and digits, then optionally `e` or `E`, an optional
+sign and digits. `-Infinity` is also a number. The number must be followed
+by `,` `}` `]` `)`, white space or the end of the text. Anything else
+(`1.`, `1e`, `1e+`, `1a`, `1d`, `0x10`, `-`, `-x`, `-Inf`, `-Infinityx`,
+`1.5.5`) fails with `Invalid JSON number`. Without a point or exponent the
+number is an integer: 32 bit when it fits, else 64 bit, else it fails with
+`For input string: "TEXT"`. With a point or exponent it is a double
+(overflow gives infinity: `1E400` is Infinity).
+
+**Words as values.** `NaN` and `Infinity` (doubles), `true`, `false`,
+`null`, `undefined`; the case matters. Any other word fails with
+`JSON reader was expecting a value but found 'WORD'.`; the same message,
+with the character, comes for `)`, `(`, `:`, `,`, `]`, `}` where a value
+should be, and with the next item's text (its characters, a string's
+content, a number's value) for what else cannot start a value.
+
+**Document.** `{`, then members, then `}`. A member is a name (a word or a
+string; a number there fails as a number), `:` and a value. A comma may
+come between members, once, and only after a member (never first, never
+doubled); it may also be missing. A comma after the last member is fine.
+Failures: no name where one is due `JSON reader was expecting a name but
+found 'X'.` (X is `<eof>` at the end of the text, which is also what an
+unclosed document gives); no colon after a name `JSON reader was expecting
+':' but found 'X'.` (so `{a:1,b}` and `{'a'}` give `}`). A name repeated
+keeps its first place and the last value. Text after the closing `}` is
+ignored.
+
+**Array.** `[`, values, `]`; at most one comma
+before each value, and one before the closing `]` (`[,1]` and `[,]` are
+fine, `[1,,2]` fails with the value message at the second comma).
+
+**What the whole text must be.** A document. Otherwise it fails with
+`readStartDocument can only be called when CurrentBSONType is DOCUMENT, not
+when CurrentBSONType is K.`, K being the kind of the first item: `STRING`,
+`INT32`, `INT64`, `DOUBLE` (also `NaN`, `Infinity`, `-Infinity`),
+`BOOLEAN`, `NULL`, `UNDEFINED`, `ARRAY`, `END_OF_DOCUMENT` (empty or only
+white space), and for a document that is an extended form
+(below) its kind: `INT32`, `INT64`, `DOUBLE`, `DATE_TIME`, `OBJECT_ID`,
+`UNDEFINED`. (The extended form is read first, so its own failures win.)
+
+**Extended forms.** A document whose first name is one of `$numberInt`,
+`$numberLong`, `$numberDouble`, `$date`, `$oid`, `$undefined` (as a word or a
+string) is not a document but one value, and it has no other member (a
+second one fails with `JSON reader expected token type 'END_OBJECT' but
+found ','.`). After the name a missing colon fails with `JSON reader
+expected token type 'COLON' but found 'X'.`.
+- `$numberInt`, `$numberLong`, `$numberDouble`: a string (else `JSON
+  reader expected a string but found 'X'.`) converted the way Java parses
+  numbers: an optional `+` or `-` and digits for the integers, nothing
+  else around them; for the double, white space around it is dropped,
+  `NaN`, `Infinity`, a sign, decimal digits with a point and exponent, and
+  one trailing `f`, `F`, `d` or `D` are accepted. A bad text fails with
+  `Exception converting value 'TEXT' to type java.lang.Integer` (`Long`,
+  `Double`).
+- `$oid`: a string of 24 hexadecimal digits (any case, kept lower case);
+  another length fails with `state should be: hexString has 24
+  characters`, a bad digit with `invalid hexadecimal character: [g]`.
+- `$date`: an integer (32 or 64 bit: milliseconds since 1970), a string
+  (a date, below; failure `Failed to parse string as a date`), or a
+  document `{"$numberLong": "MS"}`; anything else fails with `JSON reader
+  expected an integer or string but found 'X'.`.
+- `$undefined`: the word `true`, else `JSON reader requires $undefined to
+  have the value of true but found 'X'.`.
+A document whose first name is another `$` name is an ordinary document.
+
+**Dates in text.** `YYYY-MM-DD`, optionally followed by `T`, `HH:MM`,
+optionally `:SS`, optionally `.` and digits (cut to milliseconds), and then
+`Z` or `+HH:MM` / `-HH:MM` (the zone is required when a time is there;
+`+HHMM` fails). Date alone means midnight UTC. Months, days (leap years
+included), hours, minutes and seconds out of range fail.
+
+**Shell forms** (as a value): `NumberInt(`, `NumberLong(`, `ISODate(`,
+`ObjectId(` then an argument then `)`. A missing `(` fails with `JSON
+reader expected token type 'LEFT_PAREN' but found 'X'.`, a missing `)`
+with `... 'RIGHT_PAREN' but found 'X'.`.
+- `NumberInt(n)`: a 32 bit integer or a string; `NumberLong(n)`: a 32 or 64
+  bit integer or a string; anything else (a double, a bigger integer for
+  `NumberInt`, a word, `)`) fails with `JSON reader expected an integer or
+  a string but found 'X'.`; a string that does not parse (the Java integer
+  rules above) fails with `For input string: "TEXT"`.
+- `ISODate("text")`: a date as above, failing with `Failed to parse string
+  as a date: TEXT`; no argument gives the current time; any other argument
+  fails with `JSON reader expected a string but found 'X'.`.
+- `ObjectId("hex")`: as `$oid`; a non-string fails as above.
+
+Not covered: other shell and extended forms, hexadecimal floating point
+texts in `$numberDouble`, a backslash that ends the text, and signs inside
+`\u` escapes beyond being accepted.
+
+In Aerie: `meta.rs` (reader, writer, equality), the stack's fields in
+`inventory.rs`, the item's quality index and the quality names from the
+registries in `crafting.rs`'s book. A saved inventory line ends with the
+quality (`-` when none) and the document in an exact text form (every number
+tagged with its kind), as hex.
 
 ## Core abilities leaving their slot
 
@@ -233,6 +397,16 @@ same (six tools in slots 0 to 5, capacity 23), the following tools-only
 packet has the same slots in the same order, the active slots are the
 same, and after `/gamemode creative` and `/gamemode adventure` the tools
 section is unchanged and no inventory is sent on either.
+
+Quality and metadata (`/give` with `--quality` and `--metadata` followed by
+moves, merges, sorts and a chest's quick stack, take all, put all and sort,
+`the decoded inventory packets compared section by section and slot by slot):
+the same sections, slots, quantities, qualities and metadata text, in the same
+order, on both servers. The
+documents compared: names and order, merging in any key order, integers of all
+three kinds, doubles, NaN and infinities, dates before 1970 and after 9999,
+object ids, unquoted names, single quotes, shell forms, escapes of the
+characters listed above; and every failure message above.
 
 ## Kept between sessions
 

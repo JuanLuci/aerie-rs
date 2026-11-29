@@ -135,6 +135,9 @@ pub struct PlayerParts {
     movement: Option<Vec<u8>>,
     /// Encoded `UpdateKnownRecipes` of this player, when it knows any.
     known: Option<Vec<u8>>,
+    /// The way it faced when it left, and its saved effects (spec 35).
+    facing: Option<(proto::Direction, proto::Direction)>,
+    effects: Vec<proto::EntityEffectUpdate>,
 }
 
 impl PlayerParts {
@@ -192,7 +195,19 @@ impl PlayerParts {
             time: extra(TIME_SETTINGS),
             movement: extra(MOVEMENT_SETTINGS),
             known: None,
+            facing: None,
+            effects: Vec::new(),
         }
+    }
+
+    /// With what the player's saved data says (spec 35).
+    fn joined(&self, j: Option<&crate::world::JoinData>) -> PlayerParts {
+        let mut p = self.clone();
+        if let Some(j) = j {
+            p.facing = j.facing.clone();
+            p.effects = j.effects.clone();
+        }
+        p
     }
 }
 
@@ -433,11 +448,14 @@ pub fn player_entity_packet_for_check(client_id: i32, parts: &PlayerParts) -> Re
 
 fn player_entity(client_id: i32, parts: &PlayerParts, at: (f64, f64, f64)) -> Result<Out> {
     use proto::ComponentUpdate as C;
-    let facing = proto::Direction {
-        yaw: 0.0,
-        pitch: 0.0,
-        roll: 0.0,
-    };
+    let (body, look) = parts.facing.clone().unwrap_or_else(|| {
+        let none = proto::Direction {
+            yaw: 0.0,
+            pitch: 0.0,
+            roll: 0.0,
+        };
+        (none.clone(), none)
+    });
     let stats = parts
         .stats
         .iter()
@@ -473,12 +491,12 @@ fn player_entity(client_id: i32, parts: &PlayerParts, at: (f64, f64, f64)) -> Re
                     y: at.1,
                     z: at.2,
                 }),
-                body_orientation: Some(facing.clone()),
-                look_orientation: Some(facing),
+                body_orientation: Some(body),
+                look_orientation: Some(look),
             },
         })),
         C::EntityEffectsUpdate(Box::new(proto::EntityEffectsUpdate {
-            entity_effect_updates: Vec::new(),
+            entity_effect_updates: parts.effects.clone(),
         })),
         C::EntityStatsUpdate(Box::new(proto::EntityStatsUpdate {
             entity_stat_updates: stats,
@@ -1018,8 +1036,12 @@ pub async fn run(
     conn: &quinn::Connection,
     settings: &Settings,
     player: &Player,
+    view_blocks: Option<i32>,
 ) -> Result<()> {
     let (client_id, mut outbox) = settings.hub.join(&player.username, player.uuid);
+    if let Some(b) = view_blocks {
+        settings.hub.set_view_radius(client_id, b);
+    }
     let streams = tokio::spawn(client_streams(conn.clone(), player.username.clone()));
     let result = in_world(g, conn, settings, player, client_id, &mut outbox).await;
     streams.abort();
@@ -1182,6 +1204,7 @@ async fn in_world(
     if replayed {
         hub.announce_join(client_id);
     }
+    let joined = hub.join_data(client_id);
     let world = match world.take() {
         Some(w) => w,
         None => {
@@ -1196,11 +1219,15 @@ async fn in_world(
                         p.stats = s;
                     }
                     p.known = hub.known_recipes_payload(client_id);
+                    p.facing = joined.as_ref().and_then(|j| j.facing.clone());
+                    p.effects = joined.as_ref().map_or_else(Vec::new, |j| j.effects.clone());
                     p
                 },
                 captured,
                 start,
-                hub.default_creative(),
+                joined
+                    .as_ref()
+                    .map_or(hub.default_creative(), |j| j.creative),
                 settings.max_view_radius,
             )?;
             w
@@ -1252,7 +1279,12 @@ async fn in_world(
         hub.send_active_slots(client_id)?;
         hub.enter_world(
             client_id,
-            seen_by_others(client_id, &settings.player, &player.username, start)?,
+            seen_by_others(
+                client_id,
+                &settings.player.joined(joined.as_ref()),
+                &player.username,
+                start,
+            )?,
         )?;
     } else {
         // The view radius first, then the player up to its game mode, its
@@ -1298,7 +1330,12 @@ async fn in_world(
         hub.send_changed_inventory(client_id)?;
         hub.enter_world(
             client_id,
-            seen_by_others(client_id, &settings.player, &player.username, start)?,
+            seen_by_others(
+                client_id,
+                &settings.player.joined(joined.as_ref()),
+                &player.username,
+                start,
+            )?,
         )?;
         // The spawn teleport goes out when the client says it is ready for
         // gameplay: now if it already did, else with that packet.
@@ -1310,7 +1347,7 @@ async fn in_world(
         if ready.gameplay
             && let Some(at) = ready.spawn.take()
         {
-            hub.teleport(client_id, at)?;
+            hub.spawn_teleport(client_id, at)?;
         }
         // The terrain last: it takes the longest to make. The client is
         // answered between columns.
@@ -1432,6 +1469,10 @@ async fn in_world(
 fn client_packet(f: &Frame, hub: &Hub, client_id: i32, ready: &mut Ready, seen: &mut Seen) -> bool {
     seen.record(f);
     let handled = match f.id {
+        world::id::VIEW_RADIUS => Some(match proto::ViewRadius::decode(&f.payload, 0) {
+            Ok((m, _)) => Ok(hub.set_view_radius(client_id, m.value)),
+            Err(e) => Err(e.into()),
+        }),
         world::id::CLIENT_MOVEMENT => Some(hub.movement(client_id, &f.payload)),
         world::id::CHAT_MESSAGE => Some(hub.chat(client_id, &f.payload)),
         world::id::MOVE_ITEM_STACK
@@ -1442,6 +1483,10 @@ fn client_packet(f: &Frame, hub: &Hub, client_id: i32, ready: &mut Ready, seen: 
         world::id::CLIENT_OPEN_WINDOW => Some(hub.client_open_window(client_id, &f.payload)),
         world::id::SEND_WINDOW_ACTION => Some(hub.window_action(client_id, &f.payload)),
         world::id::CLOSE_WINDOW => Some(hub.close_window(client_id, &f.payload)),
+        world::id::CUSTOM_PAGE_EVENT => {
+            hub.custom_page_event(client_id, &f.payload);
+            Some(Ok(()))
+        }
         world::id::SET_CREATIVE_ITEM | world::id::SMART_GIVE_CREATIVE_ITEM => {
             Some(hub.creative_item(client_id, f.id, &f.payload))
         }
@@ -1468,7 +1513,7 @@ fn client_packet(f: &Frame, hub: &Hub, client_id: i32, ready: &mut Ready, seen: 
                 ready.gameplay = true;
                 hub.player_ready(client_id);
                 if let Some(at) = ready.spawn.take()
-                    && let Err(e) = hub.teleport(client_id, at)
+                    && let Err(e) = hub.spawn_teleport(client_id, at)
                 {
                     warn!("cannot send the spawn teleport: {e:#}");
                 }

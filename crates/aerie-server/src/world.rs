@@ -21,6 +21,7 @@ mod tier;
 /// Packet ids used here (gen/packets.tsv).
 pub mod id {
     pub const SET_GAME_MODE: u32 = 101;
+    pub const VIEW_RADIUS: u32 = 32;
     pub const CLIENT_MOVEMENT: u32 = 108;
     pub const CLIENT_TELEPORT: u32 = 109;
     pub const SERVER_MESSAGE: u32 = 210;
@@ -28,6 +29,7 @@ pub mod id {
     pub const CHAT_MESSAGE: u32 = 211;
     pub const CUSTOM_HUD: u32 = 217;
     pub const CUSTOM_PAGE: u32 = 218;
+    pub const CUSTOM_PAGE_EVENT: u32 = 219;
     pub const SYNC_INTERACTION_CHAINS: u32 = 290;
     pub const CANCEL_INTERACTION_CHAIN: u32 = 291;
     pub const PLAY_INTERACTION_FOR: u32 = 292;
@@ -79,6 +81,15 @@ pub fn packet<T: Wire>(id: u32, p: &T) -> Result<Packet> {
     Ok((id, payload))
 }
 
+/// What the join takes from a player's saved data (spec 35).
+pub struct JoinData {
+    pub creative: bool,
+    /// The body and head rotation it left with, if it was here before.
+    pub facing: Option<(proto::Direction, proto::Direction)>,
+    /// Its active effects, for its first entity update.
+    pub effects: Vec<proto::EntityEffectUpdate>,
+}
+
 struct Entry {
     name: String,
     uuid: uuid::Uuid,
@@ -107,6 +118,8 @@ struct Entry {
     /// What viewers were last told of its movement (spec 31); set when it
     /// enters the world.
     sent: Option<crate::movement::Sent>,
+    /// The open custom page and what the client still owes (spec 33).
+    pages: crate::pages::Pages,
     /// The open crafting window.
     window: Option<crate::crafting::Window>,
     /// Queued crafts (spec 09).
@@ -129,6 +142,10 @@ struct Entry {
     tools_slot: i32,
     /// The inventory and active slots as last written to the save.
     saved_carry: Option<(String, [i32; 3])>,
+    /// Its game mode, facing and effects as last written (spec 35), and
+    /// the way it faced when it left, for the spawn teleport.
+    saved_data: String,
+    spawn_facing: Option<(proto::Direction, proto::Direction)>,
     /// The recipes it has learned (spec 09).
     known: crate::crafting::Known,
     /// Its stats (spec 17) and what regeneration asks about it.
@@ -162,6 +179,13 @@ struct Entry {
     effects: crate::effects::Controller,
     /// The movement states the client last reported.
     movement: proto::MovementStates,
+    /// The view radius the client asked for, in chunks, and the radius in
+    /// blocks its view is worked out with (spec 33).
+    view_chunks: i32,
+    view_blocks: i32,
+    /// The entities its client has been sent and not yet told to remove
+    /// (spec 33): its own, other players, items, falling blocks.
+    tracked: std::collections::BTreeSet<i32>,
 }
 
 /// A block placement a client reports in an interaction chain (spec 15).
@@ -344,6 +368,8 @@ pub struct Hub {
     last_tick: Mutex<Option<std::time::Instant>>,
     /// Command lines waiting for the next tick (player, line without `/`).
     commands: Mutex<Vec<(i32, String)>>,
+    /// What clients sent about their custom pages, run with the commands.
+    page_events: Mutex<Vec<(i32, crate::pages::Event)>>,
     /// New players see the performance panel (`--perf-hud`).
     perf_hud: bool,
     /// New players start in creative (`--game-mode creative`; adventure by
@@ -367,6 +393,8 @@ pub struct Hub {
     allow_op: bool,
     /// How many players may be in at once; zero or less means no limit.
     max_players: std::sync::atomic::AtomicI32,
+    /// The most chunks of view a player gets (spec 33); zero: not set, 32.
+    max_view: std::sync::atomic::AtomicI32,
     /// `/stop` was run: woken once, the server then shuts down.
     pub stop: tokio::sync::Notify,
     /// `/stop --crash`: the process ends with a failure status.
@@ -483,6 +511,9 @@ struct Inner {
     falling_moved: Vec<i32>,
     /// Item entities removed since clients last heard.
     gone: Vec<i32>,
+    /// Where each entity was when the tracker last looked (spec 33): who
+    /// is in view is worked out from these, a tick behind the movement.
+    snap: BTreeMap<i32, [f64; 3]>,
     /// Inside a world tick (items made now start moving the next tick).
     in_tick: bool,
     next_item: i32,
@@ -1395,6 +1426,74 @@ impl Hub {
         Ok(())
     }
 
+    fn data_file(&self, uuid: uuid::Uuid) -> Option<std::path::PathBuf> {
+        Some(
+            self.save
+                .as_ref()?
+                .with_file_name("player")
+                .join(format!("{uuid}.txt")),
+        )
+    }
+
+    /// What a player kept besides inventory, stats and recipes (spec 35).
+    fn saved_data(&self, uuid: uuid::Uuid) -> crate::playerdata::PlayerData {
+        self.data_file(uuid)
+            .and_then(|f| std::fs::read_to_string(f).ok())
+            .map(|t| crate::playerdata::PlayerData::parse(&t))
+            .unwrap_or_default()
+    }
+
+    fn player_data(&self, e: &Entry) -> crate::playerdata::PlayerData {
+        let f = |d: &Option<proto::Direction>| d.as_ref().map(|d| [d.yaw, d.pitch, d.roll]);
+        crate::playerdata::PlayerData {
+            creative: Some(e.creative),
+            body: f(&e.body),
+            look: f(&e.look),
+            effects: e.effects.saved(&self.effects),
+        }
+    }
+
+    fn write_data(&self, uuid: uuid::Uuid, text: &str) {
+        let Some(f) = self.data_file(uuid) else {
+            return;
+        };
+        let r = std::fs::create_dir_all(f.parent().unwrap()).and_then(|_| std::fs::write(&f, text));
+        if let Err(e) = r {
+            tracing::warn!("saving player data failed: {e}");
+        }
+    }
+
+    fn save_data(&self, e: &Entry) {
+        self.write_data(e.uuid, &self.player_data(e).text());
+    }
+
+    /// What the join needs of a player's saved data: its game mode, the
+    /// way it faces and its active effects as the entity update lists them.
+    pub fn join_data(&self, id: i32) -> Option<JoinData> {
+        let g = self.inner.lock().unwrap();
+        let e = g.players.get(&id)?;
+        Some(JoinData {
+            creative: e.creative,
+            facing: e.spawn_facing.clone(),
+            effects: e.effects.init().entity_effect_updates,
+        })
+    }
+
+    /// The teleport that puts a joining player where it starts, facing the
+    /// way it did when it left (if it has been here before).
+    pub fn spawn_teleport(&self, id: i32, to: proto::Position) -> Result<()> {
+        let facing = self
+            .inner
+            .lock()
+            .unwrap()
+            .players
+            .get(&id)
+            .and_then(|e| e.spawn_facing.clone());
+        self.teleport_inner(id, to, facing)?;
+        self.validate_window(id);
+        Ok(())
+    }
+
     fn saved_stats(&self, uuid: uuid::Uuid) -> Option<String> {
         std::fs::read_to_string(self.stats_file(uuid)?).ok()
     }
@@ -1635,6 +1734,108 @@ impl Hub {
         Self { allow_op, ..self }
     }
 
+    pub fn with_max_view_radius(self, chunks: i32) -> Self {
+        self.max_view
+            .store(chunks, std::sync::atomic::Ordering::Relaxed);
+        self
+    }
+
+    /// The most chunks of view a player gets (spec 33).
+    pub fn max_view_radius(&self) -> i32 {
+        match self.max_view.load(std::sync::atomic::Ordering::Relaxed) {
+            0 => crate::visibility::DEFAULT_MAX_CHUNKS,
+            n => n,
+        }
+    }
+
+    /// A client asked for a view radius (`ViewRadius`, in blocks): from the
+    /// next tick it is sent the entities within that many chunks, up to the
+    /// server's limit.
+    pub fn set_view_radius(&self, id: i32, blocks: i32) {
+        let max = self.max_view_radius();
+        if let Some(e) = self.inner.lock().unwrap().players.get_mut(&id) {
+            let chunks = crate::visibility::chunks_from_blocks(blocks);
+            e.view_chunks = chunks.max(0);
+            e.view_blocks =
+                crate::visibility::CHUNK * crate::visibility::effective_chunks(chunks, max);
+        }
+    }
+
+    /// `/player viewradius get|set` (spec 33).
+    fn view_radius_command(&self, id: i32, sub: &str, args: &[&str]) -> Result<()> {
+        let target = args
+            .iter()
+            .find_map(|a| a.strip_prefix("--player="))
+            .and_then(|n| {
+                let g = self.inner.lock().unwrap();
+                g.players
+                    .iter()
+                    .find(|(_, e)| e.name.eq_ignore_ascii_case(n))
+                    .map(|(i, _)| *i)
+            })
+            .unwrap_or(id);
+        let max = self.max_view_radius();
+        let reply = match sub {
+            "get" => {
+                let g = self.inner.lock().unwrap();
+                let Some(e) = g.players.get(&target) else {
+                    return Ok(());
+                };
+                Msg::key("server.commands.player.viewradius.info")
+                    .int(
+                        "radius",
+                        crate::visibility::effective_chunks(e.view_chunks, max),
+                    )
+                    .int("clientRadius", e.view_chunks)
+                    .int("radiusBlocks", e.view_blocks)
+            }
+            _ => {
+                let word = args.iter().find(|a| !a.starts_with("--")).copied();
+                let flag = |f: &str| args.iter().any(|a| *a == f);
+                let chunks = match word {
+                    Some(w) if w.eq_ignore_ascii_case("default") => {
+                        Some(crate::visibility::DEFAULT_MAX_CHUNKS)
+                    }
+                    Some(w) => w.parse::<i32>().ok().map(|v| {
+                        if flag("--blocks") {
+                            crate::visibility::chunks_from_blocks(v)
+                        } else {
+                            v
+                        }
+                    }),
+                    None => None,
+                };
+                match chunks {
+                    None => Msg::key("server.commands.player.viewradius.set.invalidNumber")
+                        .text("value", word.unwrap_or("")),
+                    Some(c) if c > max && !flag("--bypass") => {
+                        Msg::key("server.commands.player.viewradius.set.noHigherThan")
+                            .int("radius", max)
+                    }
+                    Some(c) => {
+                        let blocks = c.saturating_mul(crate::visibility::CHUNK);
+                        {
+                            let mut g = self.inner.lock().unwrap();
+                            if let Some(e) = g.players.get_mut(&target) {
+                                e.view_chunks = c.max(0);
+                                e.view_blocks = blocks;
+                            }
+                        }
+                        self.send(
+                            target,
+                            packet(id::VIEW_RADIUS, &proto::ViewRadius { value: blocks })?,
+                        );
+                        Msg::key("server.commands.player.viewradius.set.success")
+                            .int("radius", c)
+                            .int("radiusBlocks", blocks)
+                    }
+                }
+            }
+        };
+        self.tell_msg(id, reply);
+        Ok(())
+    }
+
     pub fn with_max_players(self, n: i32) -> Self {
         self.max_players
             .store(n, std::sync::atomic::Ordering::Relaxed);
@@ -1756,6 +1957,12 @@ impl Hub {
                 }
             }
             let slots = self.saved_slots(uuid).unwrap_or([0, -1, -1]);
+            let data = self.saved_data(uuid);
+            let dir = |f: [f32; 3]| proto::Direction {
+                yaw: f[0],
+                pitch: f[1],
+                roll: f[2],
+            };
             g.players.insert(
                 id,
                 Entry {
@@ -1774,11 +1981,14 @@ impl Hub {
                         inv.set_tools(&self.tool_stacks());
                         inv
                     },
-                    creative: self.creative,
+                    creative: data.creative.unwrap_or(self.creative),
                     view: None,
-                    body: None,
-                    look: None,
+                    body: data.body.map(dir),
+                    look: data.look.map(dir),
+                    spawn_facing: data.body.zip(data.look).map(|(b, l)| (dir(b), dir(l))),
+                    saved_data: String::new(),
                     sent: None,
+                    pages: Default::default(),
                     window: None,
                     queue: Default::default(),
                     next_window: 0,
@@ -1811,8 +2021,19 @@ impl Hub {
                     no_physics: false,
                     placed_ops: Default::default(),
                     chains: Default::default(),
-                    effects: Default::default(),
+                    effects: {
+                        let mut c = crate::effects::Controller::default();
+                        c.restore(&self.effects, &data.effects);
+                        c
+                    },
                     movement: Default::default(),
+                    view_chunks: crate::visibility::DEFAULT_CLIENT_CHUNKS,
+                    view_blocks: crate::visibility::CHUNK
+                        * crate::visibility::effective_chunks(
+                            crate::visibility::DEFAULT_CLIENT_CHUNKS,
+                            self.max_view_radius(),
+                        ),
+                    tracked: Default::default(),
                     inv_dirty: Default::default(),
                 },
             );
@@ -1852,6 +2073,7 @@ impl Hub {
             self.save_inventory(e.uuid, &e.inv);
             self.save_slots(e.uuid, [e.hotbar_slot, e.utility_slot, e.tools_slot]);
             self.save_stats(e.uuid, &e.stats);
+            self.save_data(e);
             if let Some(p) = &e.position {
                 self.save_position(e.uuid, p);
             }
@@ -2000,10 +2222,14 @@ impl Hub {
             self.save_inventory(e.uuid, &e.inv);
             self.save_slots(e.uuid, [e.hotbar_slot, e.utility_slot, e.tools_slot]);
             self.save_stats(e.uuid, &e.stats);
+            self.save_data(&e);
             if let Some(p) = &e.position {
                 self.save_position(e.uuid, p);
             }
+            // Only the players that were sent it are told it is gone.
             if e.view.is_some() {
+                let mut g = self.inner.lock().unwrap();
+                g.snap.remove(&id);
                 if let Ok(p) = packet(
                     id::ENTITY_UPDATES,
                     &proto::EntityUpdates {
@@ -2011,7 +2237,11 @@ impl Hub {
                         updates: None,
                     },
                 ) {
-                    self.broadcast(&p);
+                    for o in g.players.values_mut() {
+                        if o.tracked.remove(&id) {
+                            let _ = o.outbox.send(p.clone());
+                        }
+                    }
                 }
             }
             if let Some(p) = crate::playerlist::remove(e.uuid) {
@@ -2704,6 +2934,7 @@ impl Hub {
             }
             self.diagram_open(e, &mut w);
             e.window = Some(w.clone());
+            e.pages.replaced();
             w
         };
         self.sound_2d(id, bench.open_sound)?;
@@ -3209,6 +3440,7 @@ impl Hub {
                 extra_resources: None,
             };
             e.window = Some(w);
+            e.pages.replaced();
             for p in [
                 packet(self::id::SET_PAGE, &page),
                 packet(self::id::OPEN_WINDOW, &open),
@@ -3344,6 +3576,7 @@ impl Hub {
                 crate::processing::mask(&st.processing_fuel_slots).to_string(),
             );
             e.window = Some(w.clone());
+            e.pages.replaced();
             w
         };
         let page = proto::SetPage {
@@ -4324,7 +4557,11 @@ impl Hub {
             })
             .map(|l| format!("{l}\n"))
             .collect();
-        Some(Inventory::from_text(&text, |i| self.book.max_durability(i)))
+        Some(Inventory::from_text(
+            &text,
+            |i| self.book.max_durability(i),
+            |i| self.book.quality_of(i),
+        ))
     }
 
     /// The active hotbar, utility and tools slots a player left with
@@ -4512,10 +4749,10 @@ impl Hub {
                         && i < slots.len()
                     {
                         slots[i] = Some(Stack {
-                            item: (*item).to_owned(),
-                            n,
                             durability: d.parse().unwrap_or(0.0),
                             max: m.parse().unwrap_or(0.0),
+                            quality: self.book.quality_of(item),
+                            ..Stack::new(item, n, 0.0)
                         });
                     }
                 } else if let ["@", x, y, z, "bench"] = w[..] {
@@ -4647,6 +4884,14 @@ impl Hub {
                 self.save_inventory(e.uuid, &e.inv);
                 self.save_slots(e.uuid, slots);
                 e.saved_carry = Some((text, slots));
+            }
+            // Stats, game mode, facing and effects change all the time:
+            // written when they did.
+            let data = self.player_data(e).text();
+            if e.saved_data != data {
+                self.save_stats(e.uuid, &e.stats);
+                self.write_data(e.uuid, &data);
+                e.saved_data = data;
             }
         }
         let mut text = String::new();
@@ -4826,6 +5071,10 @@ impl Hub {
         // components, every stat, effects.
         {
             use proto::ComponentUpdate as C;
+            // The effects it came with have run one tick by now.
+            self.effects_tick_player(e, 1.0 / 30.0);
+            e.effects.take_changes();
+            let fx = e.effects.init();
             let all = e.stats.init(&self.stat_types, true);
             let rank = |c: &C| match c {
                 C::ModelUpdate(_) => Some(0),
@@ -4848,6 +5097,7 @@ impl Hub {
                 .into_iter()
                 .map(|(_, c)| match c {
                     C::EntityStatsUpdate(_) => C::EntityStatsUpdate(Box::new(all.clone())),
+                    C::EntityEffectsUpdate(_) => C::EntityEffectsUpdate(Box::new(fx.clone())),
                     c => c,
                 })
                 .collect();
@@ -4865,19 +5115,31 @@ impl Hub {
                 let _ = e.outbox.send(p);
             }
         }
-        // Others see its shared stats only, at their current values.
+        // Others see its shared stats only, at their current values, in
+        // the order the official tracker sends a player (spec 33).
         let mut view = view;
         let shared = e.stats.init(&self.stat_types, false);
         for c in view.updates.iter_mut().flatten() {
-            if let proto::ComponentUpdate::EntityStatsUpdate(s) = c {
-                **s = shared.clone();
+            match c {
+                proto::ComponentUpdate::EntityStatsUpdate(s) => **s = shared.clone(),
+                proto::ComponentUpdate::EntityEffectsUpdate(f) => **f = e.effects.init(),
+                _ => {}
             }
         }
+        sort_for_viewers(&mut view);
         // The view already shows the name plate.
         e.plate.take();
         e.in_world = true;
         e.sent = Some(sent_of(&view, e));
         e.view = Some(view.clone());
+        e.tracked.insert(id);
+        let me = crate::visibility::Subject {
+            id,
+            at: pos_of(e),
+            thickness: thickness_of(&view),
+        };
+        let my_radius = self.radius_of(e);
+        g.snap.insert(id, me.at);
         let mine = packet(
             id::ENTITY_UPDATES,
             &proto::EntityUpdates {
@@ -4885,47 +5147,46 @@ impl Hub {
                 updates: Some(vec![view]),
             },
         )?;
-        let mut theirs = Vec::new();
-        for (other, o) in &g.players {
-            if *other == id {
-                continue;
-            }
-            if let Some(v) = &o.view {
+        // The players whose view it is in see it now.
+        let lod = crate::visibility::LOD_RATIO;
+        let seers: Vec<i32> = g
+            .players
+            .iter()
+            .filter(|(other, o)| {
+                **other != id
+                    && o.view.is_some()
+                    && crate::visibility::in_view(pos_of(o), self.radius_of(o), lod, &me)
+            })
+            .map(|(other, _)| *other)
+            .collect();
+        for other in seers {
+            if let Some(o) = g.players.get_mut(&other) {
+                o.tracked.insert(id);
                 let _ = o.outbox.send(mine.clone());
-                let mut v = v.clone();
-                // Where it is now, with its stats as they are.
-                let stats = o.stats.init(&self.stat_types, false);
-                for c in v.updates.iter_mut().flatten() {
-                    if let proto::ComponentUpdate::EntityStatsUpdate(s) = c {
-                        **s = stats.clone();
-                    }
-                    if let proto::ComponentUpdate::TransformUpdate(t) = c {
-                        t.transform.position = o.position.clone().or(t.transform.position.take());
-                        if o.body.is_some() {
-                            t.transform.body_orientation = o.body.clone();
-                        }
-                        if o.look.is_some() {
-                            t.transform.look_orientation = o.look.clone();
-                        }
-                    }
-                }
-                theirs.push(v);
             }
         }
-        // Blocks falling right now.
-        theirs.extend(
-            g.falling
-                .iter()
-                .filter(|(_, f)| f.announced)
-                .map(|(n, f)| falling_entity(*n, f)),
-        );
-        // Items lying around.
-        theirs.extend(
-            g.items
-                .iter()
-                .filter(|(_, d)| d.announced)
-                .map(|(n, d)| item_entity(*n, &d.stack(), d.pos)),
-        );
+        // It sees the entities in its own view: players, blocks falling
+        // right now, items lying around.
+        let subjects = self.subjects(&g);
+        let mut in_sight = crate::visibility::visible(me.at, my_radius, lod, &subjects);
+        in_sight.remove(&id);
+        let mut theirs = Vec::new();
+        let mut falling = Vec::new();
+        let mut items = Vec::new();
+        for n in &in_sight {
+            if let Some(o) = g.players.get(n) {
+                theirs.extend(self.player_spawn(o, *n));
+            } else if let Some(f) = g.falling.get(n) {
+                falling.push(falling_entity(*n, f));
+            } else if let Some(d) = g.items.get(n) {
+                items.push(item_entity(*n, &d.stack(), d.pos));
+            }
+        }
+        theirs.extend(falling);
+        theirs.extend(items);
+        if let Some(e) = g.players.get_mut(&id) {
+            e.tracked.extend(in_sight);
+        }
         if !theirs.is_empty() {
             let p = packet(
                 id::ENTITY_UPDATES,
@@ -4937,6 +5198,78 @@ impl Hub {
             let _ = g.players[&id].outbox.send(p);
         }
         Ok(())
+    }
+
+    /// How far a player sees, in blocks: the radius its client asked for,
+    /// within the server's limit.
+    fn radius_of(&self, e: &Entry) -> f64 {
+        e.view_blocks as f64
+    }
+
+    /// Every entity clients can be sent, where it is now.
+    fn subjects(&self, g: &Inner) -> Vec<crate::visibility::Subject> {
+        use crate::visibility::{BLOCK_THICKNESS, ITEM_THICKNESS, Subject};
+        let mut v: Vec<Subject> = Vec::new();
+        for (n, e) in &g.players {
+            if let Some(view) = &e.view {
+                v.push(Subject {
+                    id: *n,
+                    at: pos_of(e),
+                    thickness: thickness_of(view),
+                });
+            }
+        }
+        for (n, f) in g.falling.iter().filter(|(_, f)| f.announced) {
+            let b = f.bbox;
+            let side = (b[3] - b[0]).max(b[4] - b[1]).max(b[5] - b[2]);
+            v.push(Subject {
+                id: *n,
+                at: f.pos,
+                thickness: if side > 0.0 { side } else { BLOCK_THICKNESS },
+            });
+        }
+        for (n, d) in g.items.iter().filter(|(_, d)| d.announced) {
+            v.push(Subject {
+                id: *n,
+                at: d.pos,
+                thickness: ITEM_THICKNESS,
+            });
+        }
+        for (n, f) in g.flights.iter().filter(|(_, f)| f.announced) {
+            v.push(Subject {
+                id: *n,
+                at: f.pos,
+                thickness: ITEM_THICKNESS,
+            });
+        }
+        v
+    }
+
+    /// A player as another player is sent it when it comes into view:
+    /// where it is now, its shared stats and its movement states.
+    fn player_spawn(&self, o: &Entry, id: i32) -> Option<proto::EntityUpdate> {
+        let mut v = o.view.clone()?;
+        let stats = o.stats.init(&self.stat_types, false);
+        for c in v.updates.iter_mut().flatten() {
+            match c {
+                proto::ComponentUpdate::EntityStatsUpdate(s) => **s = stats.clone(),
+                proto::ComponentUpdate::MovementStatesUpdate(m) => {
+                    m.movement_states = o.movement.clone();
+                }
+                proto::ComponentUpdate::TransformUpdate(t) => {
+                    t.transform.position = o.position.clone().or(t.transform.position.take());
+                    if o.body.is_some() {
+                        t.transform.body_orientation = o.body.clone();
+                    }
+                    if o.look.is_some() {
+                        t.transform.look_orientation = o.look.clone();
+                    }
+                }
+                _ => {}
+            }
+        }
+        v.network_id = id;
+        Some(v)
     }
 
     /// Reads a `SyncInteractionChains` and changes blocks, simplified as in
@@ -5341,13 +5674,12 @@ impl Hub {
     }
 
     /// Moves a player (a `ClientTeleport` with a new id).
-    pub fn teleport(&self, id: i32, to: proto::Position) -> Result<()> {
-        self.teleport_inner(id, to)?;
-        self.validate_window(id);
-        Ok(())
-    }
-
-    fn teleport_inner(&self, id: i32, to: proto::Position) -> Result<()> {
+    fn teleport_inner(
+        &self,
+        id: i32,
+        to: proto::Position,
+        facing: Option<(proto::Direction, proto::Direction)>,
+    ) -> Result<()> {
         let teleport_id = {
             let mut g = self.inner.lock().unwrap();
             let Some(e) = g.players.get_mut(&id) else {
@@ -5357,7 +5689,14 @@ impl Hub {
             e.position = Some(to.clone());
             e.teleport_id
         };
-        self.send(id, teleport_packet(teleport_id, to)?);
+        let mut p = teleport_packet(teleport_id, to)?;
+        if let Some((body, look)) = facing {
+            let (mut t, _) = proto::ClientTeleport::decode(&p.1, 0)?;
+            t.model_transform.body_orientation = Some(body);
+            t.model_transform.look_orientation = Some(look);
+            p = packet(id::CLIENT_TELEPORT, &t)?;
+        }
+        self.send(id, p);
         Ok(())
     }
 
@@ -5370,6 +5709,59 @@ impl Hub {
             if let Err(e) = self.command(id, &line) {
                 warn!("command /{line} failed: {e:#}");
             }
+        }
+        let events = std::mem::take(&mut *self.page_events.lock().unwrap());
+        for (id, ev) in events {
+            let hit = {
+                let mut g = self.inner.lock().unwrap();
+                g.players.get_mut(&id).and_then(|e| e.pages.event(ev))
+            };
+            if let Some((crate::pages::Active::Warps, data)) = hit {
+                self.tp.page_event(self, id, &data);
+            }
+        }
+    }
+
+    /// What a client sent about its custom page (`CustomPageEvent`); it is
+    /// answered with the commands at the next tick.
+    pub fn custom_page_event(&self, id: i32, payload: &[u8]) {
+        match crate::pages::Event::parse(payload) {
+            Some(ev) => self.page_events.lock().unwrap().push((id, ev)),
+            None => warn!("unreadable page event from {id}"),
+        }
+    }
+
+    /// Opens a custom page for a player (replacing any other).
+    pub fn open_page(&self, id: i32, active: crate::pages::Active, page: &proto::CustomPage) {
+        if let Some(e) = self.inner.lock().unwrap().players.get_mut(&id) {
+            e.pages.open(active);
+        }
+        if let Ok(p) = packet(self::id::CUSTOM_PAGE, page) {
+            self.send(id, p);
+        }
+    }
+
+    /// Changes the page a player has open.
+    pub fn update_page(&self, id: i32, page: &proto::CustomPage) {
+        if let Some(e) = self.inner.lock().unwrap().players.get_mut(&id) {
+            e.pages.update();
+        }
+        if let Ok(p) = packet(self::id::CUSTOM_PAGE, page) {
+            self.send(id, p);
+        }
+    }
+
+    /// Closes whatever page a player has open.
+    pub fn close_page(&self, id: i32) {
+        if let Some(e) = self.inner.lock().unwrap().players.get_mut(&id) {
+            e.pages.replaced();
+        }
+        let none = proto::SetPage {
+            page: proto::Page::NONE,
+            can_close_through_interaction: false,
+        };
+        if let Ok(p) = packet(self::id::SET_PAGE, &none) {
+            self.send(id, p);
         }
     }
 
@@ -5443,7 +5835,7 @@ impl Hub {
                 return Ok(());
             }
             crate::commands::Outcome::Page(p) => {
-                self.send(id, packet(id::CUSTOM_PAGE, &p)?);
+                self.open_page(id, crate::pages::Active::Help, &p);
                 return Ok(());
             }
             crate::commands::Outcome::Unavailable => {
@@ -5537,6 +5929,38 @@ impl Hub {
                     self.tell(id, &format!("No item is called {item}"));
                     return Ok(());
                 }
+                let mut stack = self.book.stack(&key, qty);
+                // The document is read before anything is given: a bad
+                // one stops the command.
+                let doc = rest
+                    .iter()
+                    .find_map(|a| a.strip_prefix("--metadata="))
+                    .map(|h| {
+                        let bytes: Vec<u8> = (0..h.len() / 2)
+                            .filter_map(|i| u8::from_str_radix(h.get(i * 2..i * 2 + 2)?, 16).ok())
+                            .collect();
+                        crate::meta::parse(&String::from_utf8_lossy(&bytes))
+                    });
+                match doc {
+                    Some(Ok(d)) => stack = stack.with_metadata(Some(d)),
+                    Some(Err(e)) => {
+                        self.send(
+                            id,
+                            Msg::key("server.commands.give.invalidMetadata")
+                                .text("error", &e)
+                                .packet()?,
+                        );
+                        return Ok(());
+                    }
+                    None => {}
+                }
+                if let Some(q) = rest
+                    .iter()
+                    .find_map(|a| a.strip_prefix("--quality="))
+                    .and_then(|q| self.book.quality_index(q))
+                {
+                    stack = stack.with_quality(q);
+                }
                 let left = {
                     let mut g = self.inner.lock().unwrap();
                     let Some((_, e)) = g.players.iter_mut().find(|(pid, e)| {
@@ -5558,12 +5982,12 @@ impl Hub {
                     };
                     let order = e.prefs.order_for(inventory::Items::kind(&items, &key));
                     let before = e.inv.clone();
-                    let left = e.inv.add_to(&items, &order, &self.book.stack(&key, qty));
+                    let left = e.inv.add_to(&items, &order, &stack);
                     let changed = e.inv.changed_since(&before);
                     e.inv_dirty.extend(changed);
                     left
                 };
-                let name = Msg::key(&self.book.item_name(&key));
+                let name = self.book.item_msg(&key);
                 let msg = if left > 0 {
                     Msg::key("server.commands.give.insufficientInvSpace").int("quantity", qty)
                 } else if own {
@@ -5620,6 +6044,9 @@ impl Hub {
             ("tp" | "spawn" | "warp", _) => {
                 let words: Vec<&str> = std::iter::once(name).chain(args.iter().copied()).collect();
                 self.tp.run(self, id, &words);
+            }
+            ("player", ["viewradius", sub, rest @ ..]) => {
+                self.view_radius_command(id, sub, rest)?
             }
             ("player", ["stats", rest @ ..]) => self.stats_command(id, rest)?,
             ("recipe", [sub, rest @ ..]) => self.recipe_command(id, sub, rest)?,
@@ -5717,6 +6144,18 @@ impl crate::commands::Env for Hub {
             .cloned()
             .unwrap_or_else(|| name.to_owned());
         self.book.known(&key).then_some(key)
+    }
+
+    fn quality_key(&self, name: &str) -> Option<String> {
+        let keys = self.book.quality_keys();
+        if keys.is_empty() {
+            return Some(name.to_owned());
+        }
+        keys.into_iter().find(|k| k.eq_ignore_ascii_case(name))
+    }
+
+    fn quality_keys(&self) -> Vec<String> {
+        self.book.quality_keys()
     }
 
     fn stat_key(&self, name: &str) -> Option<String> {
@@ -5842,6 +6281,22 @@ impl crate::teleport::Host for Hub {
         self.tell_msg(id, m);
     }
 
+    fn open_page(&self, id: i32, page: &proto::CustomPage) {
+        Hub::open_page(self, id, crate::pages::Active::Warps, page);
+    }
+
+    fn update_page(&self, id: i32, page: &proto::CustomPage) {
+        Hub::update_page(self, id, page);
+    }
+
+    fn close_page(&self, id: i32) {
+        Hub::close_page(self, id);
+    }
+
+    fn may(&self, id: i32, node: &str) -> bool {
+        self.can(id, node)
+    }
+
     fn notify(&self, id: i32, m: Msg) {
         let n = proto::Notification {
             message: Some(m.into_inner()),
@@ -5957,6 +6412,78 @@ fn falling_transform(f: &crate::falling::Falling) -> proto::ComponentUpdate {
             }),
         },
     }))
+}
+
+/// Where an entity of a player is: what its client reported, else where its
+/// entity was first shown.
+fn pos_of(e: &Entry) -> [f64; 3] {
+    let from_view = || {
+        e.view
+            .as_ref()?
+            .updates
+            .iter()
+            .flatten()
+            .find_map(|c| match c {
+                proto::ComponentUpdate::TransformUpdate(t) => t.transform.position.clone(),
+                _ => None,
+            })
+    };
+    e.position
+        .clone()
+        .or_else(from_view)
+        .map_or([0.0; 3], |p| [p.x, p.y, p.z])
+}
+
+/// The largest side of a player's hitbox, from its model (spec 33).
+fn thickness_of(view: &proto::EntityUpdate) -> f64 {
+    view.updates
+        .iter()
+        .flatten()
+        .find_map(|c| match c {
+            proto::ComponentUpdate::ModelUpdate(m) => m.model.as_ref()?.hitbox.as_ref(),
+            _ => None,
+        })
+        .map_or(1.8, |h| {
+            [h.max_x - h.min_x, h.max_y - h.min_y, h.max_z - h.min_z]
+                .into_iter()
+                .fold(0.0f32, f32::max) as f64
+        })
+}
+
+/// A player's components in the order the official tracker sends them to
+/// other players (spec 33); a skin that was never set is not sent.
+fn sort_for_viewers(view: &mut proto::EntityUpdate) {
+    use proto::ComponentUpdate as C;
+    let Some(parts) = view.updates.as_mut() else {
+        return;
+    };
+    parts.retain(|c| !matches!(c, C::PlayerSkinUpdate(s) if s.skin.is_none()));
+    let rank = |c: &C| match c {
+        C::ModelUpdate(_) => 0,
+        C::NameplateUpdate(_) => 1,
+        C::HitboxCollisionUpdate(_) => 2,
+        C::EquipmentUpdate(_) => 3,
+        C::UIComponentsUpdate(_) => 4,
+        C::MovementStatesUpdate(_) => 5,
+        C::EntityStatsUpdate(_) => 6,
+        C::EntityEffectsUpdate(_) => 7,
+        C::TransformUpdate(_) => 8,
+        _ => 9,
+    };
+    parts.sort_by_key(rank);
+}
+
+/// An item on its way to a player as clients first hear of it.
+fn flight_entity(nid: i32, f: &crate::items::Flight) -> proto::EntityUpdate {
+    proto::EntityUpdate {
+        network_id: nid,
+        removed: None,
+        updates: Some(vec![
+            item_update(&f.stack),
+            proto::ComponentUpdate::IntangibleUpdate(Box::default()),
+            transform_update(f.pos),
+        ]),
+    }
 }
 
 /// What viewers first learn of a player's movement: what its entity update
@@ -6290,6 +6817,148 @@ mod tests {
         go(3.0);
         hub.tick();
         assert_eq!(updates(&mut rb), 0);
+    }
+
+    /// Two players in the world at the given x positions (y 70, z 0), and
+    /// what each has been sent since.
+    fn apart(xs: [f64; 2]) -> (Hub, [i32; 2], [mpsc::UnboundedReceiver<Packet>; 2]) {
+        apart_in(Hub::default(), xs)
+    }
+
+    fn apart_in(hub: Hub, xs: [f64; 2]) -> (Hub, [i32; 2], [mpsc::UnboundedReceiver<Packet>; 2]) {
+        let (a, ra) = hub.join("Ana", uuid::Uuid::from_u128(1));
+        let (b, rb) = hub.join("Bia", uuid::Uuid::from_u128(2));
+        for (who, x) in [a, b].into_iter().zip(xs) {
+            move_to(&hub, who, x);
+            let view = proto::EntityUpdate {
+                network_id: who,
+                removed: None,
+                updates: Some(Vec::new()),
+            };
+            hub.enter_world(who, view).unwrap();
+        }
+        (hub, [a, b], [ra, rb])
+    }
+
+    fn move_to(hub: &Hub, who: i32, x: f64) {
+        let m = proto::ClientMovement {
+            absolute_position: Some(proto::Position { x, y: 70.0, z: 0.0 }),
+            ..Default::default()
+        };
+        hub.movement(who, &packet(id::CLIENT_MOVEMENT, &m).unwrap().1)
+            .unwrap();
+    }
+
+    /// The entities each `EntityUpdates` this player got named: spawned or
+    /// updated ids, and removed ids.
+    fn entity_news(rx: &mut mpsc::UnboundedReceiver<Packet>) -> (Vec<i32>, Vec<i32>) {
+        let (mut seen, mut gone) = (Vec::new(), Vec::new());
+        while let Ok((i, p)) = rx.try_recv() {
+            if i == id::ENTITY_UPDATES {
+                let (m, _) = proto::EntityUpdates::decode(&p, 0).unwrap();
+                seen.extend(m.updates.into_iter().flatten().map(|u| u.network_id));
+                gone.extend(m.removed.into_iter().flatten());
+            }
+        }
+        (seen, gone)
+    }
+
+    #[test]
+    fn players_far_apart_are_not_sent_to_each_other() {
+        let (hub, [a, b], [mut ra, mut rb]) = apart([0.0, 1000.0]);
+        // Each got its own entity when it entered, nothing of the other.
+        assert_eq!(entity_news(&mut ra), (vec![a], vec![]));
+        assert_eq!(entity_news(&mut rb), (vec![b], vec![]));
+        hub.tick();
+        hub.tick();
+        assert_eq!(entity_news(&mut ra), (vec![], vec![]));
+        assert_eq!(entity_news(&mut rb), (vec![], vec![]));
+    }
+
+    #[test]
+    fn players_in_view_see_each_other_when_entering() {
+        let (_hub, [a, b], [mut ra, mut rb]) = apart([0.0, 100.0]);
+        assert_eq!(entity_news(&mut ra), (vec![a, b], vec![]));
+        assert_eq!(entity_news(&mut rb), (vec![b, a], vec![]));
+    }
+
+    #[test]
+    fn a_player_enters_and_leaves_view_a_tick_after_it_moved() {
+        let (hub, [a, b], [mut ra, mut rb]) = apart([0.0, 1000.0]);
+        entity_news(&mut ra);
+        entity_news(&mut rb);
+        hub.tick();
+        // Bia steps inside the view: the tracker still works from where she
+        // was, so nothing yet; the next tick sends her in full.
+        move_to(&hub, b, 100.0);
+        hub.tick();
+        assert_eq!(entity_news(&mut ra), (vec![], vec![]));
+        hub.tick();
+        assert_eq!(entity_news(&mut ra), (vec![b], vec![]));
+        assert_eq!(entity_news(&mut rb), (vec![a], vec![]));
+        // Then she walks out of it: the move itself is sent, and the tick
+        // after that she is removed.
+        move_to(&hub, b, 1000.0);
+        hub.tick();
+        assert_eq!(entity_news(&mut ra), (vec![b], vec![]));
+        hub.tick();
+        assert_eq!(entity_news(&mut ra), (vec![], vec![b]));
+        assert_eq!(entity_news(&mut rb), (vec![], vec![a]));
+        hub.tick();
+        assert_eq!(entity_news(&mut ra), (vec![], vec![]));
+    }
+
+    #[test]
+    fn the_view_radius_a_client_asks_for_decides_who_is_in_view() {
+        let (hub, [a, b], [mut ra, mut rb]) = apart([0.0, 100.0]);
+        hub.tick();
+        entity_news(&mut ra);
+        entity_news(&mut rb);
+        // Two chunks (64 blocks): Bia, 100 away, drops out of Ana's view;
+        // Ana, still within Bia's, stays in hers.
+        hub.set_view_radius(a, 64);
+        hub.tick();
+        assert_eq!(entity_news(&mut ra), (vec![], vec![b]));
+        assert_eq!(entity_news(&mut rb), (vec![], vec![]));
+        // Rounded up to whole chunks: 97 blocks asks for 128.
+        hub.set_view_radius(a, 97);
+        hub.tick();
+        assert_eq!(entity_news(&mut ra), (vec![b], vec![]));
+    }
+
+    #[test]
+    fn the_server_limit_caps_the_radius_a_client_asks_for() {
+        // 3 chunks (96 blocks) at most: Bia, 100 away, is out of view
+        // however much Ana asks for.
+        let hub = Hub::default().with_max_view_radius(3);
+        let (hub, [a, b], [mut ra, _rb]) = apart_in(hub, [0.0, 100.0]);
+        hub.set_view_radius(a, 1024);
+        hub.tick();
+        assert_eq!(entity_news(&mut ra), (vec![a], vec![]));
+        move_to(&hub, b, 95.0);
+        hub.tick();
+        hub.tick();
+        assert_eq!(entity_news(&mut ra), (vec![b], vec![]));
+    }
+
+    #[test]
+    fn leaving_removes_the_player_only_for_those_who_were_sent_it() {
+        let (hub, [a, b], [mut ra, mut rb]) = apart([0.0, 100.0]);
+        let (c, mut rc) = hub.join("Cai", uuid::Uuid::from_u128(3));
+        move_to(&hub, c, 5000.0);
+        let view = proto::EntityUpdate {
+            network_id: c,
+            removed: None,
+            updates: Some(Vec::new()),
+        };
+        hub.enter_world(c, view).unwrap();
+        entity_news(&mut ra);
+        entity_news(&mut rb);
+        entity_news(&mut rc);
+        hub.leave(b);
+        assert_eq!(entity_news(&mut ra), (vec![], vec![b]));
+        assert_eq!(entity_news(&mut rc), (vec![], vec![]));
+        let _ = a;
     }
 
     #[test]
@@ -7671,37 +8340,45 @@ impl Hub {
     /// Every player's effects run one tick (spec 19): their stat changes,
     /// the ones that end, and the updates for viewers.
     fn effects_step(&self, g: &mut Inner, dt: f32) {
+        for e in g.players.values_mut() {
+            // Effects run once the player is in the world.
+            if e.view.is_some() {
+                self.effects_tick_player(e, dt);
+            }
+        }
+    }
+
+    fn effects_tick_player(&self, e: &mut Entry, dt: f32) {
         use crate::stats::Predictable::All;
         let types = &self.stat_types;
-        for e in g.players.values_mut() {
-            if !e.effects.is_empty() {
-                let who = StatWho {
-                    creative: e.creative,
-                    sprinting: e.sprinting,
-                    gliding: e.gliding,
+        if e.effects.is_empty() {
+            return;
+        }
+        let who = StatWho {
+            creative: e.creative,
+            sprinting: e.sprinting,
+            gliding: e.gliding,
+        };
+        let Entry { effects, stats, .. } = e;
+        let mut changes = Vec::new();
+        let left = effects.tick(
+            &self.effects,
+            dt,
+            |x| stats.met(types, &who, &x.conditions),
+            |list, percent| changes.push((list.to_vec(), percent)),
+        );
+        for (list, percent) in changes {
+            for (i, amount) in list {
+                let Ok(i) = usize::try_from(i) else { continue };
+                let amount = match (percent, stats.max(i), stats.min(i)) {
+                    (true, Some(max), Some(min)) => amount * (max - min) / 100.0,
+                    _ => amount,
                 };
-                let Entry { effects, stats, .. } = e;
-                let mut changes = Vec::new();
-                let left = effects.tick(
-                    &self.effects,
-                    dt,
-                    |x| stats.met(types, &who, &x.conditions),
-                    |list, percent| changes.push((list.to_vec(), percent)),
-                );
-                for (list, percent) in changes {
-                    for (i, amount) in list {
-                        let Ok(i) = usize::try_from(i) else { continue };
-                        let amount = match (percent, stats.max(i), stats.min(i)) {
-                            (true, Some(max), Some(min)) => amount * (max - min) / 100.0,
-                            _ => amount,
-                        };
-                        stats.add(types, i, amount, All);
-                    }
-                }
-                if left {
-                    e.mods_dirty = true;
-                }
+                stats.add(types, i, amount, All);
             }
+        }
+        if left {
+            e.mods_dirty = true;
         }
     }
 
@@ -8457,7 +9134,9 @@ impl Hub {
                 });
             }
         }
-        let gone = std::mem::take(&mut g.gone);
+        // Ids that left the world need no list: whoever was sent one
+        // stops knowing it when it is no longer in view.
+        g.gone.clear();
         if let Ok(p) = packet(
             crate::join::settings_id::NETWORK_TICK,
             &proto::NetworkTick {
@@ -8470,22 +9149,16 @@ impl Hub {
         let stat_updates = std::mem::take(&mut g.stat_updates);
         let marker_gone = std::mem::take(&mut g.marker_gone);
         let moves = std::mem::take(&mut g.moves);
-        if stat_updates.is_empty() && marker_gone.is_empty() && moves.is_empty() {
-            if (!updates.is_empty() || !gone.is_empty())
-                && let Ok(p) = packet(
-                    id::ENTITY_UPDATES,
-                    &proto::EntityUpdates {
-                        removed: (!gone.is_empty()).then_some(gone),
-                        updates: (!updates.is_empty()).then_some(updates),
-                    },
-                )
-            {
-                out.all.push(p);
-            }
-            return;
-        }
-        // Stats changed: each player gets its own stats in full and the
-        // others' shared stats, with the tick's other entity updates.
+        // Who is in view, from where everything was a tick ago (spec 33).
+        let subjects = self.subjects(g);
+        let seen: Vec<crate::visibility::Subject> = subjects
+            .iter()
+            .map(|s| crate::visibility::Subject {
+                at: g.snap.get(&s.id).copied().unwrap_or(s.at),
+                ..*s
+            })
+            .collect();
+        let lod = crate::visibility::LOD_RATIO;
         let viewers: Vec<i32> = g
             .players
             .iter()
@@ -8493,9 +9166,41 @@ impl Hub {
             .map(|(i, _)| *i)
             .collect();
         for viewer in viewers {
-            let mut mine = updates.clone();
+            let Some(me) = seen.iter().find(|s| s.id == viewer) else {
+                continue;
+            };
+            let radius = g.players.get(&viewer).map_or(0.0, |e| self.radius_of(e));
+            let in_sight = crate::visibility::visible(me.at, radius, lod, &seen);
+            let tracked = g
+                .players
+                .get_mut(&viewer)
+                .map(|e| std::mem::take(&mut e.tracked))
+                .unwrap_or_default();
+            let (removed, arrived) = crate::visibility::changes(&tracked, &in_sight);
+            let mut mine: Vec<proto::EntityUpdate> = Vec::new();
+            // Entities that have just come into view are sent in full, in
+            // the place of their first change; the rest as they changed.
+            let mut spawned: std::collections::BTreeSet<i32> = Default::default();
+            let mut keep = |mine: &mut Vec<proto::EntityUpdate>, u: proto::EntityUpdate| {
+                let n = u.network_id;
+                if !in_sight.contains(&n) {
+                    return;
+                }
+                if tracked.contains(&n) {
+                    mine.push(u);
+                } else if spawned.insert(n)
+                    && let Some(full) = self.entity_full(g, n, viewer)
+                {
+                    mine.push(full);
+                }
+            };
+            for u in &updates {
+                keep(&mut mine, u.clone());
+            }
             // The others' movement, in one update each (never its own).
-            mine.extend(moves.iter().filter(|m| m.network_id != viewer).cloned());
+            for m in moves.iter().filter(|m| m.network_id != viewer) {
+                keep(&mut mine, m.clone());
+            }
             // A marker joins the next update of its player (spec 30).
             let mut held: Option<(i32, proto::ComponentUpdate)> = None;
             for (pid, audience, u) in &stat_updates {
@@ -8509,51 +9214,78 @@ impl Hub {
                 }
                 let mut parts = vec![u.clone()];
                 if matches!(u, proto::ComponentUpdate::InvulnerableUpdate(_)) {
-                    mine.extend(held.replace((*pid, u.clone())).map(|(p, m)| {
-                        proto::EntityUpdate {
-                            network_id: p,
-                            removed: None,
-                            updates: Some(vec![m]),
-                        }
-                    }));
+                    if let Some((p, m)) = held.replace((*pid, u.clone())) {
+                        keep(
+                            &mut mine,
+                            proto::EntityUpdate {
+                                network_id: p,
+                                removed: None,
+                                updates: Some(vec![m]),
+                            },
+                        );
+                    }
                     continue;
                 }
                 if let Some((p, m)) = held.take() {
                     if p == *pid {
                         parts.insert(0, m);
                     } else {
-                        mine.push(proto::EntityUpdate {
-                            network_id: p,
-                            removed: None,
-                            updates: Some(vec![m]),
-                        });
+                        keep(
+                            &mut mine,
+                            proto::EntityUpdate {
+                                network_id: p,
+                                removed: None,
+                                updates: Some(vec![m]),
+                            },
+                        );
                     }
                 }
-                mine.push(proto::EntityUpdate {
-                    network_id: *pid,
-                    removed: None,
-                    updates: Some(parts),
-                });
+                keep(
+                    &mut mine,
+                    proto::EntityUpdate {
+                        network_id: *pid,
+                        removed: None,
+                        updates: Some(parts),
+                    },
+                );
             }
             if let Some((p, m)) = held {
-                mine.push(proto::EntityUpdate {
-                    network_id: p,
-                    removed: None,
-                    updates: Some(vec![m]),
-                });
+                keep(
+                    &mut mine,
+                    proto::EntityUpdate {
+                        network_id: p,
+                        removed: None,
+                        updates: Some(vec![m]),
+                    },
+                );
             }
             for pid in &marker_gone {
-                mine.push(proto::EntityUpdate {
-                    network_id: *pid,
-                    removed: Some(vec![proto::ComponentUpdateType::INVULNERABLE]),
-                    updates: None,
-                });
+                keep(
+                    &mut mine,
+                    proto::EntityUpdate {
+                        network_id: *pid,
+                        removed: Some(vec![proto::ComponentUpdateType::INVULNERABLE]),
+                        updates: None,
+                    },
+                );
             }
-            if (!mine.is_empty() || !gone.is_empty())
+            // Anything else that came into view without a change of its
+            // own this tick.
+            for n in arrived {
+                if spawned.insert(n)
+                    && let Some(full) = self.entity_full(g, n, viewer)
+                {
+                    mine.push(full);
+                }
+            }
+            if let Some(e) = g.players.get_mut(&viewer) {
+                e.tracked = in_sight;
+            }
+            if (!mine.is_empty() || !removed.is_empty())
                 && let Ok(p) = packet(
                     id::ENTITY_UPDATES,
                     &proto::EntityUpdates {
-                        removed: (!gone.is_empty()).then_some(gone.clone()),
+                        removed: (!removed.is_empty()).then_some(removed),
                         updates: (!mine.is_empty()).then_some(mine),
                     },
                 )
@@ -8561,6 +9293,28 @@ impl Hub {
                 out.to.push((viewer, p));
             }
         }
+        g.snap = subjects.iter().map(|s| (s.id, s.at)).collect();
+    }
+
+    /// An entity as a player is sent it when it comes into view. A player
+    /// is not told its own movement states.
+    fn entity_full(&self, g: &Inner, id: i32, viewer: i32) -> Option<proto::EntityUpdate> {
+        if let Some(o) = g.players.get(&id) {
+            let mut v = self.player_spawn(o, id)?;
+            if id == viewer {
+                if let Some(u) = v.updates.as_mut() {
+                    u.retain(|c| !matches!(c, proto::ComponentUpdate::MovementStatesUpdate(_)));
+                }
+            }
+            return Some(v);
+        }
+        if let Some(f) = g.falling.get(&id) {
+            return Some(falling_entity(id, f));
+        }
+        if let Some(d) = g.items.get(&id) {
+            return Some(item_entity(id, &d.stack(), d.pos));
+        }
+        g.flights.get(&id).map(|f| flight_entity(id, f))
     }
 
     /// What each player's viewers must be told of its movement this tick:
