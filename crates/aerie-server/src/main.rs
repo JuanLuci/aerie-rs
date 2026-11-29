@@ -432,6 +432,7 @@ async fn main() -> Result<()> {
                         .unwrap_or_default(),
                 ))
                 .with_creative(conf.creative)
+                .with_safety_net(conf.safety_net)
                 .with_max_players(conf.max_players)
                 .with_access(access, args.iter().any(|a| a == "--allow-op"))
                 .with_gamemodes({
