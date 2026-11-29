@@ -33,6 +33,7 @@ mod items;
 mod join;
 mod login;
 mod messages;
+mod movement;
 mod perf;
 mod permissions;
 mod playerlist;
@@ -45,6 +46,7 @@ mod teleport;
 mod terrain;
 mod tls;
 mod trig;
+mod windows;
 mod world;
 
 use std::{net::SocketAddr, path::PathBuf, sync::Arc};

@@ -102,6 +102,9 @@ struct Entry {
     view: Option<proto::EntityUpdate>,
     body: Option<proto::Direction>,
     look: Option<proto::Direction>,
+    /// What viewers were last told of its movement (spec 31); set when it
+    /// enters the world.
+    sent: Option<crate::movement::Sent>,
     /// The open crafting window.
     window: Option<crate::crafting::Window>,
     /// Queued crafts (spec 09).
@@ -396,6 +399,8 @@ struct Inner {
     /// This tick's component updates of players: (player, who sees it,
     /// the update).
     stat_updates: Vec<(i32, Audience, proto::ComponentUpdate)>,
+    /// This tick's movement of players for their viewers (spec 31).
+    moves: Vec<proto::EntityUpdate>,
     /// Players whose invulnerable marker was set (true) or taken away
     /// since the last tick's updates (spec 30).
     markers: Vec<(i32, bool)>,
@@ -1694,6 +1699,7 @@ impl Hub {
                     view: None,
                     body: None,
                     look: None,
+                    sent: None,
                     window: None,
                     queue: Default::default(),
                     next_window: 0,
@@ -1985,6 +1991,7 @@ impl Hub {
     /// `SmartMoveItemStack`) and dropping them (`DropItemStack`,
     /// `DropCreativeItem`) in front of the player.
     pub fn inventory_action(&self, id: i32, packet_id: u32, payload: &[u8]) -> Result<()> {
+        self.validate_window(id);
         match packet_id {
             self::id::MOVE_ITEM_STACK => {
                 let (m, _) = proto::MoveItemStack::decode(payload, 0)?;
@@ -3081,7 +3088,7 @@ impl Hub {
     }
 
     /// A container block is gone: what it held drops, its windows close.
-    fn drop_container(&self, g: &mut Inner, at: Pos, out: &mut Outgoing) {
+    fn drop_container(&self, g: &mut Inner, ground: &Ground, at: Pos, out: &mut Outgoing) {
         let Some(slots) = g.containers.remove(&at) else {
             return;
         };
@@ -3091,13 +3098,17 @@ impl Hub {
             out.drops
                 .push((stacks, [at.0 as f64 + 0.5, at.1 as f64, at.2 as f64 + 0.5]));
         }
-        for (pid, e) in g.players.iter_mut() {
-            if self.has_container_open(e, at)
-                && let Some(w) = e.window.take()
-                && let Ok(p) = packet(self::id::CLOSE_WINDOW, &proto::CloseWindow { id: w.id })
-            {
-                out.to.push((*pid, p));
+        let open: Vec<(i32, i32)> = g
+            .players
+            .iter()
+            .filter(|(_, e)| self.has_container_open(e, at))
+            .filter_map(|(pid, e)| Some((*pid, e.window.as_ref()?.id)))
+            .collect();
+        for (pid, wid) in open {
+            if let Ok(p) = packet(self::id::CLOSE_WINDOW, &proto::CloseWindow { id: wid }) {
+                out.to.push((pid, p));
             }
+            self.close_steps(g, ground, pid, out);
         }
     }
 
@@ -3181,7 +3192,7 @@ impl Hub {
     /// A processing bench is gone: everything inside falls out at the
     /// block's bottom centre, with the whole seconds of fuel left as the
     /// bench's fuel drop item.
-    fn drop_processing(&self, g: &mut Inner, at: Pos, out: &mut Outgoing) {
+    fn drop_processing(&self, g: &mut Inner, ground: &Ground, at: Pos, out: &mut Outgoing) {
         let Some(mut st) = g.processing.remove(&at) else {
             return;
         };
@@ -3199,15 +3210,21 @@ impl Hub {
                 .push((stacks, [at.0 as f64 + 0.5, at.1 as f64, at.2 as f64 + 0.5]));
         }
         // Windows open on it close.
-        for (pid, e) in g.players.iter_mut() {
-            if e.window.as_ref().is_some_and(|w| {
-                w.kind == crate::crafting::Kind::Processing
-                    && w.block.as_ref().is_some_and(|(_, p)| *p == at)
-            }) && let Some(w) = e.window.take()
-                && let Ok(p) = packet(self::id::CLOSE_WINDOW, &proto::CloseWindow { id: w.id })
-            {
-                out.to.push((*pid, p));
+        let open: Vec<(i32, i32)> = g
+            .players
+            .iter()
+            .filter_map(|(pid, e)| {
+                let w = e.window.as_ref()?;
+                (w.kind == crate::crafting::Kind::Processing
+                    && w.block.as_ref().is_some_and(|(_, p)| *p == at))
+                .then_some((*pid, w.id))
+            })
+            .collect();
+        for (pid, wid) in open {
+            if let Ok(p) = packet(self::id::CLOSE_WINDOW, &proto::CloseWindow { id: wid }) {
+                out.to.push((pid, p));
             }
+            self.close_steps(g, ground, pid, out);
         }
     }
 
@@ -3252,7 +3269,7 @@ impl Hub {
                 .filter(|b| b.processing.is_some())
                 .cloned();
             let Some(bench) = bench else {
-                self.drop_processing(g, at, out);
+                self.drop_processing(g, ground, at, out);
                 continue;
             };
             let cfg = bench.processing.as_ref().unwrap();
@@ -3380,48 +3397,125 @@ impl Hub {
         let (m, _) = proto::CloseWindow::decode(payload, 0)?;
         self.send(id, packet(self::id::CLOSE_WINDOW, &m)?);
         self.world_step(|hub, g, ground, out| {
-            let Some(e) = g.players.get_mut(&id) else {
-                return;
-            };
-            if !e.window.as_ref().is_some_and(|w| w.id == m.id) {
-                return;
-            }
-            let w = e.window.take().unwrap();
-            let refunded = hub.cancel_crafting(e);
-            let input = w.input.clone();
-            if w.kind == crate::crafting::Kind::Container {
-                if let Some((_, at)) = &w.block {
-                    hub.container_closed(g, ground, *at, out);
-                }
-                return;
-            }
-            if let Some((_, at)) = &w.block {
-                hub.set_block_state(g, ground, *at, "default", out);
-            }
-            if refunded
-                && w.bench.failed_sound > 0
-                && let Ok(p) = sound_2d_packet(w.bench.failed_sound)
+            if g.players
+                .get(&id)
+                .is_some_and(|e| e.window.as_ref().is_some_and(|w| w.id == m.id))
             {
-                out.to.push((id, p));
-            }
-            if w.bench.close_sound > 0
-                && let Ok(p) = sound_2d_packet(w.bench.close_sound)
-            {
-                out.to.push((id, p));
-            }
-            if let Some(st) = input
-                && let Some(e) = g.players.get_mut(&id)
-            {
-                let before = e.inv.clone();
-                let left = e.inv.add(&st, hub.book.max_stack(&st.item));
-                let changed = e.inv.changed_since(&before);
-                e.inv_dirty.extend(changed);
-                if left > 0 {
-                    out.throws.push((id, st.with_n(left)));
-                }
+                hub.close_steps(g, ground, id, out);
             }
         });
         Ok(())
+    }
+
+    /// A player's window is closed (by the client, by the checks of
+    /// `validate_window`, or because its block is gone): the window is
+    /// taken away and the close steps run: a container block shown closed
+    /// when no window is left on it, a bench's block back to its default
+    /// state, the queue cancelled, the sounds, a structural input given
+    /// back. The `CloseWindow` packet is the caller's.
+    fn close_steps(&self, g: &mut Inner, ground: &Ground, id: i32, out: &mut Outgoing) {
+        let Some(e) = g.players.get_mut(&id) else {
+            return;
+        };
+        let Some(w) = e.window.take() else {
+            return;
+        };
+        let refunded = self.cancel_crafting(e);
+        let input = w.input.clone();
+        if w.kind == crate::crafting::Kind::Container {
+            if let Some((_, at)) = &w.block {
+                self.container_closed(g, ground, *at, out);
+            }
+            return;
+        }
+        if let Some((_, at)) = &w.block {
+            self.set_block_state(g, ground, *at, "default", out);
+        }
+        if refunded
+            && w.bench.failed_sound > 0
+            && let Ok(p) = sound_2d_packet(w.bench.failed_sound)
+        {
+            out.to.push((id, p));
+        }
+        if w.bench.close_sound > 0
+            && let Ok(p) = sound_2d_packet(w.bench.close_sound)
+        {
+            out.to.push((id, p));
+        }
+        if let Some(st) = input
+            && let Some(e) = g.players.get_mut(&id)
+        {
+            let before = e.inv.clone();
+            let left = e.inv.add(&st, self.book.max_stack(&st.item));
+            let changed = e.inv.changed_since(&before);
+            e.inv_dirty.extend(changed);
+            if left > 0 {
+                out.throws.push((id, st.with_n(left)));
+            }
+        }
+    }
+
+    /// The official window checks (spec 21): a window open on a block
+    /// closes when the player is more than 7 blocks from it (squared
+    /// distance to the block's corner over 49) or the block there is no
+    /// longer the one it was opened on (any interaction state of it
+    /// counts). Run when the player moves, acts in the window or moves
+    /// items in it.
+    pub fn validate_window(&self, id: i32) {
+        self.world_step(|hub, g, ground, out| hub.validate_window_in(g, ground, id, out));
+    }
+
+    fn validate_window_in(&self, g: &mut Inner, ground: &Ground, id: i32, out: &mut Outgoing) {
+        use crate::support::World;
+        let Some(e) = g.players.get(&id) else {
+            return;
+        };
+        let Some(w) = e.window.as_ref() else {
+            return;
+        };
+        let Some((key, at)) = w.block.clone() else {
+            return;
+        };
+        let (wid, pos) = (w.id, e.position.clone());
+        let far = pos.is_some_and(|p| {
+            let (dx, dy, dz) = (p.x - at.0 as f64, p.y - at.1 as f64, p.z - at.2 as f64);
+            dx * dx + dy * dy + dz * dz > 49.0
+        });
+        let (block, _) = View {
+            g,
+            ground,
+            hub_rules: &self.rules,
+        }
+        .block(at.0, at.1, at.2);
+        if !far
+            && crate::windows::same_block(
+                &self.rules_base_key(block),
+                &self.rules_base_key_of(&key),
+            )
+        {
+            return;
+        }
+        if let Ok(p) = packet(self::id::CLOSE_WINDOW, &proto::CloseWindow { id: wid }) {
+            out.to.push((id, p));
+        }
+        self.close_steps(g, ground, id, out);
+    }
+
+    /// The key of a block's base block (its default state), or its own.
+    fn rules_base_key(&self, block: i32) -> String {
+        self.rules
+            .base(block)
+            .map(|b| b.key.clone())
+            .or_else(|| self.keys_by_id.get(&block).cloned())
+            .unwrap_or_default()
+    }
+
+    /// The same for a block named by key.
+    fn rules_base_key_of(&self, key: &str) -> String {
+        self.keys_by_id
+            .iter()
+            .find(|(_, k)| k.as_str() == key)
+            .map_or_else(|| key.to_owned(), |(&id, _)| self.rules_base_key(id))
     }
 
     /// Cancels a player's crafting queue: the running craft's inputs come
@@ -3479,6 +3573,7 @@ impl Hub {
     /// cycling a structural input through its block group.
     pub fn window_action(&self, id: i32, payload: &[u8]) -> Result<()> {
         let (m, _) = proto::SendWindowAction::decode(payload, 0)?;
+        self.validate_window(id);
         let mut unknown = None;
         self.world_step(|hub, g, ground, out| {
             let Some(e) = g.players.get_mut(&id) else {
@@ -4421,6 +4516,12 @@ impl Hub {
 
     /// Reads a `ClientMovement` and keeps the player's position.
     pub fn movement(&self, id: i32, payload: &[u8]) -> Result<()> {
+        self.movement_inner(id, payload)?;
+        self.validate_window(id);
+        Ok(())
+    }
+
+    fn movement_inner(&self, id: i32, payload: &[u8]) -> Result<()> {
         let (m, _) = proto::ClientMovement::decode(payload, 0)?;
         let mut g = self.inner.lock().unwrap();
         let Some(e) = g.players.get_mut(&id) else {
@@ -4468,42 +4569,7 @@ impl Hub {
         if m.look_orientation.is_some() && !held {
             e.look = m.look_orientation.clone();
         }
-        if e.view.is_none() {
-            return Ok(());
-        }
-        // Others see it move.
-        let mut parts = vec![proto::ComponentUpdate::TransformUpdate(Box::new(
-            proto::TransformUpdate {
-                transform: proto::ModelTransform {
-                    position: e.position.clone(),
-                    body_orientation: e.body.clone(),
-                    look_orientation: e.look.clone(),
-                },
-            },
-        ))];
-        if let Some(ms) = m.movement_states {
-            parts.push(proto::ComponentUpdate::MovementStatesUpdate(Box::new(
-                proto::MovementStatesUpdate {
-                    movement_states: ms,
-                },
-            )));
-        }
-        let p = packet(
-            id::ENTITY_UPDATES,
-            &proto::EntityUpdates {
-                removed: None,
-                updates: Some(vec![proto::EntityUpdate {
-                    network_id: id,
-                    removed: None,
-                    updates: Some(parts),
-                }]),
-            },
-        )?;
-        for (other, o) in &g.players {
-            if *other != id && o.view.is_some() {
-                let _ = o.outbox.send(p.clone());
-            }
-        }
+        // Others are told at the next tick, if anything changed (spec 31).
         drop(g);
         Ok(())
     }
@@ -4572,6 +4638,7 @@ impl Hub {
         // The view already shows the name plate.
         e.plate.take();
         e.in_world = true;
+        e.sent = Some(sent_of(&view, e));
         e.view = Some(view.clone());
         let mine = packet(
             id::ENTITY_UPDATES,
@@ -5037,6 +5104,12 @@ impl Hub {
 
     /// Moves a player (a `ClientTeleport` with a new id).
     pub fn teleport(&self, id: i32, to: proto::Position) -> Result<()> {
+        self.teleport_inner(id, to)?;
+        self.validate_window(id);
+        Ok(())
+    }
+
+    fn teleport_inner(&self, id: i32, to: proto::Position) -> Result<()> {
         let teleport_id = {
             let mut g = self.inner.lock().unwrap();
             let Some(e) = g.players.get_mut(&id) else {
@@ -5510,36 +5583,14 @@ impl crate::teleport::Host for Hub {
                 teleport_id: e.teleport_id,
                 ignored_transform_fields: 0,
                 relative_transform_fields: 0,
-                model_transform: transform.clone(),
+                model_transform: transform,
                 reset_velocity: true,
             },
         );
-        let shown = e.view.is_some();
         if let Ok(p) = own {
             let _ = e.outbox.send(p);
         }
-        // Others see it where it is now.
-        if shown
-            && let Ok(p) = packet(
-                id::ENTITY_UPDATES,
-                &proto::EntityUpdates {
-                    removed: None,
-                    updates: Some(vec![proto::EntityUpdate {
-                        network_id: id,
-                        removed: None,
-                        updates: Some(vec![proto::ComponentUpdate::TransformUpdate(Box::new(
-                            proto::TransformUpdate { transform },
-                        ))]),
-                    }]),
-                },
-            )
-        {
-            for (other, o) in &g.players {
-                if *other != id && o.view.is_some() {
-                    let _ = o.outbox.send(p.clone());
-                }
-            }
-        }
+        // Others see it where it is now at the next tick (spec 32).
     }
 
     fn say(&self, id: i32, m: Msg) {
@@ -5661,6 +5712,32 @@ fn falling_transform(f: &crate::falling::Falling) -> proto::ComponentUpdate {
             }),
         },
     }))
+}
+
+/// What viewers first learn of a player's movement: what its entity update
+/// (`view`) says, and the movement states it has.
+fn sent_of(view: &proto::EntityUpdate, e: &Entry) -> crate::movement::Sent {
+    let (mut position, mut body, mut look) = (None, None, None);
+    let mut movement = proto::MovementStates::default();
+    for c in view.updates.iter().flatten() {
+        match c {
+            proto::ComponentUpdate::TransformUpdate(t) => {
+                position = t.transform.position.clone();
+                body = t.transform.body_orientation.clone();
+                look = t.transform.look_orientation.clone();
+            }
+            proto::ComponentUpdate::MovementStatesUpdate(m) => {
+                movement = m.movement_states.clone();
+            }
+            _ => {}
+        }
+    }
+    crate::movement::Sent::new(
+        position.or(e.position.clone()),
+        body.or(e.body.clone()),
+        look.or(e.look.clone()),
+        movement,
+    )
 }
 
 fn item_update(st: &Stack) -> proto::ComponentUpdate {
@@ -5822,6 +5899,47 @@ mod tests {
         hub.chat(a, &chat("/pos")).unwrap();
         hub.run_commands();
         assert_eq!(texts(&mut ra), ["You are at 6.0 2.0 2.0"]);
+    }
+
+    #[test]
+    fn movement_reaches_others_once_per_tick_when_it_changed() {
+        let hub = Hub::default();
+        let (a, mut ra) = hub.join("Ana", uuid::Uuid::from_u128(1));
+        let (b, mut rb) = hub.join("Bia", uuid::Uuid::from_u128(2));
+        for who in [a, b] {
+            let view = proto::EntityUpdate {
+                network_id: who,
+                removed: None,
+                updates: Some(Vec::new()),
+            };
+            hub.enter_world(who, view).unwrap();
+        }
+        let go = |x: f64| {
+            let m = proto::ClientMovement {
+                absolute_position: Some(proto::Position { x, y: 70.0, z: 0.0 }),
+                ..Default::default()
+            };
+            hub.movement(a, &packet(id::CLIENT_MOVEMENT, &m).unwrap().1)
+                .unwrap();
+        };
+        let updates = |r: &mut mpsc::UnboundedReceiver<Packet>| {
+            texts(r).iter().filter(|t| *t == "#161").count()
+        };
+        hub.tick();
+        updates(&mut ra);
+        updates(&mut rb);
+        // Three reports in one tick: one update, for the other player only.
+        go(1.0);
+        go(2.0);
+        go(3.0);
+        assert_eq!(updates(&mut rb), 0);
+        hub.tick();
+        assert_eq!(updates(&mut rb), 1);
+        assert_eq!(updates(&mut ra), 0);
+        // The same place again says nothing.
+        go(3.0);
+        hub.tick();
+        assert_eq!(updates(&mut rb), 0);
     }
 
     #[test]
@@ -6909,7 +7027,7 @@ impl Hub {
                     .map(|b| b.id.clone())
             };
             if bench_of(id).is_none() || bench_of(id) != bench_of(old) {
-                self.drop_processing(g, (x, y, z), out);
+                self.drop_processing(g, ground, (x, y, z), out);
             }
         }
         // A container replaced by anything but one of its own states
@@ -6917,8 +7035,23 @@ impl Hub {
         if g.containers.contains_key(&(x, y, z)) {
             let base = |b: i32| self.rules.container(b).map(|(_, base)| base.key.clone());
             if base(id).is_none() || base(id) != base(old) {
-                self.drop_container(g, (x, y, z), out);
+                self.drop_container(g, ground, (x, y, z), out);
             }
+        }
+        // Windows open on this block stay only while it is the same block
+        // (spec 21).
+        let watching: Vec<i32> = g
+            .players
+            .iter()
+            .filter(|(_, e)| {
+                e.window
+                    .as_ref()
+                    .is_some_and(|w| w.block.as_ref().is_some_and(|(_, at)| *at == (x, y, z)))
+            })
+            .map(|(pid, _)| *pid)
+            .collect();
+        for pid in watching {
+            self.validate_window_in(g, ground, pid, out);
         }
         // The old block's other parts go (spec 10, fillers).
         if old != 0 {
@@ -7161,6 +7294,7 @@ impl Hub {
             hub.health_step(g, dt, out);
             hub.stats_step(g, dt);
             hub.nameplate_step(g);
+            hub.movement_step(g);
             hub.items_step(g, ground, dt, out);
             hub.crafting_step(g, ground, dt, out);
             hub.send_player_updates(g, out);
@@ -7973,7 +8107,8 @@ impl Hub {
         }
         let stat_updates = std::mem::take(&mut g.stat_updates);
         let marker_gone = std::mem::take(&mut g.marker_gone);
-        if stat_updates.is_empty() && marker_gone.is_empty() {
+        let moves = std::mem::take(&mut g.moves);
+        if stat_updates.is_empty() && marker_gone.is_empty() && moves.is_empty() {
             if (!updates.is_empty() || !gone.is_empty())
                 && let Ok(p) = packet(
                     id::ENTITY_UPDATES,
@@ -7997,6 +8132,8 @@ impl Hub {
             .collect();
         for viewer in viewers {
             let mut mine = updates.clone();
+            // The others' movement, in one update each (never its own).
+            mine.extend(moves.iter().filter(|m| m.network_id != viewer).cloned());
             // A marker joins the next update of its player (spec 30).
             let mut held: Option<(i32, proto::ComponentUpdate)> = None;
             for (pid, audience, u) in &stat_updates {
@@ -8060,6 +8197,29 @@ impl Hub {
                 )
             {
                 out.to.push((viewer, p));
+            }
+        }
+    }
+
+    /// What each player's viewers must be told of its movement this tick:
+    /// only what differs from what they were last told (spec 31).
+    fn movement_step(&self, g: &mut Inner) {
+        for (pid, e) in g.players.iter_mut() {
+            let Some(sent) = e.sent.as_mut() else {
+                continue;
+            };
+            let parts = sent.changes(crate::movement::Now {
+                position: e.position.as_ref(),
+                body: e.body.as_ref(),
+                look: e.look.as_ref(),
+                movement: &e.movement,
+            });
+            if !parts.is_empty() {
+                g.moves.push(proto::EntityUpdate {
+                    network_id: *pid,
+                    removed: None,
+                    updates: Some(parts),
+                });
             }
         }
     }
