@@ -505,7 +505,10 @@ impl Search {
         let lo = [c[0] - EPS, c[1] - EPS, c[2] - EPS];
         let hi = [c[3] + EPS, c[4] + EPS, c[5] + EPS];
         box_walk(lo, hi, pos, v, len, &mut |step| match step {
-            Step::Cell(x, y, z) => self.accept(w, filter, &mut m, x, y, z),
+            Step::Cell(x, y, z) => {
+                self.accept(w, filter, &mut m, x, y, z);
+                true
+            }
             Step::Next => self.continue_after_collision || self.no_collision,
         });
         self.probe.reset();
