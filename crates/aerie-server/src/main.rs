@@ -39,6 +39,7 @@ mod messages;
 mod meta;
 mod movement;
 mod npc;
+mod npc_path;
 mod pages;
 mod perf;
 mod permissions;
