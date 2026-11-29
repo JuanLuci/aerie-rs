@@ -384,13 +384,20 @@ impl Store {
             }
             v
         };
-        batches.sort_by_key(|((rc, _, depth), _)| {
+        batches.sort_by_key(|((rc, oc, depth), _)| {
             let own = Some(rc) != own_class.as_ref();
             let pos = first_root
                 .iter()
                 .position(|r| r == rc)
                 .unwrap_or(usize::MAX);
-            (own, pos, *depth)
+            // An item's states are items themselves, and the blocks inside
+            // them load with the item level they are in: after every nesting
+            // level of the blocks' own states (the official order of the
+            // block registry: block states, their nested states, then the
+            // blocks of item states).
+            let later =
+                own_class.as_deref() == Some("BlockType") && oc == "Item" && rc == oc && *depth > 0;
+            (own, pos, later, *depth)
         });
         for (_, keys) in batches {
             let owners: Vec<String> = keys
