@@ -1101,11 +1101,29 @@ fn tree() -> &'static Vec<Node> {
             .sub(
                 Node::new("viewradius", "server.commands.player.viewradius.desc")
                     .group()
-                    .sub(who(Node::new("get", "")))
-                    .sub(who(Node::new("set", "")
-                        .req("radius", Ty::Int, "")
-                        .flag("blocks", "")
-                        .flag("bypass", ""))),
+                    .sub(who(Node::new(
+                        "get",
+                        "server.commands.player.viewradius.get.desc",
+                    )
+                    .done()))
+                    .sub(who(Node::new(
+                        "set",
+                        "server.commands.player.viewradius.set.desc",
+                    )
+                    .req(
+                        "radius",
+                        Ty::Str,
+                        "server.commands.player.viewradius.set.radius.desc",
+                    )
+                    .flag(
+                        "blocks",
+                        "server.commands.player.viewradius.set.blocks.desc",
+                    )
+                    .flag(
+                        "bypass",
+                        "server.commands.player.viewradius.set.bypass.desc",
+                    )
+                    .done())),
             )
             .sub(who(
                 Node::new("zone", "server.commands.player.zone.desc").grp(BUILDER)

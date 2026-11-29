@@ -50,6 +50,7 @@ mod teleport;
 mod terrain;
 mod tls;
 mod trig;
+mod visibility;
 mod windows;
 mod world;
 
@@ -443,6 +444,7 @@ async fn main() -> Result<()> {
                 .with_creative(conf.creative)
                 .with_safety_net(conf.safety_net)
                 .with_max_players(conf.max_players)
+                .with_max_view_radius(conf.max_view_radius)
                 .with_access(access, args.iter().any(|a| a == "--allow-op"))
                 .with_gamemodes({
                     let get = |n: &str| extras.iter().find(|(k, _)| k == n).map(|(_, b)| b.clone());
