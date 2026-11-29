@@ -179,6 +179,7 @@ async fn main() -> Result<()> {
             join::TIME_SETTINGS,
             join::MOVEMENT_SETTINGS,
             gamemode::MOVEMENT_ADVENTURE,
+            join::CREATIVE_SOUND_SET,
         ] {
             let key = format!("{base}:{name}");
             if let Some(b) = extras
@@ -785,6 +786,12 @@ fn build_registries(assets: Option<String>, capture: Option<&[(u32, Vec<u8>)]>) 
                 let mut b = Vec::new();
                 aerie_protocol::wire::Wire::encode(&registries::world_config::time(&g), &mut b)?;
                 extras.push((format!("{}{suffix}", join::TIME_SETTINGS), b));
+                let mut b = Vec::new();
+                aerie_protocol::wire::Wire::encode(
+                    &registries::world_config::creative_sound_set(&ctx, &g)?,
+                    &mut b,
+                )?;
+                extras.push((format!("{}{suffix}", join::CREATIVE_SOUND_SET), b));
                 if let Ok(Some(m)) = registries::world_config::movement(&ctx, &g, false) {
                     let mut b = Vec::new();
                     aerie_protocol::wire::Wire::encode(
