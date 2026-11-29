@@ -34,6 +34,7 @@ mod join;
 mod login;
 mod messages;
 mod perf;
+mod permissions;
 mod playerlist;
 mod probe;
 mod processing;
@@ -393,10 +394,18 @@ async fn main() -> Result<()> {
             .and_then(|(_, b)| effects::Book::build(b, &table).ok())
             .unwrap_or_default()
     };
+    // Who may run which command (spec 25): `permissions.json` next to the
+    // config file, as on the official server.
+    let access = if args.first().map(String::as_str) == Some("check") {
+        permissions::Access::open()
+    } else {
+        let path =
+            PathBuf::from(arg(&args, "--permissions").unwrap_or_else(|| "permissions.json".into()));
+        permissions::Access::load(&path, commands::virtual_groups()).map_err(anyhow::Error::msg)?
+    };
     let settings = Arc::new(login::Settings {
         name: conf.name.clone(),
         motd: conf.motd.clone(),
-        max_players: conf.max_players,
         max_view_radius: conf.max_view_radius,
         password: Some(conf.password.clone()).filter(|p| !p.is_empty()),
         account,
@@ -420,6 +429,8 @@ async fn main() -> Result<()> {
                         .unwrap_or_default(),
                 ))
                 .with_creative(conf.creative)
+                .with_max_players(conf.max_players)
+                .with_access(access, args.iter().any(|a| a == "--allow-op"))
                 .with_gamemodes({
                     let get = |n: &str| extras.iter().find(|(k, _)| k == n).map(|(_, b)| b.clone());
                     gamemode::Types::parse(
@@ -511,6 +522,7 @@ async fn main() -> Result<()> {
         let incoming = tokio::select! {
             i = endpoint.accept() => i,
             _ = &mut stop => break,
+            _ = settings.hub.stop.notified() => break,
         };
         let Some(incoming) = incoming else { break };
         let settings = settings.clone();
@@ -534,6 +546,13 @@ async fn main() -> Result<()> {
     endpoint.close(0u32.into(), b"");
     let _ = tokio::time::timeout(std::time::Duration::from_secs(2), endpoint.wait_idle()).await;
     info!("stopped");
+    if settings
+        .hub
+        .stop_crash
+        .load(std::sync::atomic::Ordering::Relaxed)
+    {
+        std::process::exit(1);
+    }
     Ok(())
 }
 
