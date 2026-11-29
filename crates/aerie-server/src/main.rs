@@ -34,6 +34,7 @@ mod items;
 mod join;
 mod login;
 mod messages;
+mod meta;
 mod movement;
 mod pages;
 mod perf;
