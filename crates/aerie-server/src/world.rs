@@ -14,6 +14,8 @@ use tracing::{debug, info, warn};
 use crate::inventory::{self, Inventory, Stack};
 use crate::messages::Msg;
 
+mod admin;
+
 /// Packet ids used here (gen/packets.tsv).
 pub mod id {
     pub const SET_GAME_MODE: u32 = 101;
@@ -330,6 +332,16 @@ pub struct Hub {
     tp: crate::teleport::State,
     /// Game mode types (spec 30).
     gamemodes: crate::gamemode::Types,
+    /// Who may run which command (spec 25); unset, everyone may.
+    access: std::sync::OnceLock<crate::permissions::Access>,
+    /// `--allow-op`: `/op self` works.
+    allow_op: bool,
+    /// How many players may be in at once; zero or less means no limit.
+    max_players: std::sync::atomic::AtomicI32,
+    /// `/stop` was run: woken once, the server then shuts down.
+    pub stop: tokio::sync::Notify,
+    /// `/stop --crash`: the process ends with a failure status.
+    pub stop_crash: std::sync::atomic::AtomicBool,
 }
 
 /// Who gets a player's component update.
@@ -1542,6 +1554,22 @@ impl Hub {
             ),
         }
         Ok(())
+    }
+
+    pub fn with_access(self, a: crate::permissions::Access, allow_op: bool) -> Self {
+        let _ = self.access.set(a);
+        Self { allow_op, ..self }
+    }
+
+    pub fn with_max_players(self, n: i32) -> Self {
+        self.max_players
+            .store(n, std::sync::atomic::Ordering::Relaxed);
+        self
+    }
+
+    /// How many players may be in at once; zero or less means no limit.
+    pub fn max_players(&self) -> i32 {
+        self.max_players.load(std::sync::atomic::Ordering::Relaxed)
     }
 
     pub fn with_creative(mut self, on: bool) -> Self {
@@ -5169,7 +5197,7 @@ impl Hub {
     fn command(&self, id: i32, line: &str) -> Result<()> {
         // Words, types and counts are checked by `commands`; what reaches
         // the match below is a valid line (or one of Aerie's own commands).
-        let line = match crate::commands::handle(line, self) {
+        let line = match crate::commands::handle_as(line, self, &|n| self.can(id, n)) {
             crate::commands::Outcome::Replies(v) => {
                 for m in v {
                     self.tell_msg(id, m);
@@ -5192,6 +5220,7 @@ impl Hub {
         let name = words.next().unwrap_or("");
         let args: Vec<&str> = words.collect();
         match (name, args.as_slice()) {
+            ("kick" | "maxplayers" | "stop" | "op", _) => self.admin(id, name, &args),
             ("perf", _) => {
                 let on = self.toggle_perf(id);
                 self.tell(
@@ -5412,6 +5441,15 @@ impl Hub {
 impl crate::commands::Env for Hub {
     fn players(&self) -> Vec<String> {
         self.names()
+    }
+
+    fn name_of(&self, uuid: &str) -> Option<String> {
+        let u = uuid.parse::<uuid::Uuid>().ok()?;
+        let g = self.inner.lock().unwrap();
+        g.players
+            .values()
+            .find(|e| e.uuid == u)
+            .map(|e| e.name.clone())
     }
 
     fn block_key(&self, name: &str) -> Option<String> {
@@ -5964,6 +6002,119 @@ mod tests {
             ]
         );
         assert_eq!(hub.names(), ["Bia"]);
+    }
+    fn guarded(allow_op: bool) -> Hub {
+        let access = crate::permissions::Access::in_memory(crate::commands::virtual_groups());
+        Hub::default().with_access(access, allow_op)
+    }
+
+    #[test]
+    fn commands_are_refused_without_the_group() {
+        const NO: &str = "server.commands.parsing.error.noPermissionForCommand";
+        let hub = guarded(true);
+        let (a, mut ra) = hub.join("Ana", uuid::Uuid::from_u128(1));
+        texts(&mut ra);
+        for line in ["/block set 1 2 3 Rock_Stone", "/kick Ana", "/gamemode c"] {
+            hub.chat(a, &chat(line)).unwrap();
+            hub.run_commands();
+            assert_eq!(texts(&mut ra), [NO], "{line}");
+        }
+        hub.chat(a, &chat("/who")).unwrap();
+        hub.run_commands();
+        assert_ne!(texts(&mut ra), [NO]);
+        // `/op self` makes her an operator, and the command then runs.
+        hub.chat(a, &chat("/op self")).unwrap();
+        hub.run_commands();
+        assert_eq!(texts(&mut ra), ["server.commands.op.self.added"]);
+        hub.chat(a, &chat("/gamemode c")).unwrap();
+        hub.run_commands();
+        assert_ne!(texts(&mut ra), [NO]);
+        hub.chat(a, &chat("/op self")).unwrap();
+        hub.run_commands();
+        assert_eq!(texts(&mut ra), ["server.commands.op.self.removed"]);
+    }
+
+    #[test]
+    fn op_self_only_explains_without_the_flag() {
+        let hub = guarded(false);
+        let (a, mut ra) = hub.join("Ana", uuid::Uuid::from_u128(1));
+        texts(&mut ra);
+        hub.chat(a, &chat("/op self")).unwrap();
+        hub.run_commands();
+        assert_eq!(
+            texts(&mut ra),
+            [
+                "server.commands.op.self.multiplayerTip launchArg=--allow-op permissionFile=permissions.json uuidCommand=uuid"
+            ]
+        );
+    }
+
+    #[test]
+    fn op_add_remove_and_kick() {
+        let hub = guarded(true);
+        let (a, mut ra) = hub.join("Ana", uuid::Uuid::from_u128(1));
+        let (_b, mut rb) = hub.join("Bia", uuid::Uuid::from_u128(2));
+        let run = |line: &str| {
+            hub.chat(a, &chat(line)).unwrap();
+            hub.run_commands();
+        };
+        run("/op self");
+        texts(&mut ra);
+        texts(&mut rb);
+        run("/op add bia");
+        assert_eq!(texts(&mut ra), ["server.commands.op.added username=[Bia]"]);
+        assert_eq!(texts(&mut rb), ["server.commands.op.added.target"]);
+        run("/op add Bia");
+        assert_eq!(
+            texts(&mut ra),
+            ["server.commands.op.already username=[Bia]"]
+        );
+        run("/op remove Bia");
+        assert_eq!(
+            texts(&mut ra),
+            ["server.commands.op.removed username=[Bia]"]
+        );
+        texts(&mut rb);
+        run("/op remove Bia");
+        assert_eq!(texts(&mut ra), ["server.commands.op.notOp username=[Bia]"]);
+        run("/kick Bia");
+        assert_eq!(
+            texts(&mut ra),
+            ["server.commands.kick.success username=Bia"]
+        );
+        // The kicked player is sent a disconnect.
+        let (i, _) = rb.try_recv().unwrap();
+        assert_eq!(
+            i,
+            <aerie_protocol::packets::ServerDisconnect as aerie_protocol::packets::Outgoing>::ID
+        );
+    }
+
+    #[test]
+    fn maxplayers_tells_and_sets_the_limit() {
+        let hub = guarded(true).with_max_players(20);
+        let (a, mut ra) = hub.join("Ana", uuid::Uuid::from_u128(1));
+        let run = |line: &str| {
+            hub.chat(a, &chat(line)).unwrap();
+            hub.run_commands();
+        };
+        run("/op self");
+        texts(&mut ra);
+        run("/maxplayers");
+        assert_eq!(
+            texts(&mut ra),
+            ["server.commands.maxplayers.get maxPlayers=20"]
+        );
+        run("/maxplayers --amount=3");
+        assert_eq!(
+            texts(&mut ra),
+            ["server.commands.maxplayers.set maxPlayers=3"]
+        );
+        assert_eq!(hub.max_players(), 3);
+        run("/maxplayers --amount=0");
+        assert_eq!(texts(&mut ra), ["server.commands.maxplayers.setInfinite"]);
+        run("/maxplayers");
+        assert_eq!(texts(&mut ra), ["server.commands.maxplayers.getInfinite"]);
     }
 }
 

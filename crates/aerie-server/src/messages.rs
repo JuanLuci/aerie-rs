@@ -91,6 +91,12 @@ impl Msg {
         self
     }
 
+    /// Bold text.
+    pub fn bold(mut self) -> Self {
+        self.0.bold = Some(true);
+        self
+    }
+
     /// A text colour (`#rrggbb`).
     pub fn color(mut self, c: &str) -> Self {
         self.0.color = Some(c.to_owned());
