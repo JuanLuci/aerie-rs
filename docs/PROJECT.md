@@ -10,6 +10,7 @@ one place, so you do not have to work them out from the code.
 | `aerie-protocol` | packet framing, the wire encoding and every packet type (`proto::*`, generated at build time); the `dump` example decodes captures |
 | `aerie-assets` | reads the player's `Assets.zip`: the registry packets clients get (`registries/*.rs`, one file per registry) and the *server tables* (text lines the server needs beyond the packets) |
 | `aerie-auth` | accounts and tokens for the server login |
+| `aerie-client` | the client (own licence, `crates/aerie-client/LICENSE`): wgpu renderer for Android and desktop, joins a server, meshes the chunks, free camera; `--screenshot` renders offscreen. See its README |
 | `aerie-server` | the server: connections, the world, every gameplay system, and the probe |
 
 ## The server (`crates/aerie-server/src`)

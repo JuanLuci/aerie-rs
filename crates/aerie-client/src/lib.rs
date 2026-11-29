@@ -1,0 +1,62 @@
+//! Aerie's client: a wgpu renderer for Android and desktop that joins a
+//! server and draws the terrain around the camera.
+
+mod app;
+mod blocks;
+mod config;
+mod gfx;
+mod input;
+mod mesh;
+mod net;
+mod world;
+
+pub use config::{Config, USAGE};
+
+use anyhow::Result;
+
+/// Runs what the configuration asks for: a window, or a screenshot.
+pub fn run(cfg: Config) -> Result<()> {
+    if cfg.shot.is_some() {
+        return app::screenshot(&cfg);
+    }
+    let event_loop = winit::event_loop::EventLoop::new()?;
+    app::run_window(cfg, event_loop)
+}
+
+/// The Android entry point (NativeActivity): arguments come from
+/// `aerie-client.args` in the app's folder, `Android/data/<app>/files/`.
+#[cfg(target_os = "android")]
+#[unsafe(no_mangle)]
+fn android_main(app: winit::platform::android::activity::AndroidApp) {
+    use winit::platform::android::EventLoopBuilderExtAndroid;
+    android_logger::init_once(
+        android_logger::Config::default()
+            .with_max_level(log::LevelFilter::Info)
+            .with_tag("aerie"),
+    );
+    let dir = app.external_data_path();
+    let args: Vec<String> = dir
+        .as_ref()
+        .and_then(|d| std::fs::read_to_string(d.join("aerie-client.args")).ok())
+        .map(|t| t.split_whitespace().map(str::to_owned).collect())
+        .unwrap_or_default();
+    let mut cfg = match Config::parse(args) {
+        Ok(c) => c,
+        Err(e) => {
+            log::error!("{e:#}");
+            return;
+        }
+    };
+    if cfg.assets.is_none() {
+        cfg.assets = dir.as_ref().map(|d| d.join("Assets.zip"));
+    }
+    let mut b = winit::event_loop::EventLoop::builder();
+    b.with_android_app(app);
+    let r = b
+        .build()
+        .map_err(anyhow::Error::from)
+        .and_then(|el| app::run_window(cfg, el));
+    if let Err(e) = r {
+        log::error!("{e:#}");
+    }
+}
