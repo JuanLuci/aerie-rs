@@ -100,6 +100,9 @@ struct Entry {
     view: Option<proto::EntityUpdate>,
     body: Option<proto::Direction>,
     look: Option<proto::Direction>,
+    /// What viewers were last told of its movement (spec 31); set when it
+    /// enters the world.
+    sent: Option<crate::movement::Sent>,
     /// The open crafting window.
     window: Option<crate::crafting::Window>,
     /// Queued crafts (spec 09).
@@ -384,6 +387,8 @@ struct Inner {
     /// This tick's component updates of players: (player, who sees it,
     /// the update).
     stat_updates: Vec<(i32, Audience, proto::ComponentUpdate)>,
+    /// This tick's movement of players for their viewers (spec 31).
+    moves: Vec<proto::EntityUpdate>,
     /// Players whose invulnerable marker was set (true) or taken away
     /// since the last tick's updates (spec 30).
     markers: Vec<(i32, bool)>,
@@ -1666,6 +1671,7 @@ impl Hub {
                     view: None,
                     body: None,
                     look: None,
+                    sent: None,
                     window: None,
                     queue: Default::default(),
                     next_window: 0,
@@ -4440,42 +4446,7 @@ impl Hub {
         if m.look_orientation.is_some() && !held {
             e.look = m.look_orientation.clone();
         }
-        if e.view.is_none() {
-            return Ok(());
-        }
-        // Others see it move.
-        let mut parts = vec![proto::ComponentUpdate::TransformUpdate(Box::new(
-            proto::TransformUpdate {
-                transform: proto::ModelTransform {
-                    position: e.position.clone(),
-                    body_orientation: e.body.clone(),
-                    look_orientation: e.look.clone(),
-                },
-            },
-        ))];
-        if let Some(ms) = m.movement_states {
-            parts.push(proto::ComponentUpdate::MovementStatesUpdate(Box::new(
-                proto::MovementStatesUpdate {
-                    movement_states: ms,
-                },
-            )));
-        }
-        let p = packet(
-            id::ENTITY_UPDATES,
-            &proto::EntityUpdates {
-                removed: None,
-                updates: Some(vec![proto::EntityUpdate {
-                    network_id: id,
-                    removed: None,
-                    updates: Some(parts),
-                }]),
-            },
-        )?;
-        for (other, o) in &g.players {
-            if *other != id && o.view.is_some() {
-                let _ = o.outbox.send(p.clone());
-            }
-        }
+        // Others are told at the next tick, if anything changed (spec 31).
         drop(g);
         Ok(())
     }
@@ -4544,6 +4515,7 @@ impl Hub {
         // The view already shows the name plate.
         e.plate.take();
         e.in_world = true;
+        e.sent = Some(sent_of(&view, e));
         e.view = Some(view.clone());
         let mine = packet(
             id::ENTITY_UPDATES,
@@ -5472,36 +5444,14 @@ impl crate::teleport::Host for Hub {
                 teleport_id: e.teleport_id,
                 ignored_transform_fields: 0,
                 relative_transform_fields: 0,
-                model_transform: transform.clone(),
+                model_transform: transform,
                 reset_velocity: true,
             },
         );
-        let shown = e.view.is_some();
         if let Ok(p) = own {
             let _ = e.outbox.send(p);
         }
-        // Others see it where it is now.
-        if shown
-            && let Ok(p) = packet(
-                id::ENTITY_UPDATES,
-                &proto::EntityUpdates {
-                    removed: None,
-                    updates: Some(vec![proto::EntityUpdate {
-                        network_id: id,
-                        removed: None,
-                        updates: Some(vec![proto::ComponentUpdate::TransformUpdate(Box::new(
-                            proto::TransformUpdate { transform },
-                        ))]),
-                    }]),
-                },
-            )
-        {
-            for (other, o) in &g.players {
-                if *other != id && o.view.is_some() {
-                    let _ = o.outbox.send(p.clone());
-                }
-            }
-        }
+        // Others see it where it is now at the next tick (spec 32).
     }
 
     fn say(&self, id: i32, m: Msg) {
@@ -5623,6 +5573,32 @@ fn falling_transform(f: &crate::falling::Falling) -> proto::ComponentUpdate {
             }),
         },
     }))
+}
+
+/// What viewers first learn of a player's movement: what its entity update
+/// (`view`) says, and the movement states it has.
+fn sent_of(view: &proto::EntityUpdate, e: &Entry) -> crate::movement::Sent {
+    let (mut position, mut body, mut look) = (None, None, None);
+    let mut movement = proto::MovementStates::default();
+    for c in view.updates.iter().flatten() {
+        match c {
+            proto::ComponentUpdate::TransformUpdate(t) => {
+                position = t.transform.position.clone();
+                body = t.transform.body_orientation.clone();
+                look = t.transform.look_orientation.clone();
+            }
+            proto::ComponentUpdate::MovementStatesUpdate(m) => {
+                movement = m.movement_states.clone();
+            }
+            _ => {}
+        }
+    }
+    crate::movement::Sent::new(
+        position.or(e.position.clone()),
+        body.or(e.body.clone()),
+        look.or(e.look.clone()),
+        movement,
+    )
 }
 
 fn item_update(st: &Stack) -> proto::ComponentUpdate {
@@ -5784,6 +5760,47 @@ mod tests {
         hub.chat(a, &chat("/pos")).unwrap();
         hub.run_commands();
         assert_eq!(texts(&mut ra), ["You are at 6.0 2.0 2.0"]);
+    }
+
+    #[test]
+    fn movement_reaches_others_once_per_tick_when_it_changed() {
+        let hub = Hub::default();
+        let (a, mut ra) = hub.join("Ana", uuid::Uuid::from_u128(1));
+        let (b, mut rb) = hub.join("Bia", uuid::Uuid::from_u128(2));
+        for who in [a, b] {
+            let view = proto::EntityUpdate {
+                network_id: who,
+                removed: None,
+                updates: Some(Vec::new()),
+            };
+            hub.enter_world(who, view).unwrap();
+        }
+        let go = |x: f64| {
+            let m = proto::ClientMovement {
+                absolute_position: Some(proto::Position { x, y: 70.0, z: 0.0 }),
+                ..Default::default()
+            };
+            hub.movement(a, &packet(id::CLIENT_MOVEMENT, &m).unwrap().1)
+                .unwrap();
+        };
+        let updates = |r: &mut mpsc::UnboundedReceiver<Packet>| {
+            texts(r).iter().filter(|t| *t == "#161").count()
+        };
+        hub.tick();
+        updates(&mut ra);
+        updates(&mut rb);
+        // Three reports in one tick: one update, for the other player only.
+        go(1.0);
+        go(2.0);
+        go(3.0);
+        assert_eq!(updates(&mut rb), 0);
+        hub.tick();
+        assert_eq!(updates(&mut rb), 1);
+        assert_eq!(updates(&mut ra), 0);
+        // The same place again says nothing.
+        go(3.0);
+        hub.tick();
+        assert_eq!(updates(&mut rb), 0);
     }
 
     #[test]
@@ -7010,6 +7027,7 @@ impl Hub {
             hub.health_step(g, dt, out);
             hub.stats_step(g, dt);
             hub.nameplate_step(g);
+            hub.movement_step(g);
             hub.items_step(g, ground, dt, out);
             hub.crafting_step(g, ground, dt, out);
             hub.send_player_updates(g, out);
@@ -7822,7 +7840,8 @@ impl Hub {
         }
         let stat_updates = std::mem::take(&mut g.stat_updates);
         let marker_gone = std::mem::take(&mut g.marker_gone);
-        if stat_updates.is_empty() && marker_gone.is_empty() {
+        let moves = std::mem::take(&mut g.moves);
+        if stat_updates.is_empty() && marker_gone.is_empty() && moves.is_empty() {
             if (!updates.is_empty() || !gone.is_empty())
                 && let Ok(p) = packet(
                     id::ENTITY_UPDATES,
@@ -7846,6 +7865,8 @@ impl Hub {
             .collect();
         for viewer in viewers {
             let mut mine = updates.clone();
+            // The others' movement, in one update each (never its own).
+            mine.extend(moves.iter().filter(|m| m.network_id != viewer).cloned());
             // A marker joins the next update of its player (spec 30).
             let mut held: Option<(i32, proto::ComponentUpdate)> = None;
             for (pid, audience, u) in &stat_updates {
@@ -7909,6 +7930,29 @@ impl Hub {
                 )
             {
                 out.to.push((viewer, p));
+            }
+        }
+    }
+
+    /// What each player's viewers must be told of its movement this tick:
+    /// only what differs from what they were last told (spec 31).
+    fn movement_step(&self, g: &mut Inner) {
+        for (pid, e) in g.players.iter_mut() {
+            let Some(sent) = e.sent.as_mut() else {
+                continue;
+            };
+            let parts = sent.changes(crate::movement::Now {
+                position: e.position.as_ref(),
+                body: e.body.as_ref(),
+                look: e.look.as_ref(),
+                movement: &e.movement,
+            });
+            if !parts.is_empty() {
+                g.moves.push(proto::EntityUpdate {
+                    network_id: *pid,
+                    removed: None,
+                    updates: Some(parts),
+                });
             }
         }
     }
