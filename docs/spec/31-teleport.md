@@ -94,10 +94,6 @@ The spawn point is the built world's (16, 66, 16) facing 3 pi / 2.
   system for custom pages.
 - **Ground height (`_`, `/tp top`)** is the height of Aerie's own terrain,
   so the numbers differ from the official world's. The rule is the same.
-- **What other players see.** Aerie sends the new transform at once and
-  then again for each movement packet the moved client sends; the official
-  server sends fewer updates. The positions and rotations are the same.
-  This is the general movement echo, not the teleport.
 - **The spawn teleport at join** carries no rotation in Aerie (join, #73).
 - The official server also tells everybody when a player joins or leaves;
   not part of this system.
