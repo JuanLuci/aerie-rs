@@ -54,6 +54,7 @@ mod terrain;
 mod tls;
 mod trig;
 mod visibility;
+mod walk;
 mod windows;
 mod world;
 mod worldtime;
