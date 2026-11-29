@@ -137,6 +137,9 @@ struct Entry {
     stats_to_clear: Vec<i32>,
     /// The hotbar slot its last interaction chain named.
     hotbar_slot: i32,
+    /// Ticks of its recent refused `SetActiveSlot` requests (spec 14's
+    /// safety net).
+    slot_strikes: Vec<u64>,
     /// The held and utility items at the last recalculation.
     last_held: (Option<String>, Option<String>),
     /// What clients were last told it wears and holds (armor, right hand,
@@ -286,6 +289,12 @@ impl inventory::Items for ItemsView<'_> {
     }
 }
 
+/// The safety net lets a client be refused this many times within
+/// `SAFETY_WINDOW_TICKS` (10 s) before it is let go as the official server
+/// does at once.
+const SAFETY_MAX_STRIKES: usize = 20;
+const SAFETY_WINDOW_TICKS: u64 = 300;
+
 #[derive(Default)]
 pub struct Hub {
     inner: Mutex<Inner>,
@@ -323,6 +332,9 @@ pub struct Hub {
     /// New players start in creative (`--game-mode creative`; adventure by
     /// default, as the official server).
     creative: bool,
+    /// Refused requests that the official server ends the connection for
+    /// are answered and logged instead (`Aerie.SafetyNet`, spec 25).
+    safety_net: bool,
     /// The stat types (spec 17).
     stat_types: crate::stats::Types,
     /// Interactions and root interactions as the server runs them.
@@ -1577,6 +1589,11 @@ impl Hub {
         self
     }
 
+    pub fn with_safety_net(mut self, on: bool) -> Self {
+        self.safety_net = on;
+        self
+    }
+
     pub fn default_creative(&self) -> bool {
         self.creative
     }
@@ -1722,6 +1739,7 @@ impl Hub {
                     mods_dirty: true,
                     stats_to_clear: Vec::new(),
                     hotbar_slot: slots[0],
+                    slot_strikes: Vec::new(),
                     last_held: (None, None),
                     equipment: None,
                     equipment_pending: None,
@@ -2388,23 +2406,90 @@ impl Hub {
 
     /// `SetActiveSlot` (spec 14): the utility or tools slot in use. The
     /// hotbar only changes through interactions, so asking for it ends the
-    /// connection, as does a slot out of range or the one already active.
-    pub fn set_active_slot(&self, id: i32, payload: &[u8]) -> Result<bool> {
+    /// connection, as do an unknown section, a slot out of range and the
+    /// slot already active, each with the official reason. With the safety
+    /// net on, the client is told its slot again (or the request is
+    /// dropped) and only a client that keeps doing it is let go.
+    pub fn set_active_slot(&self, id: i32, payload: &[u8]) -> Result<()> {
         let (m, _) = proto::SetActiveSlot::decode(payload, 0)?;
+        let section = m.inventory_section_id;
         let mut g = self.inner.lock().unwrap();
+        let tick = g.tick;
         let Some(e) = g.players.get_mut(&id) else {
-            return Ok(true);
+            return Ok(());
         };
-        let (slot, cap) = match m.inventory_section_id {
-            inventory::UTILITY => (&mut e.utility_slot, 4),
-            -8 => (&mut e.tools_slot, 23),
-            _ => return Ok(false),
+        let refused = match section {
+            inventory::HOTBAR => Some((
+                Msg::key("server.general.disconnect.hotbarChangeWithoutInteraction"),
+                Some(e.hotbar_slot),
+            )),
+            inventory::UTILITY | inventory::TOOLS => {
+                let (slot, cap) = if section == inventory::UTILITY {
+                    (&mut e.utility_slot, 4)
+                } else {
+                    (&mut e.tools_slot, 23)
+                };
+                if m.active_slot < -1 || m.active_slot >= cap {
+                    Some((
+                        Msg::key("server.general.disconnect.hotbarSlotOutOfRange")
+                            .int("inventorySectionId", section),
+                        Some(*slot),
+                    ))
+                } else if m.active_slot == *slot {
+                    Some((
+                        Msg::key("server.general.disconnect.hotbarSlotAlreadySelected"),
+                        None,
+                    ))
+                } else {
+                    *slot = m.active_slot;
+                    None
+                }
+            }
+            _ => Some((
+                Msg::key("server.general.disconnect.invalidInventorySection")
+                    .int("inventorySectionId", section),
+                None,
+            )),
         };
-        if m.active_slot < -1 || m.active_slot >= cap || m.active_slot == *slot {
-            return Ok(false);
+        let Some((reason, current)) = refused else {
+            return Ok(());
+        };
+        let name = e.name.clone();
+        let end = !self.safety_net || {
+            e.slot_strikes.retain(|&t| t + SAFETY_WINDOW_TICKS > tick);
+            e.slot_strikes.push(tick);
+            e.slot_strikes.len() > SAFETY_MAX_STRIKES
+        };
+        drop(g);
+        if end {
+            warn!(
+                "{name}: SetActiveSlot {section}/{} refused, disconnecting",
+                m.active_slot
+            );
+            let bye = proto::ServerDisconnect {
+                reason: Some(reason.into_inner()),
+                r#type: proto::DisconnectType::DISCONNECT,
+            };
+            self.send(id, packet(<aerie_protocol::packets::ServerDisconnect as aerie_protocol::packets::Outgoing>::ID, &bye)?);
+        } else {
+            warn!(
+                "{name}: SetActiveSlot {section}/{} refused, kept (safety net)",
+                m.active_slot
+            );
+            if let Some(slot) = current {
+                self.send(
+                    id,
+                    packet(
+                        id::SET_ACTIVE_SLOT,
+                        &proto::SetActiveSlot {
+                            inventory_section_id: section,
+                            active_slot: slot,
+                        },
+                    )?,
+                );
+            }
         }
-        *slot = m.active_slot;
-        Ok(true)
+        Ok(())
     }
 
     /// `SyncPlayerPreferences`: where picked-up items go first.
@@ -5899,6 +5984,57 @@ mod tests {
         hub.chat(a, &chat("/pos")).unwrap();
         hub.run_commands();
         assert_eq!(texts(&mut ra), ["You are at 6.0 2.0 2.0"]);
+    }
+
+    #[test]
+    fn refused_active_slot_disconnects_unless_the_safety_net_is_on() {
+        let disc =
+            <aerie_protocol::packets::ServerDisconnect as aerie_protocol::packets::Outgoing>::ID;
+        let ask = |hub: &Hub, id: i32, section: i32, slot: i32| {
+            let m = proto::SetActiveSlot {
+                inventory_section_id: section,
+                active_slot: slot,
+            };
+            hub.set_active_slot(id, &packet(id::SET_ACTIVE_SLOT, &m).unwrap().1)
+                .unwrap();
+        };
+        let ids = |r: &mut mpsc::UnboundedReceiver<Packet>| {
+            let mut v = Vec::new();
+            while let Ok((i, _)) = r.try_recv() {
+                v.push(i);
+            }
+            v
+        };
+        // As the official server: the hotbar, out of range, already active.
+        let hub = Hub::default();
+        let (a, mut ra) = hub.join("Ana", uuid::Uuid::from_u128(1));
+        ids(&mut ra);
+        for (section, slot) in [
+            (inventory::HOTBAR, 2),
+            (inventory::UTILITY, 9),
+            (inventory::UTILITY, -1),
+            (-42, 0),
+        ] {
+            ask(&hub, a, section, slot);
+            assert_eq!(ids(&mut ra), vec![disc], "{section}/{slot}");
+        }
+        // A valid change is taken quietly.
+        ask(&hub, a, inventory::UTILITY, 1);
+        assert!(ids(&mut ra).is_empty());
+        // Safety net: told its slot again, or nothing, until it keeps going.
+        let hub = Hub::default().with_safety_net(true);
+        let (b, mut rb) = hub.join("Bia", uuid::Uuid::from_u128(2));
+        ids(&mut rb);
+        ask(&hub, b, inventory::UTILITY, 9);
+        assert_eq!(ids(&mut rb), vec![id::SET_ACTIVE_SLOT]);
+        ask(&hub, b, inventory::UTILITY, -1);
+        assert!(ids(&mut rb).is_empty());
+        for _ in 0..SAFETY_MAX_STRIKES - 2 {
+            ask(&hub, b, inventory::HOTBAR, 3);
+        }
+        assert!(!ids(&mut rb).contains(&disc));
+        ask(&hub, b, inventory::HOTBAR, 3);
+        assert_eq!(ids(&mut rb).last(), Some(&disc));
     }
 
     #[test]
