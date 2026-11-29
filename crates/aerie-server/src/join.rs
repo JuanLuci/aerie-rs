@@ -1368,6 +1368,12 @@ async fn in_world(
             }
             Some((id, payload)) = outbox.recv() => {
                 write_out(g, &mut streams, id, &payload).await?;
+                // A disconnect (a kick, spec 25) ends the visit.
+                if id == aerie_protocol::packets::ServerDisconnect::ID {
+                    tokio::time::sleep(Duration::from_millis(100)).await;
+                    conn.close(0u32.into(), b"");
+                    break;
+                }
             }
             _ = stream_tick.tick(), if !replayed => {
                 // Columns around the player that it does not have yet, the
