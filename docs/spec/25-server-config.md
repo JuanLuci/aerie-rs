@@ -65,6 +65,18 @@ Other facts from the reference:
   players in. The file's own `Version` is not interpreted: Aerie neither
   upgrades nor downgrades it.
 
+## Aerie's own settings
+
+Aerie reads an `Aerie` object in `config.json`, a key the official server
+does not have (and is not written by default):
+
+- `SafetyNet` (true or false, default false). The official server ends the
+  connection on some client requests that a desync or a client bug can
+  cause (spec 14, `SetActiveSlot`). With the safety net on, Aerie answers
+  or drops such a request and logs a warning instead, and disconnects (with
+  the official reason) only a client refused more than 20 times within 10
+  seconds. Off, Aerie behaves as the official server.
+
 ## Permissions
 
 **The file.** The official server keeps who may do what in `permissions.json`,

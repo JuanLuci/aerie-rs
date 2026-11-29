@@ -34,6 +34,9 @@ pub struct Config {
     /// In chunks, between 1 and 32.
     pub max_view_radius: i32,
     pub creative: bool,
+    /// Aerie's own setting (`Aerie.SafetyNet`): answer the requests the
+    /// official server disconnects for instead of disconnecting at once.
+    pub safety_net: bool,
 }
 
 impl Default for Config {
@@ -45,6 +48,7 @@ impl Default for Config {
             max_players: DEFAULT_MAX_PLAYERS as i32,
             max_view_radius: 32,
             creative: false,
+            safety_net: false,
         }
     }
 }
@@ -145,6 +149,12 @@ impl Config {
                 .clamp(i32::MIN as i64, i32::MAX as i64) as i32,
             max_view_radius: clamped as i32,
             creative,
+            safety_net: match file.get("Aerie") {
+                Some(Value::Object(a)) => {
+                    a.get("SafetyNet").and_then(Value::as_bool).unwrap_or(false)
+                }
+                _ => false,
+            },
         }
     }
 

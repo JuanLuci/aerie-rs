@@ -26,6 +26,7 @@ pub mod id {
     pub const CHAT_MESSAGE: u32 = 211;
     pub const CUSTOM_HUD: u32 = 217;
     pub const CUSTOM_PAGE: u32 = 218;
+    pub const CUSTOM_PAGE_EVENT: u32 = 219;
     pub const SYNC_INTERACTION_CHAINS: u32 = 290;
     pub const CANCEL_INTERACTION_CHAIN: u32 = 291;
     pub const PLAY_INTERACTION_FOR: u32 = 292;
@@ -105,6 +106,8 @@ struct Entry {
     /// What viewers were last told of its movement (spec 31); set when it
     /// enters the world.
     sent: Option<crate::movement::Sent>,
+    /// The open custom page and what the client still owes (spec 33).
+    pages: crate::pages::Pages,
     /// The open crafting window.
     window: Option<crate::crafting::Window>,
     /// Queued crafts (spec 09).
@@ -137,6 +140,9 @@ struct Entry {
     stats_to_clear: Vec<i32>,
     /// The hotbar slot its last interaction chain named.
     hotbar_slot: i32,
+    /// Ticks of its recent refused `SetActiveSlot` requests (spec 14's
+    /// safety net).
+    slot_strikes: Vec<u64>,
     /// The held and utility items at the last recalculation.
     last_held: (Option<String>, Option<String>),
     /// What clients were last told it wears and holds (armor, right hand,
@@ -286,6 +292,12 @@ impl inventory::Items for ItemsView<'_> {
     }
 }
 
+/// The safety net lets a client be refused this many times within
+/// `SAFETY_WINDOW_TICKS` (10 s) before it is let go as the official server
+/// does at once.
+const SAFETY_MAX_STRIKES: usize = 20;
+const SAFETY_WINDOW_TICKS: u64 = 300;
+
 #[derive(Default)]
 pub struct Hub {
     inner: Mutex<Inner>,
@@ -297,6 +309,8 @@ pub struct Hub {
     save: Option<std::path::PathBuf>,
     /// Block damage and drops.
     gather: crate::gather::Table,
+    /// The gameplay configuration the world is set to (spec 15, 28).
+    gameplay: Mutex<crate::gameplay::Gameplay>,
     /// Block id → key as written.
     keys_by_id: HashMap<i32, String>,
     /// Recipes, materials and benches.
@@ -318,11 +332,16 @@ pub struct Hub {
     last_tick: Mutex<Option<std::time::Instant>>,
     /// Command lines waiting for the next tick (player, line without `/`).
     commands: Mutex<Vec<(i32, String)>>,
+    /// What clients sent about their custom pages, run with the commands.
+    page_events: Mutex<Vec<(i32, crate::pages::Event)>>,
     /// New players see the performance panel (`--perf-hud`).
     perf_hud: bool,
     /// New players start in creative (`--game-mode creative`; adventure by
     /// default, as the official server).
     creative: bool,
+    /// Refused requests that the official server ends the connection for
+    /// are answered and logged instead (`Aerie.SafetyNet`, spec 25).
+    safety_net: bool,
     /// The stat types (spec 17).
     stat_types: crate::stats::Types,
     /// Interactions and root interactions as the server runs them.
@@ -575,6 +594,48 @@ impl Hub {
     pub fn with_gather(mut self, t: crate::gather::Table) -> Self {
         self.gather = t;
         self
+    }
+
+    pub fn with_gameplay(mut self, g: crate::gameplay::Gameplay) -> Self {
+        self.gameplay = Mutex::new(g);
+        self
+    }
+
+    /// What a player joining now is sent of the gameplay configuration.
+    pub fn gameplay_config(&self) -> crate::gameplay::Config {
+        self.gameplay.lock().unwrap().config()
+    }
+
+    /// `/world settings gameplayconfig [set NAME | reset]` (spec 28): the
+    /// name is only stored; the rules follow at once, and the time settings
+    /// reach the players with the next tick.
+    fn gameplay_command(&self, id: i32, args: &[&str]) {
+        use crate::gameplay::{DEFAULT_NAME, changed_msg, current_msg};
+        let mut g = self.gameplay.lock().unwrap();
+        let reply = match args {
+            [] => current_msg(g.name()),
+            ["set", name] => changed_msg(name, &g.set(name, &self.gather), false),
+            ["reset"] => changed_msg(DEFAULT_NAME, &g.set(DEFAULT_NAME, &self.gather), true),
+            _ => return,
+        };
+        drop(g);
+        self.tell_msg(id, reply);
+    }
+
+    /// The time settings every player in the world gets when the gameplay
+    /// configuration changed them (checked at the start of a tick).
+    fn gameplay_step(&self, g: &Inner, out: &mut Outgoing) {
+        let Some(b) = self.gameplay.lock().unwrap().time_to_send() else {
+            return;
+        };
+        for (pid, e) in g.players.iter() {
+            if e.in_world {
+                out.to.push((
+                    *pid,
+                    (crate::join::settings_id::UPDATE_TIME_SETTINGS, b.clone()),
+                ));
+            }
+        }
     }
 
     /// The ground the world is made of (set once, by the first join).
@@ -1577,6 +1638,11 @@ impl Hub {
         self
     }
 
+    pub fn with_safety_net(mut self, on: bool) -> Self {
+        self.safety_net = on;
+        self
+    }
+
     pub fn default_creative(&self) -> bool {
         self.creative
     }
@@ -1700,6 +1766,7 @@ impl Hub {
                     body: None,
                     look: None,
                     sent: None,
+                    pages: Default::default(),
                     window: None,
                     queue: Default::default(),
                     next_window: 0,
@@ -1722,6 +1789,7 @@ impl Hub {
                     mods_dirty: true,
                     stats_to_clear: Vec::new(),
                     hotbar_slot: slots[0],
+                    slot_strikes: Vec::new(),
                     last_held: (None, None),
                     equipment: None,
                     equipment_pending: None,
@@ -2388,23 +2456,90 @@ impl Hub {
 
     /// `SetActiveSlot` (spec 14): the utility or tools slot in use. The
     /// hotbar only changes through interactions, so asking for it ends the
-    /// connection, as does a slot out of range or the one already active.
-    pub fn set_active_slot(&self, id: i32, payload: &[u8]) -> Result<bool> {
+    /// connection, as do an unknown section, a slot out of range and the
+    /// slot already active, each with the official reason. With the safety
+    /// net on, the client is told its slot again (or the request is
+    /// dropped) and only a client that keeps doing it is let go.
+    pub fn set_active_slot(&self, id: i32, payload: &[u8]) -> Result<()> {
         let (m, _) = proto::SetActiveSlot::decode(payload, 0)?;
+        let section = m.inventory_section_id;
         let mut g = self.inner.lock().unwrap();
+        let tick = g.tick;
         let Some(e) = g.players.get_mut(&id) else {
-            return Ok(true);
+            return Ok(());
         };
-        let (slot, cap) = match m.inventory_section_id {
-            inventory::UTILITY => (&mut e.utility_slot, 4),
-            -8 => (&mut e.tools_slot, 23),
-            _ => return Ok(false),
+        let refused = match section {
+            inventory::HOTBAR => Some((
+                Msg::key("server.general.disconnect.hotbarChangeWithoutInteraction"),
+                Some(e.hotbar_slot),
+            )),
+            inventory::UTILITY | inventory::TOOLS => {
+                let (slot, cap) = if section == inventory::UTILITY {
+                    (&mut e.utility_slot, 4)
+                } else {
+                    (&mut e.tools_slot, 23)
+                };
+                if m.active_slot < -1 || m.active_slot >= cap {
+                    Some((
+                        Msg::key("server.general.disconnect.hotbarSlotOutOfRange")
+                            .int("inventorySectionId", section),
+                        Some(*slot),
+                    ))
+                } else if m.active_slot == *slot {
+                    Some((
+                        Msg::key("server.general.disconnect.hotbarSlotAlreadySelected"),
+                        None,
+                    ))
+                } else {
+                    *slot = m.active_slot;
+                    None
+                }
+            }
+            _ => Some((
+                Msg::key("server.general.disconnect.invalidInventorySection")
+                    .int("inventorySectionId", section),
+                None,
+            )),
         };
-        if m.active_slot < -1 || m.active_slot >= cap || m.active_slot == *slot {
-            return Ok(false);
+        let Some((reason, current)) = refused else {
+            return Ok(());
+        };
+        let name = e.name.clone();
+        let end = !self.safety_net || {
+            e.slot_strikes.retain(|&t| t + SAFETY_WINDOW_TICKS > tick);
+            e.slot_strikes.push(tick);
+            e.slot_strikes.len() > SAFETY_MAX_STRIKES
+        };
+        drop(g);
+        if end {
+            warn!(
+                "{name}: SetActiveSlot {section}/{} refused, disconnecting",
+                m.active_slot
+            );
+            let bye = proto::ServerDisconnect {
+                reason: Some(reason.into_inner()),
+                r#type: proto::DisconnectType::DISCONNECT,
+            };
+            self.send(id, packet(<aerie_protocol::packets::ServerDisconnect as aerie_protocol::packets::Outgoing>::ID, &bye)?);
+        } else {
+            warn!(
+                "{name}: SetActiveSlot {section}/{} refused, kept (safety net)",
+                m.active_slot
+            );
+            if let Some(slot) = current {
+                self.send(
+                    id,
+                    packet(
+                        id::SET_ACTIVE_SLOT,
+                        &proto::SetActiveSlot {
+                            inventory_section_id: section,
+                            active_slot: slot,
+                        },
+                    )?,
+                );
+            }
         }
-        *slot = m.active_slot;
-        Ok(true)
+        Ok(())
     }
 
     /// `SyncPlayerPreferences`: where picked-up items go first.
@@ -2528,6 +2663,7 @@ impl Hub {
                 w.data.set("inventoryHints", json_ints(&hints));
             }
             e.window = Some(w.clone());
+            e.pages.replaced();
             w
         };
         self.sound_2d(id, bench.open_sound)?;
@@ -3032,6 +3168,7 @@ impl Hub {
                 extra_resources: None,
             };
             e.window = Some(w);
+            e.pages.replaced();
             for p in [
                 packet(self::id::SET_PAGE, &page),
                 packet(self::id::OPEN_WINDOW, &open),
@@ -3167,6 +3304,7 @@ impl Hub {
                 crate::processing::mask(&st.processing_fuel_slots).to_string(),
             );
             e.window = Some(w.clone());
+            e.pages.replaced();
             w
         };
         let page = proto::SetPage {
@@ -4966,7 +5104,7 @@ impl Hub {
             // The world's gameplay configuration may forbid placing (spec
             // 15): the item goes back and the block is resent, without a
             // message.
-            if !hub.gather.world.placement {
+            if !hub.gameplay.lock().unwrap().rules().placement {
                 fail(g, out);
                 return;
             }
@@ -5137,6 +5275,59 @@ impl Hub {
                 warn!("command /{line} failed: {e:#}");
             }
         }
+        let events = std::mem::take(&mut *self.page_events.lock().unwrap());
+        for (id, ev) in events {
+            let hit = {
+                let mut g = self.inner.lock().unwrap();
+                g.players.get_mut(&id).and_then(|e| e.pages.event(ev))
+            };
+            if let Some((crate::pages::Active::Warps, data)) = hit {
+                self.tp.page_event(self, id, &data);
+            }
+        }
+    }
+
+    /// What a client sent about its custom page (`CustomPageEvent`); it is
+    /// answered with the commands at the next tick.
+    pub fn custom_page_event(&self, id: i32, payload: &[u8]) {
+        match crate::pages::Event::parse(payload) {
+            Some(ev) => self.page_events.lock().unwrap().push((id, ev)),
+            None => warn!("unreadable page event from {id}"),
+        }
+    }
+
+    /// Opens a custom page for a player (replacing any other).
+    pub fn open_page(&self, id: i32, active: crate::pages::Active, page: &proto::CustomPage) {
+        if let Some(e) = self.inner.lock().unwrap().players.get_mut(&id) {
+            e.pages.open(active);
+        }
+        if let Ok(p) = packet(self::id::CUSTOM_PAGE, page) {
+            self.send(id, p);
+        }
+    }
+
+    /// Changes the page a player has open.
+    pub fn update_page(&self, id: i32, page: &proto::CustomPage) {
+        if let Some(e) = self.inner.lock().unwrap().players.get_mut(&id) {
+            e.pages.update();
+        }
+        if let Ok(p) = packet(self::id::CUSTOM_PAGE, page) {
+            self.send(id, p);
+        }
+    }
+
+    /// Closes whatever page a player has open.
+    pub fn close_page(&self, id: i32) {
+        if let Some(e) = self.inner.lock().unwrap().players.get_mut(&id) {
+            e.pages.replaced();
+        }
+        let none = proto::SetPage {
+            page: proto::Page::NONE,
+            can_close_through_interaction: false,
+        };
+        if let Ok(p) = packet(self::id::SET_PAGE, &none) {
+            self.send(id, p);
+        }
     }
 
     pub fn chat(&self, id: i32, payload: &[u8]) -> Result<()> {
@@ -5209,7 +5400,7 @@ impl Hub {
                 return Ok(());
             }
             crate::commands::Outcome::Page(p) => {
-                self.send(id, packet(id::CUSTOM_PAGE, &p)?);
+                self.open_page(id, crate::pages::Active::Help, &p);
                 return Ok(());
             }
             crate::commands::Outcome::Unavailable => {
@@ -5360,7 +5551,7 @@ impl Hub {
                     e.inv_dirty.extend(changed);
                     left
                 };
-                let name = Msg::key(&self.book.item_name(&key));
+                let name = self.book.item_msg(&key);
                 let msg = if left > 0 {
                     Msg::key("server.commands.give.insufficientInvSpace").int("quantity", qty)
                 } else if own {
@@ -5450,7 +5641,10 @@ impl Hub {
                         );
                         let change = self.gamemodes.on_change(creative);
                         self.inner.lock().unwrap().markers.push((id, creative));
-                        if let Some(m) = change.movement {
+                        // The movement of the world's gameplay configuration
+                        // now in effect (spec 15).
+                        let movement = self.gameplay.lock().unwrap().movement(creative);
+                        if let Some(m) = movement.or(change.movement) {
                             self.send(id, crate::gamemode::movement_packet(m));
                         }
                         let name = if creative { "creative" } else { "adventure" };
@@ -5467,6 +5661,9 @@ impl Hub {
                     }
                     None => self.tell(id, "Usage: /gamemode <creative|adventure>"),
                 }
+            }
+            ("world", ["settings", "gameplayconfig", rest @ ..]) => {
+                self.gameplay_command(id, rest);
             }
             _ => self.tell(id, &format!("Unknown command /{name}; try /help")),
         }
@@ -5643,6 +5840,22 @@ impl crate::teleport::Host for Hub {
 
     fn say(&self, id: i32, m: Msg) {
         self.tell_msg(id, m);
+    }
+
+    fn open_page(&self, id: i32, page: &proto::CustomPage) {
+        Hub::open_page(self, id, crate::pages::Active::Warps, page);
+    }
+
+    fn update_page(&self, id: i32, page: &proto::CustomPage) {
+        Hub::update_page(self, id, page);
+    }
+
+    fn close_page(&self, id: i32) {
+        Hub::close_page(self, id);
+    }
+
+    fn may(&self, id: i32, node: &str) -> bool {
+        self.can(id, node)
     }
 
     fn notify(&self, id: i32, m: Msg) {
@@ -5905,6 +6118,60 @@ mod tests {
     }
 
     #[test]
+    fn the_gameplay_command_switches_rules_and_tells_players_the_time() {
+        const WORLD: &str = "worldName=default";
+        let table = crate::gather::Table::parse("W Default 1 1 1 -\nW Hub 0 0 0 -\n");
+        let extras = [
+            ("time_settings:Default".to_owned(), vec![1]),
+            ("time_settings:Hub".to_owned(), vec![2]),
+        ];
+        let gameplay = crate::gameplay::Gameplay::new(&extras, "Default", &table);
+        let hub = Hub::default().with_gather(table).with_gameplay(gameplay);
+        let (a, mut ra) = hub.join("Ana", uuid::Uuid::from_u128(1));
+        let (_b, mut rb) = hub.join("Bia", uuid::Uuid::from_u128(2));
+        hub.inner
+            .lock()
+            .unwrap()
+            .players
+            .get_mut(&a)
+            .unwrap()
+            .in_world = true;
+        texts(&mut ra);
+        texts(&mut rb);
+        assert!(hub.gameplay.lock().unwrap().rules().placement);
+        let run = |line: &str| {
+            hub.chat(a, &chat(line)).unwrap();
+            hub.run_commands();
+        };
+        run("/world settings gameplayconfig set hub");
+        // Stored as typed, answered to the sender only, rules at once.
+        let reply = texts(&mut ra);
+        assert_eq!(reply.len(), 1);
+        assert!(reply[0].contains(WORLD) && reply[0].contains("newValue=hub"));
+        assert!(reply[0].contains("oldValue=Default"));
+        assert!(texts(&mut rb).is_empty());
+        assert!(!hub.gameplay.lock().unwrap().rules().placement);
+        // The time settings go to the players in the world, once.
+        let mut out = Outgoing::default();
+        hub.gameplay_step(&hub.inner.lock().unwrap(), &mut out);
+        assert_eq!(out.to.len(), 1);
+        assert_eq!(
+            out.to[0].1,
+            (crate::join::settings_id::UPDATE_TIME_SETTINGS, vec![2])
+        );
+        let mut out = Outgoing::default();
+        hub.gameplay_step(&hub.inner.lock().unwrap(), &mut out);
+        assert!(out.to.is_empty());
+        run("/world settings gameplayconfig");
+        assert!(texts(&mut ra)[0].contains("currentValue=hub"));
+        run("/world settings gameplayconfig reset");
+        let reply = texts(&mut ra);
+        assert!(reply[0].contains("newValue=Default") && reply[0].contains("oldValue=hub"));
+        assert!(reply[0].starts_with("server.commands.world.settings.displaySetDefault"));
+        assert!(hub.gameplay.lock().unwrap().rules().placement);
+    }
+
+    #[test]
     fn tp_moves_the_player_and_relative_words_follow_it() {
         let hub = Hub::default();
         let (a, mut ra) = hub.join("Ana", uuid::Uuid::from_u128(1));
@@ -5947,6 +6214,57 @@ mod tests {
         hub.chat(a, &chat("/pos")).unwrap();
         hub.run_commands();
         assert_eq!(texts(&mut ra), ["You are at 6.0 2.0 2.0"]);
+    }
+
+    #[test]
+    fn refused_active_slot_disconnects_unless_the_safety_net_is_on() {
+        let disc =
+            <aerie_protocol::packets::ServerDisconnect as aerie_protocol::packets::Outgoing>::ID;
+        let ask = |hub: &Hub, id: i32, section: i32, slot: i32| {
+            let m = proto::SetActiveSlot {
+                inventory_section_id: section,
+                active_slot: slot,
+            };
+            hub.set_active_slot(id, &packet(id::SET_ACTIVE_SLOT, &m).unwrap().1)
+                .unwrap();
+        };
+        let ids = |r: &mut mpsc::UnboundedReceiver<Packet>| {
+            let mut v = Vec::new();
+            while let Ok((i, _)) = r.try_recv() {
+                v.push(i);
+            }
+            v
+        };
+        // As the official server: the hotbar, out of range, already active.
+        let hub = Hub::default();
+        let (a, mut ra) = hub.join("Ana", uuid::Uuid::from_u128(1));
+        ids(&mut ra);
+        for (section, slot) in [
+            (inventory::HOTBAR, 2),
+            (inventory::UTILITY, 9),
+            (inventory::UTILITY, -1),
+            (-42, 0),
+        ] {
+            ask(&hub, a, section, slot);
+            assert_eq!(ids(&mut ra), vec![disc], "{section}/{slot}");
+        }
+        // A valid change is taken quietly.
+        ask(&hub, a, inventory::UTILITY, 1);
+        assert!(ids(&mut ra).is_empty());
+        // Safety net: told its slot again, or nothing, until it keeps going.
+        let hub = Hub::default().with_safety_net(true);
+        let (b, mut rb) = hub.join("Bia", uuid::Uuid::from_u128(2));
+        ids(&mut rb);
+        ask(&hub, b, inventory::UTILITY, 9);
+        assert_eq!(ids(&mut rb), vec![id::SET_ACTIVE_SLOT]);
+        ask(&hub, b, inventory::UTILITY, -1);
+        assert!(ids(&mut rb).is_empty());
+        for _ in 0..SAFETY_MAX_STRIKES - 2 {
+            ask(&hub, b, inventory::HOTBAR, 3);
+        }
+        assert!(!ids(&mut rb).contains(&disc));
+        ask(&hub, b, inventory::HOTBAR, 3);
+        assert_eq!(ids(&mut rb).last(), Some(&disc));
     }
 
     #[test]
@@ -6579,7 +6897,7 @@ impl crate::chains::Host for ChainHost<'_> {
     ) -> bool {
         // The world's gameplay configuration may forbid gathering and
         // breaking (spec 12): the chain fails.
-        let world = &self.hub.gather.world;
+        let world = self.hub.gameplay.lock().unwrap().rules().clone();
         if !(if harvest {
             world.gathering
         } else {
@@ -7323,6 +7641,7 @@ impl Hub {
             None => crate::items::DT,
         };
         self.world_step(|hub, g, ground, out| {
+            hub.gameplay_step(g, out);
             hub.send_player_updates(g, out);
             g.in_tick = true;
             // Effects tick before the chains that may add new ones; their

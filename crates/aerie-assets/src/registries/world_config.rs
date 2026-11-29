@@ -49,6 +49,11 @@ pub fn names(ctx: &Ctx) -> Result<Vec<String>> {
     Ok(keys)
 }
 
+/// The name that stands for the built-in gameplay configuration (the schema's
+/// defaults, what a world uses when its configuration name is no asset): no
+/// asset has it, so [`config_named`] answers `Null` for it.
+pub const BUILTIN: &str = "*";
+
 /// One gameplay configuration by name (a world can be set to any of them),
 /// resolved; `Null` when there is none of that name.
 pub fn config_named(ctx: &Ctx, name: &str) -> Result<Value> {

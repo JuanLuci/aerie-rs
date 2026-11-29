@@ -227,10 +227,8 @@ pub struct Table {
     pub broken_tool_penalty: f64,
     /// The gameplay config's broken armor penalty.
     pub broken_armor_penalty: f64,
-    /// What every gameplay configuration lets players do to the world, and
-    /// the one this world uses.
+    /// What every gameplay configuration lets players do to the world.
     worlds: HashMap<String, WorldRules>,
-    pub world: WorldRules,
 }
 
 /// A gameplay configuration's building rules (spec 12, 15).
@@ -431,15 +429,13 @@ impl Table {
         t
     }
 
-    /// The table for a world that uses the named gameplay configuration
-    /// (all allowed when there is none of that name).
-    pub fn for_gameplay(mut self, name: &str) -> Self {
-        self.world = self
-            .worlds
+    /// The building rules of the named gameplay configuration (any letter
+    /// case); all allowed when there is none of that name.
+    pub fn rules_for(&self, name: &str) -> WorldRules {
+        self.worlds
             .get(&name.to_ascii_lowercase())
             .cloned()
-            .unwrap_or_default();
-        self
+            .unwrap_or_default()
     }
 
     /// The break tool a held item's interactions of a type run (none, and
@@ -678,13 +674,12 @@ mod tests {
     #[test]
     fn world_rules() {
         let t = Table::parse("W Default 1 1 1 -\nW Hub 0 0 0 Dungeon_Breakable\nW Part 1 0 1 -\n");
-        assert_eq!(
-            t.clone().for_gameplay("default").world,
-            WorldRules::default()
-        );
-        let hub = t.clone().for_gameplay("Hub").world;
+        assert_eq!(t.rules_for("default"), WorldRules::default());
+        let hub = t.rules_for("Hub");
         assert!(!hub.breaking && !hub.gathering && !hub.placement);
-        assert!(!t.for_gameplay("Part").world.gathering);
+        assert!(!t.rules_for("Part").gathering);
+        // A name that is no configuration allows everything.
+        assert_eq!(t.rules_for("Nothing"), WorldRules::default());
     }
 
     #[test]

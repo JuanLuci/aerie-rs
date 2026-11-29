@@ -260,6 +260,8 @@ struct ItemInfo {
     resources: Vec<(String, i32)>,
     tags: Vec<i32>,
     name: Option<String>,
+    /// The arguments of the name's key: name and the key of its value.
+    name_args: Vec<(String, String)>,
     max_stack: i32,
     max_durability: f64,
     /// The item's own quality index.
@@ -409,7 +411,18 @@ impl Book {
                                         .filter_map(|t| Some((t.id?, t.quantity)))
                                         .collect(),
                                     tags: it.tag_indexes.unwrap_or_default(),
-                                    name: it.translation_properties.and_then(|t| t.name),
+                                    name: it
+                                        .translation_properties
+                                        .as_ref()
+                                        .and_then(|t| t.name.clone()),
+                                    name_args: it
+                                        .translation_properties
+                                        .iter()
+                                        .flat_map(|t| t.name_arguments.iter().flatten())
+                                        .filter_map(|(k, v)| {
+                                            Some((k.clone(), v.message_id.clone()?))
+                                        })
+                                        .collect(),
                                     max_stack: it.max_stack,
                                     max_durability: it.durability,
                                     quality: it.quality_index,
@@ -841,6 +854,21 @@ impl Book {
             .get(item)
             .and_then(|i| i.name.clone())
             .unwrap_or_else(|| format!("server.items.{item}.name"))
+    }
+
+    /// The item's name as a message with its arguments (a recipe page
+    /// carries the name of what it teaches).
+    pub fn item_msg(&self, item: &str) -> Msg {
+        let mut m = Msg::key(&self.item_name(item));
+        for (k, v) in self
+            .items
+            .get(item)
+            .map(|i| &i.name_args[..])
+            .unwrap_or(&[])
+        {
+            m = m.msg(k, Msg::key(v));
+        }
+        m
     }
 
     /// A sound event index by name, 0 when unknown.
@@ -1633,6 +1661,33 @@ mod tests {
             },
         );
         b
+    }
+
+    #[test]
+    fn item_names_carry_their_arguments() {
+        let mut b = book();
+        b.items.insert(
+            "Recipe_Bench".into(),
+            ItemInfo {
+                name: Some("server.items.RecipeItem.name".into()),
+                name_args: vec![("itemName".into(), "server.items.Bench.name".into())],
+                ..Default::default()
+            },
+        );
+        let m = b.item_msg("Recipe_Bench").into_inner();
+        assert_eq!(
+            m.message_id.as_deref(),
+            Some("server.items.RecipeItem.name")
+        );
+        let args = m.message_params.unwrap();
+        assert_eq!(args.len(), 1);
+        assert_eq!(args[0].0, "itemName");
+        assert_eq!(
+            args[0].1.message_id.as_deref(),
+            Some("server.items.Bench.name")
+        );
+        // A plain item has none.
+        assert!(b.item_msg("Log").into_inner().message_params.is_none());
     }
 
     #[test]

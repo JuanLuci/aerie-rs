@@ -67,9 +67,16 @@ default). Picked-up items go there too.
 ## Other packets
 
 `DropItemStack` drops the quantity only if the slot holds that many.
-`SetActiveSlot` sets the utility or tools slot in use; the official server
-disconnects a client asking for the hotbar, a slot out of range or the
-slot already active (Aerie ignores the request instead).
+`SetActiveSlot` sets the utility or tools slot in use. The official server
+disconnects a client asking for the hotbar (`hotbarChangeWithoutInteraction`),
+an unknown section (`invalidInventorySection`, with the section), a slot
+out of range (`hotbarSlotOutOfRange`, with the section) or the slot already
+active (`hotbarSlotAlreadySelected`). Aerie does the same, with the same
+disconnect packets. With Aerie's safety net on (spec 25) the client is kept:
+it is told its slot again (hotbar, out of range) or the request is dropped
+(unknown section, already active), with a warning in the log, and only a
+client refused more than 20 times within 10 seconds is disconnected, with
+the official reason.
 
 ## What clients receive
 
@@ -166,8 +173,7 @@ the next tick sends it.
 If several tools menu assets exist, the official order between assets is
 its hash map order; Aerie sorts by asset name (the stock game has one).
 
-The official server's `SetActiveSlot` disconnect on invalid requests is
-still ignored (decision for the owner). Stacks that come from a client
+Stacks that come from a client
 packet (`SetCreativeItem`, `DropCreativeItem`, `SmartGiveCreativeItem`) are
 still rebuilt from the item name and quantity alone: whatever quality or
 metadata the packet carries is dropped. Stacks saved inside containers and

@@ -27,6 +27,7 @@ mod effects;
 mod falling;
 mod fetch;
 mod gamemode;
+mod gameplay;
 mod gather;
 mod inventory;
 mod items;
@@ -35,6 +36,7 @@ mod login;
 mod messages;
 mod meta;
 mod movement;
+mod pages;
 mod perf;
 mod permissions;
 mod playerlist;
@@ -420,10 +422,15 @@ async fn main() -> Result<()> {
                 .iter()
                 .find(|(n, _)| n == gather::TABLE)
                 .map(|(_, b)| gather::Table::parse(&String::from_utf8_lossy(b)))
-                .unwrap_or_default()
-                .for_gameplay(gameplay.as_deref().unwrap_or("Default"));
+                .unwrap_or_default();
+            let gameplay = gameplay::Gameplay::new(
+                &extras,
+                gameplay.as_deref().unwrap_or(gameplay::DEFAULT_NAME),
+                &gather,
+            );
             let hub = world::Hub::with_names(blocks, block_names)
                 .with_gather(gather)
+                .with_gameplay(gameplay)
                 .with_perf_hud(args.iter().any(|a| a == "--perf-hud"))
                 .with_stats(stats::Types::parse(
                     &extras
@@ -433,6 +440,7 @@ async fn main() -> Result<()> {
                         .unwrap_or_default(),
                 ))
                 .with_creative(conf.creative)
+                .with_safety_net(conf.safety_net)
                 .with_max_players(conf.max_players)
                 .with_access(access, args.iter().any(|a| a == "--allow-op"))
                 .with_gamemodes({
@@ -719,11 +727,19 @@ fn build_registries(assets: Option<String>, capture: Option<&[(u32, Vec<u8>)]>) 
     }
     // World settings for the built world, from the gameplay configuration:
     // the default one, and each named one (`world_gameplay_config:NAME`,
-    // for a world set to another configuration, `--gameplay NAME`).
+    // for a world set to another configuration, `--gameplay NAME` or the
+    // world settings command).
     let mut configs: Vec<(String, Option<String>)> = vec![(String::new(), None)];
     for n in registries::world_config::names(&ctx).unwrap_or_default() {
         configs.push((format!(":{n}"), Some(n)));
     }
+    // The built-in configuration, for a world set to a name that is no
+    // asset (`/world settings gameplayconfig set`, spec 15): no asset has
+    // the name `*`, so it is built from the schema's defaults.
+    configs.push((
+        format!(":{}", gameplay::BUILTIN),
+        Some(gameplay::BUILTIN.into()),
+    ));
     for (suffix, name) in configs {
         let g = match &name {
             None => registries::world_config::config(&ctx),

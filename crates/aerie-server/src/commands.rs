@@ -14,6 +14,7 @@ use aerie_assets::chm::java_hash;
 use aerie_protocol::proto;
 
 use crate::messages::Msg;
+use crate::pages::{Page, js};
 use crate::permissions::{ADMIN, ADVENTURER, BUILDER, WORLD_EDITOR};
 
 /// What the world tells the parser about itself.
@@ -437,6 +438,8 @@ enum Ty {
     Int,
     Double,
     Str,
+    /// `true` or `false`; any other text reads as `false`.
+    Bool,
     /// Three words: x y z, each a number or `~` relative.
     Pos,
     /// One such word.
@@ -493,6 +496,11 @@ impl Ty {
                     "\"Numbers work 2!\"",
                     "\"If you can type it...\"",
                 ],
+            ),
+            Ty::Bool => (
+                "server.commands.parsing.argtype.boolean.name",
+                "server.commands.parsing.argtype.boolean.usage",
+                &["true", "false"],
             ),
             Ty::Pos => (
                 "server.commands.parsing.argtype.relativeBlockPosition.name",
@@ -1299,6 +1307,205 @@ fn tree() -> &'static Vec<Node> {
                     .req("command", Ty::Str, "server.commands.help.command.name.desc")
                     .done(),
             );
+        // `world settings`: one sub-command per world setting, each with its
+        // `set` and `reset` forms. Only the gameplay configuration runs.
+        let setting = |name: &'static str, desc: &'static str, ty: Ty, run: bool| {
+            let n = |n: Node| n.opt("world", Ty::World, "server.commands.worldthread.arg.desc");
+            let set = n(Node::new("set", "server.commands.world.settings.set.desc")).req(
+                "value",
+                ty,
+                "server.commands.world.settings.value.desc",
+            );
+            let reset = n(Node::new(
+                "reset",
+                "server.commands.world.settings.reset.desc",
+            ));
+            let (set, reset) = if run {
+                (set.done(), reset.done())
+            } else {
+                (set, reset)
+            };
+            let top = n(Node::new(name, desc)).sub(set).sub(reset);
+            if run { top.done() } else { top }
+        };
+        let region = |name: &'static str, desc: &'static str| {
+            let n = |n: Node| n.opt("world", Ty::World, "server.commands.worldthread.arg.desc");
+            n(Node::new(name, desc))
+                .sub(
+                    n(Node::new("set", "server.commands.world.settings.set.desc"))
+                        .req(
+                            "minX",
+                            Ty::Double,
+                            "server.commands.world.settings.box2d.minX.desc",
+                        )
+                        .req(
+                            "minZ",
+                            Ty::Double,
+                            "server.commands.world.settings.box2d.minZ.desc",
+                        )
+                        .req(
+                            "maxX",
+                            Ty::Double,
+                            "server.commands.world.settings.box2d.maxX.desc",
+                        )
+                        .req(
+                            "maxZ",
+                            Ty::Double,
+                            "server.commands.world.settings.box2d.maxZ.desc",
+                        ),
+                )
+                .sub(n(Node::new(
+                    "reset",
+                    "server.commands.world.settings.reset.desc",
+                )))
+        };
+        let list_of = |name: &'static str, desc: &'static str| {
+            let n = |n: Node| n.opt("world", Ty::World, "server.commands.worldthread.arg.desc");
+            n(Node::new(name, desc))
+                .sub(
+                    n(Node::new(
+                        "add",
+                        "server.commands.world.settings.set.add.desc",
+                    ))
+                    .req(
+                        "value",
+                        Ty::Str,
+                        "server.commands.world.settings.set.add.value.desc",
+                    ),
+                )
+                .sub(
+                    n(Node::new(
+                        "remove",
+                        "server.commands.world.settings.set.remove.desc",
+                    ))
+                    .req(
+                        "value",
+                        Ty::Str,
+                        "server.commands.world.settings.set.remove.value.desc",
+                    ),
+                )
+                .sub(n(Node::new(
+                    "clear",
+                    "server.commands.world.settings.set.clear.desc",
+                )))
+        };
+        let settings = Node::new("settings", "server.commands.world.settings.desc")
+            .aliases(&["ws"])
+            .group()
+            .sub(setting(
+                "worldgentype",
+                "server.commands.world.settings.worldgentype.desc",
+                Ty::Str,
+                false,
+            ))
+            .sub(setting(
+                "worldmaptype",
+                "server.commands.world.settings.worldmaptype.desc",
+                Ty::Str,
+                false,
+            ))
+            .sub(setting(
+                "chunkstoragetype",
+                "server.commands.world.settings.chunkstoragetype.desc",
+                Ty::Str,
+                false,
+            ))
+            .sub(setting(
+                "ticking",
+                "server.commands.world.settings.ticking.desc",
+                Ty::Bool,
+                false,
+            ))
+            .sub(setting(
+                "blockticking",
+                "server.commands.world.settings.blockticking.desc",
+                Ty::Bool,
+                false,
+            ))
+            .sub(setting(
+                "pvp",
+                "server.commands.world.settings.pvp.desc",
+                Ty::Bool,
+                false,
+            ))
+            .sub(setting(
+                "timepaused",
+                "server.commands.world.settings.timepaused.desc",
+                Ty::Bool,
+                false,
+            ))
+            .sub(setting(
+                "spawningnpc",
+                "server.commands.world.settings.spawningnpc.desc",
+                Ty::Bool,
+                false,
+            ))
+            .sub(setting(
+                "spawnmarkers",
+                "server.commands.world.settings.spawnmarkers.desc",
+                Ty::Bool,
+                false,
+            ))
+            .sub(setting(
+                "freezeallnpcs",
+                "server.commands.world.settings.freezeallnpcs.desc",
+                Ty::Bool,
+                false,
+            ))
+            .sub(setting(
+                "compassupdating",
+                "server.commands.world.settings.compassupdating.desc",
+                Ty::Bool,
+                false,
+            ))
+            .sub(setting(
+                "playersaving",
+                "server.commands.world.settings.playersaving.desc",
+                Ty::Bool,
+                false,
+            ))
+            .sub(setting(
+                "chunksaving",
+                "server.commands.world.settings.chunkSaving.desc",
+                Ty::Bool,
+                false,
+            ))
+            .sub(setting(
+                "chunkunloading",
+                "server.commands.world.settings.chunkUnload.desc",
+                Ty::Bool,
+                false,
+            ))
+            .sub(setting(
+                "gamemode",
+                "server.commands.world.settings.gamemode.desc",
+                Ty::Mode,
+                false,
+            ))
+            .sub(setting(
+                "gameplayconfig",
+                "server.commands.world.settings.gameplayconfig.desc",
+                Ty::Str,
+                true,
+            ))
+            .sub(region(
+                "pregenerate",
+                "server.commands.world.settings.pregenerate.desc",
+            ))
+            .sub(region(
+                "keeploaded",
+                "server.commands.world.settings.keeploaded.desc",
+            ))
+            .sub(list_of(
+                "disabledfluidtickers",
+                "server.commands.world.settings.disabledfluidtickers.desc",
+            ));
+        // Only `settings` is here of the sub-commands of `world`.
+        let world_cmd = Node::new("world", "server.commands.world.desc")
+            .aliases(&["worlds"])
+            .perm("hytale.universe.command.world")
+            .group()
+            .sub(settings);
         let who_cmd = Node::new("who", "server.commands.who.desc")
             .perm("hytale.system.command.who")
             .grp(ADVENTURER)
@@ -1349,7 +1556,7 @@ fn tree() -> &'static Vec<Node> {
             );
         let mut all = vec![
             block, gamemode, give, help, kick, maxplayers, op, player, recipe, spawn, stop, tp,
-            warp, who_cmd,
+            warp, who_cmd, world_cmd,
         ];
         for n in &mut all {
             finalize(n, None);
@@ -1674,7 +1881,7 @@ fn check(ty: Ty, words: &[&str], env: &dyn Env) -> Result<Vec<String>, Vec<Msg>>
             Some(k) => one(k),
             None => Err(not_found("ItemQuality", w, &env.quality_keys())),
         },
-        Ty::Str => one(w.to_owned()),
+        Ty::Str | Ty::Bool => one(w.to_owned()),
         Ty::Stat => one(w.to_owned()),
         Ty::Pos | Ty::Coord => {
             for x in words {
@@ -2070,10 +2277,6 @@ enum Ui {
     IdWith(String, Vec<(&'static str, Ui)>, Vec<(&'static str, String)>),
 }
 
-fn js(s: &str) -> String {
-    serde_json::to_string(s).unwrap_or_default()
-}
-
 impl Ui {
     fn json(&self) -> String {
         match self {
@@ -2134,61 +2337,14 @@ fn usage_simple(n: &Node, fqn: &str) -> Ui {
     Ui::Raw("/".to_owned(), ch)
 }
 
-struct Page {
-    cmds: Vec<proto::CustomUICommand>,
-    binds: Vec<proto::CustomUIEventBinding>,
+/// Putting a message on a page.
+trait SetUi {
+    fn set_ui(&mut self, sel: &str, m: &Ui);
 }
 
-impl Page {
-    fn cmd(
-        &mut self,
-        t: proto::CustomUICommandType,
-        sel: Option<&str>,
-        data: Option<String>,
-        text: Option<&str>,
-    ) {
-        self.cmds.push(proto::CustomUICommand {
-            r#type: t,
-            selector: sel.map(str::to_owned),
-            data,
-            text: text.map(str::to_owned),
-        });
-    }
-    fn set(&mut self, sel: &str, json: String) {
-        self.cmd(
-            proto::CustomUICommandType::SET,
-            Some(sel),
-            Some(format!("{{\"0\": {json}}}")),
-            None,
-        );
-    }
+impl SetUi for Page {
     fn set_ui(&mut self, sel: &str, m: &Ui) {
         self.set(sel, m.json());
-    }
-    fn show(&mut self, sel: &str, on: bool) {
-        self.set(sel, on.to_string());
-    }
-    fn clear(&mut self, sel: &str) {
-        self.cmd(proto::CustomUICommandType::CLEAR, Some(sel), None, None);
-    }
-    fn append(&mut self, sel: Option<&str>, file: &str) {
-        self.cmd(proto::CustomUICommandType::APPEND, sel, None, Some(file));
-    }
-    fn bind(&mut self, t: proto::CustomUIEventBindingType, sel: &str, data: String, locks: bool) {
-        self.binds.push(proto::CustomUIEventBinding {
-            r#type: t,
-            selector: Some(sel.to_owned()),
-            data: Some(data),
-            locks_interface: locks,
-        });
-    }
-    fn click(&mut self, sel: &str, key: &str, value: &str) {
-        self.bind(
-            proto::CustomUIEventBindingType::ACTIVATING,
-            sel,
-            format!("{{{}: {}}}", js(key), js(value)),
-            true,
-        );
     }
 }
 
@@ -2418,10 +2574,7 @@ fn select(p: &mut Page, n: &Node, can: &dyn Fn(&str) -> bool) {
 fn help_page(first: Option<&str>, can: &dyn Fn(&str) -> bool) -> proto::CustomPage {
     let mut names: Vec<&Node> = tree().iter().filter(|n| allowed(n, None, can)).collect();
     names.sort_by_key(|n| n.name);
-    let mut p = Page {
-        cmds: vec![],
-        binds: vec![],
-    };
+    let mut p = Page::default();
     p.append(None, "Pages/CommandListPage.ui");
     p.bind(
         proto::CustomUIEventBindingType::VALUE_CHANGED,
@@ -2448,14 +2601,7 @@ fn help_page(first: Option<&str>, can: &dyn Fn(&str) -> bool) -> proto::CustomPa
         &format!("#CommandList[{pick}].Style"),
         "{\"$Document\": \"Pages/BasicTextButton.ui\", \"@Value\": \"SelectedLabelStyle\"}".into(),
     );
-    proto::CustomPage {
-        key: Some("CommandListPage".into()),
-        is_initial: true,
-        clear: true,
-        lifetime: proto::CustomPageLifetime::CAN_DISMISS,
-        commands: Some(p.cmds),
-        event_bindings: Some(p.binds),
-    }
+    p.finish("CommandListPage", true)
 }
 
 #[cfg(test)]

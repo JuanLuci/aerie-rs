@@ -138,6 +138,14 @@ pub struct PlayerParts {
 }
 
 impl PlayerParts {
+    /// The gameplay, time and movement settings of the configuration the
+    /// world is set to now (it can change while the world runs).
+    pub fn with_gameplay(&mut self, c: crate::gameplay::Config) {
+        self.gameplay = c.gameplay.or(self.gameplay.take());
+        self.time = c.time.or(self.time.take());
+        self.movement = c.creative_movement.or(self.movement.take());
+    }
+
     pub fn new(registries: &[(u32, Vec<u8>)], extras: &[(String, Vec<u8>)]) -> Self {
         let model = extras
             .iter()
@@ -1183,6 +1191,7 @@ async fn in_world(
                 &{
                     // The player's own stats as saved (spec 17).
                     let mut p = settings.player.clone();
+                    p.with_gameplay(hub.gameplay_config());
                     if let Some(s) = hub.stat_values(client_id) {
                         p.stats = s;
                     }
@@ -1433,18 +1442,16 @@ fn client_packet(f: &Frame, hub: &Hub, client_id: i32, ready: &mut Ready, seen: 
         world::id::CLIENT_OPEN_WINDOW => Some(hub.client_open_window(client_id, &f.payload)),
         world::id::SEND_WINDOW_ACTION => Some(hub.window_action(client_id, &f.payload)),
         world::id::CLOSE_WINDOW => Some(hub.close_window(client_id, &f.payload)),
+        world::id::CUSTOM_PAGE_EVENT => {
+            hub.custom_page_event(client_id, &f.payload);
+            Some(Ok(()))
+        }
         world::id::SET_CREATIVE_ITEM | world::id::SMART_GIVE_CREATIVE_ITEM => {
             Some(hub.creative_item(client_id, f.id, &f.payload))
         }
         world::id::SYNC_INTERACTION_CHAINS => Some(hub.interactions(client_id, &f.payload)),
         world::id::SYNC_PLAYER_PREFERENCES => Some(hub.player_preferences(client_id, &f.payload)),
-        world::id::SET_ACTIVE_SLOT => Some(hub.set_active_slot(client_id, &f.payload).map(|ok| {
-            if !ok {
-                // The official server disconnects here; Aerie keeps the
-                // client and ignores the request.
-                warn!("refused SetActiveSlot from {client_id}");
-            }
-        })),
+        world::id::SET_ACTIVE_SLOT => Some(hub.set_active_slot(client_id, &f.payload)),
         _ => None,
     };
     if let Some(r) = handled {

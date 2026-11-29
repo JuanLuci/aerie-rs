@@ -62,6 +62,32 @@ the placement fails the same way. No environment shipped with the game
 forbids changes, and every chunk Aerie sends has the same environment, so
 this rule has no effect yet.
 
+## Switching the configuration while the world runs
+
+`/world settings gameplayconfig set NAME` (spec 28) stores the name in the
+world's settings; nothing else is checked, so a name that is no asset is
+accepted and read back as typed. The configuration in effect is the asset
+of that name (any letter case), or, when there is none, the built-in
+configuration (the schema's defaults: everything allowed, normal time).
+What follows:
+
+- The building rules are read from the configuration in effect each time
+  they are needed, so they change at once, for every player.
+- Players already in the world are not sent the gameplay packet or the
+  movement settings again. The only thing they are sent is the time
+  settings packet, and only when the settings in effect now differ from the
+  ones sent last (each tick compares them): a switch between two
+  configurations with the same day and night lengths sends nothing. The
+  packet comes right after the command's reply, to everyone in the world.
+  A configuration that sets its own `World` section starts from the
+  schema's defaults rather than from its parent's day and night lengths
+  (1151 s of night, not 1152), so switching between such a configuration
+  and one that inherits them sends the packet.
+- Players who join later are sent the gameplay, time and movement packets
+  of the configuration in effect then.
+- A game mode change after the switch sends the movement settings of the
+  configuration in effect then.
+
 ## What clients receive
 
 The block change goes out with the tick's changes; the placement's
@@ -69,6 +95,13 @@ particles go out after the block changes and before the height changes;
 the hotbar after that.
 
 ## Not done yet
+
+The built-in configuration's movement settings (a name that is no asset):
+the official server uses its own built-in movement values, which differ
+from the default asset's in about ten fields; Aerie sends the default
+asset's. A game mode change after the switch is expected to follow the
+new configuration (read, not compared: no shipped configuration changes
+the movement settings).
 
 The server's own chain updates back to the client (the official server
 answers each chain with its state); the gameplay config's
@@ -78,6 +111,12 @@ forbids them, so it could not be compared); prefab lists; connected blocks
 
 ## In Aerie
 
+`gameplay.rs` holds the world's configuration name and what each
+configuration gives (the packets built at start-up as `KIND:NAME` lines of
+the server table, plus a built-in one under the name `*`). The world reads
+the building rules through it, sends the time settings change from the
+start of a tick, and the join takes its packets from it.
+
 The server table has a `W` line per gameplay configuration with its three
 building flags and its break bypass tag. The world uses the configuration
 named by `--gameplay NAME` (`Default` otherwise), and players are sent that
@@ -85,6 +124,17 @@ configuration's packets when they join. `place_in` refuses when the
 placement flag is off, as above.
 
 ## Checked against the official server
+
+A player in the world, then `/world settings gameplayconfig set` to each
+shipped configuration, to a name that is no asset, to the default's name in
+lower case, and `reset`, one second apart: the same replies and the same
+time settings packets (sent only on the switches that change them, in the
+same places) on both servers. A second player joining after a switch to
+the forbidding configuration, to a non-asset name and back to the default
+is sent the same gameplay and time packets. A recorded placement chain
+replayed after `set CreativeHub` is refused the same way on both (the
+block is not placed, the item is given back, the position resent), and
+after `set Default` it places the same way.
 
 With the world set to a configuration that forbids placing (a recorded
 placement chain replayed on a free cell, dirt in hand, adventure): both

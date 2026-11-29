@@ -84,6 +84,28 @@ each with tag, type and description) and argument types with examples.
 Buttons carry events (`Command`, `Subcommand`, `Variant`, `NavigateUp`,
 `SendToChat`, `@SearchQuery`) the client sends back to change the page.
 
+## `/world settings`
+
+`/world` (alias `worlds`) holds `settings` (alias `ws`, only under
+`world`), a group with one sub-command per world setting: `worldgentype`,
+`worldmaptype`, `chunkstoragetype`, `ticking`, `blockticking`, `pvp`,
+`timepaused`, `spawningnpc`, `spawnmarkers`, `freezeallnpcs`,
+`compassupdating`, `playersaving`, `chunksaving`, `chunkunloading`,
+`gamemode`, `gameplayconfig`, `pregenerate`, `keeploaded` and
+`disabledfluidtickers`. Each takes the `--world` option. A plain setting
+answers its current value when called with nothing, `set VALUE` changes it
+and `reset` puts back the value a fresh world has; the replies are
+`server.commands.world.settings.currentValue` (`worldName`, `currentValue`,
+and the setting's display name as a message parameter), `displaySet` and
+`displaySetDefault` (`worldName`, `newValue`, `oldValue`, display). The
+region settings (`pregenerate`, `keeploaded`) take four numbers, and the
+list setting (`disabledfluidtickers`) has `add`, `remove` and `clear`. The
+world's name is `default`.
+
+`gameplayconfig` takes any text: it is stored as typed and read back as
+typed, whether or not such a configuration exists. What it changes is in
+spec 15 ("Switching the configuration while the world runs").
+
 ## When a command runs
 
 A world command runs on the world's thread during a tick: it makes its
@@ -106,6 +128,13 @@ splits the words, finds the command, counts and checks the words and
 answers every failure above. A valid line is handed to `world.rs` with the
 main spelling of the command, players by their real names and the options
 Aerie understands. `/help` opens the page for the commands in the tree.
+
+The page builder `/help` uses is shared with the other custom pages
+(spec 33).
+
+`world settings gameplayconfig` (current value, `set`, `reset`) runs; the
+other settings are in the tree (usage, wrong counts and types are answered)
+but answer "not available". Only `settings` is in the tree of `world`.
 
 Commands outside the tree (`/pos`, `/perf`, `/setblock`, `/fill`, `/clear`,
 `/tp`, `/entity`) are passed on untouched: the official server answers
@@ -151,8 +180,21 @@ and gives nothing. Without a quality the stack has the item's own;
   checked; their lists follow the official order (above).
 - Everything for `/tp` (spec of the teleport family, issue 33).
 - Permissions: see spec 25. Commands outside the tree are not checked.
+- The other sub-commands of `/world` (`list`, `remove`, `prune`, `load`,
+  `add`, `setdefault`, `save`, `pause`, `config`, `perf`, `tps`,
+  `rocksdb`), so `/world` alone and a mistyped word list a shorter usage and
+  fewer suggestions than the official server. The values of the provider
+  settings (`worldgentype` …) are not checked as keys.
+- Running the other `world settings` forms.
 
 ## Checked against the official server
+
+`/world settings gameplayconfig` with nothing, `set` a shipped
+configuration, a name that is no asset and the default's name in lower case,
+`reset`, `--world=default`, an unknown world, missing and extra words, an
+unknown option, `/world settings` alone and with an unknown word, `/ws`
+(unknown at the top, as on the official server): the same decoded chat
+lines, parameters and usage text on both servers.
 
 Scripts of `cmd` lines (valid and invalid forms of each command, unknown
 commands, missing, wrong and extra arguments, odd quoting, lists), run on
