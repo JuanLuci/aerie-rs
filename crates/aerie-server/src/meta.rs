@@ -163,32 +163,75 @@ fn iso(ms: i64) -> String {
     s
 }
 
-/// The milliseconds of an ISO date-time with an offset (`Z` or `+hh:mm`).
+/// The milliseconds of a date text (spec 14, "Dates in text").
 fn parse_iso(t: &str) -> Option<i64> {
     let b = t.as_bytes();
-    let num = |a: usize, n: usize| -> Option<i64> { t.get(a..a + n)?.parse().ok() };
-    if b.len() < 20 || b[4] != b'-' || b[7] != b'-' || b[10] != b'T' || b[13] != b':' {
+    let num = |a: usize, n: usize| -> Option<i64> {
+        let s = t.get(a..a + n)?;
+        s.bytes()
+            .all(|c| c.is_ascii_digit())
+            .then(|| s.parse().ok())?
+    };
+    if b.len() < 10 || b[4] != b'-' || b[7] != b'-' {
         return None;
     }
     let (y, mo, d) = (num(0, 4)?, num(5, 2)?, num(8, 2)?);
-    let (h, mi, s) = (num(11, 2)?, num(14, 2)?, num(17, 2)?);
-    let mut i = 19;
-    let mut milli = 0;
-    if b.get(i) == Some(&b'.') {
-        let end = (i + 1..b.len()).find(|&k| !b[k].is_ascii_digit())?;
-        let f = &t[i + 1..end];
-        let f = format!("{f:0<3}");
-        milli = f[..3].parse().ok()?;
-        i = end;
+    let leap = y % 4 == 0 && (y % 100 != 0 || y % 400 == 0);
+    let month_days = [
+        31,
+        if leap { 29 } else { 28 },
+        31,
+        30,
+        31,
+        30,
+        31,
+        31,
+        30,
+        31,
+        30,
+        31,
+    ];
+    if !(1..=12).contains(&mo) || d < 1 || d > month_days[mo as usize - 1] {
+        return None;
     }
-    let off = match &t[i..] {
-        "Z" => 0,
-        o if o.len() == 6 && (o.starts_with('+') || o.starts_with('-')) => {
-            let v = o[1..3].parse::<i64>().ok()? * 3600 + o[4..6].parse::<i64>().ok()? * 60;
-            if o.starts_with('-') { -v } else { v }
+    let (mut h, mut mi, mut s, mut milli, mut off) = (0, 0, 0, 0, 0);
+    if b.len() > 10 {
+        if b[10] != b'T' || b.len() < 17 || b[13] != b':' {
+            return None;
         }
-        _ => return None,
-    };
+        h = num(11, 2)?;
+        mi = num(14, 2)?;
+        let mut i = 16;
+        if b.get(i) == Some(&b':') {
+            s = num(i + 1, 2)?;
+            i += 3;
+            if b.get(i) == Some(&b'.') {
+                let end = (i + 1..b.len())
+                    .find(|&k| !b[k].is_ascii_digit())
+                    .unwrap_or(b.len());
+                if end == i + 1 {
+                    return None;
+                }
+                let f = format!("{:0<3}", &t[i + 1..end]);
+                milli = f[..3].parse().ok()?;
+                i = end;
+            }
+        }
+        if h > 23 || mi > 59 || s > 59 {
+            return None;
+        }
+        off = match &t[i..] {
+            "Z" => 0,
+            o if o.len() == 6
+                && (o.starts_with('+') || o.starts_with('-'))
+                && o.as_bytes()[3] == b':' =>
+            {
+                let v = num(i + 1, 2)? * 3600 + num(i + 4, 2)? * 60;
+                if o.starts_with('-') { -v } else { v }
+            }
+            _ => return None,
+        };
+    }
     // Day number from the civil date.
     let yy = if mo <= 2 { y - 1 } else { y };
     let era = yy.div_euclid(400);
@@ -294,600 +337,642 @@ fn write_value(out: &mut String, v: &Value, exact: bool) {
 }
 
 // ---------------------------------------------------------------------
-// Reader
-
-#[derive(Clone, Debug, PartialEq)]
-enum Tok {
-    BeginObj,
-    EndObj,
-    BeginArr,
-    EndArr,
-    LParen,
-    RParen,
-    Colon,
-    Comma,
-    Str(String),
-    Word(String),
-    Int32(i32),
-    Int64(i64),
-    Double(f64),
-    Eof,
-}
-
-impl Tok {
-    /// How the official messages show a token.
-    fn shown(&self) -> String {
-        match self {
-            Tok::BeginObj => "{".into(),
-            Tok::EndObj => "}".into(),
-            Tok::BeginArr => "[".into(),
-            Tok::EndArr => "]".into(),
-            Tok::LParen => "(".into(),
-            Tok::RParen => ")".into(),
-            Tok::Colon => ":".into(),
-            Tok::Comma => ",".into(),
-            Tok::Str(s) | Tok::Word(s) => s.clone(),
-            Tok::Int32(i) => i.to_string(),
-            Tok::Int64(i) => i.to_string(),
-            Tok::Double(d) => java_double(*d),
-            Tok::Eof => "<eof>".into(),
-        }
-    }
-}
+// Reader (grammar: spec 14, "Reading a document")
 
 type Res<T> = Result<T, String>;
 
-struct Reader {
-    s: Vec<u16>,
-    pos: usize,
-    peeked: Vec<Tok>,
+/// Java's rules for the integer parsers: an optional sign, then digits of
+/// the radix, nothing else.
+fn java_int(s: &str, radix: u32) -> Option<i64> {
+    let (neg, digits) = match s.as_bytes().first()? {
+        b'-' => (true, &s[1..]),
+        b'+' => (false, &s[1..]),
+        _ => (false, s),
+    };
+    if digits.is_empty() || !digits.chars().all(|c| c.is_digit(radix)) {
+        return None;
+    }
+    let v = i128::from_str_radix(digits, radix).ok()?;
+    i64::try_from(if neg { -v } else { v }).ok()
 }
 
-fn is_white(u: u16) -> bool {
-    matches!(u, 9..=13 | 0x1c..=0x20 | 0x1680 | 0x2000..=0x2006 | 0x2008..=0x200a | 0x2028 | 0x2029 | 0x205f | 0x3000)
-}
-
-fn unit_char(u: u16) -> Option<char> {
-    char::from_u32(u as u32)
-}
-
-impl Reader {
-    fn new(text: &str) -> Self {
-        Self {
-            s: text.encode_utf16().collect(),
-            pos: 0,
-            peeked: Vec::new(),
-        }
-    }
-
-    fn read(&mut self) -> Option<u16> {
-        let c = self.s.get(self.pos).copied();
-        self.pos += 1;
-        c
-    }
-
-    /// Takes back the last unit read (the end of the text counts as one).
-    fn unread(&mut self) {
-        self.pos -= 1;
-    }
-
-    fn next(&mut self) -> Res<Tok> {
-        if let Some(t) = self.peeked.pop() {
-            return Ok(t);
-        }
-        self.scan()
-    }
-
-    fn push_back(&mut self, t: Tok) {
-        self.peeked.push(t);
-    }
-
-    fn scan(&mut self) -> Res<Tok> {
-        let mut c = self.read();
-        while c.is_some_and(is_white) {
-            c = self.read();
-        }
-        let Some(c) = c else {
-            self.pos = self.s.len();
-            return Ok(Tok::Eof);
-        };
-        let ch = unit_char(c).unwrap_or('\u{fffd}');
-        match ch {
-            '{' => Ok(Tok::BeginObj),
-            '}' => Ok(Tok::EndObj),
-            '[' => Ok(Tok::BeginArr),
-            ']' => Ok(Tok::EndArr),
-            '(' => Ok(Tok::LParen),
-            ')' => Ok(Tok::RParen),
-            ':' => Ok(Tok::Colon),
-            ',' => Ok(Tok::Comma),
-            '\'' | '"' => self.scan_string(c),
-            '-' | '0'..='9' => self.scan_number(ch),
-            '$' | '_' => Ok(self.scan_word(ch)),
-            c if c.is_alphabetic() => Ok(self.scan_word(c)),
-            _ => Err(format!(
-                "Invalid JSON input. Position: {}. Character: '{ch}'.",
-                self.pos
-            )),
-        }
-    }
-
-    fn scan_word(&mut self, first: char) -> Tok {
-        let mut w = String::from(first);
-        loop {
-            match self.read().and_then(unit_char) {
-                Some(c) if c == '$' || c == '_' || c.is_alphanumeric() => w.push(c),
-                _ => {
-                    self.unread();
-                    return Tok::Word(w);
-                }
+/// Java's `Double.parseDouble` for the plain forms (no hexadecimal floats).
+fn java_parse_double(s: &str) -> Option<f64> {
+    let t = s.trim_matches(|c: char| c <= ' ');
+    let (neg, rest) = match t.as_bytes().first()? {
+        b'-' => (true, &t[1..]),
+        b'+' => (false, &t[1..]),
+        _ => (false, t),
+    };
+    let v = match rest {
+        "NaN" => f64::NAN,
+        "Infinity" => f64::INFINITY,
+        _ => {
+            let body = rest.strip_suffix(['f', 'F', 'd', 'D']).unwrap_or(rest);
+            let plain = body
+                .chars()
+                .all(|c| c.is_ascii_digit() || ".eE+-".contains(c));
+            if !plain || !body.chars().any(|c| c.is_ascii_digit()) {
+                return None;
             }
+            body.parse::<f64>().ok()?
         }
-    }
-
-    fn scan_string(&mut self, quote: u16) -> Res<Tok> {
-        let mut out: Vec<u16> = Vec::new();
-        loop {
-            let Some(c) = self.read() else {
-                self.pos = self.s.len();
-                return Err("End of file in JSON string.".into());
-            };
-            if c == quote {
-                return Ok(Tok::Str(String::from_utf16_lossy(&out)));
-            }
-            if c != 0x5c {
-                out.push(c);
-                continue;
-            }
-            let Some(e) = self.read() else {
-                self.pos = self.s.len();
-                return Err("End of file in JSON string.".into());
-            };
-            match unit_char(e).unwrap_or('\u{fffd}') {
-                '\'' => out.push(0x27),
-                '"' => out.push(0x22),
-                '\\' => out.push(0x5c),
-                '/' => out.push(0x2f),
-                'b' => out.push(8),
-                'f' => out.push(12),
-                'n' => out.push(10),
-                'r' => out.push(13),
-                't' => out.push(9),
-                'u' => {
-                    let mut v: u32 = 0;
-                    for _ in 0..4 {
-                        let Some(h) = self.read() else {
-                            self.pos = self.s.len();
-                            return Err("End of file in JSON string.".into());
-                        };
-                        match unit_char(h).and_then(|c| c.to_digit(16)) {
-                            Some(d) => v = v * 16 + d,
-                            None => {
-                                return Err(format!(
-                                    "Invalid escape sequence in JSON string '\\u{}'.",
-                                    unit_char(h).unwrap_or('\u{fffd}')
-                                ));
-                            }
-                        }
-                    }
-                    out.push(v as u16);
-                }
-                other => {
-                    return Err(format!(
-                        "Invalid escape sequence in JSON string '\\{other}'."
-                    ));
-                }
-            }
-        }
-    }
-
-    fn scan_number(&mut self, first: char) -> Res<Tok> {
-        #[derive(Clone, Copy, PartialEq)]
-        enum St {
-            Minus,
-            Zero,
-            Digits,
-            Point,
-            Frac,
-            ExpLetter,
-            ExpSign,
-            ExpDigits,
-            MinusI,
-        }
-        let mut lex = String::from(first);
-        let mut st = match first {
-            '-' => St::Minus,
-            '0' => St::Zero,
-            _ => St::Digits,
-        };
-        let mut double = false;
-        loop {
-            let c = self.read().and_then(unit_char);
-            let end = |c: Option<char>| match c {
-                None => true,
-                Some(c) => matches!(c, ',' | '}' | ']' | ')') || c.is_whitespace(),
-            };
-            let digit = c.is_some_and(|c| c.is_ascii_digit());
-            let mut done = false;
-            let mut bad = false;
-            match st {
-                St::Minus => match c {
-                    Some('0') => st = St::Zero,
-                    Some('I') => st = St::MinusI,
-                    _ if digit => st = St::Digits,
-                    _ => bad = true,
-                },
-                St::Zero | St::Digits => match c {
-                    Some('.') => st = St::Point,
-                    Some('e' | 'E') => st = St::ExpLetter,
-                    _ if end(c) => done = true,
-                    _ if digit => st = St::Digits,
-                    _ => bad = true,
-                },
-                St::Point => {
-                    double = true;
-                    if digit {
-                        st = St::Frac;
-                    } else {
-                        bad = true;
-                    }
-                }
-                St::Frac => match c {
-                    Some('e' | 'E') => st = St::ExpLetter,
-                    _ if end(c) => done = true,
-                    _ if digit => {}
-                    _ => bad = true,
-                },
-                St::ExpLetter => {
-                    double = true;
-                    match c {
-                        Some('+' | '-') => st = St::ExpSign,
-                        _ if digit => st = St::ExpDigits,
-                        _ => bad = true,
-                    }
-                }
-                St::ExpSign => {
-                    if digit {
-                        st = St::ExpDigits;
-                    } else {
-                        bad = true;
-                    }
-                }
-                St::ExpDigits => match c {
-                    _ if end(c) => done = true,
-                    _ if digit => {}
-                    _ => bad = true,
-                },
-                St::MinusI => {
-                    // The rest of "-Infinity", `c` being its second letter.
-                    let mut cur = c;
-                    let mut ok = true;
-                    for want in "nfinity".chars() {
-                        if cur != Some(want) {
-                            ok = false;
-                            break;
-                        }
-                        cur = self.read().and_then(unit_char);
-                    }
-                    if ok && end(cur) {
-                        self.unread();
-                        return Ok(Tok::Double(f64::NEG_INFINITY));
-                    }
-                    bad = true;
-                }
-            }
-            if bad {
-                return Err("Invalid JSON number".into());
-            }
-            if done {
-                self.unread();
-                return if double {
-                    Ok(Tok::Double(lex.parse().unwrap_or(f64::NAN)))
-                } else {
-                    let v: i64 = lex
-                        .parse()
-                        .map_err(|_| format!("For input string: \"{lex}\""))?;
-                    Ok(match i32::try_from(v) {
-                        Ok(i) => Tok::Int32(i),
-                        Err(_) => Tok::Int64(v),
-                    })
-                };
-            }
-            if let Some(c) = c {
-                lex.push(c);
-            }
-        }
-    }
-
-    // ---- the document reader
-
-    fn expecting_value(t: &Tok) -> String {
-        format!(
-            "JSON reader was expecting a value but found '{}'.",
-            t.shown()
-        )
-    }
-
-    fn document(&mut self) -> Res<Doc> {
-        let mut d = Doc::default();
-        let mut first = true;
-        loop {
-            let mut t = self.next()?;
-            if !first && t == Tok::Comma {
-                t = self.next()?;
-            }
-            first = false;
-            let name = match t {
-                Tok::Str(s) | Tok::Word(s) => s,
-                Tok::EndObj => return Ok(d),
-                t => {
-                    return Err(format!(
-                        "JSON reader was expecting a name but found '{}'.",
-                        t.shown()
-                    ));
-                }
-            };
-            let c = self.next()?;
-            if c != Tok::Colon {
-                return Err(format!(
-                    "JSON reader was expecting ':' but found '{}'.",
-                    c.shown()
-                ));
-            }
-            let v = self.value()?;
-            d.insert(name, v);
-        }
-    }
-
-    fn array(&mut self) -> Res<Vec<Value>> {
-        let mut a = Vec::new();
-        loop {
-            let mut t = self.next()?;
-            if t == Tok::Comma {
-                t = self.next()?;
-            }
-            if t == Tok::EndArr {
-                return Ok(a);
-            }
-            self.push_back(t);
-            a.push(self.value()?);
-        }
-    }
-
-    fn value(&mut self) -> Res<Value> {
-        let t = self.next()?;
-        self.value_of(t)
-    }
-
-    fn value_of(&mut self, t: Tok) -> Res<Value> {
-        match t {
-            Tok::Str(s) => Ok(Value::Str(s)),
-            Tok::Int32(i) => Ok(Value::Int32(i)),
-            Tok::Int64(i) => Ok(Value::Int64(i)),
-            Tok::Double(d) => Ok(Value::Double(d)),
-            Tok::BeginArr => Ok(Value::Array(self.array()?)),
-            Tok::BeginObj => self.object_value(),
-            Tok::Word(w) => match w.as_str() {
-                "NaN" => Ok(Value::Double(f64::NAN)),
-                "Infinity" => Ok(Value::Double(f64::INFINITY)),
-                "true" => Ok(Value::Bool(true)),
-                "false" => Ok(Value::Bool(false)),
-                "null" => Ok(Value::Null),
-                "undefined" => Ok(Value::Undefined),
-                "NumberInt" | "NumberLong" | "ISODate" | "ObjectId" => self.function(&w),
-                _ => Err(Self::expecting_value(&Tok::Word(w))),
-            },
-            t => Err(Self::expecting_value(&t)),
-        }
-    }
-
-    /// `NumberInt(5)`, `NumberLong("5")`, `ISODate("…")`, `ObjectId("…")`.
-    fn function(&mut self, name: &str) -> Res<Value> {
-        let open = self.next()?;
-        if open != Tok::LParen {
-            return Err(format!(
-                "JSON reader expected '(' but found '{}'.",
-                open.shown()
-            ));
-        }
-        let arg = self.next()?;
-        let close = self.next()?;
-        if close != Tok::RParen {
-            return Err(format!(
-                "JSON reader expected ')' but found '{}'.",
-                close.shown()
-            ));
-        }
-        let text = |t: &Tok| t.shown();
-        match name {
-            "NumberInt" => text(&arg)
-                .trim()
-                .parse::<i32>()
-                .map(Value::Int32)
-                .map_err(|_| format!("For input string: \"{}\"", text(&arg))),
-            "NumberLong" => text(&arg)
-                .trim()
-                .parse::<i64>()
-                .map(Value::Int64)
-                .map_err(|_| format!("For input string: \"{}\"", text(&arg))),
-            "ISODate" => parse_iso(&text(&arg))
-                .map(Value::Date)
-                .ok_or_else(|| format!("Invalid date format: {}", text(&arg))),
-            _ => object_id(&text(&arg)).map(Value::ObjectId),
-        }
-    }
-
-    /// After a `{` in a value: a number, date or object id in its extended
-    /// form, or an ordinary document.
-    fn object_value(&mut self) -> Res<Value> {
-        let first = self.next()?;
-        let key = match &first {
-            Tok::Str(k) | Tok::Word(k) if k.starts_with('$') => k.clone(),
-            _ => {
-                self.push_back(first);
-                return Ok(Value::Doc(self.document()?));
-            }
-        };
-        if !matches!(
-            key.as_str(),
-            "$oid" | "$date" | "$numberInt" | "$numberLong" | "$numberDouble" | "$undefined"
-        ) {
-            self.push_back(first);
-            return Ok(Value::Doc(self.document()?));
-        }
-        let colon = self.next()?;
-        if colon != Tok::Colon {
-            return Err(format!(
-                "JSON reader was expecting ':' but found '{}'.",
-                colon.shown()
-            ));
-        }
-        let v = match key.as_str() {
-            "$oid" => match self.next()? {
-                Tok::Str(s) => Value::ObjectId(object_id(&s)?),
-                t => return Err(Self::expecting_value(&t)),
-            },
-            "$numberInt" => match self.next()? {
-                Tok::Str(s) => Value::Int32(s.parse().map_err(|_| {
-                    format!("Exception converting value '{s}' to type java.lang.Integer")
-                })?),
-                t => return Err(Self::expecting_value(&t)),
-            },
-            "$numberLong" => match self.next()? {
-                Tok::Str(s) => Value::Int64(s.parse().map_err(|_| {
-                    format!("Exception converting value '{s}' to type java.lang.Long")
-                })?),
-                t => return Err(Self::expecting_value(&t)),
-            },
-            "$numberDouble" => match self.next()? {
-                Tok::Str(s) => Value::Double(match s.as_str() {
-                    "NaN" => f64::NAN,
-                    "Infinity" => f64::INFINITY,
-                    "-Infinity" => f64::NEG_INFINITY,
-                    s => s.parse().map_err(|_| {
-                        format!("Exception converting value '{s}' to type java.lang.Double")
-                    })?,
-                }),
-                t => return Err(Self::expecting_value(&t)),
-            },
-            "$undefined" => match self.next()? {
-                Tok::Word(w) if w == "true" => Value::Undefined,
-                t => return Err(Self::expecting_value(&t)),
-            },
-            _ => match self.next()? {
-                Tok::Int32(i) => Value::Date(i as i64),
-                Tok::Int64(i) => Value::Date(i),
-                Tok::Str(s) => {
-                    Value::Date(parse_iso(&s).ok_or_else(|| format!("Invalid date format: {s}"))?)
-                }
-                Tok::BeginObj => {
-                    // `{"$numberLong": "…"}`.
-                    let k = self.next()?;
-                    let c = self.next()?;
-                    let v = self.next()?;
-                    let e = self.next()?;
-                    match (k, c, v, e) {
-                        (Tok::Str(k), Tok::Colon, Tok::Str(s), Tok::EndObj)
-                            if k == "$numberLong" =>
-                        {
-                            Value::Date(s.parse().map_err(|_| {
-                                format!("Exception converting value '{s}' to type java.lang.Long")
-                            })?)
-                        }
-                        (_, _, v, _) => return Err(Self::expecting_value(&v)),
-                    }
-                }
-                t => return Err(Self::expecting_value(&t)),
-            },
-        };
-        let end = self.next()?;
-        if end != Tok::EndObj {
-            return Err(format!(
-                "JSON reader expected '}}' but found '{}'.",
-                end.shown()
-            ));
-        }
-        Ok(v)
-    }
+    };
+    Some(if neg { -v } else { v })
 }
 
 fn object_id(s: &str) -> Res<[u8; 12]> {
-    if s.len() != 24 {
+    let chars: Vec<char> = s.chars().collect();
+    if chars.len() != 24 {
         return Err("state should be: hexString has 24 characters".into());
     }
-    let mut b = [0u8; 12];
-    for (i, o) in b.iter_mut().enumerate() {
-        *o = u8::from_str_radix(&s[i * 2..i * 2 + 2], 16)
-            .map_err(|_| format!("Invalid hex string '{s}'"))?;
+    let mut out = [0u8; 12];
+    for (i, o) in out.iter_mut().enumerate() {
+        let digit = |c: char| {
+            c.to_digit(16)
+                .ok_or_else(|| format!("invalid hexadecimal character: [{c}]"))
+        };
+        *o = (digit(chars[i * 2])? * 16 + digit(chars[i * 2 + 1])?) as u8;
     }
-    Ok(b)
-}
-
-/// The kind a first token announces (for the message that tells a document
-/// was wanted).
-fn kind_name(t: &Tok) -> &'static str {
-    match t {
-        Tok::Str(_) => "STRING",
-        Tok::Int32(_) => "INT32",
-        Tok::Int64(_) => "INT64",
-        Tok::Double(_) => "DOUBLE",
-        Tok::BeginArr => "ARRAY",
-        Tok::Eof => "END_OF_DOCUMENT",
-        _ => "DOCUMENT",
-    }
-}
-
-/// Reads a document from JSON as `/give --metadata` does; text after the
-/// document is ignored. The error is the official message.
-pub fn parse(text: &str) -> Result<Doc, String> {
-    let mut r = Reader::new(text);
-    let t = r.next()?;
-    match t {
-        Tok::BeginObj => {
-            let first = r.next()?;
-            let ext = matches!(&first, Tok::Str(k) | Tok::Word(k)
-                if matches!(k.as_str(), "$oid" | "$date" | "$numberInt" | "$numberLong" | "$numberDouble" | "$undefined"));
-            r.push_back(first.clone());
-            if ext {
-                let kind = match &first {
-                    Tok::Str(k) | Tok::Word(k) => match k.as_str() {
-                        "$oid" => "OBJECT_ID",
-                        "$date" => "DATE_TIME",
-                        "$numberInt" => "INT32",
-                        "$numberLong" => "INT64",
-                        "$numberDouble" => "DOUBLE",
-                        _ => "UNDEFINED",
-                    },
-                    _ => "DOCUMENT",
-                };
-                // The value is read first, as the official reader does.
-                r.push_back(Tok::BeginObj);
-                let _ = r.value()?;
-                return Err(not_a_document(kind));
-            }
-            r.document()
-        }
-        Tok::Word(w) => {
-            let kind = match w.as_str() {
-                "NaN" | "Infinity" => "DOUBLE",
-                "true" | "false" => "BOOLEAN",
-                "null" => "NULL",
-                "undefined" => "UNDEFINED",
-                _ => return Err(Reader::expecting_value(&Tok::Word(w))),
-            };
-            Err(not_a_document(kind))
-        }
-        Tok::EndObj | Tok::EndArr | Tok::LParen | Tok::RParen | Tok::Colon | Tok::Comma => {
-            Err(Reader::expecting_value(&t))
-        }
-        t => Err(not_a_document(kind_name(&t))),
-    }
+    Ok(out)
 }
 
 fn not_a_document(kind: &str) -> String {
     format!(
         "readStartDocument can only be called when CurrentBSONType is DOCUMENT, not when CurrentBSONType is {kind}."
     )
+}
+
+/// The `$` names that make a document a single value.
+const EXTENDED: [&str; 6] = [
+    "$numberInt",
+    "$numberLong",
+    "$numberDouble",
+    "$date",
+    "$oid",
+    "$undefined",
+];
+
+/// What the text of a number turned out to be, shown the way messages do.
+fn show_number(v: &Value) -> String {
+    match v {
+        Value::Int32(i) => i.to_string(),
+        Value::Int64(i) => i.to_string(),
+        Value::Double(d) => java_double(*d),
+        _ => String::new(),
+    }
+}
+
+/// A cursor over the text (UTF-16 units, like the positions in messages).
+struct Reader {
+    s: Vec<u16>,
+    at: usize,
+}
+
+impl Reader {
+    fn new(text: &str) -> Self {
+        Self {
+            s: text.encode_utf16().collect(),
+            at: 0,
+        }
+    }
+
+    fn ch(&self) -> Option<char> {
+        self.s.get(self.at).and_then(|&u| char::from_u32(u as u32))
+    }
+
+    fn skip_white(&mut self) {
+        while let Some(&u) = self.s.get(self.at) {
+            let white = char::from_u32(u as u32).is_some_and(|c| c.is_whitespace())
+                || matches!(u, 0x1c..=0x1f);
+            if !white {
+                break;
+            }
+            self.at += 1;
+        }
+    }
+
+    /// The next character after the white space, not taken.
+    fn peek(&mut self) -> Option<char> {
+        self.skip_white();
+        self.ch()
+    }
+
+    /// Takes the next character if it is `c`.
+    fn eat(&mut self, c: char) -> bool {
+        if self.peek() == Some(c) {
+            self.at += 1;
+            true
+        } else {
+            false
+        }
+    }
+
+    fn starts_word(c: char) -> bool {
+        c == '$' || c == '_' || c.is_alphabetic()
+    }
+
+    /// The text of the next item as a message shows it, leaving the cursor
+    /// where it was. A character that starts nothing fails as input.
+    fn found(&mut self) -> Res<String> {
+        let save = self.at;
+        let r = self.found_here();
+        self.at = save;
+        r
+    }
+
+    fn found_here(&mut self) -> Res<String> {
+        let Some(c) = self.peek() else {
+            return Ok("<eof>".into());
+        };
+        match c {
+            '"' | '\'' => self.string(),
+            '-' | '0'..='9' => Ok(show_number(&self.number()?)),
+            c if Self::starts_word(c) => Ok(self.word()),
+            '{' | '}' | '[' | ']' | '(' | ')' | ':' | ',' => Ok(c.to_string()),
+            _ => Err(format!(
+                "Invalid JSON input. Position: {}. Character: '{c}'.",
+                self.at + 1
+            )),
+        }
+    }
+
+    fn word(&mut self) -> String {
+        let from = self.at;
+        self.at += 1;
+        while self
+            .ch()
+            .is_some_and(|c| c == '$' || c == '_' || c.is_alphanumeric())
+        {
+            self.at += 1;
+        }
+        String::from_utf16_lossy(&self.s[from..self.at])
+    }
+
+    /// A quoted string; the cursor is on its opening quote.
+    fn string(&mut self) -> Res<String> {
+        let quote = self.s[self.at];
+        self.at += 1;
+        let mut out: Vec<u16> = Vec::new();
+        loop {
+            let Some(&u) = self.s.get(self.at) else {
+                return Err("End of file in JSON string.".into());
+            };
+            self.at += 1;
+            if u == quote {
+                return Ok(String::from_utf16_lossy(&out));
+            }
+            if u != b'\\' as u16 {
+                out.push(u);
+                continue;
+            }
+            let Some(&e) = self.s.get(self.at) else {
+                return Err("End of file in JSON string.".into());
+            };
+            self.at += 1;
+            let simple = match char::from_u32(e as u32) {
+                Some(c @ ('\'' | '"' | '\\' | '/')) => Some(c as u16),
+                Some('b') => Some(8),
+                Some('f') => Some(12),
+                Some('n') => Some(10),
+                Some('r') => Some(13),
+                Some('t') => Some(9),
+                _ => None,
+            };
+            if let Some(u) = simple {
+                out.push(u);
+            } else if e == b'u' as u16 {
+                if self.s.len() - self.at < 4 {
+                    self.at = self.s.len();
+                    return Err("Trying to read past EOF.".into());
+                }
+                let hex = String::from_utf16_lossy(&self.s[self.at..self.at + 4]);
+                self.at += 4;
+                let v = java_int(&hex, 16)
+                    .ok_or_else(|| format!("For input string: \"{hex}\" under radix 16"))?;
+                out.push(v as u16);
+            } else {
+                return Err(format!(
+                    "Invalid escape sequence in JSON string '\\{}'.",
+                    String::from_utf16_lossy(&[e])
+                ));
+            }
+        }
+    }
+
+    /// Whether a number may end here.
+    fn number_ends(&self) -> bool {
+        self.ch()
+            .is_none_or(|c| matches!(c, ',' | '}' | ']' | ')') || c.is_whitespace())
+    }
+
+    fn digits(&mut self) -> bool {
+        let from = self.at;
+        while self.ch().is_some_and(|c| c.is_ascii_digit()) {
+            self.at += 1;
+        }
+        self.at > from
+    }
+
+    /// A number; the cursor is on its `-` or first digit.
+    fn number(&mut self) -> Res<Value> {
+        const BAD: &str = "Invalid JSON number";
+        let from = self.at;
+        let negative = self.ch() == Some('-');
+        if negative {
+            self.at += 1;
+            if self.ch() == Some('I') {
+                for want in "Infinity".chars() {
+                    if self.ch() != Some(want) {
+                        return Err(BAD.into());
+                    }
+                    self.at += 1;
+                }
+                return if self.number_ends() {
+                    Ok(Value::Double(f64::NEG_INFINITY))
+                } else {
+                    Err(BAD.into())
+                };
+            }
+        }
+        if !self.digits() {
+            return Err(BAD.into());
+        }
+        let mut double = false;
+        if self.ch() == Some('.') {
+            double = true;
+            self.at += 1;
+            if !self.digits() {
+                return Err(BAD.into());
+            }
+        }
+        if matches!(self.ch(), Some('e' | 'E')) {
+            double = true;
+            self.at += 1;
+            if matches!(self.ch(), Some('+' | '-')) {
+                self.at += 1;
+            }
+            if !self.digits() {
+                return Err(BAD.into());
+            }
+        }
+        if !self.number_ends() {
+            return Err(BAD.into());
+        }
+        let text = String::from_utf16_lossy(&self.s[from..self.at]);
+        if double {
+            return Ok(Value::Double(text.parse().unwrap_or(f64::NAN)));
+        }
+        let v = java_int(&text, 10).ok_or_else(|| format!("For input string: \"{text}\""))?;
+        Ok(match i32::try_from(v) {
+            Ok(i) => Value::Int32(i),
+            Err(_) => Value::Int64(v),
+        })
+    }
+
+    /// Takes the punctuation `c` or fails naming the kind of item `name`.
+    fn expect(&mut self, c: char, name: &str) -> Res<()> {
+        if self.eat(c) {
+            return Ok(());
+        }
+        Err(format!(
+            "JSON reader expected token type '{name}' but found '{}'.",
+            self.found()?
+        ))
+    }
+
+    fn expect_string(&mut self) -> Res<String> {
+        if matches!(self.peek(), Some('"' | '\'')) {
+            return self.string();
+        }
+        Err(format!(
+            "JSON reader expected a string but found '{}'.",
+            self.found()?
+        ))
+    }
+
+    /// A member name, or `None` at the closing brace.
+    fn member_name(&mut self) -> Res<Option<String>> {
+        match self.peek() {
+            Some('}') => {
+                self.at += 1;
+                Ok(None)
+            }
+            Some('"' | '\'') => Ok(Some(self.string()?)),
+            Some(c) if Self::starts_word(c) => Ok(Some(self.word())),
+            _ => Err(format!(
+                "JSON reader was expecting a name but found '{}'.",
+                self.found()?
+            )),
+        }
+    }
+
+    /// The members of a document, the `{` taken.
+    fn members(&mut self) -> Res<Doc> {
+        let mut doc = Doc::default();
+        let mut first = true;
+        loop {
+            if !first {
+                self.eat(',');
+            }
+            first = false;
+            let Some(name) = self.member_name()? else {
+                return Ok(doc);
+            };
+            if !self.eat(':') {
+                return Err(format!(
+                    "JSON reader was expecting ':' but found '{}'.",
+                    self.found()?
+                ));
+            }
+            let v = self.value()?;
+            doc.insert(name, v);
+        }
+    }
+
+    fn elements(&mut self) -> Res<Vec<Value>> {
+        let mut out = Vec::new();
+        loop {
+            self.eat(',');
+            if self.eat(']') {
+                return Ok(out);
+            }
+            out.push(self.value()?);
+        }
+    }
+
+    fn value(&mut self) -> Res<Value> {
+        match self.peek() {
+            Some('"' | '\'') => Ok(Value::Str(self.string()?)),
+            Some('-' | '0'..='9') => self.number(),
+            Some('[') => {
+                self.at += 1;
+                Ok(Value::Array(self.elements()?))
+            }
+            Some('{') => {
+                self.at += 1;
+                self.object()
+            }
+            Some(c) if Self::starts_word(c) => {
+                let w = self.word();
+                self.word_value(w)
+            }
+            _ => Err(format!(
+                "JSON reader was expecting a value but found '{}'.",
+                self.found()?
+            )),
+        }
+    }
+
+    fn word_value(&mut self, w: String) -> Res<Value> {
+        Ok(match w.as_str() {
+            "NaN" => Value::Double(f64::NAN),
+            "Infinity" => Value::Double(f64::INFINITY),
+            "true" => Value::Bool(true),
+            "false" => Value::Bool(false),
+            "null" => Value::Null,
+            "undefined" => Value::Undefined,
+            "NumberInt" | "NumberLong" | "ISODate" | "ObjectId" => return self.call(&w),
+            _ => {
+                return Err(format!(
+                    "JSON reader was expecting a value but found '{w}'."
+                ));
+            }
+        })
+    }
+
+    /// The inside of a `{` in a value position: an extended form or a
+    /// document.
+    fn object(&mut self) -> Res<Value> {
+        let save = self.at;
+        if let Ok(Some(name)) = self.member_name()
+            && EXTENDED.contains(&name.as_str())
+        {
+            return self.extended(&name);
+        }
+        self.at = save;
+        Ok(Value::Doc(self.members()?))
+    }
+
+    fn extended(&mut self, name: &str) -> Res<Value> {
+        self.expect(':', "COLON")?;
+        let v = match name {
+            "$oid" => Value::ObjectId(object_id(&self.expect_string()?)?),
+            "$numberInt" => {
+                let s = self.expect_string()?;
+                match java_int(&s, 10).and_then(|v| i32::try_from(v).ok()) {
+                    Some(i) => Value::Int32(i),
+                    None => {
+                        return Err(format!(
+                            "Exception converting value '{s}' to type java.lang.Integer"
+                        ));
+                    }
+                }
+            }
+            "$numberLong" => Value::Int64(self.long_text()?),
+            "$numberDouble" => {
+                let s = self.expect_string()?;
+                match java_parse_double(&s) {
+                    Some(d) => Value::Double(d),
+                    None => {
+                        return Err(format!(
+                            "Exception converting value '{s}' to type java.lang.Double"
+                        ));
+                    }
+                }
+            }
+            "$date" => Value::Date(self.date_value()?),
+            _ => {
+                // `$undefined`: only `true`.
+                let ok = self.peek().is_some_and(Self::starts_word) && {
+                    let save = self.at;
+                    let w = self.word();
+                    self.at = save;
+                    w == "true"
+                };
+                if !ok {
+                    return Err(format!(
+                        "JSON reader requires $undefined to have the value of true but found '{}'.",
+                        self.found()?
+                    ));
+                }
+                self.word();
+                Value::Undefined
+            }
+        };
+        self.expect('}', "END_OBJECT")?;
+        Ok(v)
+    }
+
+    /// A string holding a 64 bit integer.
+    fn long_text(&mut self) -> Res<i64> {
+        let s = self.expect_string()?;
+        java_int(&s, 10)
+            .ok_or_else(|| format!("Exception converting value '{s}' to type java.lang.Long"))
+    }
+
+    /// What `$date` holds: milliseconds, a date text or a `$numberLong`.
+    fn date_value(&mut self) -> Res<i64> {
+        match self.peek() {
+            Some('"' | '\'') => {
+                let s = self.string()?;
+                parse_iso(&s).ok_or_else(|| "Failed to parse string as a date".to_string())
+            }
+            Some('-' | '0'..='9') => {
+                let at = self.at;
+                match self.number()? {
+                    Value::Int32(i) => Ok(i as i64),
+                    Value::Int64(i) => Ok(i),
+                    other => {
+                        self.at = at;
+                        Err(format!(
+                            "JSON reader expected an integer or string but found '{}'.",
+                            show_number(&other)
+                        ))
+                    }
+                }
+            }
+            Some('{') => {
+                self.at += 1;
+                let Some(name) = self.member_name()? else {
+                    return Err("JSON reader was expecting a name but found '}'.".into());
+                };
+                if name != "$numberLong" {
+                    return Err(format!(
+                        "JSON reader was expecting a name but found '{name}'."
+                    ));
+                }
+                self.expect(':', "COLON")?;
+                let ms = self.long_text()?;
+                self.expect('}', "END_OBJECT")?;
+                Ok(ms)
+            }
+            _ => Err(format!(
+                "JSON reader expected an integer or string but found '{}'.",
+                self.found()?
+            )),
+        }
+    }
+
+    /// `NumberInt(…)`, `NumberLong(…)`, `ISODate(…)`, `ObjectId(…)`.
+    fn call(&mut self, name: &str) -> Res<Value> {
+        self.expect('(', "LEFT_PAREN")?;
+        let v = match name {
+            "NumberInt" | "NumberLong" => {
+                let wide = name == "NumberLong";
+                match self.peek() {
+                    Some('"' | '\'') => {
+                        let s = self.string()?;
+                        let n =
+                            java_int(&s, 10).ok_or_else(|| format!("For input string: \"{s}\""))?;
+                        match i32::try_from(n) {
+                            Ok(i) if !wide => Value::Int32(i),
+                            _ if wide => Value::Int64(n),
+                            _ => return Err(format!("For input string: \"{s}\"")),
+                        }
+                    }
+                    Some('-' | '0'..='9') => {
+                        let n = self.number()?;
+                        match n {
+                            Value::Int32(i) if !wide => Value::Int32(i),
+                            Value::Int32(i) => Value::Int64(i as i64),
+                            Value::Int64(i) if wide => Value::Int64(i),
+                            other => {
+                                return Err(format!(
+                                    "JSON reader expected an integer or a string but found '{}'.",
+                                    show_number(&other)
+                                ));
+                            }
+                        }
+                    }
+                    _ => {
+                        return Err(format!(
+                            "JSON reader expected an integer or a string but found '{}'.",
+                            self.found()?
+                        ));
+                    }
+                }
+            }
+            "ISODate" => {
+                if self.peek() == Some(')') {
+                    let now = std::time::SystemTime::now()
+                        .duration_since(std::time::UNIX_EPOCH)
+                        .map_or(0, |d| d.as_millis() as i64);
+                    Value::Date(now)
+                } else {
+                    let s = self.expect_string()?;
+                    Value::Date(
+                        parse_iso(&s)
+                            .ok_or_else(|| format!("Failed to parse string as a date: {s}"))?,
+                    )
+                }
+            }
+            _ => Value::ObjectId(object_id(&self.expect_string()?)?),
+        };
+        self.expect(')', "RIGHT_PAREN")?;
+        Ok(v)
+    }
+
+    /// The whole text: a document, or the failure that says what it was
+    /// instead.
+    fn document(&mut self) -> Res<Doc> {
+        let kind = match self.peek() {
+            None => "END_OF_DOCUMENT",
+            Some('{') => {
+                self.at += 1;
+                let save = self.at;
+                if let Ok(Some(name)) = self.member_name()
+                    && EXTENDED.contains(&name.as_str())
+                {
+                    let v = self.extended(&name)?;
+                    return Err(not_a_document(match v {
+                        Value::Int32(_) => "INT32",
+                        Value::Int64(_) => "INT64",
+                        Value::Double(_) => "DOUBLE",
+                        Value::Date(_) => "DATE_TIME",
+                        Value::ObjectId(_) => "OBJECT_ID",
+                        _ => "UNDEFINED",
+                    }));
+                }
+                self.at = save;
+                return self.members();
+            }
+            Some('[') => "ARRAY",
+            Some('"' | '\'') => {
+                self.string()?;
+                "STRING"
+            }
+            Some('-' | '0'..='9') => match self.number()? {
+                Value::Int32(_) => "INT32",
+                Value::Int64(_) => "INT64",
+                _ => "DOUBLE",
+            },
+            Some(c) if Self::starts_word(c) => match self.word().as_str() {
+                "NaN" | "Infinity" => "DOUBLE",
+                "true" | "false" => "BOOLEAN",
+                "null" => "NULL",
+                "undefined" => "UNDEFINED",
+                w => {
+                    return Err(format!(
+                        "JSON reader was expecting a value but found '{w}'."
+                    ));
+                }
+            },
+            _ => {
+                return Err(format!(
+                    "JSON reader was expecting a value but found '{}'.",
+                    self.found()?
+                ));
+            }
+        };
+        Err(not_a_document(kind))
+    }
+}
+
+/// Reads a document from JSON as `/give --metadata` does; text after the
+/// document is ignored. The error is the official message.
+pub fn parse(text: &str) -> Result<Doc, String> {
+    Reader::new(text).document()
 }
 
 #[cfg(test)]
@@ -1048,5 +1133,201 @@ mod tests {
         let back = parse(&d.to_exact()).unwrap();
         assert_eq!(d, back);
         assert_eq!(d.to_exact(), back.to_exact());
+    }
+
+    #[test]
+    fn every_failure_of_the_spec() {
+        let cases: &[(&str, &str)] = &[
+            // Items and strings.
+            (
+                "{a.b:1}",
+                "Invalid JSON input. Position: 3. Character: '.'.",
+            ),
+            (
+                r"{'a':'x\q'}",
+                "Invalid escape sequence in JSON string '\\q'.",
+            ),
+            (
+                r"{'a':'x\u12zz'}",
+                "For input string: \"12zz\" under radix 16",
+            ),
+            (r"{'a':'x\u12'", "Trying to read past EOF."),
+            ("{a:'x", "End of file in JSON string."),
+            // Numbers.
+            ("{a:-}", "Invalid JSON number"),
+            ("{a:-Inf}", "Invalid JSON number"),
+            ("{a:-Infinityx}", "Invalid JSON number"),
+            ("{a:1e+}", "Invalid JSON number"),
+            ("{a:1d}", "Invalid JSON number"),
+            ("{1:2}", "Invalid JSON number"),
+            (
+                "{a:9223372036854775808}",
+                "For input string: \"9223372036854775808\"",
+            ),
+            // Values, names, colons.
+            (
+                "{a:foo}",
+                "JSON reader was expecting a value but found 'foo'.",
+            ),
+            ("{a:)}", "JSON reader was expecting a value but found ')'."),
+            ("{a:é}", "JSON reader was expecting a value but found 'é'."),
+            (
+                "{a:[1,,2]}",
+                "JSON reader was expecting a value but found ','.",
+            ),
+            ("{a b:1}", "JSON reader was expecting ':' but found 'b'."),
+            ("{a:1,b}", "JSON reader was expecting ':' but found '}'."),
+            (
+                "{a:{}",
+                "JSON reader was expecting a name but found '<eof>'.",
+            ),
+            // The whole text.
+            (
+                "'s'",
+                "readStartDocument can only be called when CurrentBSONType is DOCUMENT, not when CurrentBSONType is STRING.",
+            ),
+            (
+                "5",
+                "readStartDocument can only be called when CurrentBSONType is DOCUMENT, not when CurrentBSONType is INT32.",
+            ),
+            (
+                "99999999999",
+                "readStartDocument can only be called when CurrentBSONType is DOCUMENT, not when CurrentBSONType is INT64.",
+            ),
+            (
+                "{$date:0}",
+                "readStartDocument can only be called when CurrentBSONType is DOCUMENT, not when CurrentBSONType is DATE_TIME.",
+            ),
+            (
+                "true",
+                "readStartDocument can only be called when CurrentBSONType is DOCUMENT, not when CurrentBSONType is BOOLEAN.",
+            ),
+            ("foo", "JSON reader was expecting a value but found 'foo'."),
+            // Extended forms.
+            (
+                "{a:{$numberInt:5}}",
+                "JSON reader expected a string but found '5'.",
+            ),
+            (
+                "{a:{$numberInt:'x'}}",
+                "Exception converting value 'x' to type java.lang.Integer",
+            ),
+            (
+                "{a:{$numberInt:'3000000000'}}",
+                "Exception converting value '3000000000' to type java.lang.Integer",
+            ),
+            (
+                "{a:{$numberDouble:'x'}}",
+                "Exception converting value 'x' to type java.lang.Double",
+            ),
+            (
+                "{a:{$numberLong:' 5'}}",
+                "Exception converting value ' 5' to type java.lang.Long",
+            ),
+            (
+                "{a:{$oid:'507f1f77bcf86cd79943901g'}}",
+                "invalid hexadecimal character: [g]",
+            ),
+            (
+                "{a:{$oid:'zz'}}",
+                "state should be: hexString has 24 characters",
+            ),
+            (
+                "{a:{$oid:'507f1f77bcf86cd799439011',x:1}}",
+                "JSON reader expected token type 'END_OBJECT' but found ','.",
+            ),
+            (
+                "{a:{$numberInt}}",
+                "JSON reader expected token type 'COLON' but found '}'.",
+            ),
+            ("{a:{$date:'bad'}}", "Failed to parse string as a date"),
+            (
+                "{a:{$date:1.5}}",
+                "JSON reader expected an integer or string but found '1.5'.",
+            ),
+            (
+                "{a:{$date:{$numberLong:5}}}",
+                "JSON reader expected a string but found '5'.",
+            ),
+            (
+                "{a:{$undefined:false}}",
+                "JSON reader requires $undefined to have the value of true but found 'false'.",
+            ),
+            // Shell forms.
+            (
+                "{a:NumberInt 5}",
+                "JSON reader expected token type 'LEFT_PAREN' but found '5'.",
+            ),
+            (
+                "{a:NumberInt(5}",
+                "JSON reader expected token type 'RIGHT_PAREN' but found '}'.",
+            ),
+            ("{a:NumberInt('x')}", "For input string: \"x\""),
+            (
+                "{a:NumberInt(3000000000)}",
+                "JSON reader expected an integer or a string but found '3000000000'.",
+            ),
+            (
+                "{a:NumberInt(7.5)}",
+                "JSON reader expected an integer or a string but found '7.5'.",
+            ),
+            (
+                "{a:NumberLong()}",
+                "JSON reader expected an integer or a string but found ')'.",
+            ),
+            (
+                "{a:ISODate('bad')}",
+                "Failed to parse string as a date: bad",
+            ),
+            (
+                "{a:ISODate(5)}",
+                "JSON reader expected a string but found '5'.",
+            ),
+            (
+                "{a:ObjectId(5)}",
+                "JSON reader expected a string but found '5'.",
+            ),
+        ];
+        for (text, message) in cases {
+            assert_eq!(parse(text).unwrap_err(), *message, "{text}");
+        }
+    }
+
+    #[test]
+    fn dates_and_java_number_texts_read() {
+        let ok = |t: &str| parse(t).unwrap().to_json();
+        assert_eq!(
+            ok("{a:ISODate('2020-01-01')}"),
+            r#"{"a": {"$date": "2020-01-01T00:00:00Z"}}"#
+        );
+        assert_eq!(
+            ok("{a:ISODate('2020-01-01T00:00Z')}"),
+            r#"{"a": {"$date": "2020-01-01T00:00:00Z"}}"#
+        );
+        assert_eq!(
+            ok("{a:ISODate('2020-01-01T00:00:00-05:30')}"),
+            r#"{"a": {"$date": "2020-01-01T05:30:00Z"}}"#
+        );
+        assert_eq!(
+            ok("{a:ISODate('2020-01-01T00:00:00.1234Z')}"),
+            r#"{"a": {"$date": "2020-01-01T00:00:00.123Z"}}"#
+        );
+        assert!(parse("{a:{$date:'2020-01-01T00:00:00+0200'}}").is_err());
+        assert!(parse("{a:ISODate('2020-02-30T00:00:00Z')}").is_err());
+        assert_eq!(ok("{a:{$numberDouble:' 1d'}}"), r#"{"a": 1.0}"#);
+        assert_eq!(ok("{a:{$numberInt:'+5'}}"), r#"{"a": 5}"#);
+        assert_eq!(ok("{a:NumberLong(5000000000)}"), r#"{"a": 5000000000}"#);
+        assert_eq!(
+            ok("{a:{$oid:'507F1F77BCF86CD799439011'}}"),
+            r#"{"a": {"$oid": "507f1f77bcf86cd799439011"}}"#
+        );
+        assert_eq!(ok("{a:-0.0}"), r#"{"a": -0.0}"#);
+        assert_eq!(
+            ok("{a:-Infinity}"),
+            r#"{"a": {"$numberDouble": "-Infinity"}}"#
+        );
+        assert_eq!(ok("{ }"), "{}");
+        assert_eq!(ok("{a:1}}"), r#"{"a": 1}"#);
+        assert_eq!(ok("{a:[,]}"), r#"{"a": []}"#);
     }
 }

@@ -134,6 +134,10 @@ and gives nothing. Without a quality the stack has the item's own;
 
 ## Not done yet
 
+- `/give --metadata` whose whole value is a lone `,` or `]`: the official
+  parser drops it as a list mark and answers with a wrong-number-of-values
+  line (zero given); Aerie hands the character on and answers with the
+  document reader's message.
 - `--help` on any command (the long usage with argument types) answers a
   plain "not available" line.
 - The page of `/help` lists only the commands in Aerie's tree (the official

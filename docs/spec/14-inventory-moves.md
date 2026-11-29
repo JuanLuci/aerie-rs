@@ -220,28 +220,115 @@ width included, are written as they are.
 
 ### Reading a document (`/give --metadata`)
 
-The reader is the lenient JSON reader of the BSON library: single or double
-quoted strings, unquoted names and words, a comma optional between members
-(but never first or doubled in a document; commas in arrays are skipped
-anywhere), text after the document ignored, numbers read by shape (digits
-only: 32 bit, or 64 bit when too big for that, or a Java parse error
-`For input string: "…"` when too big for 64 bit; a point or exponent:
-double; leading zeros allowed; `Infinity`, `-Infinity` and `NaN` allowed;
-`1.`, `.5`, `+1`, `0x10` are errors), `true`, `false`, `null`,
-`undefined`, the extended forms `$numberInt`, `$numberLong`, `$numberDouble`,
-`$date` (a number, a `$numberLong` or ISO text), `$oid` and `$undefined`, and
-the shell forms `NumberInt(…)`, `NumberLong(…)`, `ISODate("…")`,
-`ObjectId("…")`. A name starting with `$` that is not one of these is an
-ordinary name. A repeated name keeps its first place and takes the last
-value. The messages of a failure are the library's, for example
-`JSON reader was expecting a value but found '}'.`,
-`JSON reader was expecting a name but found '<eof>'.`,
-`JSON reader was expecting ':' but found '<eof>'.`,
-`Invalid JSON number`, `Invalid JSON input. Position: 6. Character: '+'.`
-(the position counts the character), `End of file in JSON string.`, and
+Written from probes of the official command only (about 280 texts). The
+text is read left to right, once, skipping white space (any Unicode space
+or control white space) between items.
+
+**Items.** A *word* is a letter, `$` or `_` followed by letters, digits,
+`_` or `$`. A *string* is wrapped in `"` or `'` (the same one closes it).
+A *number* starts with `-` or a digit. The other characters that stand
+alone are `{ } [ ] ( ) : ,`. Any other character where an item must begin
+fails with `Invalid JSON input. Position: P. Character: 'C'.`, P being the
+1-based place of the character in UTF-16 units (so `{a.b:1}` fails at 3).
+
+**Strings.** Escapes: `\'`, `\"`, `\\`, `\/`, `\b`, `\f`, `\n`, `\r`, `\t` and
+`\u` plus four characters read as hexadecimal (a sign is tolerated). Any
+other escaped character fails with `Invalid escape sequence in JSON string
+'\q'.` (the character after the backslash). Four characters that are not
+hexadecimal fail with `For input string: "12zz" under radix 16` (the four
+characters, whatever they are); fewer than four left in the text fail with
+`Trying to read past EOF.`. A string that is not closed fails with `End of
+file in JSON string.`. (A backslash that ends the text was not probed.)
+
+**Numbers.** `-`? then digits (leading zeros are fine: `01` is 1, `-0` is
+0), then optionally `.` and digits, then optionally `e` or `E`, an optional
+sign and digits. `-Infinity` is also a number. The number must be followed
+by `,` `}` `]` `)`, white space or the end of the text. Anything else
+(`1.`, `1e`, `1e+`, `1a`, `1d`, `0x10`, `-`, `-x`, `-Inf`, `-Infinityx`,
+`1.5.5`) fails with `Invalid JSON number`. Without a point or exponent the
+number is an integer: 32 bit when it fits, else 64 bit, else it fails with
+`For input string: "TEXT"`. With a point or exponent it is a double
+(overflow gives infinity: `1E400` is Infinity).
+
+**Words as values.** `NaN` and `Infinity` (doubles), `true`, `false`,
+`null`, `undefined`; the case matters. Any other word fails with
+`JSON reader was expecting a value but found 'WORD'.`; the same message,
+with the character, comes for `)`, `(`, `:`, `,`, `]`, `}` where a value
+should be, and with the next item's text (its characters, a string's
+content, a number's value) for what else cannot start a value.
+
+**Document.** `{`, then members, then `}`. A member is a name (a word or a
+string; a number there fails as a number), `:` and a value. A comma may
+come between members, once, and only after a member (never first, never
+doubled); it may also be missing. A comma after the last member is fine.
+Failures: no name where one is due `JSON reader was expecting a name but
+found 'X'.` (X is `<eof>` at the end of the text, which is also what an
+unclosed document gives); no colon after a name `JSON reader was expecting
+':' but found 'X'.` (so `{a:1,b}` and `{'a'}` give `}`). A name repeated
+keeps its first place and the last value. Text after the closing `}` is
+ignored.
+
+**Array.** `[`, values, `]`; at most one comma
+before each value, and one before the closing `]` (`[,1]` and `[,]` are
+fine, `[1,,2]` fails with the value message at the second comma).
+
+**What the whole text must be.** A document. Otherwise it fails with
 `readStartDocument can only be called when CurrentBSONType is DOCUMENT, not
-when CurrentBSONType is ARRAY.` when the text is not a document (also
-NULL, STRING, INT32, … and END_OF_DOCUMENT for empty text).
+when CurrentBSONType is K.`, K being the kind of the first item: `STRING`,
+`INT32`, `INT64`, `DOUBLE` (also `NaN`, `Infinity`, `-Infinity`),
+`BOOLEAN`, `NULL`, `UNDEFINED`, `ARRAY`, `END_OF_DOCUMENT` (empty or only
+white space), and for a document that is an extended form
+(below) its kind: `INT32`, `INT64`, `DOUBLE`, `DATE_TIME`, `OBJECT_ID`,
+`UNDEFINED`. (The extended form is read first, so its own failures win.)
+
+**Extended forms.** A document whose first name is one of `$numberInt`,
+`$numberLong`, `$numberDouble`, `$date`, `$oid`, `$undefined` (as a word or a
+string) is not a document but one value, and it has no other member (a
+second one fails with `JSON reader expected token type 'END_OBJECT' but
+found ','.`). After the name a missing colon fails with `JSON reader
+expected token type 'COLON' but found 'X'.`.
+- `$numberInt`, `$numberLong`, `$numberDouble`: a string (else `JSON
+  reader expected a string but found 'X'.`) converted the way Java parses
+  numbers: an optional `+` or `-` and digits for the integers, nothing
+  else around them; for the double, white space around it is dropped,
+  `NaN`, `Infinity`, a sign, decimal digits with a point and exponent, and
+  one trailing `f`, `F`, `d` or `D` are accepted. A bad text fails with
+  `Exception converting value 'TEXT' to type java.lang.Integer` (`Long`,
+  `Double`).
+- `$oid`: a string of 24 hexadecimal digits (any case, kept lower case);
+  another length fails with `state should be: hexString has 24
+  characters`, a bad digit with `invalid hexadecimal character: [g]`.
+- `$date`: an integer (32 or 64 bit: milliseconds since 1970), a string
+  (a date, below; failure `Failed to parse string as a date`), or a
+  document `{"$numberLong": "MS"}`; anything else fails with `JSON reader
+  expected an integer or string but found 'X'.`.
+- `$undefined`: the word `true`, else `JSON reader requires $undefined to
+  have the value of true but found 'X'.`.
+A document whose first name is another `$` name is an ordinary document.
+
+**Dates in text.** `YYYY-MM-DD`, optionally followed by `T`, `HH:MM`,
+optionally `:SS`, optionally `.` and digits (cut to milliseconds), and then
+`Z` or `+HH:MM` / `-HH:MM` (the zone is required when a time is there;
+`+HHMM` fails). Date alone means midnight UTC. Months, days (leap years
+included), hours, minutes and seconds out of range fail.
+
+**Shell forms** (as a value): `NumberInt(`, `NumberLong(`, `ISODate(`,
+`ObjectId(` then an argument then `)`. A missing `(` fails with `JSON
+reader expected token type 'LEFT_PAREN' but found 'X'.`, a missing `)`
+with `... 'RIGHT_PAREN' but found 'X'.`.
+- `NumberInt(n)`: a 32 bit integer or a string; `NumberLong(n)`: a 32 or 64
+  bit integer or a string; anything else (a double, a bigger integer for
+  `NumberInt`, a word, `)`) fails with `JSON reader expected an integer or
+  a string but found 'X'.`; a string that does not parse (the Java integer
+  rules above) fails with `For input string: "TEXT"`.
+- `ISODate("text")`: a date as above, failing with `Failed to parse string
+  as a date: TEXT`; no argument gives the current time; any other argument
+  fails with `JSON reader expected a string but found 'X'.`.
+- `ObjectId("hex")`: as `$oid`; a non-string fails as above.
+
+Not covered: other shell and extended forms, hexadecimal floating point
+texts in `$numberDouble`, a backslash that ends the text, and signs inside
+`\u` escapes beyond being accepted.
 
 In Aerie: `meta.rs` (reader, writer, equality), the stack's fields in
 `inventory.rs`, the item's quality index and the quality names from the
