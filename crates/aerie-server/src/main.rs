@@ -17,6 +17,7 @@ mod account;
 mod cache;
 mod chains;
 mod changes;
+mod brain;
 mod chunk;
 mod collision;
 mod commands;

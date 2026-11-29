@@ -839,7 +839,7 @@ mod replay {
         m.activate();
         let mut sensor = Sensor::default();
         let mut st = States::default();
-        let dt = (1.0f32 / 30.0) as f64;
+        let _dt = (1.0f32 / 30.0) as f64;
         w.read_ground(&world);
         let no_path = c["no_path"].as_bool().unwrap_or(false);
         let first = c["first_tick"].as_i64().unwrap();

@@ -1,0 +1,1040 @@
+//! An NPC's brain (spec 41): the instruction tree of its role, run once per
+//! tick before its motion controller steers. Built from the expanded role
+//! tree (`aerie_assets::registries::npc_brain`). Semantics follow the
+//! official server: sensors and actions may fire "once" until the state
+//! changes, an instruction runs the first matching child (or all with
+//! `Continue`), `Random` picks a weighted child for a while, tree mode lets
+//! a parent continue past a child whose children all failed, action lists
+//! can be blocking (one action after the other) or atomic (all or none),
+//! states have sub-states and state changes can run transition actions
+//! first.
+
+use std::collections::HashMap;
+
+use serde_json::Value;
+
+use crate::walk::Steering;
+
+/// A state reference: the role's (main, sub, any sub) or a component's
+/// local one.
+#[derive(Clone, Debug, PartialEq)]
+pub enum StateRef {
+    Role { main: String, sub: String, any_sub: bool },
+    Local { component: String, sub: String },
+}
+
+fn state_ref(v: &Value) -> Option<StateRef> {
+    if let Some(c) = v.get("Local").and_then(Value::as_str) {
+        return Some(StateRef::Local {
+            component: c.to_owned(),
+            sub: v.get("Sub")?.as_str()?.to_owned(),
+        });
+    }
+    Some(StateRef::Role {
+        main: v.get("Main")?.as_str()?.to_owned(),
+        sub: v.get("Sub")?.as_str()?.to_owned(),
+        any_sub: v.get("DefaultSub").and_then(Value::as_bool).unwrap_or(false),
+    })
+}
+
+/// Random numbers the brain draws.
+pub trait Rng {
+    /// Uniform in [0, 1).
+    fn next(&mut self) -> f64;
+}
+
+/// What sensors and actions see and change outside the brain.
+pub trait World {
+    /// Plays (or clears, `None`) an animation in a slot.
+    fn play_animation(&mut self, _slot: &str, _animation: Option<&str>) {}
+}
+
+/// The role's states.
+#[derive(Clone, Debug, Default)]
+pub struct States {
+    pub main: String,
+    pub sub: String,
+    /// Component-local machines: id → (current sub-state, default, reset on
+    /// state change).
+    pub locals: HashMap<String, (String, String, bool)>,
+    need_clear_once: bool,
+    pub clear_head_motion: bool,
+    pub clear_body_motion: bool,
+    /// Transition actions to run (index into the transition lists).
+    running: Option<usize>,
+    /// (from, to) → transition list index.
+    edges: HashMap<(String, String), usize>,
+}
+
+impl States {
+    /// Sets the role's state (`clear_once` resets the "once" flags next tick).
+    pub fn set(&mut self, main: &str, sub: &str, clear_once: bool, skip_transition: bool) {
+        let old = std::mem::replace(&mut self.main, main.to_owned());
+        self.sub = sub.to_owned();
+        if clear_once {
+            self.need_clear_once = true;
+        }
+        if !skip_transition && old != main {
+            self.running = self.edges.get(&(old, main.to_owned())).copied();
+        }
+    }
+}
+
+/// Transition action lists by (from, to) state, highest priority first.
+#[derive(Clone, Debug, Default)]
+pub struct Transitions {
+    edges: HashMap<(String, String), usize>,
+    lists: Vec<Vec<(i64, usize)>>,
+    actions: Vec<Actions>,
+    current: Vec<usize>,
+}
+
+/// Things a sensor tells the motions and actions of its instruction.
+#[derive(Clone, Debug, Default)]
+pub struct Info {
+    pub position: Option<[f64; 3]>,
+}
+
+#[derive(Clone, Debug)]
+pub struct Sensor {
+    once: bool,
+    triggered: bool,
+    kind: SensorKind,
+    pub info: Info,
+}
+
+#[derive(Clone, Debug)]
+enum SensorKind {
+    Any,
+    Not(Box<Sensor>),
+    And(Vec<Sensor>),
+    Or(Vec<Sensor>),
+    State(StateRef),
+    /// A sensor type not supported yet: never matches.
+    Unsupported(String),
+}
+
+#[derive(Clone, Debug)]
+pub struct Action {
+    once: bool,
+    triggered: bool,
+    active: bool,
+    kind: ActionKind,
+}
+
+#[derive(Clone, Debug)]
+enum ActionKind {
+    Nothing,
+    State { to: StateRef, clear_once: bool, clear_head: bool, clear_body: bool },
+    ParentState { main: String, sub: String, clear_head: bool, clear_body: bool },
+    Timeout { delay: Delay, delay_after: bool, action: Option<Box<Action>> },
+    PlayAnimation { slot: String, animation: Option<String> },
+    Unsupported(String),
+}
+
+/// A random delay (the `Delay` range of an action).
+#[derive(Clone, Debug)]
+struct Delay {
+    range: [f64; 2],
+    left: f64,
+    delaying: bool,
+}
+
+impl Delay {
+    fn prepare(&mut self, rng: &mut dyn Rng) {
+        self.left = self.range[0] + rng.next() * (self.range[1] - self.range[0]);
+        self.delaying = false;
+    }
+
+    fn clear(&mut self) {
+        self.left = 0.0;
+        self.delaying = false;
+    }
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct Actions {
+    list: Vec<Action>,
+    blocking: bool,
+    atomic: bool,
+    index: usize,
+}
+
+/// A body motion (what the instruction steers the body with).
+#[derive(Clone, Debug)]
+pub enum Body {
+    Nothing,
+    Unsupported(String),
+}
+
+#[derive(Clone, Debug)]
+pub enum Head {
+    Unsupported(String),
+}
+
+#[derive(Clone, Debug)]
+struct Node {
+    sensor: Sensor,
+    children: Vec<usize>,
+    body: Option<Body>,
+    head: Option<Head>,
+    actions: Actions,
+    continue_after: bool,
+    weight: f64,
+    tree_mode: bool,
+    invert_tree_mode: bool,
+    parent_tree_step: Option<usize>,
+    random: Option<RandomPick>,
+}
+
+#[derive(Clone, Debug)]
+struct RandomPick {
+    reset_on_state_change: bool,
+    execute_for: [f64; 2],
+    timeout: f64,
+    current: Option<usize>,
+}
+
+/// A brain: the tree and what it is doing.
+#[derive(Clone, Debug)]
+pub struct Brain {
+    nodes: Vec<Node>,
+    root: usize,
+    pub states: States,
+    pub transitions: Transitions,
+    tree_mode_step: Option<usize>,
+    next_body: Option<usize>,
+    next_head: Option<usize>,
+    last_body: Option<usize>,
+    last_head: Option<usize>,
+    /// Actions waiting out a delay (node, action index).
+    delaying: Vec<(usize, usize)>,
+    /// Component types the tree uses that are not supported yet.
+    pub unsupported: Vec<String>,
+}
+
+// ---- building ---------------------------------------------------------------
+
+fn b(v: &Value, k: &str, d: bool) -> bool {
+    v.get(k).and_then(Value::as_bool).unwrap_or(d)
+}
+
+fn range(v: Option<&Value>, d: [f64; 2]) -> [f64; 2] {
+    match v {
+        Some(Value::Array(a)) if a.len() == 2 => [a[0].as_f64().unwrap_or(d[0]), a[1].as_f64().unwrap_or(d[1])],
+        Some(x) if x.is_number() => {
+            let n = x.as_f64().unwrap_or(d[0]);
+            [n, n]
+        }
+        _ => d,
+    }
+}
+
+struct Builder<'a> {
+    nodes: Vec<Node>,
+    unsupported: &'a mut Vec<String>,
+}
+
+impl Builder<'_> {
+    fn note(&mut self, what: &str, ty: &str) -> String {
+        let s = format!("{what} {ty}");
+        if !self.unsupported.contains(&s) {
+            self.unsupported.push(s.clone());
+        }
+        s
+    }
+
+    fn sensor(&mut self, v: Option<&Value>) -> Sensor {
+        let Some(v) = v.filter(|v| v.is_object()) else {
+            return Sensor { once: false, triggered: false, kind: SensorKind::Any, info: Info::default() };
+        };
+        let ty = v.get("Type").and_then(Value::as_str).unwrap_or("");
+        let kind = match ty {
+            "Any" => SensorKind::Any,
+            "Not" => SensorKind::Not(Box::new(self.sensor(v.get("Sensor")))),
+            "And" | "Or" => {
+                let list: Vec<Sensor> = v
+                    .get("Sensors")
+                    .and_then(Value::as_array)
+                    .into_iter()
+                    .flatten()
+                    .map(|s| self.sensor(Some(s)))
+                    .collect();
+                if ty == "And" { SensorKind::And(list) } else { SensorKind::Or(list) }
+            }
+            "State" => match v.get("State").and_then(state_ref) {
+                Some(s) => SensorKind::State(s),
+                None => SensorKind::Unsupported(self.note("sensor", "State (bad state)")),
+            },
+            other => SensorKind::Unsupported(self.note("sensor", other)),
+        };
+        Sensor { once: b(v, "Once", false), triggered: false, kind, info: Info::default() }
+    }
+
+    fn action(&mut self, v: &Value) -> Action {
+        let ty = v.get("Type").and_then(Value::as_str).unwrap_or("");
+        let kind = match ty {
+            "Nothing" => ActionKind::Nothing,
+            "State" => match v.get("State").and_then(state_ref) {
+                Some(to) => ActionKind::State {
+                    to,
+                    clear_once: b(v, "ClearState", true),
+                    clear_head: b(v, "ClearHeadMotion", true),
+                    clear_body: b(v, "ClearBodyMotion", true),
+                },
+                None => ActionKind::Unsupported(self.note("action", "State (bad state)")),
+            },
+            "ParentState" => match v.get("State") {
+                Some(s) => ActionKind::ParentState {
+                    main: s.get("Main").and_then(Value::as_str).unwrap_or("").to_owned(),
+                    sub: s.get("Sub").and_then(Value::as_str).unwrap_or("Default").to_owned(),
+                    clear_head: b(v, "ClearHeadMotion", true),
+                    clear_body: b(v, "ClearBodyMotion", true),
+                },
+                None => ActionKind::Unsupported(self.note("action", "ParentState")),
+            },
+            "Timeout" => ActionKind::Timeout {
+                delay: Delay { range: range(v.get("Delay"), [1.0, 1.0]), left: 0.0, delaying: false },
+                delay_after: b(v, "DelayAfter", false),
+                action: v.get("Action").filter(|a| a.is_object()).map(|a| Box::new(self.action(a))),
+            },
+            "PlayAnimation" => ActionKind::PlayAnimation {
+                slot: v.get("Slot").and_then(Value::as_str).unwrap_or("Status").to_owned(),
+                animation: v.get("Animation").and_then(Value::as_str).map(str::to_owned),
+            },
+            other => ActionKind::Unsupported(self.note("action", other)),
+        };
+        Action { once: b(v, "Once", false), triggered: false, active: false, kind }
+    }
+
+    fn actions(&mut self, v: Option<&Value>, blocking: bool, atomic: bool) -> Actions {
+        // `Actions` is a list, or an action list object with `Actions`.
+        let list = match v {
+            Some(Value::Array(a)) => a.iter().map(|x| self.action(x)).collect(),
+            Some(Value::Object(o)) => o
+                .get("Actions")
+                .or_else(|| o.get("Content"))
+                .and_then(Value::as_array)
+                .into_iter()
+                .flatten()
+                .map(|x| self.action(x))
+                .collect(),
+            _ => Vec::new(),
+        };
+        Actions { list, blocking, atomic, index: 0 }
+    }
+
+    fn body(&mut self, v: Option<&Value>) -> Option<Body> {
+        let v = v.filter(|v| v.is_object())?;
+        let ty = v.get("Type").and_then(Value::as_str).unwrap_or("");
+        Some(match ty {
+            "Nothing" => Body::Nothing,
+            other => Body::Unsupported(self.note("body motion", other)),
+        })
+    }
+
+    fn head(&mut self, v: Option<&Value>) -> Option<Head> {
+        let v = v.filter(|v| v.is_object())?;
+        let ty = v.get("Type").and_then(Value::as_str).unwrap_or("");
+        Some(Head::Unsupported(self.note("head motion", ty)))
+    }
+
+    fn node(&mut self, v: &Value) -> usize {
+        let sensor = self.sensor(v.get("Sensor"));
+        let random = (v.get("Type").and_then(Value::as_str) == Some("Random")).then(|| RandomPick {
+            reset_on_state_change: b(v, "ResetOnStateChange", true),
+            execute_for: range(v.get("ExecuteFor"), [f64::MAX, f64::MAX]),
+            timeout: 0.0,
+            current: None,
+        });
+        let children: Vec<usize> = v
+            .get("Instructions")
+            .and_then(Value::as_array)
+            .into_iter()
+            .flatten()
+            .filter(|x| x.is_object())
+            .map(|x| self.node(x))
+            .collect();
+        let (body, head, actions) = if children.is_empty() && v.get("Instructions").is_none() {
+            (
+                self.body(v.get("BodyMotion")),
+                self.head(v.get("HeadMotion")),
+                self.actions(v.get("Actions"), b(v, "ActionsBlocking", false), b(v, "ActionsAtomic", false)),
+            )
+        } else {
+            (None, None, Actions::default())
+        };
+        let node = Node {
+            sensor,
+            children,
+            body,
+            head,
+            actions,
+            continue_after: b(v, "Continue", false),
+            weight: v.get("Weight").and_then(Value::as_f64).unwrap_or(1.0),
+            tree_mode: b(v, "TreeMode", false),
+            invert_tree_mode: b(v, "InvertTreeModeResult", false),
+            parent_tree_step: None,
+            random,
+        };
+        self.nodes.push(node);
+        self.nodes.len() - 1
+    }
+}
+
+impl Brain {
+    /// Builds the brain of an expanded role tree.
+    pub fn build(role: &Value, rng: &mut dyn Rng) -> Brain {
+        let mut unsupported = Vec::new();
+        let mut bld = Builder { nodes: Vec::new(), unsupported: &mut unsupported };
+        let children: Vec<usize> = role
+            .get("Instructions")
+            .and_then(Value::as_array)
+            .into_iter()
+            .flatten()
+            .filter(|x| x.is_object())
+            .map(|x| bld.node(x))
+            .collect();
+        let root = Node {
+            sensor: Sensor { once: false, triggered: false, kind: SensorKind::Any, info: Info::default() },
+            children,
+            body: None,
+            head: None,
+            actions: Actions::default(),
+            continue_after: false,
+            weight: 1.0,
+            tree_mode: false,
+            invert_tree_mode: false,
+            parent_tree_step: None,
+            random: None,
+        };
+        bld.nodes.push(root);
+        let root = bld.nodes.len() - 1;
+        // Transitions.
+        let mut t = Transitions::default();
+        let all_states = main_states(role);
+        for entry in role.get("StateTransitions").and_then(Value::as_array).into_iter().flatten() {
+            let list = bld.actions(entry.get("Actions"), true, false);
+            t.actions.push(list);
+            let li = t.actions.len() - 1;
+            for edge in entry.get("States").and_then(Value::as_array).into_iter().flatten() {
+                let prio = edge.get("Priority").and_then(Value::as_i64).unwrap_or(0);
+                let names = |k: &str| -> Vec<String> {
+                    match edge.get(k).and_then(Value::as_array) {
+                        Some(a) if !a.is_empty() => a.iter().filter_map(|x| x.as_str().map(str::to_owned)).collect(),
+                        _ => all_states.clone(),
+                    }
+                };
+                for from in names("From") {
+                    for to in names("To") {
+                        if from == to {
+                            continue;
+                        }
+                        let e = (from.clone(), to.clone());
+                        let idx = *t.edges.entry(e).or_insert_with(|| {
+                            t.lists.push(Vec::new());
+                            t.current.push(0);
+                            t.lists.len() - 1
+                        });
+                        let l = &mut t.lists[idx];
+                        let at = l.iter().position(|(p, _)| prio > *p).unwrap_or(l.len());
+                        l.insert(at, (prio, li));
+                    }
+                }
+            }
+        }
+        let start = role.get("StartState").and_then(Value::as_str).unwrap_or("start");
+        let (main, sub) = start.split_once('.').unwrap_or((start, "Default"));
+        let mut brain = Brain {
+            nodes: bld.nodes,
+            root,
+            states: States { main: main.to_owned(), sub: sub.to_owned(), edges: t.edges.clone(), ..States::default() },
+            transitions: t,
+            tree_mode_step: None,
+            next_body: None,
+            next_head: None,
+            last_body: None,
+            last_head: None,
+            delaying: Vec::new(),
+            unsupported,
+        };
+        brain.collect_locals(role);
+        brain.register(rng);
+        brain
+    }
+
+    fn collect_locals(&mut self, v: &Value) {
+        match v {
+            Value::Object(o) => {
+                if let Some(c) = o.get("$Component") {
+                    let id = c.get("Id").and_then(Value::as_str).unwrap_or("").to_owned();
+                    let d = c.get("DefaultState").and_then(Value::as_str).unwrap_or("").to_owned();
+                    let reset = c.get("ResetOnStateChange").and_then(Value::as_bool).unwrap_or(false);
+                    self.states.locals.insert(id, (d.clone(), d, reset));
+                }
+                o.values().for_each(|x| self.collect_locals(x));
+            }
+            Value::Array(a) => a.iter().for_each(|x| self.collect_locals(x)),
+            _ => {}
+        }
+    }
+
+    /// Prepares delays the way actions do when they register.
+    fn register(&mut self, rng: &mut dyn Rng) {
+        for n in &mut self.nodes {
+            for a in &mut n.actions.list {
+                register_action(a, rng);
+            }
+        }
+        for l in &mut self.transitions.actions {
+            for a in &mut l.list {
+                register_action(a, rng);
+            }
+        }
+    }
+}
+
+fn register_action(a: &mut Action, rng: &mut dyn Rng) {
+    if let ActionKind::Timeout { delay, delay_after, action } = &mut a.kind {
+        if *delay_after {
+            delay.clear();
+        } else {
+            delay.prepare(rng);
+        }
+        if let Some(x) = action {
+            register_action(x, rng);
+        }
+    }
+}
+
+/// Every main state the role names (for transitions from/to "any").
+fn main_states(role: &Value) -> Vec<String> {
+    let mut out = vec!["start".to_owned()];
+    fn walk(v: &Value, out: &mut Vec<String>) {
+        match v {
+            Value::Object(o) => {
+                if let Some(m) = o.get("Main").and_then(Value::as_str)
+                    && !m.is_empty()
+                    && !out.iter().any(|x| x == m)
+                {
+                    out.push(m.to_owned());
+                }
+                o.values().for_each(|x| walk(x, out));
+            }
+            Value::Array(a) => a.iter().for_each(|x| walk(x, out)),
+            _ => {}
+        }
+    }
+    walk(role, &mut out);
+    if let Some(s) = role.get("StartState").and_then(Value::as_str) {
+        let m = s.split('.').next().unwrap_or(s).to_owned();
+        if !out.contains(&m) {
+            out.push(m);
+        }
+    }
+    out
+}
+
+// ---- running ----------------------------------------------------------------
+
+struct Run<'a> {
+    states: &'a mut States,
+    world: &'a mut dyn World,
+    rng: &'a mut dyn Rng,
+    dt: f64,
+    delaying: &'a mut Vec<(usize, usize)>,
+    node: usize,
+}
+
+impl Sensor {
+    fn matches(&mut self, r: &mut Run) -> bool {
+        let base = !self.once || !self.triggered;
+        match &mut self.kind {
+            SensorKind::Any => base,
+            SensorKind::Not(s) => base && !s.matches(r),
+            SensorKind::And(list) => {
+                if !base || list.is_empty() {
+                    return false;
+                }
+                for s in list.iter_mut() {
+                    if !s.matches(r) {
+                        return false;
+                    }
+                }
+                true
+            }
+            SensorKind::Or(list) => {
+                if !base {
+                    return false;
+                }
+                let mut any = false;
+                for s in list.iter_mut() {
+                    if s.matches(r) {
+                        any = true;
+                    }
+                }
+                any
+            }
+            SensorKind::State(StateRef::Role { main, sub, any_sub }) => {
+                base && r.states.main == *main && (*any_sub || r.states.sub == *sub)
+            }
+            SensorKind::State(StateRef::Local { component, sub }) => {
+                base && r.states.locals.get(component).is_some_and(|l| l.0 == *sub)
+            }
+            SensorKind::Unsupported(_) => false,
+        }
+    }
+
+    fn set_once(&mut self) {
+        self.triggered = true;
+    }
+
+    fn clear_once(&mut self) {
+        self.triggered = false;
+        match &mut self.kind {
+            SensorKind::Not(s) => s.clear_once(),
+            SensorKind::And(l) | SensorKind::Or(l) => l.iter_mut().for_each(Sensor::clear_once),
+            _ => {}
+        }
+    }
+}
+
+impl Action {
+    fn can_execute(&mut self, r: &mut Run, index: usize) -> bool {
+        let base = !self.once || !self.triggered;
+        match &mut self.kind {
+            ActionKind::Timeout { delay, action, .. } => {
+                if base && action.as_mut().is_none_or(|a| a.can_execute(r, index)) {
+                    if !delay.delaying && delay.left > 0.0 {
+                        delay.delaying = true;
+                        r.delaying.push((r.node, index));
+                    }
+                    !delay.delaying
+                } else {
+                    false
+                }
+            }
+            ActionKind::Unsupported(_) => false,
+            _ => base,
+        }
+    }
+
+    fn execute(&mut self, r: &mut Run) -> bool {
+        self.triggered = true;
+        match &mut self.kind {
+            ActionKind::Nothing | ActionKind::Unsupported(_) => {}
+            ActionKind::State { to, clear_once, clear_head, clear_body } => match to {
+                StateRef::Local { component, sub } => {
+                    if let Some(l) = r.states.locals.get_mut(component) {
+                        l.0 = sub.clone();
+                    }
+                }
+                StateRef::Role { main, sub, .. } => {
+                    r.states.clear_head_motion = *clear_head;
+                    r.states.clear_body_motion = *clear_body;
+                    let (m, s) = (main.clone(), sub.clone());
+                    r.states.set(&m, &s, *clear_once, false);
+                }
+            },
+            ActionKind::ParentState { main, sub, clear_head, clear_body } => {
+                r.states.clear_head_motion = *clear_head;
+                r.states.clear_body_motion = *clear_body;
+                let (m, s) = (main.clone(), sub.clone());
+                r.states.set(&m, &s, true, false);
+            }
+            ActionKind::Timeout { delay, action, .. } => {
+                if let Some(a) = action {
+                    a.execute(r);
+                }
+                delay.prepare(r.rng);
+            }
+            ActionKind::PlayAnimation { slot, animation } => {
+                r.world.play_animation(slot, animation.as_deref());
+            }
+        }
+        true
+    }
+
+    fn clear_once(&mut self, rng: &mut dyn Rng) {
+        self.triggered = false;
+        if let ActionKind::Timeout { delay, delay_after, action } = &mut self.kind {
+            if *delay_after {
+                delay.clear();
+            } else {
+                delay.prepare(rng);
+            }
+            if let Some(a) = action {
+                a.clear_once(rng);
+            }
+        }
+    }
+
+    fn is_busy(&self) -> bool {
+        matches!(&self.kind, ActionKind::Timeout { delay, .. } if delay.delaying)
+    }
+}
+
+impl Actions {
+    fn can_execute(&mut self, r: &mut Run) -> bool {
+        if self.list.is_empty() {
+            return false;
+        }
+        if self.blocking {
+            if self.index >= self.list.len() {
+                self.index = 0;
+            }
+            let i = self.index;
+            return self.list[i].can_execute(r, i);
+        }
+        for i in 0..self.list.len() {
+            if self.list[i].can_execute(r, i) {
+                if !self.atomic {
+                    return true;
+                }
+            } else if self.atomic {
+                return false;
+            }
+        }
+        self.atomic
+    }
+
+    fn execute(&mut self, r: &mut Run) -> bool {
+        if self.blocking {
+            let i = self.index;
+            let a = &mut self.list[i];
+            if !a.can_execute(r, i) {
+                return false;
+            }
+            a.active = true;
+            if !a.execute(r) {
+                return false;
+            }
+            a.active = false;
+            self.index += 1;
+            return self.index >= self.list.len();
+        }
+        for i in 0..self.list.len() {
+            if self.list[i].can_execute(r, i) {
+                self.list[i].active = true;
+                self.list[i].execute(r);
+            } else if self.list[i].active {
+                self.list[i].active = false;
+            }
+        }
+        true
+    }
+
+    fn completed_run(&mut self) -> bool {
+        if self.index >= self.list.len() {
+            self.index = 0;
+            true
+        } else {
+            false
+        }
+    }
+
+    fn clear_once(&mut self, rng: &mut dyn Rng) {
+        for a in &mut self.list {
+            a.clear_once(rng);
+        }
+        self.index = 0;
+    }
+}
+
+impl Brain {
+    fn matches(&mut self, n: usize, r: &mut Run) -> bool {
+        r.node = n;
+        if self.nodes[n].sensor.matches(r) {
+            let node = &self.nodes[n];
+            if !node.tree_mode && !node.continue_after && !node.invert_tree_mode
+                && let Some(t) = self.tree_mode_step
+                && self.nodes[t].tree_mode
+            {
+                self.nodes[t].continue_after = false;
+            }
+            true
+        } else {
+            false
+        }
+    }
+
+    fn on_matched(&mut self, n: usize) {
+        let node = &mut self.nodes[n];
+        if node.tree_mode || node.invert_tree_mode {
+            node.parent_tree_step = std::mem::replace(&mut self.tree_mode_step, Some(n));
+            if self.nodes[n].tree_mode {
+                self.nodes[n].continue_after = true;
+            }
+        }
+    }
+
+    fn on_completed(&mut self, n: usize) {
+        let node = &self.nodes[n];
+        if node.tree_mode || node.invert_tree_mode {
+            let parent = node.parent_tree_step;
+            let notify = node.continue_after == node.invert_tree_mode;
+            self.tree_mode_step = parent;
+            if let Some(p) = parent {
+                if notify && self.nodes[p].tree_mode {
+                    self.nodes[p].continue_after = false;
+                }
+                self.nodes[n].parent_tree_step = None;
+            }
+        }
+    }
+
+    fn execute(&mut self, n: usize, r: &mut Run) {
+        if let Some(pick) = self.nodes[n].random.clone() {
+            self.execute_random(n, pick, r);
+            return;
+        }
+        if self.nodes[n].children.is_empty() {
+            let has_head = self.nodes[n].head.is_some();
+            let has_body = self.nodes[n].body.is_some();
+            if has_head && self.next_head.is_none() {
+                self.next_head = Some(n);
+            }
+            if has_body && self.next_body.is_none() {
+                self.next_body = Some(n);
+            }
+            r.node = n;
+            let mut acts = std::mem::take(&mut self.nodes[n].actions);
+            if acts.can_execute(r) {
+                acts.execute(r);
+            }
+            self.nodes[n].actions = acts;
+            if !has_head && !has_body {
+                self.nodes[n].sensor.set_once();
+            }
+        } else {
+            let children = self.nodes[n].children.clone();
+            for c in children {
+                if self.matches(c, r) {
+                    self.on_matched(c);
+                    self.execute(c, r);
+                    self.on_completed(c);
+                    if !self.nodes[c].continue_after {
+                        break;
+                    }
+                }
+            }
+            self.nodes[n].sensor.set_once();
+        }
+    }
+
+    fn execute_random(&mut self, n: usize, mut pick: RandomPick, r: &mut Run) {
+        let children = self.nodes[n].children.clone();
+        if children.is_empty() {
+            return;
+        }
+        pick.timeout -= r.dt;
+        if pick.timeout <= 0.0 || pick.current.is_none() {
+            let sum: f64 = children.iter().map(|c| self.nodes[*c].weight).sum();
+            let mut x = r.rng.next().min(0.99999) * sum;
+            let mut chosen = None;
+            for c in &children {
+                x -= self.nodes[*c].weight;
+                if x <= 9.99999999995449e-6 {
+                    chosen = Some(*c);
+                    break;
+                }
+            }
+            pick.current = chosen;
+            pick.timeout = pick.execute_for[0] + r.rng.next() * (pick.execute_for[1] - pick.execute_for[0]);
+        }
+        self.nodes[n].random = Some(pick.clone());
+        if let Some(c) = pick.current
+            && self.matches(c, r)
+        {
+            self.on_matched(c);
+            self.execute(c, r);
+            self.on_completed(c);
+        }
+    }
+
+    fn clear_once(&mut self, rng: &mut dyn Rng) {
+        for n in &mut self.nodes {
+            n.sensor.clear_once();
+            n.actions.clear_once(rng);
+            if let Some(p) = &mut n.random
+                && p.reset_on_state_change
+            {
+                p.current = None;
+            }
+        }
+        for l in &mut self.transitions.actions {
+            l.clear_once(rng);
+        }
+    }
+
+    /// Runs the transition actions of a state change; `true` while they run.
+    fn run_transition(&mut self, r: &mut Run) -> bool {
+        let Some(edge) = r.states.running else {
+            return false;
+        };
+        let lists = self.transitions.lists[edge].clone();
+        let mut cur = self.transitions.current[edge];
+        if cur >= lists.len() {
+            cur = 0;
+        }
+        let li = lists[cur].1;
+        let mut acts = std::mem::take(&mut self.transitions.actions[li]);
+        let mut done = false;
+        if acts.can_execute(r) && acts.execute(r) && acts.completed_run() {
+            cur += 1;
+            if cur >= lists.len() {
+                cur = 0;
+                done = true;
+            }
+        }
+        self.transitions.actions[li] = acts;
+        self.transitions.current[edge] = cur;
+        if done {
+            for (_, li) in &lists {
+                let mut acts = std::mem::take(&mut self.transitions.actions[*li]);
+                acts.clear_once(r.rng);
+                self.transitions.actions[*li] = acts;
+            }
+            r.states.running = None;
+            return false;
+        }
+        true
+    }
+
+    /// The instruction steering the body this tick, if any.
+    pub fn body_motion(&self) -> Option<&Body> {
+        self.last_body.and_then(|n| self.nodes[n].body.as_ref())
+    }
+
+    /// One tick (before the motion controller steers): clear "once" flags
+    /// after a state change, run the transition actions or the tree, pick
+    /// the motions, wait out delays. Body and head steering are filled by
+    /// the motions (not yet: only `Nothing`, which clears them).
+    pub fn tick(&mut self, dt: f64, world: &mut dyn World, rng: &mut dyn Rng, body: &mut Steering, _head: &mut Steering) {
+        if self.states.need_clear_once {
+            self.states.need_clear_once = false;
+            self.clear_once(rng);
+            for l in self.states.locals.values_mut() {
+                if l.2 {
+                    l.0 = l.1.clone();
+                }
+            }
+        }
+        let mut states = std::mem::take(&mut self.states);
+        let mut delaying = std::mem::take(&mut self.delaying);
+        let mut r = Run {
+            states: &mut states,
+            world,
+            rng,
+            dt,
+            delaying: &mut delaying,
+            node: 0,
+        };
+        let in_transition = self.run_transition(&mut r);
+        if !in_transition {
+            self.next_body = None;
+            self.next_head = None;
+            let root = self.root;
+            self.execute(root, &mut r);
+        } else {
+            if r.states.clear_head_motion {
+                self.next_head = None;
+            }
+            if r.states.clear_body_motion {
+                self.next_body = None;
+            }
+        }
+        self.last_body = self.next_body;
+        self.last_head = self.next_head;
+        if let Some(Body::Nothing) = self.body_motion() {
+            body.clear();
+        }
+        // Delays tick after the behaviour.
+        delaying.retain(|(n, i)| {
+            let busy = |a: &mut Action| -> bool {
+                if let ActionKind::Timeout { delay, .. } = &mut a.kind {
+                    if !delay.delaying {
+                        return false;
+                    }
+                    delay.left -= dt;
+                    if delay.left <= 0.0 {
+                        delay.delaying = false;
+                    }
+                    delay.delaying
+                } else {
+                    false
+                }
+            };
+            self.nodes.get_mut(*n).and_then(|x| x.actions.list.get_mut(*i)).is_some_and(busy)
+        });
+        self.delaying = delaying;
+        self.states = states;
+    }
+
+    /// Whether any action is waiting out a delay.
+    pub fn busy(&self) -> bool {
+        self.nodes.iter().any(|n| n.actions.list.iter().any(Action::is_busy))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    struct Fixed(f64);
+    impl Rng for Fixed {
+        fn next(&mut self) -> f64 {
+            self.0
+        }
+    }
+
+    #[derive(Default)]
+    struct Log(Vec<String>);
+    impl World for Log {
+        fn play_animation(&mut self, slot: &str, a: Option<&str>) {
+            self.0.push(format!("{slot}:{}", a.unwrap_or("-")));
+        }
+    }
+
+    /// Idle → after a 1 s timeout → Sleep, with the transition's animation
+    /// played first.
+    #[test]
+    fn states_timeouts_and_transitions() {
+        let role = json!({
+            "StartState": "Idle",
+            "Instructions": [
+                {"Sensor": {"Type": "State", "State": {"Main": "Idle", "Sub": "Default", "DefaultSub": true}},
+                 "ActionsBlocking": true,
+                 "Actions": [
+                    {"Type": "Timeout", "Delay": [1.0, 1.0]},
+                    {"Type": "State", "State": {"Main": "Sleep", "Sub": "Default", "DefaultSub": true}}]},
+                {"Sensor": {"Type": "State", "State": {"Main": "Sleep", "Sub": "Default", "DefaultSub": true}},
+                 "BodyMotion": {"Type": "Nothing"}}
+            ],
+            "StateTransitions": [
+                {"States": [{"From": ["Idle"], "To": ["Sleep"]}],
+                 "Actions": [{"Type": "PlayAnimation", "Slot": "Status", "Animation": "Laydown"}]}
+            ]
+        });
+        let mut rng = Fixed(0.0);
+        let mut brain = Brain::build(&role, &mut rng);
+        assert!(brain.unsupported.is_empty(), "{:?}", brain.unsupported);
+        let mut log = Log::default();
+        let (mut body, mut head) = (Steering::default(), Steering::default());
+        let dt = 1.0 / 30.0;
+        let mut ticks = 0;
+        while brain.states.main == "Idle" {
+            brain.tick(dt, &mut log, &mut rng, &mut body, &mut head);
+            ticks += 1;
+            assert!(ticks < 100);
+        }
+        // 1 s of delay, then the state action the tick after.
+        assert!((30..=33).contains(&ticks), "{ticks}");
+        assert!(log.0.is_empty());
+        brain.tick(dt, &mut log, &mut rng, &mut body, &mut head);
+        assert_eq!(log.0, vec!["Status:Laydown"]);
+        brain.tick(dt, &mut log, &mut rng, &mut body, &mut head);
+        assert!(matches!(brain.body_motion(), Some(Body::Nothing)));
+    }
+}
