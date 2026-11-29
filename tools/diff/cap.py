@@ -3,6 +3,7 @@ example decodes every packet with one of the wanted ids."""
 import subprocess,pathlib,os
 ROOT=pathlib.Path(__file__).resolve().parents[2]
 def _dump():
+    if os.environ.get('DUMP'): return os.environ['DUMP']
     for profile in ('release','fast','debug'):
         p=ROOT/'target'/profile/'examples'/'dump'
         if p.exists(): return str(p)
