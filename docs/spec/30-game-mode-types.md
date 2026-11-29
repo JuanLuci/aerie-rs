@@ -116,8 +116,9 @@ are tested alone.
   block processing, interaction overrides, movement configurations by name,
   HUD parts, voice channels, camera lock, spectating, item drop rules.
 - "Respond to hit" for creative players and the creative eraser refresh.
-- A player who joins in creative should get the invulnerable marker in
-  its entity view; the join is not changed here.
+- A game mode swap chain when a player joins: the official server sends
+  none (checked with a creative rejoin and an adventure join), so Aerie
+  sends none either; the join's packets are in spec 05.
 - Death and hardcore rules, entering a type on death.
 
 ## Checked against the official server

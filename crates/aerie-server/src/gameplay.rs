@@ -37,6 +37,8 @@ pub struct Config {
     /// The movement settings of a creative and of an adventure player.
     pub creative_movement: Option<Vec<u8>>,
     pub adventure_movement: Option<Vec<u8>>,
+    /// The builder tools' sound set (`BuilderToolsSetSoundSet`).
+    pub creative_sound_set: Option<Vec<u8>>,
 }
 
 /// The world's gameplay configuration.
@@ -87,6 +89,7 @@ impl Gameplay {
                 TIME_SETTINGS => slot.time = bytes,
                 crate::join::MOVEMENT_SETTINGS => slot.creative_movement = bytes,
                 crate::gamemode::MOVEMENT_ADVENTURE => slot.adventure_movement = bytes,
+                crate::join::CREATIVE_SOUND_SET => slot.creative_sound_set = bytes,
                 _ => {}
             }
         }
@@ -122,6 +125,9 @@ impl Gameplay {
             c.adventure_movement = c
                 .adventure_movement
                 .or_else(|| d.adventure_movement.clone());
+            c.creative_sound_set = c
+                .creative_sound_set
+                .or_else(|| d.creative_sound_set.clone());
         }
         c
     }

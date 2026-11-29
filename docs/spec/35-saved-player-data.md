@@ -53,18 +53,13 @@ against the official server).
 
 ## Not done yet
 
-- The join of a creative player sends more on the official server than
-  Aerie does (also for a world whose default mode is creative): the
-  builder tools sound set, the empty list of enabled builder tools and the
-  game mode swap chain with its later cancel. The builder tools sound set
-  and tools list are sent to every player on the official server, not only
-  creative ones.
-- A creative player that rejoins below full health: the official server
-  has it at exactly its normal maximum (100 for health) in its second
-  entity update, Aerie adds the creative regeneration on top (140 with
-  health 40). It looks like the same creative-join gap as above (the
-  creative effect's maximum modifiers); not looked into further. Rejoining
-  in adventure, or in creative with full health, matches.
+- (Done in issue 95, spec 05.) The join of a creative player and the
+  rejoin below full health: the builder tools sound set and the empty
+  tools list (every player), the invulnerable marker and the name plate of
+  a returning player in the entity updates, and the stats tick before the
+  second update (a creative player's health regeneration shows there:
+  100, not 40 and not 140). The official server sends no game mode swap
+  chain at join, whatever the mode.
 - A new player's spawn rotation (the official one faces yaw 3 pi / 2) and
   the orientation in its spawn teleport (issue 75).
 - Position is still appended to `players.txt` on leave only (not with the
