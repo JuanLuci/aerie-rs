@@ -1,4 +1,4 @@
-//! The teleport commands (spec 30): `/tp` in all its forms, `/spawn` and
+//! The teleport commands (spec 31): `/tp` in all its forms, `/spawn` and
 //! `/warp`, the per-player teleport history and the saved warps.
 //!
 //! Words, types and counts were checked by `commands`; what reaches `run`
