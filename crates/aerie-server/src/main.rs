@@ -564,16 +564,22 @@ async fn main() -> Result<()> {
         match zip {
             Some(zip) => {
                 let started = std::time::Instant::now();
-                // `--worldgen-threads N` (2 by default): each keeps its own
-                // copy of the generator (about 500 MB).
+                // `--worldgen-threads N`; by default one fewer than the
+                // machine's cores (at least one).
                 let threads = arg(&args, "--worldgen-threads")
                     .and_then(|n| n.parse().ok())
-                    .unwrap_or(2);
+                    .unwrap_or_else(|| {
+                        std::thread::available_parallelism()
+                            .map_or(1, |n| n.get().saturating_sub(1).max(1))
+                    });
+                let world =
+                    PathBuf::from(arg(&args, "--world").unwrap_or_else(|| "aerie-world".into()));
                 match crate::terrain::Real::start(
                     zip,
                     settings.seed,
                     settings.hub.generator_blocks(),
                     threads,
+                    Some(&world),
                 ) {
                     Ok(()) => info!(
                         "world generator ready in {:?} (seed {})",

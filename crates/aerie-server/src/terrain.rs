@@ -107,19 +107,27 @@ impl Real {
         seed: u64,
         blocks: HashMap<String, (i32, BlockFacts)>,
         threads: usize,
+        world: Option<&std::path::Path>,
     ) -> anyhow::Result<()> {
+        // Made columns are kept with the world, per generator version and
+        // seed: a column is made once in the world's life.
+        let store = world.map(|w| w.join("terrain").join(format!("v{STORE_VERSION}-{seed}")));
+        if let Some(d) = &store {
+            std::fs::create_dir_all(d)?;
+        }
         let (tx, rx) = mpsc::channel::<(i32, i32)>();
         let rx = Arc::new(Mutex::new(rx));
         let making: Arc<Making> = Arc::default();
         let blocks = Arc::new(blocks);
         let (ready_tx, ready_rx) = mpsc::channel();
         for n in 0..threads.max(1) {
-            let (assets, blocks, rx, ready_tx, making) = (
+            let (assets, blocks, rx, ready_tx, making, store) = (
                 assets.clone(),
                 blocks.clone(),
                 rx.clone(),
                 ready_tx.clone(),
                 making.clone(),
+                store.clone(),
             );
             std::thread::Builder::new()
                 .name(format!("worldgen-{n}"))
@@ -148,9 +156,35 @@ impl Real {
                     );
                     // Generator block numbers to the world's block ids.
                     let mut ids: Vec<Option<i32>> = Vec::new();
+                    // World block ids to keys, for the files.
+                    let mut keys: Vec<String> = Vec::new();
+                    for (k, (id, _)) in blocks.iter() {
+                        let i = *id as usize;
+                        if keys.len() <= i {
+                            keys.resize(i + 1, String::new());
+                        }
+                        keys[i] = k.clone();
+                    }
+                    let file =
+                        |cx: i32, cz: i32| store.as_ref().map(|d| d.join(format!("{cx}.{cz}.bin")));
+                    let keep = |cx: i32, cz: i32, packed: Vec<Cached>| {
+                        let mut cache = self::sections().lock().unwrap();
+                        for (y, c) in packed.into_iter().enumerate() {
+                            cache.insert((seed, cx, y as i32, cz), c);
+                        }
+                    };
                     loop {
                         let next = rx.lock().unwrap().recv();
                         let Ok((cx, cz)) = next else { break };
+                        let saved = file(cx, cz)
+                            .and_then(|f| std::fs::read(f).ok())
+                            .and_then(|b| read_column(&b, |k| blocks.get(k).map(|(id, _)| *id)));
+                        if let Some(packed) = saved {
+                            keep(cx, cz, packed);
+                            making.0.lock().unwrap().remove(&(cx, cz));
+                            making.1.notify_all();
+                            continue;
+                        }
                         let sections = match w.chunk_surface(cx, cz, &facts, None) {
                             Ok(c) => to_sections(&c, |b| {
                                 let i = b as usize;
@@ -175,12 +209,16 @@ impl Real {
                             }
                         };
                         w.forget();
-                        {
-                            let mut cache = self::sections().lock().unwrap();
-                            for (y, s) in sections.iter().enumerate() {
-                                cache.insert((seed, cx, y as i32, cz), pack(s));
+                        let packed: Vec<Cached> = sections.iter().map(pack).collect();
+                        if let Some(f) = file(cx, cz) {
+                            let bytes = write_column(&packed, |id| {
+                                keys.get(id as usize).map_or("", String::as_str)
+                            });
+                            if let Err(e) = std::fs::write(&f, bytes) {
+                                tracing::warn!("worldgen: {}: {e}", f.display());
                             }
                         }
+                        keep(cx, cz, packed);
                         making.0.lock().unwrap().remove(&(cx, cz));
                         making.1.notify_all();
                     }
@@ -232,6 +270,74 @@ impl Real {
             making = self.making.1.wait(making).unwrap();
         }
     }
+}
+
+/// The version of the kept columns' files: raise it when the generator's
+/// output changes, so worlds make their columns again.
+const STORE_VERSION: u32 = 1;
+
+/// A column's packed sections as a file: each section's block keys (an
+/// empty key is air), then per block its key's index and rotation; all
+/// compressed.
+fn write_column<'a>(packed: &[Cached], key: impl Fn(i32) -> &'a str) -> Vec<u8> {
+    let mut out = Vec::new();
+    for c in packed {
+        let s = unpack(c);
+        let mut names: Vec<i32> = Vec::new();
+        let mut idx: Vec<u16> = Vec::with_capacity(s.blocks.len());
+        for &b in &s.blocks {
+            let i = names.iter().position(|&n| n == b).unwrap_or_else(|| {
+                names.push(b);
+                names.len() - 1
+            });
+            idx.push(i as u16);
+        }
+        out.extend((names.len() as u16).to_le_bytes());
+        for &n in &names {
+            let k = if n == 0 { "" } else { key(n) };
+            out.extend((k.len() as u16).to_le_bytes());
+            out.extend(k.as_bytes());
+        }
+        for i in idx {
+            out.extend(i.to_le_bytes());
+        }
+        for &r in &s.rotations {
+            out.push(r as u8);
+        }
+    }
+    zstd::bulk::compress(&out, 3).unwrap_or_default()
+}
+
+/// A column's packed sections from its file (`None` when it cannot be
+/// read), with block keys turned into this world's ids.
+fn read_column(bytes: &[u8], id: impl Fn(&str) -> Option<i32>) -> Option<Vec<Cached>> {
+    let raw = zstd::bulk::decompress(bytes, 1 << 24).ok()?;
+    let mut at = 0usize;
+    let mut take = |n: usize| -> Option<&[u8]> {
+        let s = raw.get(at..at + n)?;
+        at += n;
+        Some(s)
+    };
+    let mut out = Vec::with_capacity(SECTIONS as usize);
+    for _ in 0..SECTIONS {
+        let count = u16::from_le_bytes(take(2)?.try_into().ok()?) as usize;
+        let mut names = Vec::with_capacity(count);
+        for _ in 0..count {
+            let len = u16::from_le_bytes(take(2)?.try_into().ok()?) as usize;
+            let k = std::str::from_utf8(take(len)?).ok()?;
+            names.push(if k.is_empty() { 0 } else { id(k)? });
+        }
+        let mut s = Section::default();
+        for b in s.blocks.iter_mut() {
+            let i = u16::from_le_bytes(take(2)?.try_into().ok()?) as usize;
+            *b = *names.get(i)?;
+        }
+        for r in s.rotations.iter_mut() {
+            *r = take(1)?[0] as i32;
+        }
+        out.push(pack(&s));
+    }
+    Some(out)
 }
 
 /// A generated chunk's cells as sections of world block ids and rotations.
@@ -561,6 +667,26 @@ mod tests {
         let direct = g.make_section(1, 2, 3);
         assert_eq!(first.blocks, second.blocks);
         assert_eq!(first.blocks, direct.blocks);
+    }
+
+    /// A column written to its file reads back the same, keys turned into
+    /// ids; an unknown key makes it unreadable (made again).
+    #[test]
+    fn kept_columns_read_back() {
+        let g = generator();
+        let mut column: Vec<Section> = (0..SECTIONS).map(|cy| g.make_section(0, cy, 0)).collect();
+        column[2].rotations[5] = 3;
+        let packed: Vec<Cached> = column.iter().map(pack).collect();
+        let key =
+            |id: i32| ["", "bedrock", "stone", "dirt", "grass", "trunk", "leaves"][id as usize];
+        let bytes = write_column(&packed, key);
+        let ids = |k: &str| (1..7).find(|&i| key(i) == k);
+        let back = read_column(&bytes, ids).unwrap();
+        for (a, b) in column.iter().zip(back.iter().map(unpack)) {
+            assert_eq!(a.blocks, b.blocks);
+            assert_eq!(a.rotations, b.rotations);
+        }
+        assert!(read_column(&bytes, |k| (k != "stone").then_some(1)).is_none());
     }
 
     #[test]

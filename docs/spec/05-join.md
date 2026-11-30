@@ -156,11 +156,17 @@ The terrain comes from the game's world generator (spec 40) when the
 server starts with `Assets.zip` (not `--flat`, not `--stand-in-terrain`):
 the same world as the official server's for the seed (`--seed`, its low 32
 bits). The generator keeps state that cannot be shared, so it runs on
-threads of its own (`--worldgen-threads`, 2 by default; each keeps its own
-copy, about 500 MB) that make whole columns (32 × 32 × 320, with block
-rotations) into the section cache, each column once: a join and the
-start-up warm-up ask for their whole area at once and the threads share it
-out. A new player appears at the world's first spawn point (on the spawn
+threads of its own (`--worldgen-threads`; by default one fewer than the
+machine's cores, at least one; each keeps its own copy for now, about
+500 MB) that make whole columns (32 × 32 × 320, with block rotations) into
+the section cache, each column once. A made column is also kept with the
+world (`terrain/v1-SEED/CX.CZ.bin`: per section its block keys, then each
+block's key index and rotation, compressed; about 16 KB a column), so it
+is made once in the world's life; a file that cannot be read (an unknown
+key) is made again, and the version in the folder name is raised when the
+generator's output changes. After a restart the 225 columns of a join are
+read back in about 10 ms, the same bytes. A join and the start-up warm-up
+ask for their whole area at once and the threads share it out. A new player appears at the world's first spawn point (on the spawn
 room of the spawn zone) instead of the stand-in spawn. With two threads on
 a 4-core machine the 225 columns of a join on a fresh server are out in
 about 8 s (the client is ready for gameplay after about 2 s); afterwards
