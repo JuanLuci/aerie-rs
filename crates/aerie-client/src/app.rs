@@ -2,6 +2,7 @@
 //! Android), what the connection says, the meshes, and the frame.
 
 use std::{
+    collections::HashMap,
     path::{Path, PathBuf},
     sync::{Arc, Mutex, mpsc},
     time::{Duration, Instant},
@@ -19,13 +20,16 @@ use winit::{
 
 use crate::blocks::Blocks;
 use crate::config::{Config, default_data_dir};
+use crate::device;
 use crate::gfx::{Gfx, Renderer, render_to_pixels};
-use crate::input::Controls;
+use crate::input::{Controls, TOUCH_FILE};
 use crate::menu::{Action, Menu, Screen, with_port};
-use crate::mesh::{self, Mesh};
+use crate::mesh::{Mesh, Snapshot};
+use crate::meshjobs::MeshJobs;
 use crate::net::{self, Event, Pose};
 use crate::platform;
 use crate::setup::{self, Setup};
+use crate::touch::{ButtonArt, Settings, bedrock};
 use crate::world::{Dirty, Section, World, with_neighbours};
 
 /// The camera is this far above the position the server gives (feet).
@@ -36,6 +40,13 @@ pub struct Session {
     pub world: World,
     pub blocks: Blocks,
     dirty: Dirty,
+    /// Meshing on the worker pool.
+    jobs: MeshJobs,
+    /// `blocks.info` as the workers read it, made again when it changes.
+    info: Arc<HashMap<u16, crate::blocks::BlockInfo>>,
+    /// The newest request for each section's mesh, to drop answers to old ones.
+    wanted: HashMap<(i32, i32, i32), u64>,
+    next_gen: u64,
     pub controls: Controls,
     rx: mpsc::Receiver<Event>,
     pose: Arc<Mutex<Pose>>,
@@ -56,6 +67,9 @@ impl Session {
             .next()
             .ok_or_else(|| anyhow!("no address for {}", cfg.server))?;
         let mut controls = Controls::new();
+        // The touch settings and the button art (icons from Assets.zip, read
+        // before the blocks take the pack).
+        controls.setup_touch(&data_dir(cfg), assets.as_ref());
         if let Some((p, yaw, pitch)) = cfg.at {
             controls.pos = p;
             controls.yaw = yaw;
@@ -79,6 +93,10 @@ impl Session {
             world: World::default(),
             blocks: Blocks::new(assets),
             dirty: Dirty::default(),
+            jobs: MeshJobs::new(),
+            info: Arc::default(),
+            wanted: HashMap::new(),
+            next_gen: 0,
             follow_spawn: cfg.at.is_none(),
             controls,
             rx,
@@ -99,6 +117,7 @@ impl Session {
                 Event::BlockTypes(b) => {
                     self.blocks.update(&b);
                     self.atlas_changed |= self.blocks.build_atlas();
+                    self.info = Arc::new(self.blocks.info.clone());
                     let keys: Vec<_> = self.world.sections.keys().copied().collect();
                     for k in keys {
                         self.dirty.add(k);
@@ -150,6 +169,7 @@ impl Session {
 
     fn forget(&mut self, gone: Vec<(i32, i32, i32)>) {
         for k in gone {
+            self.wanted.remove(&k);
             self.ready.push((k, None));
             for n in with_neighbours(k) {
                 if self.world.sections.contains_key(&n) {
@@ -159,20 +179,53 @@ impl Session {
         }
     }
 
-    /// Builds meshes for at most `budget`; the nearest sections first.
+    /// Hands the nearest dirty sections to the workers (as many as they have
+    /// room for) and takes what they finished. With a `budget` of a second or
+    /// more it waits until nothing is left, for a screenshot.
     pub fn mesh_for(&mut self, budget: Duration) {
         let t = Instant::now();
-        while t.elapsed() < budget {
-            let Some(k) = self.dirty.take_nearest(self.controls.pos) else {
+        loop {
+            self.collect();
+            let mut room = self.jobs.room();
+            while room > 0 {
+                let Some(k) = self.dirty.take_nearest(self.controls.pos) else {
+                    break;
+                };
+                let Some(snap) = Snapshot::take(&self.world, k) else {
+                    // Gone or air: nothing to show there.
+                    self.wanted.remove(&k);
+                    if self.world.sections.contains_key(&k) {
+                        self.ready.push((k, None));
+                    }
+                    continue;
+                };
+                self.next_gen += 1;
+                self.wanted.insert(k, self.next_gen);
+                let d = |s: i32, f: f64| (s as f64 * 32.0 + 16.0 - f).powi(2);
+                let p = self.controls.pos;
+                let dist = (d(k.0, p[0]) + d(k.1, p[1]) + d(k.2, p[2])) as i64;
+                self.jobs.submit(k, self.next_gen, dist, snap, &self.info);
+                room -= 1;
+            }
+            let waiting = !self.dirty.is_empty() || self.jobs.pending() > 0;
+            if !waiting || budget < Duration::from_secs(1) || t.elapsed() >= budget {
                 break;
-            };
-            self.ready
-                .push((k, mesh::build(&self.world, &self.blocks, k)));
+            }
+            std::thread::sleep(Duration::from_millis(1));
+        }
+    }
+
+    /// Moves the finished meshes that are still wanted to `ready`.
+    fn collect(&mut self) {
+        for d in self.jobs.take_done() {
+            if self.wanted.get(&d.key) == Some(&d.seq) {
+                self.ready.push((d.key, d.mesh));
+            }
         }
     }
 
     pub fn idle(&self) -> bool {
-        self.dirty.is_empty()
+        self.dirty.is_empty() && self.jobs.pending() == 0
     }
 
     /// Tells the connection where the camera is.
@@ -262,19 +315,20 @@ fn demo_menu(name: &str) -> Result<Menu> {
             });
             m.apply(Setup::Retrying);
         }
-        "download" | "unpacking" => {
+        "download" | "unpacking" | "download-popup" | "unpacking-popup" => {
             m.apply(Setup::SignedIn("Player".into()));
             m.apply(Setup::Progress {
                 done: 640_000_000,
                 total: Some(1_900_000_000),
             });
-            if name == "unpacking" {
+            if name.starts_with("unpacking") {
                 m.apply(Setup::Unpacking);
             }
         }
-        "server" | "keys" => {
+        "server" | "keys" | "server-popup" => {
             m.apply(Setup::Ready);
             m.address = "play.example.org:5540".into();
+            m.cursor = m.address.len();
             m.touch = name == "keys";
         }
         "failed" => m.apply(Setup::Failed(
@@ -282,13 +336,79 @@ fn demo_menu(name: &str) -> Result<Menu> {
         )),
         other => anyhow::bail!("no screen named {other}"),
     }
+    if name.ends_with("-popup") {
+        // On a phone, Bedrock's buttons not asked about yet.
+        m.touch = true;
+        m.ask_buttons = true;
+    }
     Ok(m)
+}
+
+/// The touch controls for `--screenshot --screen touch[-dpad|-held|-popup|-settings]`,
+/// drawn with the art the app's folder and Assets.zip give (`--dp`: the density).
+fn demo_touch(
+    name: &str,
+    cfg: &Config,
+    data: &Path,
+    size: (f32, f32),
+) -> Result<Vec<crate::gfx::UiVertex>> {
+    use crate::touch::{Control, Mode, popup::Panel};
+    let pack = open_assets(cfg, data);
+    let mut c = Controls::new();
+    c.setup_touch(data, pack.as_ref());
+    c.touch_seen = true;
+    let dp = cfg.dp.unwrap_or(2.625);
+    c.wait_for_buttons(Duration::from_secs(60));
+    match name {
+        // As saved: not asked yet stays so (the game asks nothing; the
+        // setup screens do).
+        "touch" | "touch-held" | "touch-dpad" => {
+            if name == "touch-dpad" {
+                c.touch.settings.mode = Mode::Dpad;
+            }
+        }
+        "touch-popup" => c.open_panel(Panel::Consent),
+        "touch-settings" => c.open_panel(Panel::Settings),
+        other => anyhow::bail!("no screen named {other}"),
+    }
+    c.update(0.0, size, dp);
+    if name != "touch" {
+        // Fingers on the stick (forward and right) and on the up button.
+        let px = |p: [f32; 2]| (p[0] * size.0, p[1] * size.1);
+        let home = c.touch.placement(Control::Move);
+        let side = c.touch.side(home);
+        let pushed = [
+            home.center[0] + side * 0.3 / size.0,
+            home.center[1] - side * 0.3 / size.1,
+        ];
+        c.touch(0, 1, px(home.center), size);
+        c.touch(1, 1, px(pushed), size);
+        c.touch(0, 2, px(c.touch.placement(Control::Up).center), size);
+    }
+    log::info!("touch controls drawn with {:?}", c.art_style());
+    Ok(c.ui(size))
 }
 
 /// `--screenshot`: no window, one frame.
 pub fn screenshot(cfg: &Config) -> Result<()> {
     let shot = cfg.shot.as_ref().unwrap();
     let data = data_dir(cfg);
+    if let Some(name) = cfg.screen.as_ref().filter(|n| n.starts_with("touch")) {
+        let size = (shot.size.0 as f32, shot.size.1 as f32);
+        let ui = demo_touch(name, cfg, &data, size)?;
+        let g = Gfx::headless()?;
+        let mut r = Renderer::new(&g.device, wgpu::TextureFormat::Rgba8UnormSrgb);
+        let eye = glam::Vec3::new(0.0, 100.0, 0.0);
+        let px = render_to_pixels(&g, &mut r, shot.size, eye, 0.0, -0.3, &ui)?;
+        image::save_buffer(
+            &shot.file,
+            &px,
+            shot.size.0,
+            shot.size.1,
+            image::ColorType::Rgba8,
+        )?;
+        return Ok(());
+    }
     if let Some(name) = &cfg.screen {
         let mut menu = demo_menu(name)?;
         let g = Gfx::headless()?;
@@ -359,6 +479,15 @@ pub fn run_window(cfg: Config, event_loop: EventLoop<()>) -> Result<()> {
     event_loop.set_control_flow(ControlFlow::Poll);
     let data = data_dir(&cfg);
     let mut menu = Menu::new(Screen::SignIn);
+    // Bedrock's buttons: asked about on the setup screens if never asked;
+    // when chosen and missing or damaged, fetched again alongside the setup.
+    let touch = Settings::load(&data.join(TOUCH_FILE));
+    menu.ask_buttons = touch.button_art == ButtonArt::Ask && !cfg.direct;
+    if touch.button_art == ButtonArt::Bedrock
+        && !bedrock::installed(&data, &bedrock::Manifest::builtin())
+    {
+        drop(bedrock::start(data.clone()));
+    }
     let (mut session, mut setup_rx) = (None, None);
     if cfg.direct {
         session = Some(Session::start(&cfg, open_assets(&cfg, &data))?);
@@ -374,6 +503,18 @@ pub fn run_window(cfg: Config, event_loop: EventLoop<()>) -> Result<()> {
     menu.address = std::fs::read_to_string(data.join(SERVER_FILE))
         .map(|t| t.trim().to_owned())
         .unwrap_or_default();
+    menu.cursor = menu.address.len();
+    let failures = platform::startup_failures();
+    if failures > 0 {
+        log::warn!("the last {failures} start(s) were cut short before the first frame");
+        menu.notice = Some(if failures == 1 {
+            "The last start did not finish. If it keeps happening, restart the phone or reinstall the app.".into()
+        } else {
+            format!(
+                "The last {failures} starts did not finish. Restart the phone or reinstall the app."
+            )
+        });
+    }
     let mut app = App {
         cfg,
         data,
@@ -388,9 +529,12 @@ pub fn run_window(cfg: Config, event_loop: EventLoop<()>) -> Result<()> {
         cursor: (0.0, 0.0),
         frames: 0,
         fps_at: Instant::now(),
+        worst: 0.0,
         last: Instant::now(),
         grabbed: false,
         error: None,
+        shown: false,
+        working: None,
     };
     event_loop.run_app(&mut app)?;
     match app.error {
@@ -417,9 +561,15 @@ struct App {
     cursor: (f32, f32),
     frames: u32,
     fps_at: Instant,
+    /// The longest frame since the last report, in milliseconds.
+    worst: f32,
     last: Instant,
     grabbed: bool,
     error: Option<anyhow::Error>,
+    /// The first frame was drawn (`platform::first_frame` told).
+    shown: bool,
+    /// The line the background-service notification shows, while the app holds it.
+    working: Option<&'static str>,
 }
 
 impl App {
@@ -446,7 +596,7 @@ impl App {
             }
             Action::OpenLink(link) => {
                 if let Err(e) = platform::open_link(&link) {
-                    log::warn!("could not open the sign-in page: {e}");
+                    log::warn!("could not open {link}: {e}");
                     let why: String = e.chars().take(120).collect();
                     self.menu.say(format!(
                         "Could not open the browser ({why}): open the page above by hand."
@@ -460,7 +610,14 @@ impl App {
                     self.menu.say("Could not copy the code.");
                 }
             },
+            Action::BedrockButtons(yes) => self.choose_buttons(yes),
+            Action::EditAddress => {
+                self.menu.editing = true;
+                self.menu.generation += 1;
+                platform::show_text(&self.menu.field());
+            }
             Action::Join(address) => {
+                self.stop_editing();
                 let mut cfg = self.cfg.clone();
                 cfg.server = with_port(&address);
                 match Session::start(&cfg, open_assets(&cfg, &self.data)) {
@@ -478,7 +635,78 @@ impl App {
         }
     }
 
+    /// Saves the answer to "Download Bedrock buttons?" and, on a yes, fetches
+    /// them now, beside the game files (the game finds them, or the download
+    /// still under way, when it starts).
+    fn choose_buttons(&mut self, yes: bool) {
+        let file = self.data.join(TOUCH_FILE);
+        let mut s = Settings::load(&file);
+        s.button_art = if yes {
+            ButtonArt::Bedrock
+        } else {
+            ButtonArt::Game
+        };
+        if let Err(e) = std::fs::create_dir_all(&self.data).and_then(|_| s.save(&file)) {
+            log::warn!("could not save the touch settings: {e}");
+        }
+        if yes && !bedrock::installed(&self.data, &bedrock::Manifest::builtin()) {
+            drop(bedrock::start(self.data.clone()));
+        }
+    }
+
+    fn stop_editing(&mut self) {
+        if self.menu.editing {
+            self.menu.editing = false;
+            platform::hide_text();
+        }
+    }
+
+    /// What the phone needs to know each turn: the service that keeps the sign-in and the
+    /// download alive in the background, and what the keyboard's editor said.
+    fn sync_platform(&mut self) {
+        let want = match (
+            self.session.is_some(),
+            self.setup_rx.is_some(),
+            self.menu.screen,
+        ) {
+            (false, true, Screen::SignIn) => Some("Waiting for the sign-in"),
+            (false, true, Screen::Download) => Some("Downloading the game files"),
+            _ => None,
+        };
+        if want != self.working {
+            match want {
+                Some(line) => platform::keep_working("setup", line, true),
+                None => platform::keep_working("setup", "", false),
+            }
+            self.working = want;
+        }
+        if self.menu.editing && (self.session.is_some() || self.menu.screen != Screen::Server) {
+            self.stop_editing();
+        }
+        for e in platform::take_text_events() {
+            if !self.menu.editing {
+                continue;
+            }
+            match e {
+                platform::TextEvent::Edit { text, cursor, .. } => {
+                    if self.menu.set_address(&text, cursor) {
+                        // What the field kept is not what the editor holds: tell it.
+                        self.menu.generation += 1;
+                        platform::update_text(&self.menu.field());
+                    }
+                }
+                platform::TextEvent::Action => {
+                    if let Some(a) = self.menu.enter() {
+                        self.act(a);
+                    }
+                }
+                platform::TextEvent::Key(_) => {}
+            }
+        }
+    }
+
     fn frame(&mut self, event_loop: &ActiveEventLoop) {
+        let cpu_start = Instant::now();
         // The sign-in and the download run on their own thread and go on
         // while the app is in the background; what they say is taken in
         // here, whether or not there is a window to draw it in.
@@ -490,10 +718,16 @@ impl App {
         };
         let now = Instant::now();
         let dt = (now - self.last).as_secs_f32().min(0.25);
+        self.worst = self.worst.max(dt * 1000.0);
         self.last = now;
         let size = window.inner_size();
         let fsize = (size.width as f32, size.height as f32);
+        let mut insets = platform::safe_insets();
+        // The keyboard covers the bottom: the menus keep above it.
+        insets[3] = insets[3].max(platform::ime_height());
+        self.menu.insets = insets;
         if let Some(s) = self.session.as_mut() {
+            s.controls.touch.set_insets(insets);
             s.pump();
         }
         if let Some(why) = self.session.as_ref().and_then(|s| s.closed.clone()) {
@@ -510,15 +744,11 @@ impl App {
         }
         let (eye, yaw, pitch, ui) = match self.session.as_mut() {
             Some(s) => {
-                s.controls.update(dt, fsize);
+                s.controls.update(dt, fsize, window.scale_factor() as f32);
                 s.publish_pose();
                 s.mesh_for(Duration::from_millis(6));
-                (
-                    s.controls.eye(),
-                    s.controls.yaw,
-                    s.controls.pitch,
-                    s.controls.ui(fsize),
-                )
+                let ui = s.controls.ui(fsize);
+                (s.controls.eye(), s.controls.yaw, s.controls.pitch, ui)
             }
             None => (
                 glam::Vec3::new(0.0, 100.0, 0.0),
@@ -564,23 +794,33 @@ impl App {
             window.pre_present_notify();
             g.queue.present(frame);
             self.frames += 1;
+            if !self.shown {
+                self.shown = true;
+                platform::first_frame();
+            }
+            device::frame_hint(cpu_start.elapsed(), device::cap_from_arg(self.cfg.fps));
         }
         if self.fps_at.elapsed() >= Duration::from_secs(2) {
             if let Some(s) = &self.session {
                 let fps = self.frames as f32 / self.fps_at.elapsed().as_secs_f32();
                 let p = s.controls.pos;
                 let text = format!(
-                    "{fps:.0} fps, {} sections drawn of {}, at {:.0} {:.0} {:.0}",
+                    "{fps:.0} fps (worst frame {:.0} ms), {} sections drawn of {}, at {:.0} {:.0} {:.0}",
+                    self.worst,
                     r.drawn,
                     r.mesh_count(),
                     p[0],
                     p[1],
                     p[2]
                 );
-                log::info!("{text}");
+                let thermal = device::thermal_status()
+                    .map(|t| format!(", thermal {}", device::thermal_name(t)))
+                    .unwrap_or_default();
+                log::info!("{text}{thermal}");
                 window.set_title(&format!("Aerie - {text}"));
             }
             self.frames = 0;
+            self.worst = 0.0;
             self.fps_at = Instant::now();
         }
     }
@@ -664,8 +904,14 @@ impl ApplicationHandler for App {
                 state: ElementState::Pressed,
                 ..
             } => {
-                if self.session.is_some() {
-                    self.grab(true);
+                if let Some(s) = self.session.as_mut() {
+                    // A panel over the controls takes the click.
+                    let (taken, link) = s.controls.click(self.cursor);
+                    if let Some(link) = link {
+                        self.act(Action::OpenLink(link));
+                    } else if !taken {
+                        self.grab(true);
+                    }
                 } else if let Some(a) = self.menu.press(self.cursor) {
                     self.act(a);
                 }
@@ -693,8 +939,10 @@ impl ApplicationHandler for App {
                 let at = (t.location.x as f32, t.location.y as f32);
                 match self.session.as_mut() {
                     Some(s) => {
-                        s.controls
-                            .touch(phase, t.id, at, (size.width as f32, size.height as f32));
+                        let size = (size.width as f32, size.height as f32);
+                        if let Some(link) = s.controls.touch(phase, t.id, at, size) {
+                            self.act(Action::OpenLink(link));
+                        }
                     }
                     None if phase == 0 => {
                         self.menu.touch = true;
@@ -725,6 +973,7 @@ impl ApplicationHandler for App {
                 self.menu.apply(e);
             }
         }
+        self.sync_platform();
         if let Some(w) = &self.window {
             w.request_redraw();
         }

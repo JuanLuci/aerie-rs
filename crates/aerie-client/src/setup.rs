@@ -46,7 +46,7 @@ pub enum Setup {
 
 /// Takes the links out of an error text: a signed download link must not
 /// end up on the screen or in the log.
-fn scrub(text: &str) -> String {
+pub(crate) fn scrub(text: &str) -> String {
     text.split(' ')
         .map(|w| {
             let bare = w.trim_matches(['(', ')', ':', ',', '"']);
@@ -230,6 +230,9 @@ async fn signed_in(http: &reqwest::Client, dir: &Path, tx: &mpsc::Sender<Setup>)
 /// Android; on a desktop the file is also made owner-only).
 async fn save_private(saved: &Saved, path: &Path) -> Result<()> {
     saved.save(path).await?;
+    if let Some(dir) = path.parent() {
+        crate::diag::hide_account(dir);
+    }
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;

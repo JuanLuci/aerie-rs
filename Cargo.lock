@@ -55,6 +55,7 @@ dependencies = [
 name = "aerie-client"
 version = "0.0.0"
 dependencies = [
+ "ab_glyph",
  "aerie-assets",
  "aerie-auth",
  "aerie-protocol",
@@ -71,7 +72,10 @@ dependencies = [
  "quinn",
  "rcgen",
  "reqwest",
+ "ring",
  "rustls",
+ "serde",
+ "serde_json",
  "tokio",
  "uuid",
  "wgpu",

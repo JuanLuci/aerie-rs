@@ -28,18 +28,26 @@ pub struct Config {
     pub screen: Option<String>,
     /// Where the camera starts, when not at the server's spawn.
     pub at: Option<([f64; 3], f32, f32)>,
+    /// `--fps N`: the frame rate the app tells the system it wants (0: none).
+    pub fps: u32,
+    /// `--dp N` with `--screen touch...`: the density (pixels per dp) to lay the controls out for.
+    pub dp: Option<f32>,
 }
 
 pub const USAGE: &str = "aerie-client [--server HOST:PORT] [--assets Assets.zip] [--data DIR] [--name NAME] [--view BLOCKS]
-             [--at X Y Z YAW PITCH] [--screenshot FILE [--size W H]]
+             [--at X Y Z YAW PITCH] [--fps N] [--screenshot FILE [--size W H]]
 
   --server      join this server at once; without it the menus ask for sign-in, download and server
   --data        the folder for the account, Assets.zip and the last server (a private folder by default)
-  --screen      with --screenshot: draw a menu screen (signin, download, retrying, unpacking, server, keys, failed)
+  --screen      with --screenshot: draw a menu screen (signin, download, retrying, unpacking, server, keys, failed;
+                download-popup, unpacking-popup, server-popup: with the Bedrock buttons question)
+                or the touch controls (touch, touch-held, touch-dpad, touch-popup, touch-settings; --dp N: density)
+  --fps         the frame rate to ask of the system (a display hint and the performance hint's target); 0 or none: no preference
   --at          where the camera starts (yaw and pitch in radians; yaw 0 looks toward -Z)
   --screenshot  connect, wait for the terrain, save one frame as a PNG and exit (no window needed)
   desktop: WASD fly, Space/Shift up/down, Ctrl fast, wheel speed, click grabs the mouse, Esc releases
-  touch:   left side a stick, right side drag to look, the two buttons below go up and down";
+  touch:   a joystick (or D-pad) moves, a drag on the world looks, buttons fly up, down and fast;
+           the gear opens the touch settings (touch.json in the app's folder)";
 
 impl Config {
     pub fn parse(args: impl IntoIterator<Item = String>) -> Result<Self> {
@@ -53,6 +61,8 @@ impl Config {
             data: std::env::var_os("AERIE_DATA").map(PathBuf::from),
             screen: None,
             at: None,
+            fps: 0,
+            dp: None,
         };
         let mut shot_file = None;
         let mut size = (1280, 720);
@@ -74,6 +84,8 @@ impl Config {
                 "--assets" => c.assets = it.next().map(PathBuf::from),
                 "--name" => c.name = it.next().unwrap_or_default(),
                 "--view" => c.view = num(&mut it, "--view")? as i32,
+                "--fps" => c.fps = num(&mut it, "--fps")? as u32,
+                "--dp" => c.dp = Some(num(&mut it, "--dp")? as f32),
                 "--at" => {
                     let mut v = [0.0; 5];
                     for x in &mut v {
