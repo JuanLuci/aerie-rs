@@ -654,9 +654,8 @@ impl App {
                         }
                     }
                 }
-                self.menu.hosting = Some(
-                    "Getting the world ready. The first time takes a minute or two.".into(),
-                );
+                self.menu.hosting =
+                    Some("Getting the world ready. The first time takes a minute or two.".into());
             }
         }
     }
