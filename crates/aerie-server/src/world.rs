@@ -533,6 +533,9 @@ struct Inner {
     next_item: i32,
     /// Creatures made from NPC roles (spec 37).
     npcs: BTreeMap<i32, crate::npc::Npc>,
+    /// The creatures' flocks, and the next flock id.
+    npc_flocks: BTreeMap<u32, crate::npc_ai::Flock>,
+    next_flock: u32,
     /// Animations the creatures played this tick, for those who see them.
     npc_anims: Vec<proto::PlayAnimation>,
 }
