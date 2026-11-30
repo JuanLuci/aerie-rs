@@ -21,6 +21,8 @@ pub struct Cx<'a> {
     /// The NPC's horizontal speed multiplier (effects).
     pub speed_mult: f32,
     pub rng: &'a mut dyn Rng,
+    /// The position the instruction's sensor found (its target), if any.
+    pub target: Option<[f64; 3]>,
 }
 
 #[derive(Clone, Debug)]
@@ -29,7 +31,108 @@ pub enum Motion {
     Sequence(Sequence),
     Timer(Timer),
     Wander(Wander),
+    Seek(Box<Seek>),
     Unsupported(String),
+}
+
+/// Seek: go to the sensed target (spec 41). Ported: the direct steering
+/// used when the way is clear; the path finder for when it is not is still
+/// to come (until then the motion gives up there).
+#[derive(Clone, Debug)]
+pub struct Seek {
+    pursue: crate::npc_path::Pursue,
+    stop: f64,
+    height: [f64; 2],
+    abort: f64,
+    relative_speed: f64,
+    use_steering: bool,
+    skip_steering: bool,
+    use_pathfinder: bool,
+    constraints: u8,
+    was_steering: bool,
+}
+
+/// Squared distance as the walking controller measures it (horizontal).
+fn waypoint_d2(a: [f64; 3], b: [f64; 3]) -> f64 {
+    let (x, z) = (a[0] - b[0], a[2] - b[2]);
+    x * x + z * z
+}
+
+impl Seek {
+    fn new(v: &Value) -> Seek {
+        let f = |k: &str, d: f64| v.get(k).and_then(Value::as_f64).unwrap_or(d);
+        let b = |k: &str, d: bool| v.get(k).and_then(Value::as_bool).unwrap_or(d);
+        let stop = f("StopDistance", 10.0);
+        let mut pursue = crate::npc_path::Pursue::default();
+        pursue.set_distances(f("SlowDownDistance", 8.0), stop);
+        pursue.set_falloff(f("Falloff", 3.0));
+        Seek {
+            pursue,
+            stop,
+            height: range(v.get("HeightDifference"), [-1.0, 1.0]),
+            abort: f("AbortDistance", 96.0),
+            relative_speed: f("RelativeSpeed", 1.0),
+            use_steering: b("UseSteering", true),
+            skip_steering: b("SkipSteering", true),
+            use_pathfinder: b("UsePathfinder", true),
+            constraints: legacy_constraints(v, true),
+            was_steering: false,
+        }
+    }
+
+    fn goal_reached(&self, at: [f64; 3], target: [f64; 3]) -> bool {
+        let dy = target[1] - at[1];
+        dy >= self.height[0]
+            && dy <= self.height[1]
+            && waypoint_d2(at, target) <= self.stop * self.stop
+    }
+
+    fn compute(&mut self, cx: &mut Cx, out: &mut Steering) -> bool {
+        out.clear();
+        let Some(target) = cx.target else {
+            self.was_steering = false;
+            return false;
+        };
+        let me = cx.walk.position;
+        if self.abort > 0.0 && waypoint_d2(me, target) >= self.abort * self.abort {
+            self.was_steering = false;
+            return false;
+        }
+        cx.walk.relaxed = self.constraints;
+        if self.goal_reached(me, target) {
+            self.was_steering = false;
+            return false;
+        }
+        if self.use_steering {
+            let unobstructed = !cx.walk.obstructed;
+            let can_skip = self.skip_steering || self.use_pathfinder;
+            if unobstructed && (self.was_steering || !can_skip || !self.skip(cx, me, target)) {
+                self.pursue.target = target;
+                if self.pursue.compute(me, [1.0, 0.0, 1.0], out) {
+                    for c in &mut out.translation {
+                        *c *= self.relative_speed;
+                    }
+                    self.was_steering = true;
+                    return true;
+                }
+            }
+            if !self.use_pathfinder {
+                self.was_steering = false;
+                return false;
+            }
+        }
+        // The path finder is not ported yet.
+        self.was_steering = false;
+        false
+    }
+
+    /// Whether to skip steering: walking straight would not get there.
+    fn skip(&self, cx: &mut Cx, me: [f64; 3], target: [f64; 3]) -> bool {
+        let dir = [target[0] - me[0], target[1] - me[1], target[2] - me[2]];
+        let mut pm = ProbeMove::new(me, dir, self.constraints);
+        cx.walk.probe(cx.env, &mut pm);
+        !self.goal_reached(pm.position, target)
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -98,6 +201,45 @@ fn f(v: &Value, k: &str, d: f64) -> f64 {
     v.get(k).and_then(Value::as_f64).unwrap_or(d)
 }
 
+/// A motion's relaxed movement constraints: the `RelaxedConstraints` list, or
+/// in the legacy mode (no list) relaxed move constraints → wade and not
+/// avoiding block damage → damage.
+fn legacy_constraints(v: &Value, relaxed_default: bool) -> u8 {
+    let mut constraints = 0;
+    if v.get("RelaxedConstraints").is_none() {
+        if v.get("RelaxedMoveConstraints")
+            .and_then(Value::as_bool)
+            .unwrap_or(relaxed_default)
+        {
+            constraints |= walk::WADE;
+        }
+        if !v
+            .get("AvoidBlockDamage")
+            .and_then(Value::as_bool)
+            .unwrap_or(true)
+        {
+            constraints |= walk::DAMAGE;
+        }
+    } else {
+        for c in v["RelaxedConstraints"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(Value::as_str)
+        {
+            constraints |= match c {
+                "Damage" | "DAMAGE" => walk::DAMAGE,
+                "Wade" | "WADE" => walk::WADE,
+                "Breathe" | "BREATHE" => walk::BREATHE,
+                "Drop" | "DROP" => walk::DROP,
+                "Fence" | "FENCE" => walk::FENCE,
+                _ => 0,
+            };
+        }
+    }
+    constraints
+}
+
 fn range(v: Option<&Value>, d: [f64; 2]) -> [f64; 2] {
     match v {
         Some(Value::Array(a)) if a.len() == 2 => {
@@ -144,6 +286,7 @@ pub fn build(v: &Value, unsupported: &mut Vec<String>) -> Motion {
             ),
         }),
         "Wander" | "WanderInCircle" => Motion::Wander(Wander::new(v, ty == "WanderInCircle")),
+        "Seek" => Motion::Seek(Box::new(Seek::new(v))),
         other => {
             let s = format!("body motion {other}");
             if !unsupported.contains(&s) {
@@ -205,6 +348,7 @@ impl Motion {
                 true
             }
             Motion::Wander(w) => w.compute(cx, dt, out),
+            Motion::Seek(s) => s.compute(cx, out),
             Motion::Unsupported(_) => {
                 out.clear();
                 false
@@ -291,40 +435,7 @@ impl Wander {
         for d in max_dir + 1..=16 {
             add(d, &mut count);
         }
-        // Legacy constraint mode (no RelaxedConstraints given): relaxed
-        // move constraints → wade; not avoiding block damage → damage.
-        let mut constraints = 0;
-        if v.get("RelaxedConstraints").is_none() {
-            if v.get("RelaxedMoveConstraints")
-                .and_then(Value::as_bool)
-                .unwrap_or(false)
-            {
-                constraints |= walk::WADE;
-            }
-            if !v
-                .get("AvoidBlockDamage")
-                .and_then(Value::as_bool)
-                .unwrap_or(true)
-            {
-                constraints |= walk::DAMAGE;
-            }
-        } else {
-            for c in v["RelaxedConstraints"]
-                .as_array()
-                .into_iter()
-                .flatten()
-                .filter_map(Value::as_str)
-            {
-                constraints |= match c {
-                    "Damage" | "DAMAGE" => walk::DAMAGE,
-                    "Wade" | "WADE" => walk::WADE,
-                    "Breathe" | "BREATHE" => walk::BREATHE,
-                    "Drop" | "DROP" => walk::DROP,
-                    "Fence" | "FENCE" => walk::FENCE,
-                    _ => 0,
-                };
-            }
-        }
+        let constraints = legacy_constraints(v, false);
         Wander {
             min_walk_time: f(v, "MinWalkTime", 2.0),
             max_walk_time: f(v, "MaxWalkTime", 4.0),

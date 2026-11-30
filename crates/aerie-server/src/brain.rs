@@ -1830,6 +1830,9 @@ impl Brain {
         for t in self.states.timers.values_mut() {
             t.tick(dt as f32, &mut *cx.rng);
         }
+        if let Some(n) = next_body {
+            cx.target = self.nodes[n].sensor.info.position;
+        }
         if let Some(n) = next_body
             && let Some(m) = self.nodes[n].body.as_mut()
         {
@@ -1998,6 +2001,7 @@ mod tests {
                 env: &env,
                 leash: [0.5, 64.0, 0.5],
                 speed_mult: 1.0,
+                target: None,
                 rng: &mut rng,
             };
             brain.tick(dt, log, &mut cx, &mut body, &mut head);
@@ -2050,6 +2054,7 @@ mod tests {
                     env: &env,
                     leash: [0.5, 64.0, 0.5],
                     speed_mult: 1.0,
+                    target: None,
                     rng: &mut rng,
                 };
                 brain.tick(1.0 / 30.0, &mut log, &mut cx, &mut body, &mut head);
@@ -2119,6 +2124,7 @@ mod tests {
                     env: &env,
                     leash: [0.5, 64.0, 0.5],
                     speed_mult: 1.0,
+                    target: None,
                     rng: &mut rng,
                 };
                 brain.tick(dt as f64, &mut log, &mut cx, &mut body, &mut head);
@@ -2227,7 +2233,27 @@ mod tests {
             .unwrap_or(1.5) as f32;
         let dt = 1.0f32 / 30.0 + 1e-6;
         let env = Flat;
-        let mut walk = Walk::new(Params::default(), PIG, 0.5, w.npc, 0.0);
+        let deg = (std::f64::consts::PI / 180.0) as f32 as f64;
+        let params = match case.get("params") {
+            Some(c) => {
+                let f = |k: &str| c[k].as_f64().unwrap();
+                Params {
+                    max_horizontal_speed: f("max_speed"),
+                    gravity: f("gravity"),
+                    max_vertical_speed: f("max_fall"),
+                    jump_height: f("jump_height"),
+                    acceleration: f("acceleration"),
+                    max_climb_height: f("climb"),
+                    descent_steepness: f("descent_steepness"),
+                    descent_blending: f("descent_blending"),
+                    jump_descent_steepness: f("jump_descent_steepness"),
+                    max_rotation_speed: deg * f("rotation_speed"),
+                    ..Params::default()
+                }
+            }
+            None => Params::default(),
+        };
+        let mut walk = Walk::new(params, PIG, 0.5, w.npc, 0.0);
         walk.read_ground(&env);
         // Per-tick dt fitted to the official turns (real time per tick).
         let dts: HashMap<i64, f32> = case
@@ -2253,16 +2279,22 @@ mod tests {
                     env: &env,
                     leash: w.npc,
                     speed_mult: 1.0,
+                    target: None,
                     rng: &mut rng,
                 };
                 brain.tick(dt as f64, &mut w, &mut cx, &mut body, &mut head);
             }
             walk.steer(&env, &mut body, &mut head, dt as f64);
+            w.npc = walk.position;
             lock -= dt;
             for a in w.log.0.drain(..) {
                 println!("{tick} anim {a}");
             }
             println!("{tick} look {} {} {}", walk.head[1], walk.head[0], walk.yaw);
+            println!(
+                "{tick} pos {} {} {}",
+                walk.position[0], walk.position[1], walk.position[2]
+            );
         }
     }
 }

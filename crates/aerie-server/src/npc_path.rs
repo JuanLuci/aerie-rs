@@ -250,6 +250,10 @@ impl Default for Pursue {
 }
 
 impl Pursue {
+    pub fn set_falloff(&mut self, falloff: f64) {
+        self.falloff = falloff;
+    }
+
     pub fn set_distances(&mut self, slowdown: f64, stop: f64) {
         self.slowdown = slowdown;
         self.stop = stop;
