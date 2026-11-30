@@ -201,11 +201,7 @@ impl Gfx {
             .find(wgpu::TextureFormat::is_srgb)
             .or_else(|| caps.formats.first().copied())
             .ok_or_else(|| anyhow!("the surface has no format"))?;
-        let present_mode = if caps.present_modes.contains(&wgpu::PresentMode::Fifo) {
-            wgpu::PresentMode::Fifo
-        } else {
-            caps.present_modes[0]
-        };
+        let present_mode = first_present_mode(&caps.present_modes);
         let config = wgpu::SurfaceConfiguration {
             usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
             format,
@@ -748,4 +744,29 @@ pub fn render_to_pixels(
         out.extend_from_slice(&data[s..s + (size.0 * 4) as usize]);
     }
     Ok(out)
+}
+
+/// The present mode a window's swapchain uses: Fifo whenever the surface offers it, which every
+/// conforming one does. Mailbox was seen stalling a Mali driver for seconds inside a present,
+/// long enough for Android to report the app as not responding, so it is never chosen; only a
+/// surface without Fifo gets whatever it lists first.
+pub fn first_present_mode(modes: &[wgpu::PresentMode]) -> wgpu::PresentMode {
+    if modes.contains(&wgpu::PresentMode::Fifo) {
+        wgpu::PresentMode::Fifo
+    } else {
+        modes.first().copied().unwrap_or(wgpu::PresentMode::Fifo)
+    }
+}
+
+#[cfg(test)]
+mod present_tests {
+    use super::*;
+    use wgpu::PresentMode::*;
+
+    #[test]
+    fn fifo_first() {
+        assert_eq!(first_present_mode(&[Mailbox, Immediate, Fifo]), Fifo);
+        assert_eq!(first_present_mode(&[Mailbox]), Mailbox);
+        assert_eq!(first_present_mode(&[]), Fifo);
+    }
 }
