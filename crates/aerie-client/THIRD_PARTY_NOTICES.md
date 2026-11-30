@@ -16,6 +16,12 @@ in `LICENSES/MIT-Horizon.txt`.
 | `packaging/android/res/values/themes.xml` | `android/res/values/themes.xml` | the black full-screen window theme (renamed) |
 | `packaging/android/build_apk.py` | `android/build-apk.py` | the build steps (cargo ndk, aapt2 compile and link, the library added to the APK, zipalign, apksigner with a debug key) and the 16 KB page linker flag; condensed and rewritten for a one-library app |
 | `crates/horizon-client-render/src/gfx.rs` | `src/gfx.rs` | the rule that PowerVR Rogue GPUs use OpenGL ES before Vulkan on Android, and the idea of trying one backend after another until a device opens; rewritten for wgpu's current API |
+| `crates/horizon-client-render/src/gfx.rs` | `src/gfx.rs` (`first_present_mode`) | Fifo as the first present mode, never Mailbox, after a Mali driver stalled for seconds in a Mailbox present; one function, rewritten with a test |
+| `crates/horizon-client/src/android.rs` (`main`, `finish_and_exit`) | `src/device.rs` (`begin`, `first_start`, `finish_and_exit`), `src/lib.rs` | the guard against making winit's event loop twice in one process: a second start ends the process, and the end of a run finishes the activity and ends the process; the Java call became the NDK's `ANativeActivity_finish` |
+| `crates/horizon-client/src/android.rs` (`frame_hint`, `FrameHints`) | `src/device.rs` (`frame_hint`) | the performance hint session (ADPF) of the render thread and the frame rate vote on the window, looked up in `libandroid.so` at run time; the display's maximum rate (a Java call there) is not used, and the cap is an option of the client |
+| `crates/horizon-client/src/android.rs` (`thermal`, `thermal_status`, `thermal_headroom`) | `src/device.rs` | the thermal status and headroom of the NDK, looked up at run time; shown in the log line of the frame rate |
+
+Rule: nothing is taken from another game's own code. The snapshot is a client for another game, and much of it is that game's code ported to Rust (its renderer, light engine, models, mesher, protocol and the like); none of that is used here, even where it would fit. Only device and infrastructure code is reused (packaging, the Android process, drivers and GPU workarounds, hints to the system), and each such file is listed above.
 
 Everything else in `src/` is written for Aerie. In particular the touch controls (`src/input.rs`)
 and the perf counter are new: the snapshot's versions are tied to that project's controller
