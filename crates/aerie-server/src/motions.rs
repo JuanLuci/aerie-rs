@@ -98,7 +98,8 @@ impl MaintainDistance {
             return false;
         };
         let me = cx.walk.position;
-        let d2 = (me[0] - target[0]).powi(2) + (me[1] - target[1]).powi(2) + (me[2] - target[2]).powi(2);
+        let d2 =
+            (me[0] - target[0]).powi(2) + (me[1] - target[1]).powi(2) + (me[2] - target[2]).powi(2);
         let select = [1.0, 0.0, 1.0];
         if d2 > self.threshold2[1] || (self.approaching && d2 > self.target2) {
             if !self.approaching {
@@ -126,12 +127,14 @@ impl MaintainDistance {
             self.approaching = false;
             self.moving_away = false;
         }
-        let mut yaw = trig::normalize_turn(trig::heading_from(target[0] - me[0], target[2] - me[2]));
+        let mut yaw =
+            trig::normalize_turn(trig::heading_from(target[0] - me[0], target[2] - me[2]));
         if self.strafe_duration[1] > 0.0 {
             if self.strafe_delay > 0.0 {
                 self.strafe_delay -= dt;
             } else if self.pause_strafing {
-                self.strafe_delay = rand_range(cx.rng, self.strafe_duration[0], self.strafe_duration[1]);
+                self.strafe_delay =
+                    rand_range(cx.rng, self.strafe_duration[0], self.strafe_duration[1]);
                 self.strafe_direction = if cx.rng.next() < 0.5 { 1 } else { -1 };
                 self.pause_strafing = false;
             } else {
@@ -152,7 +155,8 @@ impl MaintainDistance {
                     scale(out, self.relative_forwards);
                     angle = self.strafe_direction as f32 * quarter;
                 } else {
-                    angle = self.strafe_direction as f32 * if self.moving_away { -quarter } else { quarter };
+                    angle = self.strafe_direction as f32
+                        * if self.moving_away { -quarter } else { quarter };
                     let (s, c) = (angle as f64).sin_cos();
                     let t = out.translation;
                     out.translation = [t[0] * c + t[2] * s, t[1], -t[0] * s + t[2] * c];
@@ -193,7 +197,11 @@ fn evade(me: [f64; 3], target: [f64; 3], select: [f64; 3], out: &mut Steering) {
     out.clear_rotation();
     if d2 < 1.0e-6 {
         // The direction hint (heading 0).
-        out.set_translation([trig::heading_x(0.0) as f64, 0.0, trig::heading_z(0.0) as f64]);
+        out.set_translation([
+            trig::heading_x(0.0) as f64,
+            0.0,
+            trig::heading_z(0.0) as f64,
+        ]);
         return;
     }
     let l = d2.sqrt();
