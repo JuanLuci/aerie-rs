@@ -47,6 +47,106 @@ pub trait Rng {
 pub trait World {
     /// Plays (or clears, `None`) an animation in a slot.
     fn play_animation(&mut self, _slot: &str, _animation: Option<&str>) {}
+    /// The world's game time (seconds, nanoseconds since its epoch).
+    fn game_time(&self) -> (i64, i64) {
+        (0, 0)
+    }
+    /// Whether the day time (fraction of the day) is within [min, max],
+    /// scaled by the day/night lengths when `scaled`.
+    fn day_time_within(&self, _min: f64, _max: f64, _scaled: bool) -> bool {
+        false
+    }
+    /// The NPC's position and body rotation (pitch, yaw).
+    fn position(&self) -> [f64; 3] {
+        [0.0; 3]
+    }
+    fn rotation(&self) -> (f32, f32) {
+        (0.0, 0.0)
+    }
+    fn leash(&self) -> [f64; 3] {
+        [0.0; 3]
+    }
+    fn set_leash(&mut self, _at: [f64; 3], _pitch: f32, _yaw: f32) {}
+    fn set_crouching(&mut self, _on: bool) {}
+    /// Whether the NPC is in a flock, and leads it.
+    fn flock(&self) -> Option<bool> {
+        None
+    }
+}
+
+/// A named timer of an NPC.
+#[derive(Clone, Debug, Default)]
+pub struct Timer {
+    pub value: f64,
+    min_restart: f64,
+    max: f64,
+    rate: f64,
+    repeating: bool,
+    /// 0 stopped, 1 running, 2 paused.
+    state: u8,
+    initialised: bool,
+}
+
+impl Timer {
+    /// One tick of `dt` seconds.
+    pub fn tick(&mut self, dt: f32, rng: &mut dyn Rng) {
+        if self.state == 1 {
+            self.value -= dt as f64 * self.rate;
+            if self.value <= 0.0 {
+                if self.repeating {
+                    let offset = self.value;
+                    self.restart(rng);
+                    self.value -= offset;
+                } else {
+                    self.state = 0;
+                    self.value = 0.0;
+                }
+            }
+        }
+    }
+
+    fn restart(&mut self, rng: &mut dyn Rng) {
+        self.value = self.min_restart + rng.next() * (self.max - self.min_restart);
+        self.state = 1;
+    }
+}
+
+/// An ISO-8601 duration ("PT6H", "P1DT2H30M", "PT45.5S") in seconds.
+fn duration(s: &str) -> Option<f64> {
+    let s = s.strip_prefix('P')?;
+    let (days, time) = match s.split_once('T') {
+        Some((d, t)) => (d, t),
+        None => (s, ""),
+    };
+    let mut total = 0.0;
+    let mut num = String::new();
+    for c in days.chars() {
+        match c {
+            'D' => {
+                total += num.parse::<f64>().ok()? * 86400.0;
+                num.clear();
+            }
+            'W' => {
+                total += num.parse::<f64>().ok()? * 7.0 * 86400.0;
+                num.clear();
+            }
+            _ => num.push(c),
+        }
+    }
+    for c in time.chars() {
+        let unit = match c {
+            'H' => 3600.0,
+            'M' => 60.0,
+            'S' => 1.0,
+            _ => {
+                num.push(c);
+                continue;
+            }
+        };
+        total += num.parse::<f64>().ok()? * unit;
+        num.clear();
+    }
+    Some(total)
 }
 
 /// The role's states.
@@ -64,6 +164,12 @@ pub struct States {
     running: Option<usize>,
     /// (from, to) → transition list index.
     edges: HashMap<(String, String), usize>,
+    /// Named alarms: the game time they go off at, `None` unset.
+    pub alarms: HashMap<String, Option<(i64, i64)>>,
+    /// Named timers.
+    pub timers: HashMap<String, Timer>,
+    /// Instruction resets waiting for the next tick (names; empty = all).
+    pending_reset: Vec<Vec<String>>,
 }
 
 impl States {
@@ -110,6 +216,13 @@ enum SensorKind {
     And(Vec<Sensor>),
     Or(Vec<Sensor>),
     State(StateRef),
+    /// 0 set, 1 unset, 2 passed.
+    Alarm { name: String, state: u8, clear: bool },
+    Time { min: f64, max: f64, check_day: bool, check_year: bool, scaled: bool },
+    SelfSensor { flock: Option<String> },
+    Leash { range: f64 },
+    /// state: 0 any, 1 running, 2 paused, 3 stopped.
+    Timer { name: String, state: u8, range: [f64; 2] },
     /// A sensor type not supported yet: never matches.
     Unsupported(String),
 }
@@ -129,6 +242,13 @@ enum ActionKind {
     ParentState { main: String, sub: String, clear_head: bool, clear_body: bool },
     Timeout { delay: Delay, delay_after: bool, action: Option<Box<Action>> },
     PlayAnimation { slot: String, animation: Option<String> },
+    /// `None` cancels.
+    SetAlarm { name: String, range: Option<[f64; 2]> },
+    SetLeash { to_current: bool, to_target: bool },
+    ResetInstructions(Vec<String>),
+    Crouch(bool),
+    TimerStart { name: String, start: [f64; 2], restart: [f64; 2], rate: f64, repeating: bool },
+    TimerRestart(String),
     Unsupported(String),
 }
 
@@ -170,6 +290,7 @@ pub enum Head {
 
 #[derive(Clone, Debug)]
 struct Node {
+    name: Option<String>,
     sensor: Sensor,
     children: Vec<usize>,
     body: Option<Body>,
@@ -262,6 +383,50 @@ impl Builder<'_> {
                 Some(s) => SensorKind::State(s),
                 None => SensorKind::Unsupported(self.note("sensor", "State (bad state)")),
             },
+            "Alarm" => SensorKind::Alarm {
+                name: v.get("Name").and_then(Value::as_str).unwrap_or("").to_owned(),
+                state: match v.get("State").and_then(Value::as_str) {
+                    Some("Unset") => 1,
+                    Some("Passed") => 2,
+                    _ => 0,
+                },
+                clear: b(v, "Clear", false),
+            },
+            "Time" => {
+                let p = range(v.get("Period"), [0.0, 24.0]);
+                SensorKind::Time {
+                    min: p[0] / 24.0,
+                    max: p[1] / 24.0,
+                    check_day: b(v, "CheckDay", true),
+                    check_year: b(v, "CheckYear", false),
+                    scaled: b(v, "ScaleDayTimeRange", true),
+                }
+            }
+            "Self" => {
+                let mut flock = None;
+                for f in v.get("Filters").and_then(Value::as_array).into_iter().flatten() {
+                    match f.get("Type").and_then(Value::as_str) {
+                        Some("Flock") => {
+                            flock = Some(f.get("FlockStatus").and_then(Value::as_str).unwrap_or("Any").to_owned())
+                        }
+                        other => {
+                            self.note("filter", other.unwrap_or(""));
+                        }
+                    }
+                }
+                SensorKind::SelfSensor { flock }
+            }
+            "Leash" => SensorKind::Leash { range: v.get("Range").and_then(Value::as_f64).unwrap_or(0.0) },
+            "Timer" => SensorKind::Timer {
+                name: v.get("Name").and_then(Value::as_str).unwrap_or("").to_owned(),
+                state: match v.get("State").and_then(Value::as_str) {
+                    Some("Running") => 1,
+                    Some("Paused") => 2,
+                    Some("Stopped") => 3,
+                    _ => 0,
+                },
+                range: range(v.get("TimeRemainingRange"), [0.0, f64::MAX]),
+            },
             other => SensorKind::Unsupported(self.note("sensor", other)),
         };
         Sensor { once: b(v, "Once", false), triggered: false, kind, info: Info::default() }
@@ -298,6 +463,41 @@ impl Builder<'_> {
                 slot: v.get("Slot").and_then(Value::as_str).unwrap_or("Status").to_owned(),
                 animation: v.get("Animation").and_then(Value::as_str).map(str::to_owned),
             },
+            "SetAlarm" => {
+                let r: Vec<f64> = v
+                    .get("DurationRange")
+                    .and_then(Value::as_array)
+                    .into_iter()
+                    .flatten()
+                    .filter_map(|x| x.as_str().and_then(duration))
+                    .collect();
+                let (lo, hi) = (r.first().copied().unwrap_or(0.0), r.get(1).copied().unwrap_or(0.0));
+                ActionKind::SetAlarm {
+                    name: v.get("Name").and_then(Value::as_str).unwrap_or("").to_owned(),
+                    range: (hi != 0.0).then_some([lo, hi]),
+                }
+            }
+            "SetLeashPosition" => ActionKind::SetLeash {
+                to_current: b(v, "ToCurrent", false),
+                to_target: b(v, "ToTarget", false),
+            },
+            "ResetInstructions" => ActionKind::ResetInstructions(
+                v.get("Instructions")
+                    .and_then(Value::as_array)
+                    .into_iter()
+                    .flatten()
+                    .filter_map(|x| x.as_str().map(str::to_owned))
+                    .collect(),
+            ),
+            "Crouch" => ActionKind::Crouch(b(v, "Crouch", true)),
+            "TimerStart" => ActionKind::TimerStart {
+                name: v.get("Name").and_then(Value::as_str).unwrap_or("").to_owned(),
+                start: range(v.get("StartValueRange"), [0.0, 0.0]),
+                restart: range(v.get("RestartValueRange"), [0.0, 0.0]),
+                rate: v.get("Rate").and_then(Value::as_f64).unwrap_or(1.0),
+                repeating: b(v, "Repeating", false),
+            },
+            "TimerRestart" => ActionKind::TimerRestart(v.get("Name").and_then(Value::as_str).unwrap_or("").to_owned()),
             other => ActionKind::Unsupported(self.note("action", other)),
         };
         Action { once: b(v, "Once", false), triggered: false, active: false, kind }
@@ -357,6 +557,7 @@ impl Builder<'_> {
             (None, None, Actions::default())
         };
         let node = Node {
+            name: v.get("Name").and_then(Value::as_str).map(str::to_owned),
             sensor,
             children,
             body,
@@ -388,6 +589,7 @@ impl Brain {
             .map(|x| bld.node(x))
             .collect();
         let root = Node {
+            name: Some("Root".into()),
             sensor: Sensor { once: false, triggered: false, kind: SensorKind::Any, info: Info::default() },
             children,
             body: None,
@@ -573,6 +775,77 @@ impl Sensor {
             SensorKind::State(StateRef::Local { component, sub }) => {
                 base && r.states.locals.get(component).is_some_and(|l| l.0 == *sub)
             }
+            SensorKind::Alarm { name, state, clear } => {
+                if !base {
+                    return false;
+                }
+                let at = r.states.alarms.get(name).copied().flatten();
+                let now = r.world.game_time();
+                match state {
+                    0 => at.is_some_and(|a| now <= a),
+                    1 => at.is_none(),
+                    _ => {
+                        let passed = at.is_some_and(|a| now > a);
+                        if passed && *clear {
+                            r.states.alarms.insert(name.clone(), None);
+                        }
+                        passed
+                    }
+                }
+            }
+            SensorKind::Time { min, max, check_day, check_year, scaled } => {
+                if !base {
+                    return false;
+                }
+                // Year ranges are not read yet: a role that asks for them
+                // never matches.
+                *check_day && !*check_year && r.world.day_time_within(*min, *max, *scaled)
+            }
+            SensorKind::SelfSensor { flock } => {
+                let ok = base
+                    && match flock.as_deref() {
+                        None => true,
+                        Some("Leader") => r.world.flock() == Some(true),
+                        Some("Follower") => r.world.flock() == Some(false),
+                        Some("NotMember") => r.world.flock().is_none(),
+                        Some("Member") => r.world.flock().is_some(),
+                        _ => true,
+                    };
+                self.info.position = ok.then(|| r.world.position());
+                ok
+            }
+            SensorKind::Leash { range } => {
+                if !base {
+                    return false;
+                }
+                let (p, l) = (r.world.position(), r.world.leash());
+                let d2 = (p[0] - l[0]).powi(2) + (p[1] - l[1]).powi(2) + (p[2] - l[2]).powi(2);
+                if d2 > *range * *range {
+                    self.info.position = Some(l);
+                    true
+                } else {
+                    self.info.position = None;
+                    false
+                }
+            }
+            SensorKind::Timer { name, state, range } => {
+                if !base {
+                    return false;
+                }
+                let between = |v: f64| v >= range[0] && v <= range[1];
+                match r.states.timers.get(name).filter(|t| t.initialised) {
+                    None => (*state == 0 || *state == 3) && between(0.0),
+                    Some(t) => {
+                        let in_state = match state {
+                            0 => true,
+                            1 => t.state == 1,
+                            2 => t.state == 2,
+                            _ => t.state == 0,
+                        };
+                        in_state && between(t.value)
+                    }
+                }
+            }
             SensorKind::Unsupported(_) => false,
         }
     }
@@ -639,6 +912,47 @@ impl Action {
                     a.execute(r);
                 }
                 delay.prepare(r.rng);
+            }
+            ActionKind::SetAlarm { name, range } => {
+                let at = range.map(|[lo, hi]| {
+                    let (s, n) = r.world.game_time();
+                    // A whole number of seconds in [0, max − min].
+                    let variation = (hi - lo) as i64;
+                    let extra = (r.rng.next() * (variation + 1) as f64) as i64;
+                    (s + lo as i64 + extra, n)
+                });
+                r.states.alarms.insert(name.clone(), at);
+            }
+            ActionKind::SetLeash { to_current, to_target } => {
+                if *to_current {
+                    let (pitch, yaw) = r.world.rotation();
+                    let p = r.world.position();
+                    r.world.set_leash(p, pitch, yaw);
+                } else if *to_target {
+                    // Needs the sensor's target entity (entity sensors are
+                    // not ported yet).
+                }
+            }
+            ActionKind::ResetInstructions(names) => {
+                r.states.pending_reset.push(names.clone());
+            }
+            ActionKind::Crouch(on) => r.world.set_crouching(*on),
+            ActionKind::TimerStart { name, start, restart, rate, repeating } => {
+                let t = r.states.timers.entry(name.clone()).or_default();
+                if !t.initialised {
+                    t.value = start[0] + r.rng.next() * (start[1] - start[0]);
+                    t.min_restart = restart[0];
+                    t.max = restart[1];
+                    t.rate = *rate;
+                    t.repeating = *repeating;
+                    t.state = 1;
+                    t.initialised = true;
+                }
+            }
+            ActionKind::TimerRestart(name) => {
+                if let Some(t) = r.states.timers.get_mut(name) {
+                    t.restart(r.rng);
+                }
             }
             ActionKind::PlayAnimation { slot, animation } => {
                 r.world.play_animation(slot, animation.as_deref());
@@ -913,6 +1227,18 @@ impl Brain {
                 }
             }
         }
+        // Deferred actions (instruction resets) run before the behaviour.
+        for names in std::mem::take(&mut self.states.pending_reset) {
+            for n in &mut self.nodes {
+                if names.is_empty() || n.name.as_ref().is_some_and(|x| names.contains(x)) {
+                    n.sensor.clear_once();
+                    n.actions.clear_once(rng);
+                    if let Some(p) = &mut n.random {
+                        p.current = None;
+                    }
+                }
+            }
+        }
         let mut states = std::mem::take(&mut self.states);
         let mut delaying = std::mem::take(&mut self.delaying);
         let mut r = Run {
@@ -979,6 +1305,10 @@ impl Brain {
             }
         }
         self.last_body = next_body;
+        // Timers tick after the behaviour.
+        for t in self.states.timers.values_mut() {
+            t.tick(dt as f32, &mut *cx.rng);
+        }
         if let Some(n) = next_body
             && let Some(m) = self.nodes[n].body.as_mut()
         {
