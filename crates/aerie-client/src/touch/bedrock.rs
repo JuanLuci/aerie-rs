@@ -8,7 +8,7 @@
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
-use std::sync::mpsc;
+use std::sync::{Mutex, mpsc};
 use std::time::Duration;
 
 use anyhow::{Context, Result, anyhow, bail};
@@ -150,9 +150,29 @@ pub fn http() -> reqwest::Client {
         .expect("http client")
 }
 
-/// [`fetch`] on a thread of its own; the result arrives on the channel.
+/// Whether the buttons of `m` are in `data` and intact: Bedrock can be
+/// switched on without asking again or downloading anything.
+pub fn installed(data: &Path, m: &Manifest) -> bool {
+    load(data, m).is_some()
+}
+
+type Done = mpsc::Sender<Result<(), String>>;
+/// Who waits for the download under way; `None` when none is.
+static WAITING: Mutex<Option<Vec<Done>>> = Mutex::new(None);
+
+/// [`fetch`] on a thread of its own; the result arrives on the channel. Only
+/// one download runs at a time: asked again while one is under way (the menu
+/// started it, then the game wants the buttons), the caller waits for it.
 pub fn start(data: PathBuf) -> mpsc::Receiver<Result<(), String>> {
     let (tx, rx) = mpsc::channel();
+    {
+        let mut w = WAITING.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(list) = w.as_mut() {
+            list.push(tx);
+            return rx;
+        }
+        *w = Some(vec![tx]);
+    }
     std::thread::spawn(move || {
         let m = Manifest::builtin();
         let r = tokio::runtime::Builder::new_current_thread()
@@ -175,9 +195,44 @@ pub fn start(data: PathBuf) -> mpsc::Receiver<Result<(), String>> {
                 Err(format!("{e:#}"))
             }
         };
-        let _ = tx.send(r);
+        let list = WAITING
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .take()
+            .unwrap_or_default();
+        for tx in list {
+            let _ = tx.send(r.clone());
+        }
     });
     rx
+}
+
+/// A made-up set of buttons installed in `data` as a download leaves them,
+/// and the manifest that names them (tests: nothing of Mojang's).
+#[cfg(test)]
+pub fn install_fake(data: &Path) -> Manifest {
+    let body = b"fake up".to_vec();
+    let lic = b"made-up terms".to_vec();
+    let entry = |b: &[u8], source: &str| Entry {
+        source: source.into(),
+        sha1: blob_sha1(b),
+        size: b.len() as u64,
+    };
+    let m = Manifest {
+        repository: "test/repo".into(),
+        revision: "abc".into(),
+        license: entry(&lic, "LICENSE.md"),
+        files: vec![File {
+            name: "up".into(),
+            entry: entry(&body, "textures/up.png"),
+        }],
+    };
+    let dir = folder(data);
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join("up.png"), &body).unwrap();
+    std::fs::write(dir.join(LICENSE_FILE), &lic).unwrap();
+    std::fs::write(dir.join(REVISION_FILE), &m.revision).unwrap();
+    m
 }
 
 #[cfg(test)]

@@ -1,6 +1,8 @@
-//! The panels over the touch controls: the question asked once before
-//! Bedrock's buttons are downloaded, and the small touch settings panel
-//! where that choice (and the movement scheme) can be changed later.
+//! The panels: the question asked before Bedrock's buttons are downloaded
+//! (once, on the setup screens: [`ask`]; again in the game only when they
+//! were chosen in the settings and are missing or damaged), and the small
+//! touch settings panel where the choice (and the movement scheme) can be
+//! changed later.
 
 use super::layout::{ButtonArt, Mode};
 use crate::ui::theme::{control, size, space};
@@ -59,13 +61,12 @@ impl Overlay {
             self.hits.clear();
             return ui;
         };
-        let (w, h) = ui.size_dp();
-        ui.fill(Rect::new(0.0, 0.0, w, h), [0.0, 0.0, 0.0, 0.55]);
-        ui.hit(Rect::new(0.0, 0.0, w, h), Hit::Outside);
-        let cw = (w - 2.0 * space::XL).clamp(200.0, 440.0);
         match panel {
-            Panel::Consent => consent(&mut ui, w, h, cw),
-            Panel::Settings => settings(&mut ui, w, h, cw, art, mode),
+            Panel::Consent => ask(&mut ui, |h| h),
+            Panel::Settings => {
+                let (w, h, cw) = shade(&mut ui, Hit::Outside);
+                settings(&mut ui, w, h, cw, art, mode);
+            }
         }
         ui
     }
@@ -74,6 +75,22 @@ impl Overlay {
     pub fn take_hits(&mut self, hits: Vec<(Rect, Hit)>) {
         self.hits = hits;
     }
+}
+
+/// Dims what is under a panel and takes every tap on it (`outside`); the
+/// surface in dp and the card's width.
+fn shade<H: Copy>(ui: &mut Ui<H>, outside: H) -> (f32, f32, f32) {
+    let (w, h) = ui.size_dp();
+    ui.fill(Rect::new(0.0, 0.0, w, h), [0.0, 0.0, 0.0, 0.55]);
+    ui.hit(Rect::new(0.0, 0.0, w, h), outside);
+    (w, h, (w - 2.0 * space::XL).clamp(200.0, 440.0))
+}
+
+/// The question, over whatever `ui` holds (the game or a setup screen), its
+/// taps named by `map`: everything under it is covered until it is answered.
+pub fn ask<H: Copy>(ui: &mut Ui<H>, map: impl Fn(Hit) -> H) {
+    let (w, h, cw) = shade(ui, map(Hit::Outside));
+    consent(ui, w, h, cw, &map);
 }
 
 /// The card's plate, centred; its rectangle.
@@ -86,7 +103,7 @@ fn card<H: Copy>(ui: &mut Ui<H>, w: f32, h: f32, cw: f32, ch: f32, hit: H) -> Re
 }
 
 /// Two buttons side by side at `y`; the first is the main one.
-fn pair(ui: &mut Ui<Hit>, x: f32, y: f32, w: f32, a: (&str, Hit, Look), b: (&str, Hit, Look)) {
+fn pair<H: Copy>(ui: &mut Ui<H>, x: f32, y: f32, w: f32, a: (&str, H, Look), b: (&str, H, Look)) {
     let gap = space::M;
     let bw = (w - gap) / 2.0;
     ui.button(
@@ -105,7 +122,7 @@ fn pair(ui: &mut Ui<Hit>, x: f32, y: f32, w: f32, a: (&str, Hit, Look), b: (&str
     );
 }
 
-fn consent(ui: &mut Ui<Hit>, w: f32, h: f32, cw: f32) {
+fn consent<H: Copy>(ui: &mut Ui<H>, w: f32, h: f32, cw: f32, map: &impl Fn(Hit) -> H) {
     let pad = space::XL;
     let inner = cw - 2.0 * pad;
     let title = Style::new(Face::SemiBold, size::HEADING, ui.c.ink);
@@ -122,7 +139,7 @@ fn consent(ui: &mut Ui<Hit>, w: f32, h: f32, cw: f32) {
         + space::XL
         + control::BUTTON
         + pad;
-    let r = card(ui, w, h, cw, ch, Hit::Card);
+    let r = card(ui, w, h, cw, ch, map(Hit::Card));
     let cx = r.x + r.w / 2.0;
     let mut y = r.y + pad;
     ui.text_centered(cx, y, title, TITLE);
@@ -154,7 +171,7 @@ fn consent(ui: &mut Ui<Hit>, w: f32, h: f32, cw: f32) {
             lw + 2.0 * space::S,
             lh + 2.0 * extra,
         ),
-        Hit::Eula,
+        map(Hit::Eula),
     );
     y = ly + lh + space::XL;
     pair(
@@ -162,8 +179,8 @@ fn consent(ui: &mut Ui<Hit>, w: f32, h: f32, cw: f32) {
         r.x + pad,
         y,
         inner,
-        (DOWNLOAD, Hit::Download, Look::Primary),
-        (NO_THANKS, Hit::NoThanks, Look::Secondary),
+        (DOWNLOAD, map(Hit::Download), Look::Primary),
+        (NO_THANKS, map(Hit::NoThanks), Look::Secondary),
     );
 }
 

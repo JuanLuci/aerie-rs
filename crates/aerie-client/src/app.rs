@@ -22,13 +22,14 @@ use crate::blocks::Blocks;
 use crate::config::{Config, default_data_dir};
 use crate::device;
 use crate::gfx::{Gfx, Renderer, render_to_pixels};
-use crate::input::Controls;
+use crate::input::{Controls, TOUCH_FILE};
 use crate::menu::{Action, Menu, Screen, with_port};
 use crate::mesh::{Mesh, Snapshot};
 use crate::meshjobs::MeshJobs;
 use crate::net::{self, Event, Pose};
 use crate::platform;
 use crate::setup::{self, Setup};
+use crate::touch::{ButtonArt, Settings, bedrock};
 use crate::world::{Dirty, Section, World, with_neighbours};
 
 /// The camera is this far above the position the server gives (feet).
@@ -314,17 +315,17 @@ fn demo_menu(name: &str) -> Result<Menu> {
             });
             m.apply(Setup::Retrying);
         }
-        "download" | "unpacking" => {
+        "download" | "unpacking" | "download-popup" | "unpacking-popup" => {
             m.apply(Setup::SignedIn("Player".into()));
             m.apply(Setup::Progress {
                 done: 640_000_000,
                 total: Some(1_900_000_000),
             });
-            if name == "unpacking" {
+            if name.starts_with("unpacking") {
                 m.apply(Setup::Unpacking);
             }
         }
-        "server" | "keys" => {
+        "server" | "keys" | "server-popup" => {
             m.apply(Setup::Ready);
             m.address = "play.example.org:5540".into();
             m.cursor = m.address.len();
@@ -334,6 +335,11 @@ fn demo_menu(name: &str) -> Result<Menu> {
             "http: error sending request for url (https://account-data.example.invalid/): connection refused".into(),
         )),
         other => anyhow::bail!("no screen named {other}"),
+    }
+    if name.ends_with("-popup") {
+        // On a phone, Bedrock's buttons not asked about yet.
+        m.touch = true;
+        m.ask_buttons = true;
     }
     Ok(m)
 }
@@ -346,7 +352,7 @@ fn demo_touch(
     data: &Path,
     size: (f32, f32),
 ) -> Result<Vec<crate::gfx::UiVertex>> {
-    use crate::touch::{ButtonArt, Control, Mode, popup::Panel};
+    use crate::touch::{Control, Mode, popup::Panel};
     let pack = open_assets(cfg, data);
     let mut c = Controls::new();
     c.setup_touch(data, pack.as_ref());
@@ -354,10 +360,9 @@ fn demo_touch(
     let dp = cfg.dp.unwrap_or(2.625);
     c.wait_for_buttons(Duration::from_secs(60));
     match name {
+        // As saved: not asked yet stays so (the game asks nothing; the
+        // setup screens do).
         "touch" | "touch-held" | "touch-dpad" => {
-            if c.touch.settings.button_art == ButtonArt::Ask {
-                c.touch.settings.button_art = ButtonArt::Game;
-            }
             if name == "touch-dpad" {
                 c.touch.settings.mode = Mode::Dpad;
             }
@@ -474,6 +479,15 @@ pub fn run_window(cfg: Config, event_loop: EventLoop<()>) -> Result<()> {
     event_loop.set_control_flow(ControlFlow::Poll);
     let data = data_dir(&cfg);
     let mut menu = Menu::new(Screen::SignIn);
+    // Bedrock's buttons: asked about on the setup screens if never asked;
+    // when chosen and missing or damaged, fetched again alongside the setup.
+    let touch = Settings::load(&data.join(TOUCH_FILE));
+    menu.ask_buttons = touch.button_art == ButtonArt::Ask && !cfg.direct;
+    if touch.button_art == ButtonArt::Bedrock
+        && !bedrock::installed(&data, &bedrock::Manifest::builtin())
+    {
+        drop(bedrock::start(data.clone()));
+    }
     let (mut session, mut setup_rx) = (None, None);
     if cfg.direct {
         session = Some(Session::start(&cfg, open_assets(&cfg, &data))?);
@@ -596,6 +610,7 @@ impl App {
                     self.menu.say("Could not copy the code.");
                 }
             },
+            Action::BedrockButtons(yes) => self.choose_buttons(yes),
             Action::EditAddress => {
                 self.menu.editing = true;
                 self.menu.generation += 1;
@@ -617,6 +632,25 @@ impl App {
                     Err(e) => self.menu.error = Some(format!("{e:#}")),
                 }
             }
+        }
+    }
+
+    /// Saves the answer to "Download Bedrock buttons?" and, on a yes, fetches
+    /// them now, beside the game files (the game finds them, or the download
+    /// still under way, when it starts).
+    fn choose_buttons(&mut self, yes: bool) {
+        let file = self.data.join(TOUCH_FILE);
+        let mut s = Settings::load(&file);
+        s.button_art = if yes {
+            ButtonArt::Bedrock
+        } else {
+            ButtonArt::Game
+        };
+        if let Err(e) = std::fs::create_dir_all(&self.data).and_then(|_| s.save(&file)) {
+            log::warn!("could not save the touch settings: {e}");
+        }
+        if yes && !bedrock::installed(&self.data, &bedrock::Manifest::builtin()) {
+            drop(bedrock::start(self.data.clone()));
         }
     }
 
