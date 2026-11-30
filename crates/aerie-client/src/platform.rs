@@ -26,6 +26,9 @@ pub fn copy_text(text: &str) -> Result<(), String> {
 pub const CAN_COPY: bool = cfg!(target_os = "android");
 
 #[cfg(target_os = "android")]
+pub(crate) use imp::with_activity;
+
+#[cfg(target_os = "android")]
 mod imp {
     use jni::objects::{JObject, JValue};
     use jni::{JavaVM, jni_sig, jni_str};
@@ -44,7 +47,7 @@ mod imp {
     /// Runs `f` with the JNI environment of this thread and the context. The context that
     /// `ndk_context` holds is the application (not the activity), so a call that needs an
     /// activity task has to ask for a new one (see `open_link`).
-    fn with_activity<T>(
+    pub(crate) fn with_activity<T>(
         f: impl FnOnce(&mut jni::Env, &JObject) -> jni::errors::Result<T>,
     ) -> Result<T, String> {
         let ctx = ndk_context::android_context();
