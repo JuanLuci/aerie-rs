@@ -16,7 +16,7 @@ use std::sync::{Arc, Mutex};
 use anyhow::{Context, Result, anyhow, bail};
 use serde_json::Value;
 
-use super::blocks::{Cell, Chunk, block_id, fluid_id};
+use super::blocks::{Cell, Chunk, at, block_id, fluid_id};
 use super::java::Lcg;
 use super::zones::HEIGHT;
 
@@ -95,6 +95,9 @@ pub struct Prefab {
     pub max: [i32; 3],
     /// Prefabs spawned by blocks of this one, in the official order.
     pub children: Vec<Child>,
+    /// Cells that name a block-spawner table (by its id), relative to the
+    /// anchor like `cells`.
+    pub spawners: HashMap<(i32, i32, i32), String>,
 }
 
 /// A block that spawns another prefab where it stands.
@@ -244,6 +247,7 @@ impl Prefab {
         let mut order = Vec::new();
         let mut columns = IntTable::new();
         let mut spawners: HashMap<(i32, i32, i32), (u8, Child)> = HashMap::new();
+        let mut tables: HashMap<(i32, i32, i32), String> = HashMap::new();
         let pos = |b: &Value| -> [i32; 3] {
             [
                 b["x"].as_i64().unwrap_or(0) as i32 - anchor[0],
@@ -266,6 +270,13 @@ impl Prefab {
                 filler: b["filler"].as_i64().unwrap_or(0) as u16,
                 ..Default::default()
             };
+            if let Some(t) = b
+                .get("components")
+                .and_then(|c| c["Components"].get("BlockSpawner"))
+                .and_then(|s| s["BlockSpawnerId"].as_str())
+            {
+                tables.insert((p[0], p[1], p[2]), t.to_string());
+            }
             if let Some(s) = b
                 .get("components")
                 .and_then(|c| c["Components"].get("PrefabSpawner"))
@@ -379,6 +390,7 @@ impl Prefab {
             min,
             max,
             children,
+            spawners: tables,
         })
     }
 }
@@ -698,7 +710,11 @@ impl State<'_, '_> {
                     continue;
                 }
             }
-            self.out.set_block(ux, by, uz, self.how.priority, put);
+            if self.out.set_block(ux, by, uz, self.how.priority, put)
+                && let Some(t) = p.spawners.get(&(x, y, z))
+            {
+                self.out.spawners.insert(at(ux, by, uz), t.clone());
+            }
             self.out
                 .set_fluid_level(ux, by, uz, self.how.priority, put.fluid, put.level);
             self.out.set_env(ux, by, uz, self.how.env);

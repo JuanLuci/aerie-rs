@@ -670,6 +670,9 @@ pub struct Chunk {
     /// Per 32-row section, whether a block was ever put in it: until then
     /// writing nothing (with a rotation or filler) keeps the section bare.
     used: [bool; HEIGHT / SIZE],
+    /// Cells a prefab gave a block-spawner table, by index: any later
+    /// block written there takes it away.
+    pub spawners: HashMap<usize, String>,
 }
 
 pub const SIZE: usize = 32;
@@ -697,11 +700,15 @@ impl Chunk {
             priority: vec![0; SIZE * SIZE * HEIGHT],
             env: vec![0; SIZE * SIZE * HEIGHT],
             used: [false; HEIGHT / SIZE],
+            spawners: HashMap::new(),
         }
     }
 
     /// Puts a block, its rotation and filler into cell `i` (row `y`).
     pub fn put_block(&mut self, i: usize, y: i32, c: Cell) {
+        if !self.spawners.is_empty() {
+            self.spawners.remove(&i);
+        }
         let s = y as usize / SIZE;
         if !self.used[s] {
             if c.block == 0 {

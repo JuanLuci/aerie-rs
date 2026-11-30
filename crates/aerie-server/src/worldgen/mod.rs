@@ -151,10 +151,13 @@ impl World {
         let tints = finish::tints(|dx, dz| {
             raw[((dx + finish::TINT_RADIUS) * w + dz + finish::TINT_RADIUS) as usize]
         });
+        let mut spawners: Vec<(usize, String)> = out.spawners.into_iter().collect();
+        spawners.sort();
         Ok(Generated {
             cells: out.cells,
             env: out.env,
             tints,
+            spawners,
         })
     }
 
@@ -399,6 +402,10 @@ pub struct Generated {
     pub env: Vec<u16>,
     /// The tint of every column, at index `z * 32 + x`, as `0xAARRGGBB`.
     pub tints: Vec<u32>,
+    /// The cells a prefab left with a block-spawner table, by index (same
+    /// as `cells`) with the table's id, in index order. The world replaces
+    /// them when it takes the chunk (`crate::spawners`).
+    pub spawners: Vec<(usize, String)>,
 }
 
 /// The generator and the columns worked out so far, for lookups that
@@ -692,6 +699,38 @@ pub fn cli(args: &[String]) -> Result<()> {
                     println!("{l}");
                 }
                 w.forget();
+            }
+        }
+        Some("spawners") => {
+            // spawners CAPTURE CX0 CZ0 CX1 CZ1: the block-spawner cells the
+            // chunks in the rectangle get, as `x y z rotation table`.
+            let dir = rest
+                .get(1)
+                .ok_or_else(|| anyhow::anyhow!("spawners CAPTURE CX0 CZ0 CX1 CZ1"))?;
+            let n: Vec<i32> = rest[2..]
+                .iter()
+                .map(|s| s.parse())
+                .collect::<Result<_, _>>()?;
+            if n.len() < 4 {
+                bail!("spawners CAPTURE CX0 CZ0 CX1 CZ1");
+            }
+            let cap = capture::Captured::read(Path::new(dir))?;
+            let info = capture::CapturedInfo::new(&cap);
+            for cx in n[0]..=n[2] {
+                for cz in n[1]..=n[3] {
+                    let g = w.generate(cx, cz, &info)?;
+                    for (at, table) in &g.spawners {
+                        let i = *at as i32;
+                        println!(
+                            "{} {} {} {} {table}",
+                            cx * 32 + i % 32,
+                            i / 1024,
+                            cz * 32 + i / 32 % 32,
+                            g.cells[*at].rotation
+                        );
+                    }
+                    w.forget();
+                }
             }
         }
         Some("caveprefabs") => {
