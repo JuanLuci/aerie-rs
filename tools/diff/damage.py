@@ -12,7 +12,7 @@ import re,sys,pathlib
 sys.path.insert(0,str(pathlib.Path(__file__).resolve().parent))
 import cap
 d=sys.argv[1]
-me=None; started=False; first_tp=None
+me=None; started=False; acted=False
 def flat(t):
     # One line, without the trailing commas of the debug text.
     return re.sub(r',(?= [)}\]])','',re.sub(r'\s+',' ',t))
@@ -26,7 +26,7 @@ for k,i,name,t in cap.packets(d,(100,210,161,162,213,218,216,452,109,281,112)):
             started=True; continue
         if started:
             v=re.findall(r'value: Some\(\s*"([^"]*)"',t)+re.findall(r'value: ([-\d.e]+),',t)
-            print('MSG',key,v)
+            print('MSG',key,v); acted=True
         continue
     if not started: continue
     f=flat(t)
@@ -34,7 +34,8 @@ for k,i,name,t in cap.packets(d,(100,210,161,162,213,218,216,452,109,281,112)):
         e=re.search(r'entity_id: (-?\d+)',f).group(1)
         a=re.search(r'animation_id: (Some\( "([^"]*)" \)|None)',f)
         s=re.search(r'slot: AnimationSlot\( (\d+)',f).group(1)
-        print('ANIM',('me' if e==me else e),a.group(2) if a and a.group(2) else None,'slot',s)
+        # Only the probe's own: creatures around play theirs all the time.
+        if e==me: print('ANIM',a.group(2) if a and a.group(2) else None,'slot',s)
     elif i==213:
         print('KILLFEED',re.sub(r'\w+: None, ?','',f)[len('KillFeedMessage '):])
     elif i==218:
@@ -47,11 +48,9 @@ for k,i,name,t in cap.packets(d,(100,210,161,162,213,218,216,452,109,281,112)):
     elif i==452:
         print('VOICE',re.sub(r'VoiceConfig ','',f))
     elif i==109:
-        # Counted from the first one: the servers number their first
-        # teleport differently (spec 31).
-        n=int(re.search(r'teleport_id: (-?\d+)',f).group(1))
-        first_tp=n if first_tp is None else first_tp
-        print('TELEPORT +%d'%(n-first_tp),'reset',re.search(r'reset_velocity: (\w+)',f).group(1))
+        # Where to is left out, and its id: the join's teleport (before the
+        # first reply) comes before or after the join message by timing.
+        if acted: print('TELEPORT reset',re.search(r'reset_velocity: (\w+)',f).group(1))
     elif i==281:
         print('SHAKE',f[len('CameraShakeEffect '):])
     elif i==112:

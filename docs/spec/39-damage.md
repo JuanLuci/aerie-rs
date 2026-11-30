@@ -181,12 +181,23 @@ the messages, animations, camera shakes, kill feed, death screen, page
 closes, voice settings, teleports and the probe's own stat updates of a
 run, in order.
 
-- `/kill` then `/player respawn` (one run on an official server): the
-  same death animation, kill feed, death screen commands and binding,
-  voice settings, reply, health set to 0, then the same reply, teleport,
-  page close, voice settings and health reset. Left: the page key, and
-  where the teleport goes (each world's spawn).
-- Not compared yet: `/damage` (that run used `/damage 5`, which names a
-  player), the fall, a death that loses items, hits on creatures (the
-  probe has no step that hits an entity and there is no recording of
-  one). The shared official server was down while this was written.
+Runs on both servers (`damage.txt` at x 5300.5, z 254.5, one probe at a
+time), `damage.py` outputs identical:
+
+- `/damage --amount=7.4`: the hurt animation, the reply, health −7.
+- The fall (10 blocks at 25 blocks a second, then a landing): the hurt
+  animation, the `Damage_Fall` camera shake at 0.15, health −15.
+- `/kill`: the death animation, the kill feed, the death screen (commands
+  and binding), the voice settings, the reply, health set to 0; a
+  `/damage` while dead only replies.
+- `/player respawn`: the reply, the teleport, the page closed, the voice
+  settings, health reset.
+- A death carrying 9 bread and a hatchet: 4 bread dropped and listed on
+  the death screen, 5 kept, the hatchet worn from 200 to 180; the same
+  inventory after the respawn.
+
+Left: the page key (Aerie's own) and where the respawn teleport goes and
+faces (each world's spawn). Not compared: hits on creatures and melee (the
+probe has no step that hits an entity and there is no recording of one).
+The test at y 120 first went through blocks on the official world, where
+breathing (not done in Aerie) took oxygen: the script falls from y 200.
