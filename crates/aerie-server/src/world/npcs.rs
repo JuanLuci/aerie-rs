@@ -158,14 +158,24 @@ impl Hub {
                         h.max_z as f64,
                     ]
                 });
-            Box::new(crate::npc_ai::Ai::new(
+            let mut ai = Box::new(crate::npc_ai::Ai::new(
                 tree,
                 hb,
                 model.eye_height,
                 at,
                 body.yaw,
                 rand::thread_rng().r#gen(),
-            ))
+            ));
+            // A role with a combat balance asset remembers its targets.
+            if let Some(d) = ai
+                .brain
+                .combat_config
+                .as_deref()
+                .and_then(|c| self.npc_book.memory_duration(c))
+            {
+                ai.brain.states.memory = Some(crate::brain::TargetMemory::new(d));
+            }
+            ai
         });
         let npc = Npc {
             use_root: self.npc_book.use_root(),

@@ -484,6 +484,27 @@ fn model_facts(ctx: &Ctx, key: &str) -> Result<Option<Value>> {
 /// attitude groups (an attitude per NPC group).
 pub const GROUPS: &str = "NPC/Groups";
 pub const ATTITUDES: &str = "NPC/Attitude/Roles";
+pub const BALANCING: &str = "NPC/Balancing";
+
+/// How long each combat balance asset (a role's `CombatConfig`) keeps its
+/// targets in memory, as `T <asset> <seconds>` lines (15 s unless given).
+fn memory_lines(ctx: &Ctx) -> String {
+    let Ok(store) = ctx.file_store(BALANCING) else {
+        return String::new();
+    };
+    let mut out = String::new();
+    for (key, v) in &store.own {
+        if v.get("Type").and_then(Value::as_str) != Some("CombatActionEvaluator") {
+            continue;
+        }
+        let d = v
+            .get("TargetMemoryDuration")
+            .and_then(Value::as_f64)
+            .unwrap_or(15.0);
+        out += &format!("T {key} {d}\n");
+    }
+    out
+}
 
 fn glob(p: &str, s: &str) -> bool {
     fn go(p: &[u8], s: &[u8]) -> bool {
@@ -604,6 +625,7 @@ pub fn build(ctx: &Ctx) -> Result<(String, Vec<u8>)> {
         out += &format!("X use {i}\n");
     }
     out += &attitude_lines(ctx, &roles.own);
+    out += &memory_lines(ctx);
     let mut used: BTreeSet<String> = BTreeSet::new();
     for key in roles.own.keys() {
         let Some((j, model)) = read(&roles.own, key, &ui) else {

@@ -245,6 +245,8 @@ pub struct States {
     pub marked: HashMap<String, u64>,
     /// Damage taken since the last tick (cleared after it).
     pub damage: DamageData,
+    /// Who it remembers, when its role has a combat balance asset.
+    pub memory: Option<TargetMemory>,
     /// NPC groups whose damage is ignored unless a sensor asks for it.
     pub disable_damage_groups: Vec<String>,
     /// Stored positions by slot. A slot never stored reads as the origin,
@@ -325,6 +327,62 @@ impl Suffered {
 
     fn has(&self, cause: &str) -> bool {
         self.by_cause.get(cause).is_some_and(|d| *d > 0.0)
+    }
+}
+
+/// Who a combat creature remembers (roles with a combat balance asset):
+/// hostiles and friendlies with the seconds left, in the order first met,
+/// and the closest hostile of the last collecting scan.
+#[derive(Clone, Debug, Default)]
+pub struct TargetMemory {
+    pub duration: f32,
+    pub hostiles: Vec<(u64, f32)>,
+    pub friendlies: Vec<(u64, f32)>,
+    pub closest: Option<u64>,
+}
+
+impl TargetMemory {
+    pub fn new(duration: f32) -> Self {
+        TargetMemory {
+            duration,
+            ..Default::default()
+        }
+    }
+
+    fn remember(list: &mut Vec<(u64, f32)>, id: u64, duration: f32) {
+        match list.iter_mut().find(|e| e.0 == id) {
+            Some(e) => e.1 = duration,
+            None => list.push((id, duration)),
+        }
+    }
+
+    pub fn remember_hostile(&mut self, id: u64) {
+        Self::remember(&mut self.hostiles, id, self.duration);
+    }
+
+    pub fn remember_friendly(&mut self, id: u64) {
+        Self::remember(&mut self.friendlies, id, self.duration);
+    }
+
+    /// Before the behaviour: forgets targets gone, dead or no longer
+    /// detectable, and those whose time ran out.
+    fn tick(&mut self, dt: f32, world: &dyn World) {
+        let valid = |id: u64| world.entity(id).is_some_and(|t| !t.dead);
+        for list in [&mut self.hostiles, &mut self.friendlies] {
+            for i in (0..list.len()).rev() {
+                if !valid(list[i].0) {
+                    list.remove(i);
+                    continue;
+                }
+                list[i].1 -= dt;
+                if list[i].1 <= 0.0 {
+                    list.remove(i);
+                }
+            }
+        }
+        if self.closest.is_some_and(|c| !valid(c)) {
+            self.closest = None;
+        }
     }
 }
 
@@ -418,6 +476,8 @@ enum SensorKind {
         slot: Option<String>,
         consume: bool,
     },
+    /// Whether the NPC remembers any hostile.
+    HasHostileMemory,
     /// Damage taken since the last tick: combat (from an attacker, marked
     /// in a slot) or by cause.
     Damage {
@@ -508,6 +568,8 @@ enum ActionKind {
     },
     /// Marks the sensed entity in a slot (clears it without one).
     SetMarkedTarget(String),
+    /// Remembers the sensed entity as hostile (with a target memory).
+    AddToHostileMemory,
     /// One of weighted actions, picked among those that can run and kept
     /// until it finishes.
     Random {
@@ -617,6 +679,8 @@ pub struct Brain {
     pub cache: Cache,
     /// Node matches of the last tick, when tracing (tests).
     pub trace: Option<Vec<String>>,
+    /// The role's combat balance asset, when it has one.
+    pub combat_config: Option<String>,
 }
 
 fn kind_name(k: &SensorKind) -> &'static str {
@@ -650,6 +714,9 @@ pub struct EntitySensor {
     filters: Vec<Filter>,
     /// Attitude prioritiser: attitudes best first.
     priority: Option<Vec<Attitude>>,
+    /// A combat target collector: every match is remembered (hostile or
+    /// friendly) when the NPC has a target memory.
+    collect: bool,
 }
 
 // ---- building ---------------------------------------------------------------
@@ -749,6 +816,16 @@ impl Builder<'_> {
                     None => None,
                 };
                 crate::sense::prioritise(&mut filters);
+                let collect = match v.get("Collector") {
+                    Some(c) => match c.get("Type").and_then(Value::as_str) {
+                        Some("CombatTargets") => true,
+                        t => {
+                            self.note("collector", t.unwrap_or(""));
+                            false
+                        }
+                    },
+                    None => false,
+                };
                 let players = ty == "Player" || b(v, "GetPlayers", false);
                 SensorKind::Entity(Box::new(EntitySensor {
                     min: v.get("MinRange").and_then(Value::as_f64).unwrap_or(0.0),
@@ -771,6 +848,7 @@ impl Builder<'_> {
                     include_dead: false,
                     filters,
                     priority,
+                    collect,
                 }))
             }
             "Target" => SensorKind::Target {
@@ -878,6 +956,7 @@ impl Builder<'_> {
                 }
                 SensorKind::SelfSensor { flock }
             }
+            "HasHostileTargetMemory" => SensorKind::HasHostileMemory,
             "Damage" => SensorKind::Damage {
                 combat: b(v, "Combat", true),
                 friendly: b(v, "Friendly", false),
@@ -1103,6 +1182,7 @@ impl Builder<'_> {
                     .and_then(Attitude::parse),
                 duration: v.get("Duration").and_then(Value::as_f64).unwrap_or(10.0),
             },
+            "AddToHostileTargetMemory" => ActionKind::AddToHostileMemory,
             "SetMarkedTarget" => ActionKind::SetMarkedTarget(
                 v.get("TargetSlot")
                     .and_then(Value::as_str)
@@ -1343,6 +1423,7 @@ impl Brain {
             unsupported,
             cache: Cache::new(rng.next()),
             trace: None,
+            combat_config: None,
         };
         brain.states.los_ttl = 0.09 + rng.next() as f32 * 0.02;
         let mut names = Vec::new();
@@ -1361,6 +1442,23 @@ impl Brain {
             }
         }
         brain.states.attitude_clear = 0.1;
+        // A combat balance asset gives a target memory only when the tree
+        // has a combat action evaluator (its sensor sets the creature up).
+        fn has_evaluator(v: &Value) -> bool {
+            match v {
+                Value::Object(m) => {
+                    m.get("Type").and_then(Value::as_str) == Some("CombatActionEvaluator")
+                        || m.values().any(has_evaluator)
+                }
+                Value::Array(a) => a.iter().any(has_evaluator),
+                _ => false,
+            }
+        }
+        brain.combat_config = role
+            .get("CombatConfig")
+            .and_then(Value::as_str)
+            .filter(|_| has_evaluator(role.get("Instructions").unwrap_or(&Value::Null)))
+            .map(str::to_owned);
         brain.states.disable_damage_groups = role
             .get("DisableDamageGroups")
             .and_then(Value::as_array)
@@ -1610,6 +1708,98 @@ fn passes(filters: &[Filter], r: &mut Run, t: &Seen) -> bool {
 
 /// The nearest entity an entity sensor accepts (its locked target first);
 /// with an attitude prioritiser, the nearest of the best attitude.
+/// The best player and NPC an entity sensor finds around (players or NPCs
+/// as it asks), and what a combat collector remembers on the way: it
+/// keeps scanning past the first match. `collect_only` for the scan a
+/// collector makes when the locked target is kept.
+fn scan_entities(
+    e: &EntitySensor,
+    r: &mut Run,
+    me: [f64; 3],
+    collect_only: bool,
+) -> (Option<u64>, Option<u64>) {
+    let _ = collect_only;
+    let ignored = e
+        .ignored
+        .as_ref()
+        .and_then(|s| r.states.marked.get(s.as_str()))
+        .copied();
+    let cache = r.cache;
+    let own = r.world.role();
+    let accept = |r: &mut Run, t: &Seen| -> bool {
+        (e.include_dead || !t.dead)
+            && !(e.exclude_own && t.role.as_deref() == Some(own.as_str()))
+            && passes(&e.filters, r, t)
+    };
+    let priority_of = |r: &mut Run, t: &Seen| -> Option<usize> {
+        let a = attitude(r, t);
+        e.priority
+            .as_ref()
+            .and_then(|l| l.iter().position(|&x| x == a))
+    };
+    let collecting = e.collect && r.states.memory.is_some();
+    let mut closest = f64::MAX;
+    let mut find = |r: &mut Run, players: bool| -> Option<u64> {
+        let mut best: Option<(usize, u64)> = None;
+        cache.scan(players, e.min, e.range, |id| {
+            if Some(id) == ignored {
+                return false;
+            }
+            let Some(t) = r.world.entity(id) else {
+                return false;
+            };
+            if !accept(r, &t) {
+                return false;
+            }
+            let matched = match &e.priority {
+                None => {
+                    if best.is_none() {
+                        best = Some((0, id));
+                    }
+                    true
+                }
+                Some(_) => {
+                    if let Some(p) = priority_of(r, &t)
+                        && best.is_none_or(|b| p < b.0)
+                    {
+                        best = Some((p, id));
+                    }
+                    best.is_some_and(|b| b.0 == 0)
+                }
+            };
+            if matched && collecting {
+                collect_target(r, me, &t, &mut closest);
+            }
+            !collecting && matched
+        });
+        best.map(|b| b.1)
+    };
+    let player = if e.players { find(r, true) } else { None };
+    let npc = if e.npcs { find(r, false) } else { None };
+    (player, npc)
+}
+
+/// What the combat target collector does with a match: hostiles and
+/// friendlies (by attitude) are remembered, the closest hostile kept.
+fn collect_target(r: &mut Run, me: [f64; 3], t: &Seen, closest: &mut f64) {
+    let a = attitude(r, t);
+    let Some(m) = r.states.memory.as_mut() else {
+        return;
+    };
+    match a {
+        Attitude::Hostile => {
+            m.remember_hostile(t.id);
+            let d2 = crate::sense::dist2(me, t.position);
+            if d2 < *closest {
+                m.closest = Some(t.id);
+                *closest = d2;
+            }
+        }
+        Attitude::Friendly | Attitude::Revered => m.remember_friendly(t.id),
+        _ => {}
+    }
+}
+
 fn sense_entity(e: &EntitySensor, r: &mut Run) -> Option<u64> {
     let me = r.world.position();
     let own = r.world.role();
@@ -1632,6 +1822,10 @@ fn sense_entity(e: &EntitySensor, r: &mut Run) -> Option<u64> {
             None => false,
         };
         if ok {
+            // A collector still looks at everyone around.
+            if e.collect && r.states.memory.is_some() {
+                scan_entities(e, r, me, true);
+            }
             return Some(id);
         }
         if e.auto_unlock {
@@ -1641,49 +1835,13 @@ fn sense_entity(e: &EntitySensor, r: &mut Run) -> Option<u64> {
     if e.only_locked {
         return None;
     }
-    let ignored = e
-        .ignored
-        .as_ref()
-        .and_then(|s| r.states.marked.get(s.as_str()))
-        .copied();
-    let cache = r.cache;
+    let (player, npc) = scan_entities(e, r, me, false);
     let priority_of = |r: &mut Run, t: &Seen| -> Option<usize> {
         let a = attitude(r, t);
         e.priority
             .as_ref()
             .and_then(|l| l.iter().position(|&x| x == a))
     };
-    let mut find = |r: &mut Run, players: bool| -> Option<u64> {
-        let mut best: Option<(usize, u64)> = None;
-        cache.scan(players, e.min, e.range, |id| {
-            if Some(id) == ignored {
-                return false;
-            }
-            let Some(t) = r.world.entity(id) else {
-                return false;
-            };
-            if !accept(r, &t) {
-                return false;
-            }
-            match &e.priority {
-                None => {
-                    best = Some((0, id));
-                    true
-                }
-                Some(_) => {
-                    if let Some(p) = priority_of(r, &t)
-                        && best.is_none_or(|b| p < b.0)
-                    {
-                        best = Some((p, id));
-                    }
-                    best.is_some_and(|b| b.0 == 0)
-                }
-            }
-        });
-        best.map(|b| b.1)
-    };
-    let player = if e.players { find(r, true) } else { None };
-    let npc = if e.npcs { find(r, false) } else { None };
     let target = match (player, npc) {
         (Some(p), Some(n)) => {
             let tp = r.world.entity(p);
@@ -1998,6 +2156,13 @@ impl Sensor {
             SensorKind::Flag { name, value } => {
                 r.states.flags.get(name).copied().unwrap_or(false) == *value
             }
+            SensorKind::HasHostileMemory => {
+                base && r
+                    .states
+                    .memory
+                    .as_ref()
+                    .is_some_and(|m| !m.hostiles.is_empty())
+            }
             SensorKind::Damage {
                 combat,
                 friendly,
@@ -2135,7 +2300,8 @@ impl Action {
             }
             ActionKind::JoinFlock
             | ActionKind::StorePosition(_)
-            | ActionKind::OverrideAttitude { .. } => {
+            | ActionKind::OverrideAttitude { .. }
+            | ActionKind::AddToHostileMemory => {
                 base && r.info.as_ref().is_some_and(|i| i.position.is_some())
             }
             ActionKind::PickUp {
@@ -2273,6 +2439,15 @@ impl Action {
                 if let (Some(t), Some(a)) = (r.info.as_ref().and_then(|i| i.target), *attitude) {
                     r.states.attitude_overrides.insert(t, (a, *duration));
                     r.states.attitudes.remove(&t);
+                }
+            }
+            ActionKind::AddToHostileMemory => {
+                if let (Some(m), Some(t)) = (
+                    r.states.memory.as_mut(),
+                    r.info.as_ref().and_then(|i| i.target),
+                ) && r.world.entity(t).is_some()
+                {
+                    m.remember_hostile(t);
                 }
             }
             ActionKind::SetMarkedTarget(slot) => {
@@ -2843,6 +3018,10 @@ impl Brain {
     /// still locked after spawning).
     pub fn sense(&mut self, dt: f32, world: &dyn World) {
         self.world_tick(dt);
+        // The target memory ticks before the behaviour, every tick.
+        if let Some(m) = self.states.memory.as_mut() {
+            m.tick(dt, world);
+        }
         let at = world.position();
         self.cache.tick(
             dt,
@@ -3246,6 +3425,92 @@ mod tests {
         assert!(brain.states.attitude_overrides.is_empty(), "ran out");
     }
 
+    /// Combat memory: the CombatTargets collector remembers every match by
+    /// attitude (and keeps scanning), AddToHostileTargetMemory adds the
+    /// sensed entity, HasHostileTargetMemory sees the hostiles; memories
+    /// run out and are forgotten when the target goes.
+    #[test]
+    fn target_memory() {
+        struct W(Vec<Seen>);
+        impl World for W {
+            fn near(&self, _r: f64, players: bool) -> Vec<Seen> {
+                self.0
+                    .iter()
+                    .filter(|s| s.player == players)
+                    .cloned()
+                    .collect()
+            }
+            fn entity(&self, id: u64) -> Option<Seen> {
+                self.0.iter().find(|s| s.id == id).cloned()
+            }
+        }
+        let npc = |id: u64, x: f64, role: &str| Seen {
+            id,
+            position: [x, 0.0, 0.0],
+            role: Some(role.into()),
+            ..Seen::default()
+        };
+        let role = json!({"DefaultNPCAttitude": "Hostile", "Instructions": [
+            {"Sensor": {"Type": "HasHostileTargetMemory"},
+             "Actions": [{"Type": "SetFlag", "Name": "Remembers"}], "Continue": true},
+            {"Sensor": {"Type": "Mob", "Range": 10, "Collector": {"Type": "CombatTargets"}},
+             "Actions": [{"Type": "SetFlag", "Name": "Saw"}]}]});
+        let mut rng = Fixed(0.0);
+        let mut brain = Brain::build(&role, &mut rng);
+        brain.states.memory = Some(TargetMemory::new(0.1));
+        let mut w = W(vec![npc(5, 3.0, "Bear"), npc(6, 2.0, "Wolf")]);
+        let env = Flat;
+        let mut walk = Walk::new(Params::default(), PIG, 0.5, [0.0; 3], 0.0);
+        let mut step = |brain: &mut Brain, w: &mut W| {
+            brain.sense(1.0 / 30.0, w);
+            let (mut body, mut head) = (Steering::default(), Steering::default());
+            let mut cx = Cx {
+                walk: &mut walk,
+                env: &env,
+                leash: [0.0; 3],
+                speed_mult: 1.0,
+                rng: &mut rng,
+                target: None,
+            };
+            brain.tick(1.0 / 30.0, w, &mut cx, &mut body, &mut head);
+        };
+        step(&mut brain, &mut w);
+        let m = brain.states.memory.as_ref().unwrap();
+        // Both seen, nearest first; the closest hostile kept.
+        assert_eq!(
+            m.hostiles.iter().map(|h| h.0).collect::<Vec<_>>(),
+            vec![6, 5]
+        );
+        assert_eq!(m.closest, Some(6));
+        assert!(!brain.states.flags.contains_key("Remembers"), "not yet");
+        step(&mut brain, &mut w);
+        assert_eq!(brain.states.flags.get("Remembers"), Some(&true));
+        // Gone: forgotten at once; out of sight: forgotten after its time.
+        w.0.retain(|s| s.id != 6);
+        brain.sense(1.0 / 30.0, &w);
+        let m = brain.states.memory.as_ref().unwrap();
+        assert_eq!(m.hostiles.iter().map(|h| h.0).collect::<Vec<_>>(), vec![5]);
+        assert_eq!(m.closest, None);
+        w.0.clear();
+        let mut w2 = W(vec![npc(5, 30.0, "Bear")]);
+        for _ in 0..3 {
+            brain.sense(1.0 / 30.0, &w2);
+        }
+        assert!(brain.states.memory.as_ref().unwrap().hostiles.is_empty());
+        // AddToHostileTargetMemory adds the sensed entity.
+        let add = json!({"Instructions": [{"Sensor": {"Type": "Mob", "Range": 40},
+            "Actions": [{"Type": "AddToHostileTargetMemory"}]}]});
+        let mut b2 = Brain::build(&add, &mut Fixed(0.0));
+        b2.states.memory = Some(TargetMemory::new(5.0));
+        step(&mut b2, &mut w2);
+        assert_eq!(b2.states.memory.as_ref().unwrap().hostiles, vec![(5, 5.0)]);
+        // Without a memory the action still runs (and does nothing).
+        let mut b3 = Brain::build(&add, &mut Fixed(0.0));
+        step(&mut b3, &mut w2);
+        assert!(b3.states.memory.is_none());
+        w2.0.clear();
+    }
+
     /// The Damage sensor: the attacker that dealt the most is marked; a
     /// disabled group's damage is ignored unless Friendly; causes without
     /// an attacker by kind; damage is sensed until cleared.
@@ -3588,6 +3853,12 @@ mod tests {
         };
         let mut rng = Fixed(case["phase"].as_f64().unwrap_or(0.0));
         let mut brain = Brain::build(&role, &mut rng);
+        // The target memory seconds of the role's combat balance asset.
+        if let Some(d) = case.get("memory").and_then(Value::as_f64)
+            && brain.combat_config.is_some()
+        {
+            brain.states.memory = Some(TargetMemory::new(d as f32));
+        }
         for u in &brain.unsupported {
             println!("unsupported: {u}");
         }
