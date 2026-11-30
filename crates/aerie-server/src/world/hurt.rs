@@ -571,7 +571,7 @@ impl Hub {
             if let Some(c) = g.npcs.get_mut(&nid) {
                 c.stats
                     .set(&self.stat_types, h, 0.0, crate::stats::Predictable::None);
-                c.corpse = Some(damage::CORPSE_TIME);
+                c.corpse = Some(c.role.corpse);
             }
             // Played once the tick's chains ran.
             let ids = damage::animation_ids(&cause.death_animation, "Death", &states);
@@ -603,6 +603,9 @@ impl Hub {
             if let Some(c) = g.npcs.get_mut(&nid) {
                 c.effects.clear(&self.effects);
             }
+            if g.npcs.get(&nid).is_some_and(|c| c.role.drop_now) {
+                self.npc_drops(g, nid);
+            }
             self.animate(g, nid, &ids, &mut sends);
         }
         let h = self.stat_types.index("Health");
@@ -622,17 +625,23 @@ impl Hub {
                 self.hurt(g, pid, d, &mut sends);
             }
         }
-        // Corpses.
+        // Corpses: their time runs out, their drops come (unless they
+        // came at the death), they go.
         let mut gone = Vec::new();
         for (nid, c) in g.npcs.iter_mut() {
             if let Some(t) = c.corpse.as_mut() {
                 *t -= dt;
                 if *t <= 0.0 {
-                    gone.push((*nid, c.position));
+                    gone.push((*nid, c.position, c.role.particles.clone(), !c.role.drop_now));
                 }
             }
         }
-        for (nid, at) in gone {
+        for &(nid, _, _, drops) in &gone {
+            if drops {
+                self.npc_drops(g, nid);
+            }
+        }
+        for (nid, at, particles, _) in gone {
             // Out of the world: whoever saw it is told at the tick's
             // entity updates.
             if let Some(mut c) = g.npcs.remove(&nid)
@@ -640,10 +649,13 @@ impl Hub {
             {
                 super::npcs::leave_flock(g, nid, ai);
             }
+            let Some(particles) = particles else {
+                continue;
+            };
             if let Ok(p) = packet(
                 super::id::SPAWN_PARTICLE_SYSTEM,
                 &proto::SpawnParticleSystem {
-                    particle_system_id: Some(damage::CORPSE_PARTICLES.into()),
+                    particle_system_id: Some(particles),
                     position: Some(proto::Position {
                         x: at[0],
                         y: at[1],
@@ -665,6 +677,32 @@ impl Hub {
             }
         }
         out.to.extend(sends);
+    }
+
+    /// What a dead creature leaves (spec 39): a roll of its drop list,
+    /// thrown from a block above where it lies, as any drop of several
+    /// stacks is.
+    fn npc_drops(&self, g: &mut Inner, nid: i32) {
+        let Some(c) = g.npcs.get(&nid) else {
+            return;
+        };
+        let Some(list) = c.role.drops.clone() else {
+            return;
+        };
+        let at = [c.position[0], c.position[1] + 1.0, c.position[2]];
+        let stacks: Vec<crate::inventory::Stack> = self
+            .rules
+            .roll(&crate::support::Drop {
+                item: None,
+                list: Some(list),
+                quantity: 1,
+            })
+            .into_iter()
+            .map(|(item, n)| self.book.stack(&item, n))
+            .collect();
+        if !stacks.is_empty() {
+            g.death_drops.push((stacks, at));
+        }
     }
 
     /// Drops what deaths took from players (after the world is unlocked).
@@ -1069,6 +1107,7 @@ mod tests {
         crate::npc::Npc {
             role: crate::npc::Role {
                 key: "Pig".into(),
+                corpse: damage::CORPSE_TIME,
                 ..Default::default()
             },
             uuid: uuid::Uuid::from_u128(9),
@@ -1121,6 +1160,7 @@ mod tests {
         let d = Damage::new(Source::Entity(a), "Physical", 80.0);
         hub.hurt(&mut g, pig, d, &mut sends);
         assert_eq!(g.npcs.get(&pig).unwrap().corpse, Some(damage::CORPSE_TIME));
+        assert!(g.death_drops.is_empty());
         assert_eq!(g.npc_deaths.last().map(|d| d.0), Some(pig));
         // A corpse takes no more hits and goes once its time is up.
         let d = Damage::new(Source::Entity(a), "Physical", 1.0);
@@ -1180,6 +1220,39 @@ mod tests {
         let mut out = super::super::Outgoing::default();
         hub.melee(&mut g, wolf, &step, &ctx, &mut out);
         assert!(out.to.is_empty() && g.pushes.is_empty());
+    }
+
+    /// A creature's drop list is rolled when its corpse goes (or at its
+    /// death, when its role says so) and thrown from a block above it.
+    #[test]
+    fn a_dead_creature_drops_its_list() {
+        let table = "L Drop_Test {\"Type\":\"Multiple\",\"Containers\":[{\"Type\":\"Single\",\"Item\":{\"ItemId\":\"Bone\",\"QuantityMin\":2,\"QuantityMax\":2}}]}\n";
+        for now in [false, true] {
+            let (hub, a, _rx) = hub();
+            let hub = hub.with_rules(crate::support::Rules::new(&[], table));
+            let mut npc = creature([3.0, 70.0, 4.0]);
+            npc.role.drops = Some("Drop_Test".into());
+            npc.role.corpse = 0.5;
+            npc.role.drop_now = now;
+            let mut g = hub.inner.lock().unwrap();
+            g.npcs.insert(5000, npc);
+            let mut sends = Sends::new();
+            hub.hurt(
+                &mut g,
+                5000,
+                Damage::new(Source::Entity(a), "Physical", 500.0),
+                &mut sends,
+            );
+            let mut out = super::super::Outgoing::default();
+            hub.hurt_step(&mut g, 0.1, &mut out);
+            assert_eq!(g.death_drops.len(), now as usize);
+            hub.hurt_step(&mut g, 0.5, &mut out);
+            assert!(!g.npcs.contains_key(&5000));
+            assert_eq!(g.death_drops.len(), 1);
+            let (stacks, at) = &g.death_drops[0];
+            assert_eq!((stacks[0].item.as_str(), stacks[0].n), ("Bone", 2));
+            assert_eq!(*at, [3.0, 71.0, 4.0]);
+        }
     }
 
     #[test]

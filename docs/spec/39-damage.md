@@ -227,10 +227,19 @@ Dying, in this order of what clients see:
    button sends `{"Action": "Confirm"}`, locking the interface.
 6. The player's voice settings are sent again (it is silenced).
 
-A creature's role says how long its corpse stays (1.5 s by default, after
-its death interaction has finished); then it is removed and its death
-particles (`Effect_Death` by default) are shown where it was. Its drop list
-is rolled when the corpse goes (or at once when the role says so).
+A creature's role says how long its corpse stays (`DeathAnimationTime`,
+1.5 s by default, after its death interaction has finished); then it is
+removed and its death particles (`DeathParticles`, `Effect_Death` by
+default, none when empty) are shown where it was. Its drop list
+(`DropList`) is rolled in that same tick, just before it goes (or once the
+tick's chains ran in the tick it died, with `DropDeathItemsInstantly`): the
+list's container is filled (spec 10, "Drop lists": a `Multiple` draws its
+count, then a chance per child; a `Choice` its rolls, then a weighted pick
+per roll; a `Droplist` follows another list once), then each item draws its
+quantity, and the stacks with more than nothing are thrown as any drop of
+several stacks is (one straight up at 3.25, several spread on a circle of
+speed 3 from a random angle) from one block above where the creature lay.
+The item entities appear in the next tick's updates.
 
 ### Respawn
 
@@ -285,9 +294,9 @@ player who still carries a broken item is told
   yet); armor of creatures wears, invisibly, on the official server, not
   here.
 - The void, drowning, suffocation; creatures' falls.
-- A creature's own corpse time and death particles (the defaults are
-  used), its death interaction, its drop list; the role's rule on who may
-  hurt it; the combat settings that turn damage off.
+- A creature's death interaction; the items it picked up (dropped on
+  death with `PickupDropOnDeath`); the role's rule on who may hurt it; the
+  combat settings that turn damage off.
 - Chains and effects ended by death are not cancelled on the client;
   death markers on the map; hardcore lives and game mode types on death;
   homes as respawn points.
@@ -357,5 +366,17 @@ two servers at different ticks).
 Not compared: creatures hit by creatures; knockback types other than
 `Directional`, camera effects named by a step, player sounds, model
 particles; a player hitting a player (players may not fight).
+Creature drops: the same frozen-pig setup, killed with the sword three
+times, a frozen `Wolf_Black` once (12 swings), on both servers. Same on
+both: the corpse goes 59 ticks after the killing blow (the wolf: 44), its
+`Effect_Death` particles where it lay, and in the next tick the drops:
+`Food_Pork_Raw` (1 or 2) and `Ingredient_Hide_Light` (1) for a pig,
+`Food_Wildmeat_Raw` (1) and `Ingredient_Hide_Medium` (1, of 1 to 2) for the
+wolf, first seen one block above the corpse after one tick of flight
+(y +1.0726), 0.1 apart from it on opposite sides of a random direction;
+the probe standing there picks them up the same way. Left: the random
+amounts and directions, and the first height off by 1.2e-7 (the item
+flight, spec 11).
+
 The test at y 120 first went through blocks on the official world, where
 breathing (not done in Aerie) took oxygen: the script falls from y 200.

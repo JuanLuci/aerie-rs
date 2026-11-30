@@ -39,6 +39,14 @@ pub struct Role {
     pub invulnerable: bool,
     pub death: Option<String>,
     pub names: Vec<String>,
+    /// Its drop list, rolled when it dies (spec 39).
+    pub drops: Option<String>,
+    /// Seconds its corpse stays (its death animation's time).
+    pub corpse: f32,
+    /// Its drops come when it dies, not when its corpse goes.
+    pub drop_now: bool,
+    /// The particles shown when its corpse goes, if any.
+    pub particles: Option<String>,
 }
 
 /// One entry of a random attachment set.
@@ -193,6 +201,14 @@ impl Book {
                             invulnerable: v["invulnerable"].as_bool().unwrap_or(false),
                             death: opt_str(&v["death"]),
                             names: strings(&v["names"]),
+                            drops: opt_str(&v["drops"]),
+                            corpse: v["corpse"].as_f64().unwrap_or(1.5) as f32,
+                            drop_now: v["drop_now"].as_bool().unwrap_or(false),
+                            particles: v["particles"]
+                                .as_str()
+                                .map_or(Some(crate::damage::CORPSE_PARTICLES.to_owned()), |s| {
+                                    (!s.is_empty()).then(|| s.to_owned())
+                                }),
                         },
                     );
                 }
