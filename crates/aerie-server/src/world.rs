@@ -522,6 +522,9 @@ struct Inner {
     rotations: HashMap<Pos, i32>,
     /// Parts of multi-block blocks: packed offset from the main cell.
     fillers: HashMap<Pos, i32>,
+    /// The generated terrain (for the rotation and filler of cells nobody
+    /// changed).
+    ground_gen: Option<crate::terrain::Generator>,
     /// Support values (spec 10; absent: 0, 15 decoration).
     support: HashMap<Pos, u8>,
     /// Blocks to check for support at the next tick: (section, index).
@@ -582,6 +585,35 @@ struct Inner {
     /// Packets creatures' behaviour sends this tick (to, packet), e.g.
     /// their particles.
     npc_sends: Vec<(i32, Packet)>,
+}
+
+impl Inner {
+    /// A cell's rotation: as changed, else the generated terrain's.
+    fn rot_at(&self, p: Pos) -> i32 {
+        if let Some(&r) = self.rotations.get(&p) {
+            return r;
+        }
+        if self.placed.contains_key(&p) {
+            return 0;
+        }
+        self.ground_gen
+            .as_ref()
+            .map_or(0, |g| g.cell(p.0, p.1, p.2).1)
+    }
+
+    /// A cell's filler (the offset to its block's main cell, packed): as
+    /// changed, else the generated terrain's.
+    fn filler_at(&self, p: Pos) -> i32 {
+        if let Some(&f) = self.fillers.get(&p) {
+            return f;
+        }
+        if self.placed.contains_key(&p) {
+            return 0;
+        }
+        self.ground_gen
+            .as_ref()
+            .map_or(0, |g| g.cell(p.0, p.1, p.2).2)
+    }
 }
 
 impl Hub {
@@ -735,6 +767,7 @@ impl Hub {
     pub fn set_ground(&self, layers: Vec<i32>, generator: Option<crate::terrain::Generator>) {
         let mut g = self.ground.lock().unwrap();
         if g.is_none() {
+            self.inner.lock().unwrap().ground_gen = generator.clone();
             *g = Some((layers, generator));
         }
     }
@@ -905,7 +938,7 @@ impl Hub {
             let held = stack.as_ref().map(|s| s.item.clone());
             let broken = stack.as_ref().is_some_and(Stack::broken);
             // A part of a multi-block block: the hit goes to its main cell.
-            let f = unpack_filler(g.fillers.get(&(x, y, z)).copied().unwrap_or(0));
+            let f = unpack_filler(g.filler_at((x, y, z)));
             let (x, y, z) = (x - f[0], y - f[1], z - f[2]);
             let (block, rot) = View {
                 g,
@@ -3247,7 +3280,7 @@ impl Hub {
             if !(0..crate::support::WORLD_HEIGHT).contains(&p.1) {
                 return false;
             }
-            let f = unpack_filler(g.fillers.get(&p).copied().unwrap_or(0));
+            let f = unpack_filler(g.filler_at(p));
             if (p.0 - f[0], p.1 - f[1], p.2 - f[2]) == at {
                 return true;
             }
@@ -3284,7 +3317,7 @@ impl Hub {
                 continue;
             }
             let p = (at.0 + c[0], at.1 + c[1], at.2 + c[2]);
-            let f = unpack_filler(g.fillers.get(&p).copied().unwrap_or(0));
+            let f = unpack_filler(g.filler_at(p));
             if (p.0 - f[0], p.1 - f[1], p.2 - f[2]) == at {
                 continue;
             }
@@ -3363,7 +3396,7 @@ impl Hub {
         other_base.door?;
         if other_rot % 4 != (yaw + 2) % 4
             || self.door_state(other) != state
-            || g.fillers.get(&p).copied().unwrap_or(0) != 0
+            || g.filler_at(p) != 0
             || other_base.hitbox != base.hitbox
         {
             return None;
@@ -5666,7 +5699,7 @@ impl Hub {
                         return false;
                     }
                     let (other, _) = view(g, at);
-                    let filler = g.fillers.get(&at).copied().unwrap_or(0);
+                    let filler = g.filler_at(at);
                     match hub.rules.block(other) {
                         None => false,
                         Some(_) if other == 0 => true,
@@ -7513,7 +7546,7 @@ impl crate::support::World for View<'_> {
             Some(&b) => b,
             None => ground_block(self.ground, x, y, z),
         };
-        (id, self.g.rotations.get(&(x, y, z)).copied().unwrap_or(0))
+        (id, self.g.rot_at((x, y, z)))
     }
     fn support_value(&self, x: i32, y: i32, z: i32) -> u8 {
         self.g.support.get(&(x, y, z)).copied().unwrap_or(0)
@@ -7636,7 +7669,7 @@ impl crate::chains::Host for ChainHost<'_> {
     }
 
     fn base_of(&self, (x, y, z): Pos) -> Pos {
-        let f = unpack_filler(self.g.fillers.get(&(x, y, z)).copied().unwrap_or(0));
+        let f = unpack_filler(self.g.filler_at((x, y, z)));
         (x - f[0], y - f[1], z - f[2])
     }
 
@@ -8058,7 +8091,7 @@ impl crate::connected::Cells for ConnectView<'_> {
             hub_rules: self.rules,
         }
         .block(p.0, p.1, p.2);
-        Some((id, rot, self.g.fillers.get(&p).copied().unwrap_or(0)))
+        Some((id, rot, self.g.filler_at(p)))
     }
     fn rules(&self, block: i32) -> Option<&proto::ConnectedBlockRuleSet> {
         self.rules.block(block)?.connected.as_ref()
@@ -8166,7 +8199,7 @@ impl Hub {
         how: How,
         out: &mut Outgoing,
     ) -> Option<(i32, i32)> {
-        let old_filler = g.fillers.get(&(x, y, z)).copied().unwrap_or(0);
+        let old_filler = g.filler_at((x, y, z));
         let (old, old_rot) = self.set_cell(g, ground, (x, y, z), id, rot, 0, how, out)?;
         // A processing bench replaced by anything but one of its own
         // states drops what it held (spec 16).
@@ -8224,7 +8257,7 @@ impl Hub {
                     continue;
                 }
                 let at = (x + c[0], y + c[1], z + c[2]);
-                let prev_filler = g.fillers.get(&at).copied().unwrap_or(0);
+                let prev_filler = g.filler_at(at);
                 let filler = pack_filler(c);
                 if let Some((prev, prev_rot)) =
                     self.set_cell(g, ground, at, id, rot, filler, how, out)
@@ -8297,7 +8330,7 @@ impl Hub {
             hub_rules: &self.rules,
         }
         .block(x, y, z);
-        let old_filler = g.fillers.get(&(x, y, z)).copied().unwrap_or(0);
+        let old_filler = g.filler_at((x, y, z));
         if old == id && old_rot == rot && old_filler == filler {
             return None;
         }

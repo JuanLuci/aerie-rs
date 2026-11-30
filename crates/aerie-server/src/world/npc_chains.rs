@@ -181,7 +181,7 @@ impl Scene for NpcHost<'_> {
             return None;
         }
         let (id, rot) = self.view().block(x, y, z);
-        let f = unpack_filler(self.g.fillers.get(&(x, y, z)).copied().unwrap_or(0));
+        let f = unpack_filler(self.g.filler_at((x, y, z)));
         Some(Cell {
             id,
             rot,
@@ -266,7 +266,7 @@ impl crate::chains::Host for NpcHost<'_> {
     }
 
     fn base_of(&self, (x, y, z): Pos) -> Pos {
-        let f = unpack_filler(self.g.fillers.get(&(x, y, z)).copied().unwrap_or(0));
+        let f = unpack_filler(self.g.filler_at((x, y, z)));
         (x - f[0], y - f[1], z - f[2])
     }
 
