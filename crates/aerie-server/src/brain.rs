@@ -178,6 +178,8 @@ pub struct States {
     pub alarms: HashMap<String, Option<(i64, i64)>>,
     /// Named timers.
     pub timers: HashMap<String, Timer>,
+    /// Named flags (unset is false).
+    pub flags: HashMap<String, bool>,
     /// Instruction resets waiting for the next tick (names; empty = all).
     pending_reset: Vec<Vec<String>>,
 }
@@ -251,6 +253,10 @@ enum SensorKind {
         state: u8,
         range: [f64; 2],
     },
+    Flag {
+        name: String,
+        value: bool,
+    },
     /// A sensor type not supported yet: never matches.
     Unsupported(String),
 }
@@ -306,6 +312,12 @@ enum ActionKind {
         repeating: bool,
     },
     TimerRestart(String),
+    /// A nested action list.
+    Sequence(Actions),
+    SetFlag {
+        name: String,
+        value: bool,
+    },
     Unsupported(String),
 }
 
@@ -381,8 +393,6 @@ pub struct Brain {
     next_head: Option<usize>,
     last_body: Option<usize>,
     last_head: Option<usize>,
-    /// Actions waiting out a delay (node, action index).
-    delaying: Vec<(usize, usize)>,
     /// Component types the tree uses that are not supported yet.
     pub unsupported: Vec<String>,
 }
@@ -450,6 +460,14 @@ impl Builder<'_> {
             "State" => match v.get("State").and_then(state_ref) {
                 Some(s) => SensorKind::State(s),
                 None => SensorKind::Unsupported(self.note("sensor", "State (bad state)")),
+            },
+            "Flag" => SensorKind::Flag {
+                name: v
+                    .get("Name")
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .to_owned(),
+                value: b(v, "Set", true),
             },
             "Alarm" => SensorKind::Alarm {
                 name: v
@@ -629,6 +647,19 @@ impl Builder<'_> {
                     .unwrap_or("")
                     .to_owned(),
             ),
+            "Sequence" => ActionKind::Sequence(self.actions(
+                v.get("Actions"),
+                b(v, "Blocking", false),
+                b(v, "Atomic", false),
+            )),
+            "SetFlag" => ActionKind::SetFlag {
+                name: v
+                    .get("Name")
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .to_owned(),
+                value: b(v, "SetTo", true),
+            },
             other => ActionKind::Unsupported(self.note("action", other)),
         };
         Action {
@@ -824,7 +855,6 @@ impl Brain {
             next_head: None,
             last_body: None,
             last_head: None,
-            delaying: Vec::new(),
             unsupported,
         };
         brain.collect_locals(role);
@@ -886,6 +916,9 @@ fn register_action(a: &mut Action, rng: &mut dyn Rng) {
             register_action(x, rng);
         }
     }
+    if let ActionKind::Sequence(l) = &mut a.kind {
+        l.list.iter_mut().for_each(|x| register_action(x, rng));
+    }
 }
 
 /// Every main state the role names (for transitions from/to "any").
@@ -923,7 +956,6 @@ struct Run<'a> {
     world: &'a mut dyn World,
     rng: &'a mut dyn Rng,
     dt: f64,
-    delaying: &'a mut Vec<(usize, usize)>,
     node: usize,
 }
 
@@ -1039,6 +1071,9 @@ impl Sensor {
                     }
                 }
             }
+            SensorKind::Flag { name, value } => {
+                r.states.flags.get(name).copied().unwrap_or(false) == *value
+            }
             SensorKind::Unsupported(_) => false,
         }
     }
@@ -1065,13 +1100,13 @@ impl Action {
                 if base && action.as_mut().is_none_or(|a| a.can_execute(r, index)) {
                     if !delay.delaying && delay.left > 0.0 {
                         delay.delaying = true;
-                        r.delaying.push((r.node, index));
                     }
                     !delay.delaying
                 } else {
                     false
                 }
             }
+            ActionKind::Sequence(l) => base && l.can_execute(r),
             ActionKind::Unsupported(_) => false,
             _ => base,
         }
@@ -1169,8 +1204,32 @@ impl Action {
             ActionKind::PlayAnimation { slot, animation } => {
                 r.world.play_animation(slot, animation.as_deref());
             }
+            ActionKind::SetFlag { name, value } => {
+                r.states.flags.insert(name.clone(), *value);
+            }
+            ActionKind::Sequence(l) => return l.execute(r),
         }
         true
+    }
+
+    /// Counts down a running delay (after the behaviour, like the
+    /// official entity support's registered delays).
+    fn tick_delays(&mut self, dt: f64) {
+        match &mut self.kind {
+            ActionKind::Timeout { delay, action, .. } => {
+                if delay.delaying {
+                    delay.left -= dt;
+                    if delay.left <= 0.0 {
+                        delay.delaying = false;
+                    }
+                }
+                if let Some(a) = action {
+                    a.tick_delays(dt);
+                }
+            }
+            ActionKind::Sequence(l) => l.list.iter_mut().for_each(|a| a.tick_delays(dt)),
+            _ => {}
+        }
     }
 
     fn clear_once(&mut self, rng: &mut dyn Rng) {
@@ -1190,10 +1249,19 @@ impl Action {
                 a.clear_once(rng);
             }
         }
+        if let ActionKind::Sequence(l) = &mut self.kind {
+            l.clear_once(rng);
+        }
     }
 
     fn is_busy(&self) -> bool {
-        matches!(&self.kind, ActionKind::Timeout { delay, .. } if delay.delaying)
+        match &self.kind {
+            ActionKind::Timeout { delay, action, .. } => {
+                delay.delaying || action.as_ref().is_some_and(|a| a.is_busy())
+            }
+            ActionKind::Sequence(l) => l.list.iter().any(Action::is_busy),
+            _ => false,
+        }
     }
 }
 
@@ -1404,8 +1472,6 @@ impl Brain {
             cur = 0;
         }
         let li = lists[cur].1;
-        // Delays of transition actions are kept after the tree's nodes.
-        r.node = self.nodes.len() + li;
         let mut acts = std::mem::take(&mut self.transitions.actions[li]);
         let mut done = false;
         if acts.can_execute(r) && acts.execute(r) && acts.completed_run() {
@@ -1469,13 +1535,11 @@ impl Brain {
             }
         }
         let mut states = std::mem::take(&mut self.states);
-        let mut delaying = std::mem::take(&mut self.delaying);
         let mut r = Run {
             states: &mut states,
             world,
             rng,
             dt,
-            delaying: &mut delaying,
             node: 0,
         };
         let in_transition = self.run_transition(&mut r);
@@ -1495,28 +1559,21 @@ impl Brain {
         let (next_body, last_body) = (self.next_body, self.last_body);
         self.last_head = self.next_head;
         // Delays tick after the behaviour.
-        delaying.retain(|(n, i)| {
-            let busy = |a: &mut Action| -> bool {
-                if let ActionKind::Timeout { delay, .. } = &mut a.kind {
-                    if !delay.delaying {
-                        return false;
-                    }
-                    delay.left -= dt;
-                    if delay.left <= 0.0 {
-                        delay.delaying = false;
-                    }
-                    delay.delaying
-                } else {
-                    false
-                }
-            };
-            let list = match self.nodes.get_mut(*n) {
-                Some(x) => &mut x.actions,
-                None => &mut self.transitions.actions[*n - self.nodes.len()],
-            };
-            list.list.get_mut(*i).is_some_and(busy)
-        });
-        self.delaying = delaying;
+        for a in self
+            .nodes
+            .iter_mut()
+            .flat_map(|n| n.actions.list.iter_mut())
+        {
+            a.tick_delays(dt);
+        }
+        for a in self
+            .transitions
+            .actions
+            .iter_mut()
+            .flat_map(|l| l.list.iter_mut())
+        {
+            a.tick_delays(dt);
+        }
         self.states = states;
         // The body motion: a new one is activated (the old one deactivated
         // and its instruction's actions told the motion ended), then it
@@ -1617,10 +1674,17 @@ mod tests {
         }
     }
 
+    /// Played animations; like the NPC entity, a status or movement slot
+    /// only plays when its animation changes (action always).
     #[derive(Default)]
-    struct Log(Vec<String>);
+    struct Log(Vec<String>, HashMap<String, Option<String>>);
     impl World for Log {
         fn play_animation(&mut self, slot: &str, a: Option<&str>) {
+            let now = a.map(str::to_owned);
+            if slot != "Action" && self.1.get(slot) == Some(&now) {
+                return;
+            }
+            self.1.insert(slot.to_owned(), now);
             self.0.push(format!("{slot}:{}", a.unwrap_or("-")));
         }
     }
