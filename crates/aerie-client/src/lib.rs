@@ -6,6 +6,7 @@ mod android;
 mod app;
 mod blocks;
 mod config;
+mod device;
 mod gfx;
 mod input;
 mod menu;
@@ -35,6 +36,8 @@ pub fn run(cfg: Config) -> Result<()> {
 #[unsafe(no_mangle)]
 fn android_main(app: winit::platform::android::activity::AndroidApp) {
     use winit::platform::android::EventLoopBuilderExtAndroid;
+    // The event loop is made once in a process: a second start ends it (device.rs).
+    device::begin(&app);
     android_logger::init_once(
         android_logger::Config::default()
             .with_max_level(log::LevelFilter::Info)
@@ -75,4 +78,6 @@ fn android_main(app: winit::platform::android::activity::AndroidApp) {
     if let Err(e) = r {
         log::error!("{e:#}");
     }
+    // Android may start a new activity in this process; the event loop cannot be made again.
+    device::finish_and_exit();
 }

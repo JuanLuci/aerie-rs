@@ -19,6 +19,7 @@ use winit::{
 
 use crate::blocks::Blocks;
 use crate::config::{Config, default_data_dir};
+use crate::device;
 use crate::gfx::{Gfx, Renderer, render_to_pixels};
 use crate::input::Controls;
 use crate::menu::{Action, Menu, Screen, with_port};
@@ -554,6 +555,7 @@ impl App {
     }
 
     fn frame(&mut self, event_loop: &ActiveEventLoop) {
+        let cpu_start = Instant::now();
         // The sign-in and the download run on their own thread and go on
         // while the app is in the background; what they say is taken in
         // here, whether or not there is a window to draw it in.
@@ -648,6 +650,7 @@ impl App {
                 self.shown = true;
                 platform::first_frame();
             }
+            device::frame_hint(cpu_start.elapsed(), device::cap_from_arg(self.cfg.fps));
         }
         if self.fps_at.elapsed() >= Duration::from_secs(2) {
             if let Some(s) = &self.session {
@@ -661,7 +664,10 @@ impl App {
                     p[1],
                     p[2]
                 );
-                log::info!("{text}");
+                let thermal = device::thermal_status()
+                    .map(|t| format!(", thermal {}", device::thermal_name(t)))
+                    .unwrap_or_default();
+                log::info!("{text}{thermal}");
                 window.set_title(&format!("Aerie - {text}"));
             }
             self.frames = 0;
