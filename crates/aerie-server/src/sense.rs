@@ -38,6 +38,10 @@ pub struct Cache {
     /// Search radii (whole blocks; 0 = not searched).
     pub player_radius: i64,
     pub npc_radius: i64,
+    /// How far dropped items are listed (0 = not), and the list, nearest
+    /// first as of the last refresh.
+    pub item_radius: f64,
+    pub items: Vec<u64>,
     players: Vec<(f64, u64)>,
     npcs: Vec<(f64, u64)>,
 }
@@ -64,12 +68,28 @@ impl Cache {
 
     /// One tick: refreshes the lists when due. `near(radius, players)` lists
     /// the entities within `radius` of `at` (not the NPC itself).
-    pub fn tick(&mut self, dt: f32, at: [f64; 3], near: &dyn Fn(f64, bool) -> Vec<Seen>) {
+    pub fn tick(
+        &mut self,
+        dt: f32,
+        at: [f64; 3],
+        near: &dyn Fn(f64, bool) -> Vec<Seen>,
+        near_items: &dyn Fn(f64) -> Vec<Seen>,
+    ) {
         self.next -= dt;
         if self.next > 0.0 {
             return;
         }
         self.next = REFRESH;
+        if self.item_radius > 0.0 {
+            let r = (self.item_radius as i64 + 1) as f64;
+            let mut l: Vec<(f64, u64)> = near_items(r)
+                .into_iter()
+                .map(|s| (dist2(at, s.position), s.id))
+                .filter(|(d2, _)| *d2 <= r * r)
+                .collect();
+            l.sort_by(|a, b| a.0.total_cmp(&b.0));
+            self.items = l.into_iter().map(|x| x.1).collect();
+        }
         for players in [true, false] {
             let (radius, list) = if players {
                 (self.player_radius, &mut self.players)
@@ -540,9 +560,9 @@ mod tests {
         c.require(true, 7.5);
         assert_eq!(c.player_radius, 8);
         let far = |_: f64, _: bool| vec![seen(1, 5.0), seen(2, 3.0), seen(3, 8.0)];
-        c.tick(0.05, [0.0; 3], &far);
+        c.tick(0.05, [0.0; 3], &far, &|_| Vec::new());
         assert_eq!(c.closest(true, 0.0, 10.0, |_| true), None);
-        c.tick(0.05, [0.0; 3], &far);
+        c.tick(0.05, [0.0; 3], &far, &|_| Vec::new());
         // Nearest first; 8 blocks is outside the 8-block search radius.
         assert_eq!(c.players, vec![(9.0, 2), (25.0, 1)]);
         assert_eq!(c.closest(true, 0.0, 10.0, |id| id != 2), Some(1));
@@ -551,9 +571,9 @@ mod tests {
         assert_eq!(c.closest(true, 4.0, 10.0, |_| true), Some(1));
         // The next refresh is 0.2 s later.
         let none = |_: f64, _: bool| Vec::new();
-        c.tick(0.15, [0.0; 3], &none);
+        c.tick(0.15, [0.0; 3], &none, &|_| Vec::new());
         assert_eq!(c.players.len(), 2);
-        c.tick(0.06, [0.0; 3], &none);
+        c.tick(0.06, [0.0; 3], &none, &|_| Vec::new());
         assert!(c.players.is_empty());
     }
 }
