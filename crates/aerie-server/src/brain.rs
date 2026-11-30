@@ -83,6 +83,13 @@ pub trait World {
     fn flock(&self) -> Option<bool> {
         None
     }
+    /// The leader of the NPC's flock.
+    fn flock_leader(&self) -> Option<Seen> {
+        None
+    }
+    /// Joins `target`'s flock, makes it join the NPC's, or makes a new
+    /// flock of both (a request the world carries out after the tick).
+    fn join_flock(&mut self, _target: u64) {}
     /// The players (or NPCs) within `radius` of the NPC, itself excluded.
     fn near(&self, _radius: f64, _players: bool) -> Vec<Seen> {
         Vec::new()
@@ -314,6 +321,8 @@ enum SensorKind {
         auto_unlock: bool,
         filters: Vec<Filter>,
     },
+    /// The NPC's flock leader (its position and entity).
+    FlockLeader,
     /// A sensor type not supported yet: never matches.
     Unsupported(String),
 }
@@ -377,6 +386,7 @@ enum ActionKind {
     },
     /// Clears a target slot.
     ReleaseTarget(String),
+    JoinFlock,
     Unsupported(String),
 }
 
@@ -632,6 +642,7 @@ impl Builder<'_> {
                     f
                 },
             },
+            "FlockLeader" => SensorKind::FlockLeader,
             "Flag" => SensorKind::Flag {
                 name: v
                     .get("Name")
@@ -823,6 +834,7 @@ impl Builder<'_> {
                 b(v, "Blocking", false),
                 b(v, "Atomic", false),
             )),
+            "JoinFlock" => ActionKind::JoinFlock,
             "ReleaseTarget" => ActionKind::ReleaseTarget(
                 v.get("TargetSlot")
                     .and_then(Value::as_str)
@@ -1210,6 +1222,8 @@ struct Run<'a> {
     rng: &'a mut dyn Rng,
     dt: f64,
     node: usize,
+    /// The sensor info of the instruction whose actions run.
+    info: Option<Info>,
 }
 
 /// Whether the NPC sees `t` (cached for about 0.1 s, as the official
@@ -1565,6 +1579,12 @@ impl Sensor {
                     }
                 }
             }
+            SensorKind::FlockLeader => {
+                let l = if base { r.world.flock_leader() } else { None };
+                self.info.target = l.as_ref().map(|s| s.id);
+                self.info.position = l.as_ref().map(|s| s.position);
+                l.is_some()
+            }
             SensorKind::Flag { name, value } => {
                 r.states.flags.get(name).copied().unwrap_or(false) == *value
             }
@@ -1601,6 +1621,7 @@ impl Action {
                 }
             }
             ActionKind::Sequence(l) => base && l.can_execute(r),
+            ActionKind::JoinFlock => base && r.info.as_ref().is_some_and(|i| i.position.is_some()),
             ActionKind::Unsupported(_) => false,
             _ => base,
         }
@@ -1663,9 +1684,12 @@ impl Action {
                     let (pitch, yaw) = r.world.rotation();
                     let p = r.world.position();
                     r.world.set_leash(p, pitch, yaw);
-                } else if *to_target {
-                    // Needs the sensor's target entity (entity sensors are
-                    // not ported yet).
+                } else if *to_target
+                    && let Some(t) = r.info.as_ref().and_then(|i| i.target)
+                    && let Some(s) = r.world.entity(t)
+                {
+                    let (pitch, yaw) = s.rotation;
+                    r.world.set_leash(s.position, pitch, yaw);
                 }
             }
             ActionKind::ResetInstructions(names) => {
@@ -1703,6 +1727,11 @@ impl Action {
             }
             ActionKind::ReleaseTarget(slot) => {
                 r.states.marked.remove(slot.as_str());
+            }
+            ActionKind::JoinFlock => {
+                if let Some(t) = r.info.as_ref().and_then(|i| i.target) {
+                    r.world.join_flock(t);
+                }
             }
             ActionKind::Sequence(l) => return l.execute(r),
         }
@@ -1896,11 +1925,13 @@ impl Brain {
                 self.next_body = Some(n);
             }
             r.node = n;
+            r.info = Some(self.nodes[n].sensor.info.clone());
             let mut acts = std::mem::take(&mut self.nodes[n].actions);
             if acts.can_execute(r) {
                 acts.execute(r);
             }
             self.nodes[n].actions = acts;
+            r.info = None;
             if !has_head && !has_body {
                 self.nodes[n].sensor.set_once();
             }
@@ -2048,6 +2079,7 @@ impl Brain {
             rng,
             dt,
             node: 0,
+            info: None,
         };
         let in_transition = self.run_transition(&mut r);
         if !in_transition {

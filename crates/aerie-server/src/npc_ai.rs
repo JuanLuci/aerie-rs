@@ -34,6 +34,24 @@ pub struct Ai {
     /// The animation playing in each slot (as the slot is named).
     pub anims: Vec<(String, Option<String>)>,
     pub states: crate::walk::States,
+    /// Where it is leashed to, and the rotation kept with it.
+    pub leash: [f64; 3],
+    pub leash_rotation: (f32, f32),
+    /// Its flock, if any.
+    pub flock: Option<u32>,
+    /// Roles its flocks may hold, and whether it can lead one.
+    pub flock_roles: Vec<String>,
+    pub can_lead: bool,
+}
+
+/// A flock of creatures: its members in joining order, its leader, the
+/// roles it allows (sorted) and how large it may grow.
+#[derive(Clone, Debug, Default)]
+pub struct Flock {
+    pub members: Vec<i32>,
+    pub leader: Option<i32>,
+    pub allowed: Vec<String>,
+    pub max: usize,
 }
 
 /// The walking controller's settings from a role's motion controller list
@@ -169,12 +187,28 @@ impl Ai {
         let mut dice = Dice(seed | 1);
         let brain = Brain::build(tree, &mut dice);
         let walk = Walk::new(walk_params(tree), hitbox, eye, at, yaw);
+        let mut flock_roles: Vec<String> = tree
+            .get("FlockAllowedNPC")
+            .and_then(Value::as_array)
+            .into_iter()
+            .flatten()
+            .filter_map(|v| v.as_str().map(str::to_owned))
+            .collect();
+        flock_roles.sort();
         Ai {
             brain,
             walk,
             dice,
             anims: Vec::new(),
             states: Default::default(),
+            leash: at,
+            leash_rotation: (0.0, yaw),
+            flock: None,
+            flock_roles,
+            can_lead: tree
+                .get("FlockCanLead")
+                .and_then(Value::as_bool)
+                .unwrap_or(false),
         }
     }
 

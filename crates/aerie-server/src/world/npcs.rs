@@ -321,6 +321,10 @@ impl Hub {
             played: Vec::new(),
             eye_players: self.eye_height,
             book: &self.npc_book,
+            flock: ai.flock,
+            leash: ai.leash,
+            new_leash: None,
+            joins: Vec::new(),
         };
         ai.brain.sense(dt, &seer);
         if c.new_for > 0.0 {
@@ -336,7 +340,7 @@ impl Hub {
             let mut cx = crate::motions::Cx {
                 walk: &mut ai.walk,
                 env: &live,
-                leash: c.position,
+                leash: ai.leash,
                 speed_mult: 1.0,
                 rng: &mut ai.dice,
                 target: None,
@@ -354,6 +358,14 @@ impl Hub {
         ];
         ai.walk.update_states(&live, &mut ai.states, &body, vel);
         let played = std::mem::take(&mut seer.played);
+        let joins = std::mem::take(&mut seer.joins);
+        if let Some((at, rot)) = seer.new_leash.take() {
+            ai.leash = at;
+            ai.leash_rotation = rot;
+        }
+        for t in joins {
+            join_flock(g, id, ai, t as i32);
+        }
         for (slot, anim) in played {
             if ai.play(&slot, anim.as_deref()) {
                 g.npc_anims.push(proto::PlayAnimation {
@@ -523,6 +535,10 @@ struct Seer<'a, 'b> {
     played: Vec<(String, Option<String>)>,
     eye_players: f64,
     book: &'a crate::npc::Book,
+    flock: Option<u32>,
+    leash: [f64; 3],
+    new_leash: Option<([f64; 3], (f32, f32))>,
+    joins: Vec<u64>,
 }
 
 impl Seer<'_, '_> {
@@ -556,6 +572,13 @@ impl Seer<'_, '_> {
             player: false,
             role: Some(c.role.key.clone()),
             eye_height: c.model.eye_height as f64,
+            rotation: (c.body.pitch, c.body.yaw),
+            flock: c
+                .ai
+                .as_ref()
+                .and_then(|a| a.flock)
+                .and_then(|f| self.g.npc_flocks.get(&f))
+                .map_or(0, |f| if f.leader == Some(id) { 2 } else { 1 }),
             main_hand: (c.equipment.1 != "Empty").then(|| c.equipment.1.clone()),
             off_hand: (c.equipment.2 != "Empty").then(|| c.equipment.2.clone()),
             ..Default::default()
@@ -575,7 +598,31 @@ impl crate::brain::World for Seer<'_, '_> {
         self.body
     }
     fn leash(&self) -> [f64; 3] {
-        self.at
+        self.new_leash.map_or(self.leash, |l| l.0)
+    }
+    fn set_leash(&mut self, at: [f64; 3], pitch: f32, yaw: f32) {
+        self.new_leash = Some((at, (pitch, yaw)));
+    }
+    fn flock(&self) -> Option<bool> {
+        let f = self.g.npc_flocks.get(&self.flock?)?;
+        Some(f.leader == Some(self.me))
+    }
+    fn flock_leader(&self) -> Option<crate::sense::Seen> {
+        let leader = self.g.npc_flocks.get(&self.flock?)?.leader?;
+        if leader == self.me {
+            // The NPC itself (its sensors never see it otherwise).
+            return Some(crate::sense::Seen {
+                id: leader as u64,
+                position: self.at,
+                rotation: self.body,
+                flock: 2,
+                ..Default::default()
+            });
+        }
+        self.seen_player(leader).or_else(|| self.seen_npc(leader))
+    }
+    fn join_flock(&mut self, target: u64) {
+        self.joins.push(target);
     }
     fn near(&self, radius: f64, players: bool) -> Vec<crate::sense::Seen> {
         let r2 = radius * radius;
@@ -622,5 +669,66 @@ impl crate::brain::World for Seer<'_, '_> {
     ) -> Option<crate::sense::Attitude> {
         self.book
             .attitude(group?, target.role.as_deref(), &self.role)
+    }
+}
+
+/// A creature (`me`, with behaviour `ai`, out of the creature map while it
+/// thinks) asks to flock with `target`: it joins the target's flock, the
+/// target joins its, or both make a new flock (allowing its role's flock
+/// roles). The first to join a flock leads it; a creature that cannot lead
+/// lets the target join first.
+fn join_flock(g: &mut Inner, me: i32, ai: &mut crate::npc_ai::Ai, target: i32) {
+    let theirs = g
+        .npcs
+        .get(&target)
+        .and_then(|c| c.ai.as_ref())
+        .and_then(|a| a.flock);
+    let mine = ai.flock;
+    let mut join = |g: &mut Inner, ai: &mut crate::npc_ai::Ai, who: i32, flock: u32| {
+        let Some(f) = g.npc_flocks.get_mut(&flock) else {
+            return;
+        };
+        if f.members.contains(&who) {
+            return;
+        }
+        f.members.push(who);
+        if f.leader.is_none() {
+            f.leader = Some(who);
+        }
+        tracing::debug!(
+            "flock {flock}: {who} joined (leader {:?}, size {})",
+            f.leader,
+            f.members.len()
+        );
+        if who == me {
+            ai.flock = Some(flock);
+        } else if let Some(a) = g.npcs.get_mut(&who).and_then(|c| c.ai.as_mut()) {
+            a.flock = Some(flock);
+        }
+    };
+    match (mine, theirs) {
+        (Some(_), Some(_)) => {}
+        (Some(f), None) => join(g, ai, target, f),
+        (None, Some(f)) => join(g, ai, me, f),
+        (None, None) => {
+            g.next_flock += 1;
+            let id = g.next_flock;
+            g.npc_flocks.insert(
+                id,
+                crate::npc_ai::Flock {
+                    members: Vec::new(),
+                    leader: None,
+                    allowed: ai.flock_roles.clone(),
+                    max: usize::MAX,
+                },
+            );
+            if ai.can_lead {
+                join(g, ai, me, id);
+                join(g, ai, target, id);
+            } else {
+                join(g, ai, target, id);
+                join(g, ai, me, id);
+            }
+        }
     }
 }

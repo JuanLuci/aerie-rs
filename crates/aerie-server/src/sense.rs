@@ -18,7 +18,10 @@ pub struct Seen {
     pub role: Option<String>,
     pub dead: bool,
     pub crouching: bool,
-    pub in_flock: bool,
+    /// 0 not in a flock, 1 a follower, 2 its leader.
+    pub flock: u8,
+    /// Body pitch and yaw.
+    pub rotation: (f32, f32),
     pub eye_height: f64,
     /// Item ids in its main and off hand.
     pub main_hand: Option<String>,
@@ -152,6 +155,39 @@ impl Attitude {
     }
 }
 
+/// A flock status a filter asks for.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FlockStatus {
+    Any,
+    Member,
+    NotMember,
+    Leader,
+    Follower,
+}
+
+impl FlockStatus {
+    pub fn parse(s: &str) -> FlockStatus {
+        match s {
+            "Member" => FlockStatus::Member,
+            "NotMember" => FlockStatus::NotMember,
+            "Leader" => FlockStatus::Leader,
+            "Follower" => FlockStatus::Follower,
+            _ => FlockStatus::Any,
+        }
+    }
+
+    /// `flock`: 0 not in a flock, 1 follower, 2 leader.
+    pub fn matches(self, flock: u8) -> bool {
+        match self {
+            FlockStatus::Any => true,
+            FlockStatus::Member => flock != 0,
+            FlockStatus::NotMember => flock == 0,
+            FlockStatus::Leader => flock == 2,
+            FlockStatus::Follower => flock == 1,
+        }
+    }
+}
+
 /// What filters ask about the NPC's view of an entity.
 pub trait FilterCx {
     fn sees(&mut self, s: &Seen) -> bool;
@@ -212,8 +248,8 @@ pub enum Filter {
     Or(Vec<Filter>),
     /// The target is in this movement state.
     MovementState(String),
-    /// The target is (`true`) or is not in a flock.
-    Flock(bool),
+    /// Flock status: Any, Member, NotMember, Leader, Follower.
+    Flock(FlockStatus),
     /// Nothing opaque between the NPC's eyes and the target's.
     LineOfSight,
     /// The NPC's attitude towards the target is one of these.
@@ -309,14 +345,11 @@ impl Filter {
                     .unwrap_or("")
                     .to_owned(),
             ),
-            "Flock" => match v.get("FlockStatus").and_then(|s| s.as_str()) {
-                Some("Member") => Filter::Flock(true),
-                Some("NotMember") => Filter::Flock(false),
-                _ => {
-                    unsupported.push("filter Flock".into());
-                    Filter::Unsupported("Flock".into())
-                }
-            },
+            "Flock" => Filter::Flock(FlockStatus::parse(
+                v.get("FlockStatus")
+                    .and_then(|s| s.as_str())
+                    .unwrap_or("Any"),
+            )),
             other => {
                 unsupported.push(format!("filter {other}"));
                 Filter::Unsupported(other.to_owned())
@@ -372,7 +405,7 @@ impl Filter {
                 "Crouching" => s.crouching,
                 _ => false,
             },
-            Filter::Flock(member) => s.in_flock == *member,
+            Filter::Flock(st) => st.matches(s.flock),
             Filter::Unsupported(_) => false,
         }
     }
