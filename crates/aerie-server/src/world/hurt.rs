@@ -678,11 +678,43 @@ impl Hub {
         }
     }
 
-    /// A damage entity step of a player's chain hits its target entity
-    /// (spec 39): one hit per cause of the step's calculator (its base
-    /// damage, times the run time for a per-second one, give or take its
-    /// random part), from the player; a hit that lands wears the held tool
-    /// when its cause wears things.
+    /// Whether a creature refuses an entity's hit: a member of its own
+    /// flock, or one of the groups its role takes no damage from (unless
+    /// the attacker is a creature whose attack hurts friends too).
+    fn spares(&self, g: &Inner, target: i32, attacker: i32, friendly: bool) -> bool {
+        let Some(c) = g.npcs.get(&target) else {
+            return false;
+        };
+        let Some(ai) = c.ai.as_ref() else {
+            return false;
+        };
+        let other = g.npcs.get(&attacker);
+        let their_flock = other.and_then(|o| o.ai.as_ref()).and_then(|a| a.flock);
+        if ai.flock.is_some() && ai.flock == their_flock {
+            return true;
+        }
+        if other.is_some() && friendly {
+            return false;
+        }
+        let role = match other {
+            Some(o) => Some(o.role.key.as_str()),
+            None if g.players.contains_key(&attacker) => None,
+            None => return false,
+        };
+        ai.brain
+            .states
+            .disable_damage_groups
+            .iter()
+            .any(|group| self.npc_book.in_group(group, role, &c.role.key))
+    }
+
+    /// A damage entity step hits its chain's target entity (spec 39): one
+    /// hit per cause of the step's calculator (its base damage, times the
+    /// run time for a per-second one, give or take its random part), from
+    /// the entity running the chain (a player or a creature); a player's
+    /// hit that lands wears its held tool when its cause wears things.
+    /// False when the target cannot be hit at all: none, the attacker
+    /// itself, gone, dead, or invulnerable.
     pub(super) fn melee(
         &self,
         g: &mut Inner,
@@ -690,16 +722,27 @@ impl Hub {
         v: &serde_json::Value,
         ctx: &crate::chains::Ctx,
         out: &mut super::Outgoing,
-    ) {
+    ) -> bool {
         let Some(target) = ctx.target_entity.filter(|t| *t != pid) else {
-            return;
+            return false;
         };
+        let untouchable = match (g.players.get(&target), g.npcs.get(&target)) {
+            (Some(e), _) => e.life.dead.is_some() || e.creative,
+            (None, Some(c)) => c.corpse.is_some() || c.role.invulnerable,
+            (None, None) => true,
+        };
+        if untouchable {
+            return false;
+        }
+        if self.spares(g, target, pid, ctx.friendly) {
+            return true;
+        }
         let calc = &v["Calculator"];
         let Some(base) = calc
             .get("BaseDamage")
             .and_then(serde_json::Value::as_object)
         else {
-            return;
+            return true;
         };
         let per_second = calc.get("Type").and_then(serde_json::Value::as_str) == Some("Dps");
         let run_time = v["RunTime"].as_f64().unwrap_or(0.0) as f32;
@@ -745,6 +788,7 @@ impl Hub {
             }
         }
         out.to.extend(sends);
+        true
     }
 
     /// The stat changes of creatures, for those who see them (shared

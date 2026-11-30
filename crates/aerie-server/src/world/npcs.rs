@@ -317,6 +317,7 @@ impl Hub {
         ty: &str,
         _charge_for: f64,
         pause: f64,
+        friendly: bool,
     ) {
         use proto::InteractionType as IT;
         let it = match ty {
@@ -339,6 +340,7 @@ impl Hub {
             original: held.clone(),
             held,
             role: Some(c.role.key.clone()),
+            friendly,
             ..Default::default()
         };
         let data = proto::InteractionChainData {
@@ -479,8 +481,8 @@ impl Hub {
         if let Some(d) = landed {
             g.npc_falls.push((id, d));
         }
-        if let Some((root, ty, charge_for, pause, _friendly)) = attack {
-            self.npc_attack(c, ai, root.as_deref(), &ty, charge_for, pause);
+        if let Some((root, ty, charge_for, pause, friendly)) = attack {
+            self.npc_attack(c, ai, root.as_deref(), &ty, charge_for, pause, friendly);
         }
         // The combat support's tick, after the steering: the pause runs
         // down, a finished attack is forgotten.

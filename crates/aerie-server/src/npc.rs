@@ -312,6 +312,13 @@ impl Book {
         self.use_npc
     }
 
+    /// A model's hit box at a scale, in double precision as its asset
+    /// gives it (what hit volumes test against).
+    pub fn hitbox(&self, model: &str, scale: f32) -> Option<[f64; 6]> {
+        let b = self.facts.get(&model.to_lowercase())?.hitbox?;
+        Some(b.map(|v| v * scale as f64))
+    }
+
     /// The scale range of a role's model, for `--scale`.
     pub fn scale_range(&self, role: &Role) -> Option<(f32, f32)> {
         let f = self.facts.get(&role.model.to_lowercase())?;
