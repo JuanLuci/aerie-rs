@@ -586,7 +586,7 @@ impl Renderer {
         // The same controls drawn over a frame that has no depth (after the world was stretched).
         let ui_flat = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
             label: Some("controls, no depth"),
-            layout: Some(&pl),
+            layout: Some(&ui_pl),
             vertex: wgpu::VertexState {
                 module: &module,
                 entry_point: Some("ui_vs"),
@@ -1038,6 +1038,8 @@ impl Renderer {
                 if let Some(bind) = &self.bind {
                     pass.set_bind_group(0, bind, &[]);
                 }
+                // The UI atlas and the touch pictures, as in the pass with depth.
+                pass.set_bind_group(1, &self.ui_bind, &[]);
                 pass.set_vertex_buffer(0, self.ui_buf.slice(..));
                 pass.draw(0..ui.len() as u32, 0..1);
             }
