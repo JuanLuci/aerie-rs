@@ -744,7 +744,7 @@ fn column(
 ) -> Result<Vec<Out>> {
     let changes: Vec<_> = (0..BUILT_SECTIONS).map(|cy| overlay(cx, cy, cz)).collect();
     // A generated column nobody changed is the same at every join: kept
-    // encoded for the server's lifetime (spec 05).
+    // encoded while its terrain is in memory (spec 05).
     let key = generator
         .filter(|_| changes.iter().all(Vec::is_empty))
         .filter(|_| (0..BUILT_SECTIONS).all(|cy| !light.lit(cx, cy, cz)))
@@ -760,7 +760,12 @@ fn column(
     }
     let out = encode_column(cx, cz, layers, generator, changes, opaque, light)?;
     if let Some(k) = key {
-        columns.lock().unwrap().insert(k, out.clone());
+        let mut columns = columns.lock().unwrap();
+        columns.insert(k, out.clone());
+        // Only columns whose terrain is still in memory stay.
+        if columns.len() > crate::terrain::cache_columns() {
+            columns.retain(|&(seed, x, z), _| crate::terrain::resident(seed, x, z));
+        }
     }
     Ok(out)
 }

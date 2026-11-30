@@ -2001,11 +2001,50 @@ pub type PlacedPrefabs = Vec<(String, u8, [i32; 3])>;
 /// and the prefabs it placed.
 pub type GrownCave = ((i32, i32), usize, PlacedPrefabs);
 
+/// Grown caves kept at most.
+const GROWN: usize = 2048;
+
+type CaveKey = (usize, usize, i32, i32);
+
+/// Grown caves with their last use.
+#[derive(Default)]
+struct Grown {
+    caves: HashMap<CaveKey, (std::sync::Arc<Cave>, u64)>,
+    clock: u64,
+}
+
+impl Grown {
+    fn get(&mut self, k: CaveKey) -> Option<std::sync::Arc<Cave>> {
+        self.clock += 1;
+        let clock = self.clock;
+        self.caves.get_mut(&k).map(|e| {
+            e.1 = clock;
+            e.0.clone()
+        })
+    }
+
+    /// Keeps a cave (or the one another thread kept first) and gives it.
+    fn insert(&mut self, k: CaveKey, c: std::sync::Arc<Cave>) -> std::sync::Arc<Cave> {
+        self.clock += 1;
+        let clock = self.clock;
+        let kept = self.caves.entry(k).or_insert((c, clock)).0.clone();
+        while self.caves.len() > GROWN {
+            let Some(old) = self.caves.iter().min_by_key(|(_, e)| e.1).map(|(k, _)| *k) else {
+                break;
+            };
+            self.caves.remove(&old);
+        }
+        kept
+    }
+}
+
 /// The cave types of all zones, and the caves grown so far.
 pub struct Caves {
     /// Per zone, its cave types.
     pub zones: Vec<Vec<CaveType>>,
-    grown: std::sync::Mutex<HashMap<(usize, usize, i32, i32), std::sync::Arc<Cave>>>,
+    /// Caves grown so far, with their last use; beyond `GROWN` the least
+    /// recently used go (growing one again gives the same cave).
+    grown: std::sync::Mutex<Grown>,
 }
 
 impl Caves {
@@ -2105,12 +2144,12 @@ impl Caves {
                     // Grown caves are kept (shared by the threads): growing
                     // one is the same whoever does it.
                     let key = (zi, ti, x, z);
-                    let known = self.grown.lock().unwrap().get(&key).cloned();
+                    let known = self.grown.lock().unwrap().get(key);
                     let cave = match known {
                         Some(c) => c,
                         None => {
                             let c = std::sync::Arc::new(t.grow(seed, x, h, z, store, biome)?);
-                            self.grown.lock().unwrap().entry(key).or_insert(c).clone()
+                            self.grown.lock().unwrap().insert(key, c)
                         }
                     };
                     cave.carve(t, seed, cx, cz, out, info, store)?;
