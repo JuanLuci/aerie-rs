@@ -207,6 +207,8 @@ pub enum Kind {
         fail_on: p::FailOnType,
         hit_entity: bool,
         hit_block: bool,
+        /// How the server runs it for an entity without a client.
+        own: Box<OwnSelect>,
     },
     /// Held input: ends when the client lets go, and goes to the branch
     /// of the longest charge time reached.
@@ -231,9 +233,10 @@ pub enum Kind {
         percent: bool,
         ability_cost: bool,
     },
-    /// An entity effect on the entity that runs the chain (other targets:
-    /// not yet): applied (for a duration, or the effect's own when 0),
-    /// tested, cleared.
+    /// An entity effect on the entity that runs the chain (`user`) or on
+    /// its target entity: applied (for a duration, or the effect's own
+    /// when 0), tested, cleared. Without a target entity a step on the
+    /// target does nothing (a test passes).
     ApplyEffect {
         effect: i32,
         duration: f32,
@@ -260,6 +263,54 @@ pub enum Kind {
         /// client's verdict.
         block: bool,
     },
+}
+
+/// A select step as the server runs it itself, for an entity with no
+/// client (a creature): its volume, and the roots forked on what it finds.
+#[derive(Clone, Debug)]
+pub struct OwnSelect {
+    pub shape: crate::hitzone::Shape,
+    /// The root forked on each entity found (`NONE` for none).
+    pub entity_root: i32,
+    /// Roots by what was found: the last rule whose matchers all agree
+    /// picks the root. Matchers: (type, inverted).
+    pub rules: Vec<(i32, Vec<(p::EntityMatcherType, bool)>)>,
+    /// The root forked on each block found (`NONE` for none).
+    pub block_root: i32,
+    /// At most this many forks a tick, picked at random (0: no limit).
+    pub max_targets: i32,
+    pub ignore_owner: bool,
+}
+
+/// What a select step keeps while it runs on the server.
+#[derive(Default)]
+struct SelectRun {
+    sweep: crate::hitzone::Sweep,
+    entities: std::collections::HashSet<i32>,
+    blocks: std::collections::HashSet<[i32; 3]>,
+    /// The hits its forks dealt so far, shared with them.
+    hits: Hits,
+}
+
+/// How many entities the forks of one select step hit so far (later hits
+/// deal less, and give their attacker less).
+pub type Hits = Arc<std::sync::atomic::AtomicU32>;
+
+/// Keeps `n` of the list (when longer), each with the same chance.
+fn sample<T>(list: &mut Vec<T>, n: i32) {
+    use rand::Rng;
+    if n <= 0 || list.len() <= n as usize {
+        return;
+    }
+    let n = n as usize;
+    let mut rng = rand::thread_rng();
+    let rest = list.split_off(n);
+    for (i, x) in rest.into_iter().enumerate() {
+        let j = rng.gen_range(0..=n + i);
+        if j < n {
+            list[j] = x;
+        }
+    }
 }
 
 /// How a type the server does not run yet lays out its branches.
@@ -291,6 +342,8 @@ pub struct Inter {
     pub next: i32,
     pub failed: i32,
     pub use_latest: bool,
+    /// A damage entity step's damage calculator and effects (spec 39).
+    pub damage: Option<serde_json::Value>,
     /// Whether a chain with this interaction needs the client: always,
     /// never, or when the next or failed interaction does.
     remote: Option<bool>,
@@ -536,6 +589,25 @@ impl Book {
         );
         let mut use_latest = false;
         use p::Interaction as I;
+        let ty_damage = matches!(x, I::DamageEntityInteraction(_));
+        // What each hit gives the attacker: [stat, amount, multipliers by
+        // entities hit, multiplier past those].
+        let stats_on_hit: Vec<serde_json::Value> = match x {
+            I::DamageEntityInteraction(s) => s
+                .entity_stats_on_hit
+                .iter()
+                .flatten()
+                .map(|h| {
+                    serde_json::json!([
+                        h.entity_stat_index,
+                        h.amount,
+                        h.multipliers_per_entities_hit,
+                        h.multiplier_per_extra_entity_hit
+                    ])
+                })
+                .collect(),
+            _ => Vec::new(),
+        };
         let kind = match x {
             I::SerialInteraction(s) => Kind::Serial(s.serial_interactions.clone()),
             I::ParallelInteraction(s) => Kind::Parallel(s.next.clone()),
@@ -610,11 +682,41 @@ impl Book {
                     flags: flags.into_iter().map(|f| f.1).collect(),
                 }
             }
-            I::SelectInteraction(s) => Kind::Select {
-                fail_on: s.fail_on,
-                hit_entity: s.hit_entity != NONE || s.hit_entity_rules.is_some(),
-                hit_block: extra.get("HitBlock").is_some(),
-            },
+            I::SelectInteraction(s) => {
+                let block_root = extra
+                    .get("HitBlockRoot")
+                    .and_then(|v| v.as_i64())
+                    .map_or(NONE, |v| v as i32);
+                Kind::Select {
+                    fail_on: s.fail_on,
+                    hit_entity: s.hit_entity != NONE || s.hit_entity_rules.is_some(),
+                    hit_block: block_root != NONE,
+                    own: Box::new(OwnSelect {
+                        shape: extra
+                            .get("Selector")
+                            .and_then(crate::hitzone::Shape::from_asset)
+                            .unwrap_or_else(|| crate::hitzone::Shape::from_packet(&s.selector)),
+                        entity_root: s.hit_entity,
+                        rules: s
+                            .hit_entity_rules
+                            .iter()
+                            .flatten()
+                            .map(|r| {
+                                (
+                                    r.next,
+                                    r.matchers.iter().map(|m| (m.r#type, m.invert)).collect(),
+                                )
+                            })
+                            .collect(),
+                        block_root,
+                        max_targets: extra
+                            .get("MaxTargets")
+                            .and_then(|v| v.as_i64())
+                            .unwrap_or(0) as i32,
+                        ignore_owner: s.ignore_owner,
+                    }),
+                }
+            }
             I::ChargingInteraction(s) => {
                 let mut next = s.charged_next.clone().unwrap_or_default();
                 next.sort_by(|a, b| a.0.total_cmp(&b.0));
@@ -631,16 +733,16 @@ impl Book {
                     .get("Duration")
                     .and_then(|v| v.as_f64())
                     .unwrap_or(0.0) as f32,
-                user: s.entity_target == p::InteractionTarget::USER,
+                user: s.entity_target != p::InteractionTarget::TARGET,
             },
             I::EffectConditionInteraction(s) if ty == "EffectCondition" => Kind::EffectCondition {
                 effects: s.entity_effects.clone(),
                 all: s.r#match == p::Match::ALL,
-                user: s.entity_target == p::InteractionTarget::USER,
+                user: s.entity_target != p::InteractionTarget::TARGET,
             },
             I::ClearEntityEffectInteraction(s) if ty == "ClearEntityEffect" => Kind::ClearEffect {
                 effect: s.effect_id,
-                user: s.entity_target == p::InteractionTarget::USER,
+                user: s.entity_target != p::InteractionTarget::TARGET,
             },
             I::ChangeStatInteraction(s) if ty == "ChangeStat" => Kind::ChangeStat {
                 stats: s.stat_modifiers.clone().unwrap_or_default(),
@@ -807,6 +909,14 @@ impl Book {
             next,
             failed,
             use_latest,
+            damage: (ty_damage).then(|| {
+                serde_json::json!({
+                    "Calculator": extra.get("DamageCalculator"),
+                    "Effects": extra.get("DamageEffects"),
+                    "RunTime": run_time,
+                    "StatsOnHit": stats_on_hit,
+                })
+            }),
             remote,
         }
     }
@@ -1023,10 +1133,21 @@ pub struct Ctx {
     pub target_raw: Option<Pos>,
     pub target_entity: Option<i32>,
     pub target_slot: Option<i32>,
-    pub hit_location: Option<[f32; 3]>,
+    /// Where the target entity was hit (the client's, or a server-side
+    /// selector's own, more precise).
+    pub hit_location: Option<[f64; 3]>,
     pub hit_detail: Option<String>,
+    /// Where a client saw the attacker and the target when its selector
+    /// hit (a hit's knockback is worked out from these).
+    pub seen: Option<([f64; 3], [f64; 3])>,
+    /// The hits of the select step this chain was forked from.
+    pub hits: Option<Hits>,
     /// An inventory move that waits for the chain's slot change.
     pub moved: Option<Move>,
+    /// A creature's role: its interaction variables replace the item's.
+    pub role: Option<String>,
+    /// A creature's attack hurts its friends too.
+    pub friendly: bool,
 }
 
 /// An item move between two slots: (section, slot), a quantity, (section,
@@ -1097,8 +1218,19 @@ pub trait Host {
     ) -> bool;
     /// A door is used: it opens or closes; false when it is blocked.
     fn door(&mut self, pos: Pos, horizontal: bool) -> bool;
-    /// A type the server does not run itself starts a step.
-    fn other(&mut self, ty: &str, ctx: &Ctx);
+    /// A damage entity step starts (spec 39): the hit on the chain's
+    /// target entity, from the step's calculator and effects; false when
+    /// the target cannot be hit at all (none, gone, dead, invulnerable).
+    fn damage_entity(&mut self, damage: &serde_json::Value, ctx: &Ctx) -> bool {
+        let _ = (damage, ctx);
+        true
+    }
+    /// A type the server does not run itself starts a step; false when
+    /// the step fails (a recipe already known).
+    fn other(&mut self, ty: &str, ctx: &Ctx) -> bool {
+        let _ = (ty, ctx);
+        true
+    }
     fn cancel(&mut self, chain: i32, fork: Option<p::ForkedChainId>);
     fn set_active_slot(&mut self, section: i32, slot: i32);
     /// The entity's active hotbar slot changes.
@@ -1113,15 +1245,28 @@ pub trait Host {
         percent: bool,
         behaviour: p::ChangeStatBehaviour,
     );
-    /// An effect is put on the entity (`None`: for the effect's own time).
-    fn apply_effect(&mut self, effect: i32, duration: Option<f32>);
-    fn has_effect(&self, effect: i32) -> bool;
-    fn clear_effect(&mut self, effect: i32);
+    /// An effect is put on an entity: `on` another one (the chain's
+    /// target), else the one running the chain; `duration` `None`: for the
+    /// effect's own time.
+    fn apply_effect(&mut self, on: Option<i32>, effect: i32, duration: Option<f32>);
+    fn has_effect(&self, on: Option<i32>, effect: i32) -> bool;
+    fn clear_effect(&mut self, on: Option<i32>, effect: i32);
     /// A stat's value, minimum and maximum.
     fn stat(&self, index: i32) -> Option<(f32, f32, f32)>;
     /// The inventory move a slot change was waiting for is made now, and
     /// the whole inventory sent.
     fn move_item(&mut self, m: &Move);
+    /// The world as a select step run by the server sees it, for an
+    /// entity without a client.
+    fn scene(&self) -> Option<&dyn crate::hitzone::Scene> {
+        None
+    }
+    /// An entity as a hit sees it, by network id (a client's selector
+    /// names the entities it hit).
+    fn body(&self, id: i32) -> Option<crate::hitzone::Body> {
+        let _ = id;
+        None
+    }
     /// Tells the players around about a step.
     fn play(&mut self, packet: p::PlayInteractionFor, view_distance: f64, owner_too: bool);
     fn network_id(&self) -> i32;
@@ -1183,6 +1328,10 @@ struct Entry {
     fork: Option<(i32, i32)>,
     /// Forks made per interaction type (charging).
     counts: Vec<(IT, i32)>,
+    /// A select step run by the server.
+    select: Option<Box<SelectRun>>,
+    /// The branch (label) a step without a client chose for when it ends.
+    branch: Option<usize>,
 }
 
 impl Entry {
@@ -1258,6 +1407,10 @@ pub struct Chain {
     completed: bool,
     /// The client runs this chain too.
     requires_client: bool,
+    /// A chain the manager runs as a client would (`act_as_client`).
+    acting: bool,
+    /// The manager's clock when the chain was made (0 until stamped).
+    created: i64,
 }
 
 /// One chain's states of a tick, as they go to the client.
@@ -1319,6 +1472,7 @@ impl Chain {
             new_forks: Vec::new(),
             initial_root: root,
             root,
+            created: 0,
             counter: 0,
             call_stack: Vec::new(),
             op_index: 0,
@@ -1341,6 +1495,7 @@ impl Chain {
             predicted: false,
             completed: false,
             requires_client: true,
+            acting: false,
         }
     }
 
@@ -1371,6 +1526,8 @@ impl Chain {
                 repeats: 0,
                 fork: None,
                 counts: Vec::new(),
+                select: None,
+                branch: None,
             });
             return self.entries.len() - 1;
         }
@@ -1533,6 +1690,28 @@ fn find<'a, 'b>(
 }
 
 /// One entity's chains.
+/// The tag indexes of the attack tags (the official combat support's).
+#[derive(Clone, Copy, Debug, Default)]
+pub struct CombatTags {
+    pub attack: Option<i32>,
+    pub melee: Option<i32>,
+    pub ranged: Option<i32>,
+    pub block: Option<i32>,
+}
+
+/// One running attack as creatures see it.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct CombatData {
+    /// The chain's first root interaction.
+    pub attack: String,
+    /// Seconds since the chain was made.
+    pub elapsed: f32,
+    pub charging: bool,
+    pub melee: bool,
+    pub ranged: bool,
+    pub block: bool,
+}
+
 pub struct Manager {
     chains: Vec<Chain>,
     queue: VecDeque<p::SyncInteractionChain>,
@@ -1547,6 +1726,10 @@ pub struct Manager {
     last_server: i32,
     /// Chains the server starts, run at the next tick.
     starting: Vec<Chain>,
+    /// The manager plays a client's part (the probe): its local chains
+    /// take the choices a client makes itself (the first of a chaining
+    /// step's branches).
+    pub act_as_client: bool,
 }
 
 impl Default for Manager {
@@ -1564,6 +1747,7 @@ impl Default for Manager {
             out: Vec::new(),
             last_server: 0,
             starting: Vec::new(),
+            act_as_client: false,
         }
     }
 }
@@ -1580,11 +1764,18 @@ impl Manager {
         }
     }
 
+    /// Whether a chain is running or about to start.
+    pub fn has_chains(&self) -> bool {
+        !self.chains.is_empty() || !self.starting.is_empty()
+    }
+
     pub fn is_idle(&self) -> bool {
         self.chains.is_empty()
             && self.queue.is_empty()
             && self.cooldowns.is_empty()
             && self.starting.is_empty()
+            // A step's leftover time is kept for one more tick only.
+            && !self.shifts_dirty
     }
 
     /// The server starts a chain of its own; it runs from the next tick,
@@ -1599,6 +1790,15 @@ impl Manager {
     ) {
         let mut chain = Chain::new(ty, ctx, data, root);
         chain.requires_client = book.root(root).is_some_and(|r| r.needs_remote);
+        self.starting.push(chain);
+    }
+
+    /// A chain of an entity with no client (a creature): the server runs
+    /// every step itself, never waiting for a client.
+    pub fn start_local(&mut self, ty: IT, ctx: Ctx, root: i32, data: p::InteractionChainData) {
+        let mut chain = Chain::new(ty, ctx, data, root);
+        chain.requires_client = false;
+        chain.acting = self.act_as_client;
         self.starting.push(chain);
     }
 
@@ -1628,6 +1828,64 @@ impl Manager {
     }
 
     pub fn tick(&mut self, book: &Book, host: &mut dyn Host, dt: f32) {
+        self.tick_inner(book, host, dt);
+        // Chains and forks made this tick get the tick's time.
+        fn stamp(c: &mut Chain, now: i64) {
+            if c.created == 0 {
+                c.created = now;
+            }
+            for (_, f) in &mut c.forks {
+                stamp(f, now);
+            }
+        }
+        let now = self.now;
+        for c in &mut self.chains {
+            stamp(c, now);
+        }
+    }
+
+    /// What NPCs see of the attacks running (the official combat view):
+    /// every running chain and fork whose current operation is an
+    /// interaction and whose first root is tagged as an attack.
+    pub fn combat_view(&self, book: &Book, tags: &CombatTags) -> Vec<CombatData> {
+        fn walk(c: &Chain, book: &Book, tags: &CombatTags, now: i64, out: &mut Vec<CombatData>) {
+            let inter = book
+                .root(c.root)
+                .and_then(|r| r.ops.get(c.counter))
+                .and_then(|op| match op {
+                    Op::Run { inter, .. } => book.inter_at(*inter),
+                    Op::Jump(_) => None,
+                });
+            if let (Some(i), Some(first)) = (inter, book.root(c.initial_root))
+                && tags.attack.is_some_and(|t| first.tags.contains(&t))
+            {
+                let has = |t: Option<i32>| t.is_some_and(|t| first.tags.contains(&t));
+                out.push(CombatData {
+                    attack: first.id.clone(),
+                    elapsed: if c.created == 0 {
+                        0.0
+                    } else {
+                        (now - c.created) as f32 / 1.0e9
+                    },
+                    // Wielding is a kind of charging there.
+                    charging: i.ty == "Charging" || i.ty == "Wielding",
+                    melee: has(tags.melee),
+                    ranged: has(tags.ranged),
+                    block: has(tags.block),
+                });
+            }
+            for (_, f) in &c.forks {
+                walk(f, book, tags, now, out);
+            }
+        }
+        let mut out = Vec::new();
+        for c in &self.chains {
+            walk(c, book, tags, self.now, &mut out);
+        }
+        out
+    }
+
+    fn tick_inner(&mut self, book: &Book, host: &mut dyn Host, dt: f32) {
         self.now += TICK_NANOS;
         if self.shifts_dirty {
             let mut clear = true;
@@ -2149,7 +2407,7 @@ impl Manager {
         if data.target_slot != NONE {
             ctx.target_slot = Some(data.target_slot);
         }
-        ctx.hit_location = data.hit_location;
+        ctx.hit_location = data.hit_location.map(|h| h.map(f64::from));
         ctx.hit_detail = data.hit_detail.clone();
         let mut chain = Chain::new(ty, ctx, data, root_index);
         chain.id = index;
@@ -2380,7 +2638,8 @@ impl Manager {
             }
         }
         chain.update_server_state(book);
-        if chain.requires_client {
+        // A client's runner tells its states as a client does.
+        if chain.requires_client || self.act_as_client {
             self.send_sync(chain, base, std::mem::take(states));
         }
         Ok(())
@@ -2415,7 +2674,8 @@ impl Manager {
             Op::Run { inter, .. } => book.inter_at(*inter).map_or(W::NONE, Self::waits),
             Op::Jump(_) => W::NONE,
         };
-        if wait == W::CLIENT && chain.entries[e].client.is_none() {
+        // A chain no client runs (a creature's) never waits for one.
+        if wait == W::CLIENT && chain.requires_client && chain.entries[e].client.is_none() {
             if host.waiting_for_client() {
                 return Ok(None);
             }
@@ -2530,7 +2790,7 @@ impl Manager {
             data.entity_id = t;
         }
         if let Some(h) = ctx.hit_location {
-            data.hit_location = Some(h);
+            data.hit_location = Some(h.map(|v| v as f32));
         }
         if let Some(h) = &ctx.hit_detail {
             data.hit_detail = Some(h.clone());
@@ -2540,6 +2800,12 @@ impl Manager {
         }
         let (fork_id, key) = chain.next_fork_id(e);
         let mut f = Chain::new(ty, ctx, data, root);
+        // A creature's forks run without a client too, and so do those of
+        // a chain run as a client.
+        if !chain.requires_client && (chain.ctx.role.is_some() || chain.acting) {
+            f.requires_client = false;
+        }
+        f.acting = chain.acting;
         f.fork_id = Some(fork_id);
         f.base_fork = Some(key);
         f.id = chain.id;
@@ -2754,14 +3020,19 @@ impl Manager {
                 if failed(state(chain)) || !first {
                     return;
                 }
-                let next = chain
-                    .ctx
-                    .original
-                    .as_ref()
-                    .and_then(|k| book.items.get(k))
-                    .and_then(|i| i.vars.get(var))
-                    .copied()
-                    .or((*default != NONE).then_some(*default));
+                // A creature's role variables (inline roots named after
+                // the role), else the item's, else the default.
+                let next = match &chain.ctx.role {
+                    Some(role) => book.root_named(&format!("*{role}_{var}")),
+                    None => chain
+                        .ctx
+                        .original
+                        .as_ref()
+                        .and_then(|k| book.items.get(k))
+                        .and_then(|i| i.vars.get(var))
+                        .copied(),
+                }
+                .or((*default != NONE).then_some(*default));
                 match next {
                     Some(r) => {
                         set(chain, St::FINISHED);
@@ -2790,7 +3061,19 @@ impl Manager {
                 }
             }
             Kind::Charging { next, forks, .. } => {
-                let Some(c) = client else { return };
+                let Some(c) = client else {
+                    // A client's click: let go at once, the charge as far
+                    // as it got.
+                    if self.act_as_client {
+                        chain.entries[e].server.lock().unwrap().charge_value = time;
+                        set(chain, St::FINISHED);
+                        let reached = next.iter().rposition(|k| time >= k.0);
+                        if let Some(l) = reached.and_then(|n| labels.get(n)) {
+                            chain.counter = *l as usize;
+                        }
+                    }
+                    return;
+                };
                 if c.state == St::FAILED && !labels.is_empty() {
                     set(chain, St::FAILED);
                     if let Some(l) = labels.get(next.len()) {
@@ -2904,15 +3187,25 @@ impl Manager {
                 user,
             } => {
                 if first {
+                    let duration = (*duration > 0.0).then_some(*duration);
                     if *user {
-                        host.apply_effect(*effect, (*duration > 0.0).then_some(*duration));
+                        host.apply_effect(None, *effect, duration);
+                    } else if let Some(t) = chain.ctx.target_entity {
+                        host.apply_effect(Some(t), *effect, duration);
                     }
                     tail(chain);
                 }
             }
             Kind::EffectCondition { effects, all, user } => {
                 if first {
-                    if *user && effects.iter().any(|&i| host.has_effect(i) != *all) {
+                    let on = if *user {
+                        Some(None)
+                    } else {
+                        chain.ctx.target_entity.map(Some)
+                    };
+                    if let Some(on) = on
+                        && effects.iter().any(|&i| host.has_effect(on, i) != *all)
+                    {
                         set(chain, St::FAILED);
                     }
                     tail(chain);
@@ -2921,7 +3214,9 @@ impl Manager {
             Kind::ClearEffect { effect, user } => {
                 if first {
                     if *user {
-                        host.clear_effect(*effect);
+                        host.clear_effect(None, *effect);
+                    } else if let Some(t) = chain.ctx.target_entity {
+                        host.clear_effect(Some(t), *effect);
                     }
                     tail(chain);
                 }
@@ -3056,7 +3351,17 @@ impl Manager {
                 tail(chain);
             }
             Kind::Chaining { next, flags, .. } => {
-                let Some(c) = client else { return };
+                let Some(c) = client else {
+                    // A client's first swing: the first branch.
+                    if self.act_as_client && !next.is_empty() {
+                        chain.entries[e].server.lock().unwrap().chaining_index = 0;
+                        set(chain, St::FINISHED);
+                        if let Some(l) = labels.first() {
+                            chain.counter = *l as usize;
+                        }
+                    }
+                    return;
+                };
                 if c.flag_index != -1 {
                     if c.flag_index >= 0 && (c.flag_index as usize) < flags.len() {
                         set(chain, St::FINISHED);
@@ -3077,17 +3382,32 @@ impl Manager {
                     set(chain, St::FAILED);
                 }
             }
+            Kind::Select { own, .. } if !chain.requires_client && host.scene().is_some() => {
+                self.own_select(host, chain, e, x, own, labels, first, time);
+            }
             Kind::Select {
                 fail_on,
                 hit_entity,
                 hit_block,
+                own,
             } => {
-                // The entities and blocks a selector hits fork chains of
-                // their own (combat): not made yet, nothing is hit.
+                // The entities the client's selector hit (as it tells them)
+                // fork chains of their own; blocks: not yet.
+                if first {
+                    chain.entries[e].select = Some(Box::default());
+                }
+                if *hit_entity && let Some(c) = &client {
+                    self.client_hits(host, chain, e, own, c);
+                }
                 let labelled = !labels.is_empty();
                 let fails = |on: p::FailOnType| *fail_on == on || *fail_on == p::FailOnType::EITHER;
+                let none_hit = chain.entries[e]
+                    .select
+                    .as_ref()
+                    .is_none_or(|r| r.entities.is_empty());
                 if *hit_entity
                     && labelled
+                    && none_hit
                     && state(chain) == St::FINISHED
                     && fails(p::FailOnType::ENTITY)
                 {
@@ -3108,6 +3428,248 @@ impl Manager {
                 tail(chain);
             }
             Kind::Other { .. } => self.follow(book, host, chain, e, x, labels, first, time, client),
+        }
+    }
+
+    /// A client's select step: each entity the client says it hit, the
+    /// first time it names it, forks a chain aimed at it (the step's hit
+    /// root, or the last of its rules that matches; none when the target
+    /// cannot be hurt), at the hit location it gives, with where it saw
+    /// both entities.
+    fn client_hits(
+        &mut self,
+        host: &mut dyn Host,
+        chain: &mut Chain,
+        e: usize,
+        own: &OwnSelect,
+        c: &p::InteractionSyncData,
+    ) {
+        let Some(list) = &c.hit_entities else {
+            return;
+        };
+        let me = host.network_id();
+        let mut run = chain.entries[e].select.take().unwrap_or_default();
+        let mut found = Vec::new();
+        for h in list {
+            let Some(b) = host.body(h.network_id) else {
+                continue;
+            };
+            if b.id == me || !run.entities.insert(b.id) {
+                continue;
+            }
+            let mut root = own.entity_root;
+            if root != NONE && b.untouchable(me) {
+                root = NONE;
+            }
+            for (next, matchers) in &own.rules {
+                let all = matchers.iter().all(|(t, invert)| {
+                    let m = match *t {
+                        p::EntityMatcherType::VULNERABLE_MATCHER => !b.invulnerable,
+                        p::EntityMatcherType::PLAYER => b.player,
+                        _ => false,
+                    };
+                    m != *invert
+                });
+                if all {
+                    root = *next;
+                }
+            }
+            if root != NONE {
+                found.push((b.id, h, root));
+            }
+        }
+        chain.entries[e].select = Some(run);
+        sample(&mut found, own.max_targets);
+        let pos = |p: &Option<p::Position>| p.as_ref().map(|p| [p.x, p.y, p.z]);
+        for (id, h, root) in found {
+            let mut ctx = chain.ctx.clone();
+            ctx.target_entity = Some(id);
+            ctx.hit_location = h.hit_location.map(|v| v.map(f64::from));
+            ctx.target_block = None;
+            ctx.target_raw = None;
+            ctx.seen = pos(&c.attacker_pos).zip(pos(&h.position));
+            ctx.hits = chain.entries[e].select.as_ref().map(|r| r.hits.clone());
+            let fresh = p::InteractionChainData {
+                entity_id: -1,
+                target_slot: NONE,
+                ..Default::default()
+            };
+            Self::fork(chain, e, chain.ty, ctx, root, false, Some(fresh));
+        }
+    }
+
+    /// A select step of an entity without a client: its volume moves on
+    /// and each entity and block it finds for the first time forks a chain
+    /// aimed at it.
+    #[allow(clippy::too_many_arguments)]
+    fn own_select(
+        &mut self,
+        host: &mut dyn Host,
+        chain: &mut Chain,
+        e: usize,
+        x: &Inter,
+        own: &OwnSelect,
+        labels: &[u32],
+        first: bool,
+        time: f32,
+    ) {
+        let run_time = x.run_time;
+        if first {
+            chain.entries[e].select = Some(Box::default());
+            // The volume starts with the step's clock.
+            if time <= 0.0 && run_time > 0.0 {
+                return;
+            }
+        }
+        let Some(scene) = host.scene() else {
+            return;
+        };
+        let mut run = chain.entries[e].select.take().unwrap_or_default();
+        run.sweep
+            .tick(&own.shape, scene, time.min(run_time), run_time);
+        let me = scene.pose().id;
+        let check_entities = own.entity_root != NONE || !own.rules.is_empty();
+        let mut on_entities = Vec::new();
+        if check_entities {
+            // Never the attacker; a creature owns itself, so its owner is
+            // the attacker too.
+            let owner = me;
+            let keep =
+                |b: &crate::hitzone::Body| b.id != me && !(own.ignore_owner && b.id == owner);
+            for (b, at) in run.sweep.entities(&own.shape, scene, &keep) {
+                if !run.entities.insert(b.id) {
+                    continue;
+                }
+                let mut root = own.entity_root;
+                if root != NONE && b.untouchable(me) {
+                    root = NONE;
+                }
+                for (next, matchers) in &own.rules {
+                    let all = matchers.iter().all(|(t, invert)| {
+                        let m = match *t {
+                            p::EntityMatcherType::VULNERABLE_MATCHER => !b.invulnerable,
+                            p::EntityMatcherType::PLAYER => b.player,
+                            _ => false,
+                        };
+                        m != *invert
+                    });
+                    if all {
+                        root = *next;
+                    }
+                }
+                if root != NONE {
+                    on_entities.push((b.id, at, root));
+                }
+            }
+        }
+        let mut on_blocks = Vec::new();
+        if own.block_root != NONE {
+            for (raw, base) in run.sweep.blocks(&own.shape, scene) {
+                if run.blocks.insert(base) {
+                    on_blocks.push((raw, base));
+                }
+            }
+        }
+        let (no_entity, no_block) = (run.entities.is_empty(), run.blocks.is_empty());
+        chain.entries[e].select = Some(run);
+        sample(&mut on_entities, own.max_targets);
+        sample(&mut on_blocks, own.max_targets);
+        let fresh = || p::InteractionChainData {
+            entity_id: -1,
+            target_slot: NONE,
+            ..Default::default()
+        };
+        // What a client tells of its hits: the entities, where each was
+        // hit and stood, and where the attacker stood.
+        if !on_entities.is_empty() {
+            let pose = scene.pose();
+            let mut s = chain.entries[e].server.lock().unwrap();
+            s.attacker_pos = Some(p::Position {
+                x: pose.at[0],
+                y: pose.at[1],
+                z: pose.at[2],
+            });
+            s.attacker_rot = Some(p::Direction {
+                yaw: pose.yaw,
+                pitch: pose.pitch,
+                roll: 0.0,
+            });
+            let list = s.hit_entities.get_or_insert_with(Vec::new);
+            for (id, at, _) in &on_entities {
+                let b = scene
+                    .bodies_near(*at, 8.0)
+                    .into_iter()
+                    .find(|b| b.id == *id)
+                    .unwrap_or_default();
+                list.push(p::SelectedHitEntity {
+                    network_id: *id,
+                    hit_location: Some(at.map(|v| v as f32)),
+                    position: Some(p::Position {
+                        x: b.at[0],
+                        y: b.at[1],
+                        z: b.at[2],
+                    }),
+                    body_rotation: Some(p::Direction {
+                        yaw: b.rotation[0],
+                        pitch: b.rotation[1],
+                        roll: b.rotation[2],
+                    }),
+                });
+            }
+        }
+        let hits = chain.entries[e].select.as_ref().map(|r| r.hits.clone());
+        for (id, at, root) in on_entities {
+            let mut ctx = chain.ctx.clone();
+            ctx.hits = hits.clone();
+            ctx.target_entity = Some(id);
+            ctx.hit_location = Some(at);
+            ctx.target_block = None;
+            ctx.target_raw = None;
+            Self::fork(chain, e, chain.ty, ctx, root, false, Some(fresh()));
+        }
+        for (raw, base) in on_blocks {
+            let mut ctx = chain.ctx.clone();
+            ctx.target_block = Some((base[0], base[1], base[2]));
+            ctx.target_raw = Some((raw[0], raw[1], raw[2]));
+            ctx.target_entity = None;
+            Self::fork(
+                chain,
+                e,
+                chain.ty,
+                ctx,
+                own.block_root,
+                false,
+                Some(fresh()),
+            );
+        }
+        let fails = |on: p::FailOnType| {
+            let f = match x.kind {
+                Kind::Select { fail_on, .. } => fail_on,
+                _ => p::FailOnType::NEITHER,
+            };
+            f == on || f == p::FailOnType::EITHER
+        };
+        let finished = |c: &Chain| c.entries[e].state() == St::FINISHED;
+        if check_entities
+            && !labels.is_empty()
+            && no_entity
+            && finished(chain)
+            && fails(p::FailOnType::ENTITY)
+        {
+            chain.entries[e].server.lock().unwrap().state = St::FAILED;
+        }
+        if own.block_root != NONE
+            && !labels.is_empty()
+            && no_block
+            && finished(chain)
+            && fails(p::FailOnType::BLOCK)
+        {
+            chain.entries[e].server.lock().unwrap().state = St::FAILED;
+        }
+        if chain.entries[e].state() == St::FAILED
+            && let Some(l) = labels.first()
+        {
+            chain.counter = *l as usize;
         }
     }
 
@@ -3199,7 +3761,9 @@ impl Manager {
             }
             self.block_step(book, host, chain, e, x, &client);
             if chain.entries[e].state() != St::FAILED {
-                host.other(&x.ty, &chain.ctx);
+                if !host.other(&x.ty, &chain.ctx) {
+                    chain.entries[e].server.lock().unwrap().state = St::FAILED;
+                }
                 if let Some(c) = client.filter(|c| c.state != St::NOT_FINISHED) {
                     chain.entries[e].server.lock().unwrap().state = c.state;
                 }
@@ -3211,16 +3775,32 @@ impl Manager {
             }
             return;
         }
-        if first {
-            host.other(&x.ty, &chain.ctx);
+        if first && let Some(d) = &x.damage {
+            let landed = host.damage_entity(d, &chain.ctx);
+            // Without a client the step picks its own branch: the failed
+            // one when the target could not be hit, else the next one.
+            if !chain.requires_client {
+                chain.entries[e].branch = Some(if landed { 1 } else { 0 });
+                if !landed {
+                    chain.entries[e].server.lock().unwrap().state = St::FAILED;
+                }
+            }
+        }
+        if first && !host.other(&x.ty, &chain.ctx) {
+            chain.entries[e].server.lock().unwrap().state = St::FAILED;
         }
         // Where the client waits for the server there is nothing to
         // follow.
         let Some(c) = client.filter(|_| x.wait != W::SERVER) else {
             // The client waits for the server here: the step ends by its
             // run time alone.
-            if chain.entries[e].state() == St::FAILED
+            let state = chain.entries[e].state();
+            if state == St::FAILED
                 && let Some(l) = labels.first()
+            {
+                chain.counter = *l as usize;
+            } else if state == St::FINISHED
+                && let Some(l) = chain.entries[e].branch.and_then(|b| labels.get(b))
             {
                 chain.counter = *l as usize;
             }
@@ -3281,5 +3861,455 @@ impl Manager {
                 }
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::hitzone::{Aabb, Body, Cell, Pose, Scene, Shape};
+
+    /// A creature (id 1) at the origin facing −z, and what its chains did.
+    struct Creature {
+        bodies: Vec<Body>,
+        /// (tick, target) of each damage step.
+        hits: Vec<(u32, Option<i32>, Option<[f64; 3]>)>,
+        tick: u32,
+    }
+
+    impl Scene for Creature {
+        fn pose(&self) -> Pose {
+            Pose {
+                id: 1,
+                at: [0.5, 64.0, 0.5],
+                eye: 0.6,
+                yaw: 0.0,
+                pitch: 0.0,
+            }
+        }
+        fn bodies_near(&self, c: [f64; 3], range: f64) -> Vec<Body> {
+            self.bodies
+                .iter()
+                .filter(|b| {
+                    let d = [b.at[0] - c[0], b.at[1] - c[1], b.at[2] - c[2]];
+                    d[0] * d[0] + d[1] * d[1] + d[2] * d[2] < range * range
+                })
+                .cloned()
+                .collect()
+        }
+        fn bodies_in(&self, _min: [f64; 3], _max: [f64; 3]) -> Vec<Body> {
+            Vec::new()
+        }
+        fn cell(&self, _x: i32, _y: i32, _z: i32) -> Option<Cell> {
+            Some(Cell::default())
+        }
+        fn solid(&self, id: i32) -> Option<bool> {
+            Some(id != 0)
+        }
+        fn hit_boxes(&self, _id: i32, _rot: i32) -> Option<Vec<Aabb>> {
+            None
+        }
+    }
+
+    impl Host for Creature {
+        fn creative(&self) -> bool {
+            false
+        }
+        fn active_slot(&self, _section: i32) -> i32 {
+            0
+        }
+        fn item_at(&self, _section: i32, _slot: i32) -> Option<String> {
+            None
+        }
+        fn movement(&self) -> p::MovementStates {
+            p::MovementStates::default()
+        }
+        fn block(&self, _pos: Pos) -> Option<i32> {
+            Some(0)
+        }
+        fn cell(&self, _pos: Pos) -> Option<(i32, p::BlockRotation)> {
+            None
+        }
+        fn base_of(&self, pos: Pos) -> Pos {
+            pos
+        }
+        fn in_reach(&self, _held: Option<&str>, _pos: Pos) -> bool {
+            false
+        }
+        fn place(&mut self, _r: &PlaceRequest) -> Option<bool> {
+            None
+        }
+        fn break_block(
+            &mut self,
+            _pos: Pos,
+            _ctx: &Ctx,
+            _harvest: bool,
+            _soft_only: bool,
+            _tool: Option<&str>,
+            _match_tool: bool,
+        ) -> bool {
+            false
+        }
+        fn door(&mut self, _pos: Pos, _horizontal: bool) -> bool {
+            false
+        }
+        fn damage_entity(&mut self, _damage: &serde_json::Value, ctx: &Ctx) -> bool {
+            self.hits
+                .push((self.tick, ctx.target_entity, ctx.hit_location));
+            true
+        }
+        fn cancel(&mut self, _chain: i32, _fork: Option<p::ForkedChainId>) {}
+        fn set_active_slot(&mut self, _section: i32, _slot: i32) {}
+        fn change_hotbar_slot(&mut self, _slot: i32) {}
+        fn modify_inventory(&mut self, _m: &p::ModifyInventoryInteraction, _ctx: &mut Ctx) -> bool {
+            false
+        }
+        fn change_stats(&mut self, _s: &[(i32, f32)], _percent: bool, _b: p::ChangeStatBehaviour) {}
+        fn apply_effect(&mut self, _on: Option<i32>, _effect: i32, _duration: Option<f32>) {}
+        fn has_effect(&self, _on: Option<i32>, _effect: i32) -> bool {
+            false
+        }
+        fn clear_effect(&mut self, _on: Option<i32>, _effect: i32) {}
+        fn stat(&self, _index: i32) -> Option<(f32, f32, f32)> {
+            None
+        }
+        fn move_item(&mut self, _m: &Move) {}
+        fn scene(&self) -> Option<&dyn Scene> {
+            Some(self)
+        }
+        fn play(&mut self, _p: p::PlayInteractionFor, _view_distance: f64, _owner_too: bool) {}
+        fn network_id(&self) -> i32 {
+            1
+        }
+        fn body(&self, id: i32) -> Option<Body> {
+            self.bodies.iter().find(|b| b.id == id).cloned()
+        }
+    }
+
+    fn inter(kind: Kind, run_time: f32) -> Option<Inter> {
+        Some(Inter {
+            ty: "Simple".into(),
+            kind,
+            wait: W::NONE,
+            run_time,
+            item_change: p::InteractionItemChangeBehavior::IGNORE,
+            skip_on_click: Vec::new(),
+            view_distance: 96.0,
+            rules: None,
+            tags: Vec::new(),
+            next: NONE,
+            failed: NONE,
+            use_latest: false,
+            damage: None,
+            remote: Some(false),
+        })
+    }
+
+    fn root(id: &str, ops: Vec<Op>) -> Option<Root> {
+        Some(Root {
+            id: id.into(),
+            ops,
+            cooldown: None,
+            settings: Vec::new(),
+            rules: Rules::default(),
+            tags: Vec::new(),
+            needs_remote: false,
+        })
+    }
+
+    fn player(id: i32, at: [f64; 3]) -> Body {
+        Body {
+            id,
+            at,
+            hitbox: Some([-0.3, 0.0, -0.3, 0.3, 1.8, 0.3]),
+            player: true,
+            attackable: true,
+            ..Default::default()
+        }
+    }
+
+    /// A bite: 0.2 s of wind-up, the bite's arc over 0.167 s (forking the
+    /// damage root on each entity found), then a pause; a miss with
+    /// `fail_on` set takes the failed branch (a marker step).
+    fn bite_book(fail_on: p::FailOnType) -> Book {
+        let shape = Shape::from_asset(&serde_json::json!({
+            "Id": "Horizontal", "Direction": "ToLeft", "TestLineOfSight": true,
+            "ExtendTop": 0.5, "ExtendBottom": 0.5, "StartDistance": 0.5, "EndDistance": 2,
+            "Length": 30, "RollOffset": 90, "YawStartOffset": -15
+        }))
+        .unwrap();
+        let mut damage = inter(
+            Kind::Other {
+                branches: Branches::Plain,
+                block: false,
+            },
+            0.0,
+        )
+        .unwrap();
+        damage.ty = "DamageEntity".into();
+        damage.damage = Some(serde_json::json!({"Calculator": {"BaseDamage": {"Physical": 5}}}));
+        let mut miss = inter(
+            Kind::Other {
+                branches: Branches::Plain,
+                block: false,
+            },
+            0.0,
+        )
+        .unwrap();
+        miss.damage = Some(serde_json::json!({"miss": true}));
+        let select = Kind::Select {
+            fail_on,
+            hit_entity: true,
+            hit_block: false,
+            own: Box::new(OwnSelect {
+                shape,
+                entity_root: 1,
+                rules: Vec::new(),
+                block_root: NONE,
+                max_targets: 0,
+                ignore_owner: true,
+            }),
+        };
+        let labelled = fail_on != p::FailOnType::NEITHER;
+        Book {
+            inters: vec![
+                inter(Kind::Simple, 0.2),
+                inter(select, 0.167),
+                inter(Kind::Simple, 0.167),
+                Some(damage),
+                Some(miss),
+            ],
+            roots: vec![
+                root(
+                    "Bite",
+                    vec![
+                        Op::Run {
+                            inter: 0,
+                            labels: Vec::new(),
+                        },
+                        Op::Run {
+                            inter: 1,
+                            labels: if labelled { vec![4] } else { Vec::new() },
+                        },
+                        Op::Run {
+                            inter: 2,
+                            labels: Vec::new(),
+                        },
+                        Op::Jump(5),
+                        Op::Run {
+                            inter: 4,
+                            labels: Vec::new(),
+                        },
+                    ],
+                ),
+                root(
+                    "Bite_Damage",
+                    vec![Op::Run {
+                        inter: 3,
+                        labels: Vec::new(),
+                    }],
+                ),
+            ],
+            ..Default::default()
+        }
+    }
+
+    fn run(book: &Book, host: &mut Creature) {
+        let mut m = Manager::default();
+        let ctx = Ctx {
+            role: Some("Wolf".into()),
+            ..Default::default()
+        };
+        let data = p::InteractionChainData {
+            entity_id: -1,
+            target_slot: NONE,
+            ..Default::default()
+        };
+        m.start_local(IT::PRIMARY, ctx, 0, data);
+        for t in 0..40 {
+            host.tick = t;
+            m.tick(book, host, 1.0 / 30.0);
+        }
+        assert!(!m.has_chains());
+    }
+
+    #[test]
+    fn a_creatures_bite_forks_a_hit_on_each_entity_it_finds_once() {
+        let book = bite_book(p::FailOnType::NEITHER);
+        let mut host = Creature {
+            bodies: vec![
+                player(2, [0.5, 64.0, -0.7]),
+                player(3, [0.8, 64.0, -1.2]),
+                // Out of reach, behind, and the creature itself.
+                player(4, [0.5, 64.0, -3.5]),
+                player(5, [0.5, 64.0, 2.0]),
+                player(1, [0.5, 64.0, 0.5]),
+            ],
+            hits: Vec::new(),
+            tick: 0,
+        };
+        run(&book, &mut host);
+        let mut targets: Vec<i32> = host.hits.iter().filter_map(|h| h.1).collect();
+        targets.sort();
+        assert_eq!(targets, vec![2, 3], "{:?}", host.hits);
+        // Each hit carries where the target was met: on its box.
+        for (_, t, at) in &host.hits {
+            let at = at.unwrap();
+            let b = host.bodies.iter().find(|b| Some(b.id) == *t).unwrap();
+            assert!((at[0] as f64 - b.at[0]).abs() <= 0.31);
+            assert!((at[2] as f64 - b.at[2]).abs() <= 0.31);
+        }
+        // The hits come while the bite's step runs (after the wind-up).
+        assert!(
+            host.hits.iter().all(|h| (6..=13).contains(&h.0)),
+            "{:?}",
+            host.hits
+        );
+    }
+
+    /// The bite run as a client runs it (the probe), its states sent to a
+    /// server: the server forks a hit on each entity the client says it
+    /// hit, where it says it hit it.
+    #[test]
+    fn a_client_s_hits_fork_on_the_server_where_it_says() {
+        let mut book = bite_book(p::FailOnType::NEITHER);
+        book.unarmed = vec![(IT::PRIMARY, 0)];
+        let bodies = vec![
+            player(2, [0.5, 64.0, -0.7]),
+            player(3, [0.8, 64.0, -1.2]),
+            player(4, [0.5, 64.0, -3.5]),
+        ];
+        let mut client = Creature {
+            bodies: bodies.clone(),
+            hits: Vec::new(),
+            tick: 0,
+        };
+        let mut server = Creature {
+            bodies,
+            hits: Vec::new(),
+            tick: 0,
+        };
+        let mut c = Manager {
+            act_as_client: true,
+            ..Default::default()
+        };
+        let data = p::InteractionChainData {
+            entity_id: -1,
+            target_slot: NONE,
+            ..Default::default()
+        };
+        c.start_local(IT::PRIMARY, Ctx::default(), 0, data);
+        let mut s = Manager::default();
+        let mut first = true;
+        fn ids(u: &mut p::SyncInteractionChain) {
+            u.chain_id = 1;
+            for f in u.new_forks.iter_mut().flatten() {
+                ids(f);
+            }
+        }
+        for t in 0..40 {
+            client.tick = t;
+            server.tick = t;
+            c.tick(&book, &mut client, 1.0 / 30.0);
+            if let Some(mut pk) = c.take_packet() {
+                for u in &mut pk.updates {
+                    ids(u);
+                    if u.forked_id.is_none() {
+                        u.initial = first;
+                        u.override_root_interaction = NONE;
+                        first = false;
+                    }
+                }
+                s.receive(pk.updates, &mut server);
+            }
+            s.tick(&book, &mut server, 1.0 / 30.0);
+        }
+        let mut want: Vec<_> = client.hits.iter().map(|h| (h.1, h.2)).collect();
+        let mut got: Vec<_> = server
+            .hits
+            .iter()
+            .map(|h| (h.1, h.2.map(|v| v.map(|x| x as f32))))
+            .collect();
+        want.sort_by_key(|h| h.0);
+        got.sort_by_key(|h| h.0);
+        let want: Vec<_> = want
+            .into_iter()
+            .map(|h| (h.0, h.1.map(|v| v.map(|x| x as f32))))
+            .collect();
+        assert_eq!(
+            got.iter().map(|h| h.0).collect::<Vec<_>>(),
+            vec![Some(2), Some(3)]
+        );
+        assert_eq!(got, want);
+        assert!(!s.has_chains() && !c.has_chains());
+    }
+
+    #[test]
+    fn untouchable_entities_are_found_but_not_hit() {
+        let book = bite_book(p::FailOnType::ENTITY);
+        let mut dead = player(2, [0.5, 64.0, -0.7]);
+        dead.dead = true;
+        let mut host = Creature {
+            bodies: vec![dead],
+            hits: Vec::new(),
+            tick: 0,
+        };
+        run(&book, &mut host);
+        // No damage, and found counts: the failed branch is not taken.
+        assert!(host.hits.is_empty(), "{:?}", host.hits);
+    }
+
+    #[test]
+    fn a_miss_takes_the_failed_branch_when_asked() {
+        let book = bite_book(p::FailOnType::ENTITY);
+        let mut host = Creature {
+            bodies: vec![player(4, [0.5, 64.0, -3.5])],
+            hits: Vec::new(),
+            tick: 0,
+        };
+        run(&book, &mut host);
+        // The failed branch's marker step ran (no target).
+        assert_eq!(host.hits.len(), 1);
+        assert_eq!(host.hits[0].1, None);
+        let book = bite_book(p::FailOnType::NEITHER);
+        let mut host = Creature {
+            bodies: vec![player(4, [0.5, 64.0, -3.5])],
+            hits: Vec::new(),
+            tick: 0,
+        };
+        run(&book, &mut host);
+        assert!(host.hits.is_empty());
+    }
+
+    #[test]
+    fn at_most_max_targets_are_hit() {
+        let mut book = bite_book(p::FailOnType::NEITHER);
+        if let Some(Some(Inter {
+            kind: Kind::Select { own, .. },
+            ..
+        })) = book.inters.get_mut(1)
+        {
+            own.max_targets = 1;
+        }
+        let mut host = Creature {
+            bodies: vec![player(2, [0.5, 64.0, -1.0]), player(3, [0.6, 64.0, -1.0])],
+            hits: Vec::new(),
+            tick: 0,
+        };
+        run(&book, &mut host);
+        // Both are found in the same tick: one of them is hit.
+        assert_eq!(host.hits.len(), 1, "{:?}", host.hits);
+    }
+
+    #[test]
+    fn sampling_keeps_the_asked_number() {
+        let mut v: Vec<i32> = (0..10).collect();
+        sample(&mut v, 3);
+        assert_eq!(v.len(), 3);
+        let mut w = vec![1, 2];
+        sample(&mut w, 3);
+        assert_eq!(w, vec![1, 2]);
+        sample(&mut w, 0);
+        assert_eq!(w.len(), 2);
     }
 }

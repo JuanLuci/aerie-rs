@@ -23,6 +23,12 @@ fn main() {
     let tables = gen_dir(&here);
     let out = PathBuf::from(std::env::var("OUT_DIR").unwrap());
     std::fs::copy(tables.join("assets.json"), out.join("assets.json")).expect("copy assets.json");
+    // The world generator's fixed tables (spec 40); older tables lack them,
+    // and the generator then says so at start-up.
+    let worldgen = tables.join("worldgen.tsv");
+    println!("cargo:rerun-if-changed={}", worldgen.display());
+    let text = std::fs::read_to_string(&worldgen).unwrap_or_default();
+    std::fs::write(out.join("worldgen.tsv"), text).expect("write worldgen.tsv");
     let inputs = [
         here.join("src"),
         here.join("../aerie-protocol/src"),

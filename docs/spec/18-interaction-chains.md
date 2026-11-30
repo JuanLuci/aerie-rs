@@ -391,8 +391,12 @@ placement or a hit applied when the client's packet arrives.
 
 - The other chains the server starts on its own: held and equipped item
   interactions, stat effects, deaths, collisions, projectiles.
-- Selector shapes on the server (blocks swept by a swing) and the forks
-  for hit entities; damage (combat).
+- Selector shapes on the server for a client's chain (the blocks a swing
+  sweeps): only the entities the client names fork chains, each the first
+  time it names it (the step's hit root, or the last of its rules that
+  matches; none for an entity that cannot be hurt; at most the step's
+  maximum, sampled), at the hit location it gives, with where it saw the
+  attacker and the target (spec 39).
 - Proxy entities; the world's allowed-roots list; start and use events.
 - A step that waits for its animation: animation lengths are not read.
 - The gesture tracker that rejects implausible drag-place positions; the

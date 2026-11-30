@@ -13,8 +13,8 @@
 //! | `World.DaytimeDurationSeconds` (1728), `NighttimeDurationSeconds` (1151), `TotalMoonPhases` (5) | `UpdateTimeSettings` |
 
 use aerie_protocol::proto::{
-    ArmorVisibilityOption, CombatConfig, FlyMode, MovementSettings, PlayerConfig,
-    UpdateTimeSettings, WorldConfig, WorldGameplayConfig,
+    ArmorVisibilityOption, BuilderToolsSetSoundSet, CombatConfig, FlyMode, MovementSettings,
+    PlayerConfig, UpdateTimeSettings, WorldConfig, WorldGameplayConfig,
 };
 use serde_json::Value;
 
@@ -48,6 +48,11 @@ pub fn names(ctx: &Ctx) -> Result<Vec<String>> {
     keys.sort();
     Ok(keys)
 }
+
+/// The name that stands for the built-in gameplay configuration (the schema's
+/// defaults, what a world uses when its configuration name is no asset): no
+/// asset has it, so [`config_named`] answers `Null` for it.
+pub const BUILTIN: &str = "*";
 
 /// One gameplay configuration by name (a world can be set to any of them),
 /// resolved; `Null` when there is none of that name.
@@ -100,6 +105,21 @@ pub fn gameplay(ctx: &Ctx, g: &Value) -> WorldGameplayConfig {
             ),
         },
     }
+}
+
+/// The sound set the builder tools play creative actions with
+/// (`CreativePlaySoundSet`, an asset of `Audio/SoundSets`): its index in
+/// that registry, 0 when the configuration names none. Every joining player
+/// is sent it, whatever its game mode.
+pub fn creative_sound_set(ctx: &Ctx, g: &Value) -> Result<BuilderToolsSetSoundSet> {
+    Ok(BuilderToolsSetSoundSet {
+        sound_set_index: ctx.index_or(
+            super::sound_sets::SET,
+            super::sound_sets::EMPTY,
+            g.str_at("CreativePlaySoundSet").as_deref(),
+            0,
+        )?,
+    })
 }
 
 pub fn time(g: &Value) -> UpdateTimeSettings {

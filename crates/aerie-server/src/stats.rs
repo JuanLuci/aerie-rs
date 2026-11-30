@@ -125,6 +125,8 @@ pub struct Types {
     /// The stat set to a (negative) value when a sprint ends, holding
     /// stamina regeneration back.
     pub sprint_delay: Option<(usize, f32)>,
+    /// The damage causes and death rules the same table carries (spec 39).
+    pub damage: crate::damage::Book,
 }
 
 pub fn conds(v: Option<&Value>) -> Vec<Cond> {
@@ -174,7 +176,10 @@ pub fn conds(v: Option<&Value>) -> Vec<Cond> {
 impl Types {
     /// Parses the stats table (aerie-assets).
     pub fn parse(text: &str) -> Self {
-        let mut t = Types::default();
+        let mut t = Types {
+            damage: crate::damage::Book::parse(text),
+            ..Default::default()
+        };
         for l in text.lines() {
             let mut w = l.splitn(7, ' ');
             match w.next() {

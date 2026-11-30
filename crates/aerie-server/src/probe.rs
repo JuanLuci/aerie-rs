@@ -5,6 +5,7 @@
 //! kept up to date (`state`) and written as `state.json` at the end. Used
 //! to compare servers; `docs/probe.md` is its manual.
 
+mod client;
 mod script;
 mod state;
 

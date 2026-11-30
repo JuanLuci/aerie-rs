@@ -23,6 +23,8 @@ pub enum Removal {
 
 #[derive(Clone, Debug, Default)]
 pub struct Effect {
+    /// The effect's asset name (what a player's save calls it).
+    pub name: String,
     pub duration: f32,
     pub infinite: bool,
     pub debuff: bool,
@@ -40,6 +42,41 @@ pub struct Effect {
     pub modifiers: Vec<(i32, bool, f32)>,
     /// The entity must meet these for the effect to apply and to stay.
     pub conditions: Vec<Cond>,
+    /// What a knockback on the entity is multiplied by while it is active
+    /// (none: 1).
+    pub knockback: Option<f64>,
+    /// What it does to the damage the entity takes and deals, by cause
+    /// (spec 39).
+    pub resist: Vec<Resistance>,
+    pub outgoing: Vec<Resistance>,
+}
+
+/// A change to the damage of a cause: subtracted (`flat`) or a share
+/// (`percent`); an unnamed kind counts for neither.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Resistance {
+    pub cause: String,
+    pub flat: Option<bool>,
+    pub amount: f32,
+}
+
+/// `{cause: [{Amount, CalculationType}]}`.
+fn resistances(v: Option<&serde_json::Value>) -> Vec<Resistance> {
+    let mut out = Vec::new();
+    for (cause, list) in v.and_then(|x| x.as_object()).into_iter().flatten() {
+        for m in list.as_array().into_iter().flatten() {
+            out.push(Resistance {
+                cause: cause.clone(),
+                flat: match m.get("CalculationType").and_then(|x| x.as_str()) {
+                    Some("Flat") => Some(true),
+                    Some("Percent") => Some(false),
+                    _ => None,
+                },
+                amount: m.get("Amount").and_then(|x| x.as_f64()).unwrap_or(0.0) as f32,
+            });
+        }
+    }
+    out
 }
 
 #[derive(Default)]
@@ -50,7 +87,8 @@ pub struct Book {
 impl Book {
     /// From the effects registry packet and the server table (one line
     /// per effect: `index<TAB>{RemovalBehavior, Invulnerable,
-    /// RawStatModifiers: [[stat, multiplicative, amount]], ApplyConditions}`).
+    /// RawStatModifiers: [[stat, multiplicative, amount]], ApplyConditions,
+    /// KnockbackMultiplier}`).
     pub fn build(registry: &[u8], table: &str) -> anyhow::Result<Book> {
         let (m, _) = p::UpdateEntityEffects::decode(registry, 0)?;
         let mut book = Book::default();
@@ -60,6 +98,7 @@ impl Book {
                 book.effects.resize_with(i + 1, || None);
             }
             book.effects[i] = Some(Effect {
+                name: e.id.unwrap_or_default(),
                 duration: e.duration,
                 infinite: e.infinite,
                 debuff: e.debuff,
@@ -105,6 +144,11 @@ impl Book {
                 }
             }
             e.conditions = crate::stats::conds(v.get("ApplyConditions"));
+            if let Some(m) = v.get("KnockbackMultiplier").and_then(|x| x.as_f64()) {
+                e.knockback = Some(m);
+            }
+            e.resist = resistances(v.get("DamageResistance"));
+            e.outgoing = resistances(v.get("OutgoingDamage"));
         }
         Ok(book)
     }
@@ -112,11 +156,36 @@ impl Book {
     pub fn get(&self, i: i32) -> Option<&Effect> {
         self.effects.get(usize::try_from(i).ok()?)?.as_ref()
     }
+
+    /// The index of the effect with this name.
+    pub fn index_of(&self, name: &str) -> Option<i32> {
+        self.effects
+            .iter()
+            .position(|e| e.as_ref().is_some_and(|e| e.name == name))
+            .map(|i| i as i32)
+    }
+}
+
+/// An active effect as a player's save keeps it (spec 35).
+#[derive(Clone, Debug, PartialEq)]
+pub struct Saved {
+    pub name: String,
+    pub initial: f32,
+    pub remaining: f32,
+    /// Time since the last cycle (the official save calls it the time since
+    /// the last damage).
+    pub since_cycle: f32,
+    pub cycled: bool,
+    pub infinite: bool,
+    pub debuff: bool,
+    pub icon: Option<String>,
+    pub invulnerable: bool,
 }
 
 #[derive(Clone, Debug)]
 pub struct Active {
     pub index: i32,
+    initial: f32,
     pub remaining: f32,
     pub infinite: bool,
     debuff: bool,
@@ -140,7 +209,7 @@ impl Active {
 }
 
 /// The effects active on one entity.
-#[derive(Default)]
+#[derive(Clone, Debug, Default)]
 pub struct Controller {
     active: Vec<Active>,
     changes: Vec<p::EntityEffectUpdate>,
@@ -178,6 +247,7 @@ impl Controller {
             let i = at.unwrap_or_else(|| {
                 self.active.push(Active {
                     index,
+                    initial: 1.0,
                     remaining: 1.0,
                     infinite: true,
                     debuff: false,
@@ -212,6 +282,7 @@ impl Controller {
             None => {
                 let a = Active {
                     index,
+                    initial: duration,
                     remaining: duration,
                     infinite: false,
                     debuff: e.debuff,
@@ -225,6 +296,17 @@ impl Controller {
                 true
             }
         }
+    }
+
+    /// Removes every effect, each the way its own removal behaviour says
+    /// (a death, a respawn). True when one left.
+    pub fn clear(&mut self, book: &Book) -> bool {
+        let mut left = false;
+        for i in self.order() {
+            let how = book.get(i).map(|e| e.removal).unwrap_or_default();
+            left |= self.remove(i, how);
+        }
+        left
     }
 
     /// Removes an effect the way `how` says. True when it left.
@@ -319,6 +401,29 @@ impl Controller {
             .collect()
     }
 
+    /// The damage changes of its active effects: taken (`outgoing` false)
+    /// or dealt.
+    pub fn resistances<'a>(
+        &'a self,
+        book: &'a Book,
+        outgoing: bool,
+    ) -> impl Iterator<Item = &'a Resistance> {
+        self.active
+            .iter()
+            .filter_map(|a| book.get(a.index))
+            .flat_map(move |e| if outgoing { &e.outgoing } else { &e.resist })
+    }
+
+    /// What a knockback on the entity is multiplied by: the product of its
+    /// active effects' multipliers.
+    pub fn knockback(&self, book: &Book) -> f64 {
+        self.active
+            .iter()
+            .filter_map(|a| book.get(a.index))
+            .map(|e| e.knockback.unwrap_or(1.0))
+            .product()
+    }
+
     /// The changes since the last call, for the entity's viewers.
     pub fn take_changes(&mut self) -> Option<p::EntityEffectsUpdate> {
         if self.changes.is_empty() {
@@ -329,8 +434,51 @@ impl Controller {
         })
     }
 
+    /// What the save keeps of the active effects.
+    pub fn saved(&self, book: &Book) -> Vec<Saved> {
+        self.order()
+            .into_iter()
+            .filter_map(|i| self.active.iter().find(|a| a.index == i))
+            .filter_map(|a| {
+                Some(Saved {
+                    name: book.get(a.index)?.name.clone(),
+                    initial: a.initial,
+                    remaining: a.remaining,
+                    since_cycle: a.since_cycle,
+                    cycled: a.cycled,
+                    infinite: a.infinite,
+                    debuff: a.debuff,
+                    icon: a.icon.clone(),
+                    invulnerable: a.invulnerable,
+                })
+            })
+            .collect()
+    }
+
+    /// Puts saved effects back (a player joining again): the ones the
+    /// assets no longer know are dropped. They go out to the player with
+    /// its first entity update (nothing is queued for viewers).
+    pub fn restore(&mut self, book: &Book, saved: &[Saved]) {
+        for s in saved {
+            let Some(index) = book.index_of(&s.name) else {
+                continue;
+            };
+            self.active.retain(|a| a.index != index);
+            self.active.push(Active {
+                index,
+                initial: s.initial,
+                remaining: s.remaining,
+                infinite: s.infinite,
+                debuff: s.debuff,
+                icon: s.icon.clone(),
+                since_cycle: s.since_cycle,
+                cycled: s.cycled,
+                invulnerable: s.invulnerable,
+            });
+        }
+    }
+
     /// Everything active, for a viewer that starts seeing the entity.
-    #[allow(dead_code)]
     pub fn init(&self) -> p::EntityEffectsUpdate {
         p::EntityEffectsUpdate {
             entity_effect_updates: self
@@ -339,6 +487,71 @@ impl Controller {
                 .filter_map(|i| self.active.iter().find(|a| a.index == i))
                 .map(|a| a.update(a.infinite))
                 .collect(),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn book() -> Book {
+        let regen = Effect {
+            name: "Regen".into(),
+            duration: 60.0,
+            icon: Some("regen.png".into()),
+            ..Default::default()
+        };
+        Book {
+            effects: vec![None, Some(regen)],
+        }
+    }
+
+    #[test]
+    fn saved_effects_come_back_with_their_time() {
+        let book = book();
+        let mut c = Controller::default();
+        assert!(c.add(&book, 1, Some(20.0), true));
+        c.tick(&book, 1.5, |_| true, |_, _| {});
+        let saved = c.saved(&book);
+        assert_eq!(saved.len(), 1);
+        assert_eq!(saved[0].name, "Regen");
+        assert_eq!((saved[0].initial, saved[0].remaining), (20.0, 18.5));
+
+        let mut back = Controller::default();
+        back.restore(&book, &saved);
+        assert!(back.has(1));
+        // Nothing is queued for viewers: the player's own update lists it.
+        assert!(back.take_changes().is_none());
+        let u = back.init().entity_effect_updates;
+        assert_eq!((u.len(), u[0].remaining_time), (1, 18.5));
+        assert_eq!(back.saved(&book), saved);
+    }
+
+    #[test]
+    fn effects_the_assets_dropped_are_not_restored() {
+        let book = book();
+        let mut c = Controller::default();
+        let mut s = SavedFor::one();
+        s.name = "Gone".into();
+        c.restore(&book, &[s]);
+        assert!(c.is_empty());
+    }
+
+    struct SavedFor;
+    impl SavedFor {
+        fn one() -> Saved {
+            Saved {
+                name: "Regen".into(),
+                initial: 1.0,
+                remaining: 1.0,
+                since_cycle: 0.0,
+                cycled: false,
+                infinite: false,
+                debuff: false,
+                icon: None,
+                invulnerable: false,
+            }
         }
     }
 }

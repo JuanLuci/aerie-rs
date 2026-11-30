@@ -84,6 +84,32 @@ pub fn build(ctx: &Ctx) -> Result<UpdateEntityStatTypes> {
     })
 }
 
+/// A camera effect's shake (its index) and how a hit's share of the
+/// health becomes its intensity, as JSON; `None` without a shake.
+fn shake(ctx: &Ctx, name: &str) -> Result<Option<Value>> {
+    let Ok(effects) = ctx.store("Camera/CameraEffect") else {
+        return Ok(None);
+    };
+    let Some(e) = effects.assets.get(name) else {
+        return Ok(None);
+    };
+    let Some(shake) = e.str_at("CameraShake") else {
+        return Ok(None);
+    };
+    let i = ctx.index_or(super::camera_shake::PATH, &[], Some(&shake), i32::MIN)?;
+    if i == i32::MIN {
+        return Ok(None);
+    }
+    let intensity = e.obj("Intensity");
+    let modifier = intensity.and_then(|x| x.obj("Modifier"));
+    Ok(Some(serde_json::json!({
+        "Shake": i,
+        "Mode": intensity.and_then(|x| x.str_at("AccumulationMode")),
+        "Input": modifier.and_then(|x| x.get("Input")).cloned(),
+        "Output": modifier.and_then(|x| x.get("Output")).cloned(),
+    })))
+}
+
 /// What the server needs to run stats (spec 17), as text lines for the
 /// start-up cache: per stat `S index key initial min max shared reset
 /// ignoreInvulnerability` (reset: 0 initial value, 1 max value), and per
@@ -91,6 +117,10 @@ pub fn build(ctx: &Ctx) -> Result<UpdateEntityStatTypes> {
 /// clampAtZero <json>`, the JSON holding the entry's `Conditions` and
 /// `Modifiers` as written; and `D stat value` for the gameplay config's
 /// `Plugin.Stamina.SprintRegenDelay` (the stat set when a sprint ends).
+/// For damage (spec 39): `L` the death losses, `K cause shake` the camera
+/// shake of a cause, `E effect shake` every camera effect with a shake (a
+/// damage step may name one), `T tag index` the reticle events' tags, and
+/// `C cause json` the causes.
 pub fn table(ctx: &Ctx) -> Result<String> {
     let store = ctx.store(PATH)?;
     let order = ctx.order(PATH, BUILTIN)?;
@@ -137,6 +167,84 @@ pub fn table(ctx: &Ctx) -> Result<String> {
         {
             out += &format!("D {stat} {}\n", s.f64_or("Value", 0.0));
         }
+        // What a player loses when it dies (spec 39).
+        if let Some(death) = d.obj("Death") {
+            out += &format!(
+                "L {} {} {}\n",
+                death
+                    .str_at("ItemsLossMode")
+                    .unwrap_or_else(|| "None".into()),
+                death.f64_or("ItemsAmountLossPercentage", 10.0),
+                death.f64_or("ItemsDurabilityLossPercentage", 10.0),
+            );
+        }
+        // The camera shake a hit of a cause gives a player (spec 39).
+        if let Some(Value::Object(m)) = d.obj("CameraEffects").and_then(|c| c.obj("DamageEffects"))
+        {
+            for (cause, effect) in m {
+                if let Some(o) = effect
+                    .as_str()
+                    .map(|n| shake(ctx, n))
+                    .transpose()?
+                    .flatten()
+                {
+                    out += &format!("K {cause} {o}\n");
+                }
+            }
+        }
     }
+    // The camera effects a damage step may name instead (spec 39).
+    if let Ok(effects) = ctx.store("Camera/CameraEffect") {
+        let mut names: Vec<&String> = effects.assets.keys().collect();
+        names.sort();
+        for name in names {
+            if let Some(o) = shake(ctx, name)? {
+                out += &format!("E {name} {o}\n");
+            }
+        }
+    }
+    // The tag indexes of the reticle events a hit sends its attacker.
+    for t in ["OnHit", "OnKill"] {
+        out += &format!("T {t} {}\n", ctx.tag(t));
+    }
+    out += &damage_causes(ctx);
     Ok(out)
+}
+
+/// The damage causes (`Server/Entity/Damage`), one `C KEY JSON` line each:
+/// the cause's own flags (they do not pass down to children) and the death
+/// message key, which does (spec 39).
+fn damage_causes(ctx: &Ctx) -> String {
+    let Ok(store) = ctx.store("Entity/Damage") else {
+        return String::new();
+    };
+    let mut out = String::new();
+    for (k, own) in &store.own {
+        let mut o = serde_json::Map::new();
+        for f in [
+            "Inherits",
+            "DurabilityLoss",
+            "StaminaLoss",
+            "BypassResistances",
+            "DamageTextColor",
+            "AnimationId",
+            "DeathAnimationId",
+        ] {
+            if let Some(v) = own.get(f).filter(|v| !v.is_null()) {
+                o.insert(f.into(), v.clone());
+            }
+        }
+        let mut at = Some(k);
+        let mut depth = 0;
+        while let Some(key) = at {
+            if let Some(m) = store.own.get(key).and_then(|a| a.get("DeathMessageKey")) {
+                o.insert("DeathMessageKey".into(), m.clone());
+                break;
+            }
+            depth += 1;
+            at = store.parents.get(key).filter(|_| depth < 32);
+        }
+        out += &format!("C {k} {}\n", Value::Object(o));
+    }
+    out
 }

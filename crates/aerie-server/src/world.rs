@@ -14,9 +14,20 @@ use tracing::{debug, info, warn};
 use crate::inventory::{self, Inventory, Stack};
 use crate::messages::Msg;
 
+mod admin;
+mod diagram;
+mod hit;
+mod hurt;
+mod npc_chains;
+mod npcs;
+mod tier;
+mod time;
+
 /// Packet ids used here (gen/packets.tsv).
 pub mod id {
     pub const SET_GAME_MODE: u32 = 101;
+    pub const BUILDER_TOOLS_ENABLED_TOOLS: u32 = 432;
+    pub const VIEW_RADIUS: u32 = 32;
     pub const CLIENT_MOVEMENT: u32 = 108;
     pub const CLIENT_TELEPORT: u32 = 109;
     pub const SERVER_MESSAGE: u32 = 210;
@@ -24,10 +35,12 @@ pub mod id {
     pub const CHAT_MESSAGE: u32 = 211;
     pub const CUSTOM_HUD: u32 = 217;
     pub const CUSTOM_PAGE: u32 = 218;
+    pub const CUSTOM_PAGE_EVENT: u32 = 219;
     pub const SYNC_INTERACTION_CHAINS: u32 = 290;
     pub const CANCEL_INTERACTION_CHAIN: u32 = 291;
     pub const PLAY_INTERACTION_FOR: u32 = 292;
     pub const ENTITY_UPDATES: u32 = 161;
+    pub const PLAY_ANIMATION: u32 = 162;
     pub const UPDATE_BLOCK_DAMAGE: u32 = 144;
     pub const DROP_CREATIVE_ITEM: u32 = 172;
     pub const DROP_ITEM_STACK: u32 = 174;
@@ -75,6 +88,17 @@ pub fn packet<T: Wire>(id: u32, p: &T) -> Result<Packet> {
     Ok((id, payload))
 }
 
+/// What the join takes from a player's saved data (spec 35).
+pub struct JoinData {
+    pub creative: bool,
+    /// Whether it has been here before (its saved data was found).
+    pub returning: bool,
+    /// The body and head rotation it left with, if it was here before.
+    pub facing: Option<(proto::Direction, proto::Direction)>,
+    /// Its active effects, for its first entity update.
+    pub effects: Vec<proto::EntityEffectUpdate>,
+}
+
 struct Entry {
     name: String,
     uuid: uuid::Uuid,
@@ -89,15 +113,24 @@ struct Entry {
     /// Id of the last `ClientTeleport` sent; the client acknowledges it in
     /// `ClientMovement`.
     teleport_id: i8,
+    /// Teleports the client has not acknowledged yet (spec 31).
+    acks: crate::teleport::Acks,
     /// What it carries.
     inv: Inventory,
     /// Creative mode (the built world's default).
     creative: bool,
+    /// It has been here before: its saved data was found at the join.
+    returning: bool,
     /// How other players see this one (set on entering the world); its
     /// transform is kept current.
     view: Option<proto::EntityUpdate>,
     body: Option<proto::Direction>,
     look: Option<proto::Direction>,
+    /// What viewers were last told of its movement (spec 31); set when it
+    /// enters the world.
+    sent: Option<crate::movement::Sent>,
+    /// The open custom page and what the client still owes (spec 33).
+    pages: crate::pages::Pages,
     /// The open crafting window.
     window: Option<crate::crafting::Window>,
     /// Queued crafts (spec 09).
@@ -120,6 +153,12 @@ struct Entry {
     tools_slot: i32,
     /// The inventory and active slots as last written to the save.
     saved_carry: Option<(String, [i32; 3])>,
+    /// Its game mode, facing and effects as last written (spec 35), and
+    /// the way it faced when it left, for the spawn teleport.
+    saved_data: String,
+    spawn_facing: Option<(proto::Direction, proto::Direction)>,
+    /// The recipes it has learned (spec 09).
+    known: crate::crafting::Known,
     /// Its stats (spec 17) and what regeneration asks about it.
     stats: crate::stats::StatMap,
     /// Its item modifiers must be worked out again (equipment changed).
@@ -128,12 +167,23 @@ struct Entry {
     stats_to_clear: Vec<i32>,
     /// The hotbar slot its last interaction chain named.
     hotbar_slot: i32,
+    /// Ticks of its recent refused `SetActiveSlot` requests (spec 14's
+    /// safety net).
+    slot_strikes: Vec<u64>,
     /// The held and utility items at the last recalculation.
     last_held: (Option<String>, Option<String>),
     /// What clients were last told it wears and holds (armor, right hand,
     /// left hand), and an update waiting for the next tick.
     equipment: Option<(Vec<String>, String, String)>,
     equipment_pending: Option<proto::ComponentUpdate>,
+    /// Its armor changed without a change of what it wears (a hit wore
+    /// it): it is shown again all the same (spec 17).
+    equipment_outdated: bool,
+    /// A hit wore its armor this tick: the armor goes out next tick
+    /// (spec 39).
+    armor_worn: bool,
+    /// A hit wore its weapon this tick: the hotbar goes out next tick.
+    weapon_worn: bool,
     sprinting: bool,
     gliding: bool,
     /// Creative settings from `SyncPlayerPreferences`: reach and no
@@ -148,6 +198,15 @@ struct Entry {
     effects: crate::effects::Controller,
     /// The movement states the client last reported.
     movement: proto::MovementStates,
+    /// The view radius the client asked for, in chunks, and the radius in
+    /// blocks its view is worked out with (spec 33).
+    view_chunks: i32,
+    view_blocks: i32,
+    /// The entities its client has been sent and not yet told to remove
+    /// (spec 33): its own, other players, items, falling blocks.
+    tracked: std::collections::BTreeSet<i32>,
+    /// Its death, fall and spawn protection (spec 39).
+    life: crate::damage::Life,
 }
 
 /// A block placement a client reports in an interaction chain (spec 15).
@@ -173,6 +232,9 @@ struct ItemsView<'a> {
     )>,
     /// An open container: every slot takes and gives anything.
     container: bool,
+    /// An open diagram window: which of its slots take an item (the last
+    /// slot, the output, takes and gives nothing).
+    diagram: Option<Vec<bool>>,
 }
 
 /// The item facts processing needs (spec 16).
@@ -240,6 +302,13 @@ impl inventory::Items for ItemsView<'_> {
         if self.container {
             return true;
         }
+        if let Some(open) = &self.diagram {
+            return usize::try_from(slot)
+                .ok()
+                .and_then(|i| open.get(i))
+                .copied()
+                .unwrap_or(false);
+        }
         if let Some((cfg, recipes)) = self.processing {
             let pi = ProcItems {
                 book: self.book,
@@ -268,6 +337,9 @@ impl inventory::Items for ItemsView<'_> {
                 .is_some_and(|b| !self.book.structural_options(b, item).0.is_empty())
     }
     fn window_remove(&self, slot: i32) -> bool {
+        if let Some(open) = &self.diagram {
+            return usize::try_from(slot).is_ok_and(|i| i + 1 < open.len());
+        }
         self.container || self.processing.is_some() || slot == 0
     }
     fn output_start(&self) -> i32 {
@@ -276,6 +348,12 @@ impl inventory::Items for ItemsView<'_> {
         })
     }
 }
+
+/// The safety net lets a client be refused this many times within
+/// `SAFETY_WINDOW_TICKS` (10 s) before it is let go as the official server
+/// does at once.
+const SAFETY_MAX_STRIKES: usize = 20;
+const SAFETY_WINDOW_TICKS: u64 = 300;
 
 #[derive(Default)]
 pub struct Hub {
@@ -288,6 +366,8 @@ pub struct Hub {
     save: Option<std::path::PathBuf>,
     /// Block damage and drops.
     gather: crate::gather::Table,
+    /// The gameplay configuration the world is set to (spec 15, 28).
+    gameplay: Mutex<crate::gameplay::Gameplay>,
     /// Block id → key as written.
     keys_by_id: HashMap<i32, String>,
     /// Recipes, materials and benches.
@@ -307,20 +387,43 @@ pub struct Hub {
     eye_height: f64,
     /// When the last world tick ran.
     last_tick: Mutex<Option<std::time::Instant>>,
+    /// The world clock (spec 37).
+    time: Mutex<crate::worldtime::WorldTime>,
     /// Command lines waiting for the next tick (player, line without `/`).
     commands: Mutex<Vec<(i32, String)>>,
+    /// What clients sent about their custom pages, run with the commands.
+    page_events: Mutex<Vec<(i32, crate::pages::Event)>>,
     /// New players see the performance panel (`--perf-hud`).
     perf_hud: bool,
     /// New players start in creative (`--game-mode creative`; adventure by
     /// default, as the official server).
     creative: bool,
+    /// Refused requests that the official server ends the connection for
+    /// are answered and logged instead (`Aerie.SafetyNet`, spec 25).
+    safety_net: bool,
     /// The stat types (spec 17).
     stat_types: crate::stats::Types,
     /// Interactions and root interactions as the server runs them.
     chains: crate::chains::Book,
+    /// NPC roles and their models (spec 37).
+    npc_book: crate::npc::Book,
     effects: crate::effects::Book,
+    /// The teleport history of each player and the warps (spec 31).
+    tp: crate::teleport::State,
     /// Game mode types (spec 30).
     gamemodes: crate::gamemode::Types,
+    /// Who may run which command (spec 25); unset, everyone may.
+    access: std::sync::OnceLock<crate::permissions::Access>,
+    /// `--allow-op`: `/op self` works.
+    allow_op: bool,
+    /// How many players may be in at once; zero or less means no limit.
+    max_players: std::sync::atomic::AtomicI32,
+    /// The most chunks of view a player gets (spec 33); zero: not set, 32.
+    max_view: std::sync::atomic::AtomicI32,
+    /// `/stop` was run: woken once, the server then shuts down.
+    pub stop: tokio::sync::Notify,
+    /// `/stop --crash`: the process ends with a failure status.
+    pub stop_crash: std::sync::atomic::AtomicBool,
 }
 
 /// Who gets a player's component update.
@@ -336,9 +439,17 @@ struct StatWho {
     creative: bool,
     sprinting: bool,
     gliding: bool,
+    alive: bool,
+    since_damage: Option<f32>,
 }
 
 impl crate::stats::Who for StatWho {
+    fn alive(&self) -> bool {
+        self.alive
+    }
+    fn since_damage(&self) -> Option<f32> {
+        self.since_damage
+    }
     fn creative(&self) -> bool {
         self.creative
     }
@@ -378,6 +489,8 @@ struct Inner {
     /// This tick's component updates of players: (player, who sees it,
     /// the update).
     stat_updates: Vec<(i32, Audience, proto::ComponentUpdate)>,
+    /// This tick's movement of players for their viewers (spec 31).
+    moves: Vec<proto::EntityUpdate>,
     /// Players whose invulnerable marker was set (true) or taken away
     /// since the last tick's updates (spec 30).
     markers: Vec<(i32, bool)>,
@@ -387,6 +500,9 @@ struct Inner {
     processing: BTreeMap<Pos, crate::processing::State>,
     /// What blocks that hold items hold (spec 21).
     containers: BTreeMap<Pos, Vec<inventory::Slot>>,
+    /// Crafting bench blocks that were upgraded: level and what it took
+    /// (spec 09).
+    benches: BTreeMap<Pos, tier::BenchBlock>,
     /// Block state read from the world save, until its block is first
     /// ticked (spec 20).
     saved_states: BTreeMap<Pos, String>,
@@ -410,6 +526,8 @@ struct Inner {
     touched: std::collections::BTreeSet<Pos>,
     /// Highest non-transparent block per column, once known.
     tops: HashMap<(i32, i32), i32>,
+    /// Sections whose light was calculated (spec 37).
+    lit: crate::light::Lit,
     /// Columns whose height changed this tick: chunk column → indexes.
     heights: BTreeMap<(i32, i32), std::collections::BTreeSet<i32>>,
     /// World ticks so far.
@@ -428,9 +546,34 @@ struct Inner {
     falling_moved: Vec<i32>,
     /// Item entities removed since clients last heard.
     gone: Vec<i32>,
+    /// Where each entity was when the tracker last looked (spec 33): who
+    /// is in view is worked out from these, a tick behind the movement.
+    snap: BTreeMap<i32, [f64; 3]>,
     /// Inside a world tick (items made now start moving the next tick).
     in_tick: bool,
     next_item: i32,
+    /// Creatures made from NPC roles (spec 37).
+    npcs: BTreeMap<i32, crate::npc::Npc>,
+    /// The creatures' flocks, and the next flock id.
+    npc_flocks: BTreeMap<u32, crate::npc_ai::Flock>,
+    next_flock: u32,
+    /// Animations the creatures played this tick, for those who see them.
+    npc_anims: Vec<proto::PlayAnimation>,
+    /// Creatures' landings this tick (id, damage), for the damage stage.
+    npc_falls: Vec<(i32, i32)>,
+    /// What players' deaths dropped, waiting for the world to be unlocked.
+    death_drops: Vec<(Vec<Stack>, [f64; 3])>,
+    /// Death animations of creatures killed this tick, played at the
+    /// damage stage (after the tick's chains).
+    npc_deaths: Vec<(i32, Vec<String>)>,
+    /// Knockbacks entities took, applied at the damage stage (spec 39).
+    pushes: BTreeMap<i32, crate::damage::Pushed>,
+    /// Component updates only one viewer gets this tick: (viewer, entity,
+    /// update), e.g. the damage numbers of its hits.
+    only_for: Vec<(i32, i32, proto::ComponentUpdate)>,
+    /// Packets creatures' behaviour sends this tick (to, packet), e.g.
+    /// their particles.
+    npc_sends: Vec<(i32, Packet)>,
 }
 
 impl Hub {
@@ -552,6 +695,32 @@ impl Hub {
     pub fn with_gather(mut self, t: crate::gather::Table) -> Self {
         self.gather = t;
         self
+    }
+
+    pub fn with_gameplay(mut self, g: crate::gameplay::Gameplay) -> Self {
+        self.gameplay = Mutex::new(g);
+        self
+    }
+
+    /// What a player joining now is sent of the gameplay configuration.
+    pub fn gameplay_config(&self) -> crate::gameplay::Config {
+        self.gameplay.lock().unwrap().config()
+    }
+
+    /// `/world settings gameplayconfig [set NAME | reset]` (spec 28): the
+    /// name is only stored; the rules follow at once, and the time settings
+    /// reach the players with the next tick.
+    fn gameplay_command(&self, id: i32, args: &[&str]) {
+        use crate::gameplay::{DEFAULT_NAME, changed_msg, current_msg};
+        let mut g = self.gameplay.lock().unwrap();
+        let reply = match args {
+            [] => current_msg(g.name()),
+            ["set", name] => changed_msg(name, &g.set(name, &self.gather), false),
+            ["reset"] => changed_msg(DEFAULT_NAME, &g.set(DEFAULT_NAME, &self.gather), true),
+            _ => return,
+        };
+        drop(g);
+        self.tell_msg(id, reply);
     }
 
     /// The ground the world is made of (set once, by the first join).
@@ -864,21 +1033,28 @@ impl Hub {
 
     /// An item just broke: the chat line and the sound its owner gets.
     fn tell_broken(&self, player: i32, st: &Stack, out: &mut Outgoing) {
-        {
-            if let Ok(p) = Msg::key("server.general.repair.itemBroken")
-                .msg("itemName", Msg::key(&self.book.item_name(&st.item)))
-                .color("#ff5555")
-                .packet()
-            {
-                out.to.push((player, p));
-            }
-            let s = self.book.sound("SFX_Item_Break");
-            if s > 0
-                && let Ok(p) = sound_2d_packet(s)
-            {
-                out.to.push((player, p));
-            }
+        for p in self.broken_notice(st) {
+            out.to.push((player, p));
         }
+    }
+
+    /// What a player is told when an item of its breaks: a line, a sound.
+    fn broken_notice(&self, st: &Stack) -> Vec<Packet> {
+        let mut v = Vec::new();
+        if let Ok(p) = Msg::key("server.general.repair.itemBroken")
+            .msg("itemName", Msg::key(&self.book.item_name(&st.item)))
+            .color("#ff5555")
+            .packet()
+        {
+            v.push(p);
+        }
+        let s = self.book.sound("SFX_Item_Break");
+        if s > 0
+            && let Ok(p) = sound_2d_packet(s)
+        {
+            v.push(p);
+        }
+        v
     }
 
     /// The centre of a block (its hitbox's centre).
@@ -1218,6 +1394,155 @@ impl Hub {
         )
     }
 
+    fn known_file(&self, uuid: uuid::Uuid) -> Option<std::path::PathBuf> {
+        Some(
+            self.save
+                .as_ref()?
+                .with_file_name("recipes")
+                .join(format!("{uuid}.txt")),
+        )
+    }
+
+    fn saved_known(&self, uuid: uuid::Uuid) -> crate::crafting::Known {
+        self.known_file(uuid)
+            .and_then(|f| std::fs::read_to_string(f).ok())
+            .map(|t| crate::crafting::Known::parse(&t))
+            .unwrap_or_default()
+    }
+
+    fn save_known(&self, uuid: uuid::Uuid, known: &crate::crafting::Known) {
+        let Some(f) = self.known_file(uuid) else {
+            return;
+        };
+        let r = std::fs::create_dir_all(f.parent().unwrap())
+            .and_then(|_| std::fs::write(&f, known.text()));
+        if let Err(e) = r {
+            tracing::warn!("saving known recipes failed: {e}");
+        }
+    }
+
+    /// The `UpdateKnownRecipes` payload a joining player gets (spec 09).
+    pub fn known_recipes_payload(&self, id: i32) -> Option<Vec<u8>> {
+        let g = self.inner.lock().unwrap();
+        let e = g.players.get(&id)?;
+        let mut b = Vec::new();
+        proto::UpdateKnownRecipes {
+            known: Some(self.book.known_recipes(&e.known)),
+        }
+        .encode(&mut b)
+        .ok()?;
+        Some(b)
+    }
+
+    /// `/recipe learn|forget|list` (spec 09): the crafting module words the
+    /// replies; a change sends the target its recipes before the reply.
+    fn recipe_command(&self, id: i32, sub: &str, args: &[&str]) -> Result<()> {
+        let (item, target) = match sub {
+            "list" => ("", args.first()),
+            _ => (args.first().copied().unwrap_or(""), args.get(1)),
+        };
+        let reply = {
+            let mut g = self.inner.lock().unwrap();
+            let tid = match target {
+                Some(n) => g
+                    .players
+                    .iter()
+                    .find(|(_, e)| e.name.eq_ignore_ascii_case(n))
+                    .map(|(p, _)| *p),
+                None => Some(id),
+            };
+            let Some(e) = tid.and_then(|t| g.players.get_mut(&t)) else {
+                return Ok(());
+            };
+            let name = e.name.clone();
+            let other = target.map(|_| name.as_str());
+            let (msg, changed) =
+                crate::crafting::recipe_reply(&self.book, &mut e.known, sub, item, other);
+            if changed {
+                self.save_known(e.uuid, &e.known);
+                let p = packet(
+                    crate::join::settings_id::UPDATE_KNOWN_RECIPES,
+                    &proto::UpdateKnownRecipes {
+                        known: Some(self.book.known_recipes(&e.known)),
+                    },
+                )?;
+                let _ = e.outbox.send(p);
+            }
+            msg
+        };
+        self.tell_msg(id, reply);
+        Ok(())
+    }
+
+    fn data_file(&self, uuid: uuid::Uuid) -> Option<std::path::PathBuf> {
+        Some(
+            self.save
+                .as_ref()?
+                .with_file_name("player")
+                .join(format!("{uuid}.txt")),
+        )
+    }
+
+    /// What a player kept besides inventory, stats and recipes (spec 35).
+    fn saved_data(&self, uuid: uuid::Uuid) -> crate::playerdata::PlayerData {
+        self.data_file(uuid)
+            .and_then(|f| std::fs::read_to_string(f).ok())
+            .map(|t| crate::playerdata::PlayerData::parse(&t))
+            .unwrap_or_default()
+    }
+
+    fn player_data(&self, e: &Entry) -> crate::playerdata::PlayerData {
+        let f = |d: &Option<proto::Direction>| d.as_ref().map(|d| [d.yaw, d.pitch, d.roll]);
+        crate::playerdata::PlayerData {
+            creative: Some(e.creative),
+            body: f(&e.body),
+            look: f(&e.look),
+            effects: e.effects.saved(&self.effects),
+        }
+    }
+
+    fn write_data(&self, uuid: uuid::Uuid, text: &str) {
+        let Some(f) = self.data_file(uuid) else {
+            return;
+        };
+        let r = std::fs::create_dir_all(f.parent().unwrap()).and_then(|_| std::fs::write(&f, text));
+        if let Err(e) = r {
+            tracing::warn!("saving player data failed: {e}");
+        }
+    }
+
+    fn save_data(&self, e: &Entry) {
+        self.write_data(e.uuid, &self.player_data(e).text());
+    }
+
+    /// What the join needs of a player's saved data: its game mode, the
+    /// way it faces and its active effects as the entity update lists them.
+    pub fn join_data(&self, id: i32) -> Option<JoinData> {
+        let g = self.inner.lock().unwrap();
+        let e = g.players.get(&id)?;
+        Some(JoinData {
+            creative: e.creative,
+            returning: e.returning,
+            facing: e.spawn_facing.clone(),
+            effects: e.effects.init().entity_effect_updates,
+        })
+    }
+
+    /// The teleport that puts a joining player where it starts, facing the
+    /// way it did when it left (if it has been here before).
+    pub fn spawn_teleport(&self, id: i32, to: proto::Position) -> Result<()> {
+        let facing = self
+            .inner
+            .lock()
+            .unwrap()
+            .players
+            .get(&id)
+            .and_then(|e| e.spawn_facing.clone());
+        self.teleport_inner(id, to, facing)?;
+        self.validate_window(id);
+        Ok(())
+    }
+
     fn saved_stats(&self, uuid: uuid::Uuid) -> Option<String> {
         std::fs::read_to_string(self.stats_file(uuid)?).ok()
     }
@@ -1241,6 +1566,8 @@ impl Hub {
                 creative: e.creative,
                 sprinting: e.sprinting,
                 gliding: e.gliding,
+                alive: e.life.dead.is_none(),
+                since_damage: e.life.since_damage,
             };
             self.recalculate_modifiers(e);
             // Creative players are invulnerable.
@@ -1284,7 +1611,7 @@ impl Hub {
                         .flatten(),
                 ),
             );
-            if e.equipment.as_ref() != Some(&now) {
+            if std::mem::take(&mut e.equipment_outdated) || e.equipment.as_ref() != Some(&now) {
                 let first = e.equipment.is_none();
                 e.equipment = Some(now.clone());
                 let u = proto::ComponentUpdate::EquipmentUpdate(Box::new(proto::EquipmentUpdate {
@@ -1453,8 +1780,131 @@ impl Hub {
         Ok(())
     }
 
+    pub fn with_access(self, a: crate::permissions::Access, allow_op: bool) -> Self {
+        let _ = self.access.set(a);
+        Self { allow_op, ..self }
+    }
+
+    pub fn with_max_view_radius(self, chunks: i32) -> Self {
+        self.max_view
+            .store(chunks, std::sync::atomic::Ordering::Relaxed);
+        self
+    }
+
+    /// The most chunks of view a player gets (spec 33).
+    pub fn max_view_radius(&self) -> i32 {
+        match self.max_view.load(std::sync::atomic::Ordering::Relaxed) {
+            0 => crate::visibility::DEFAULT_MAX_CHUNKS,
+            n => n,
+        }
+    }
+
+    /// A client asked for a view radius (`ViewRadius`, in blocks): from the
+    /// next tick it is sent the entities within that many chunks, up to the
+    /// server's limit.
+    pub fn set_view_radius(&self, id: i32, blocks: i32) {
+        let max = self.max_view_radius();
+        if let Some(e) = self.inner.lock().unwrap().players.get_mut(&id) {
+            let chunks = crate::visibility::chunks_from_blocks(blocks);
+            e.view_chunks = chunks.max(0);
+            e.view_blocks =
+                crate::visibility::CHUNK * crate::visibility::effective_chunks(chunks, max);
+        }
+    }
+
+    /// `/player viewradius get|set` (spec 33).
+    fn view_radius_command(&self, id: i32, sub: &str, args: &[&str]) -> Result<()> {
+        let target = args
+            .iter()
+            .find_map(|a| a.strip_prefix("--player="))
+            .and_then(|n| {
+                let g = self.inner.lock().unwrap();
+                g.players
+                    .iter()
+                    .find(|(_, e)| e.name.eq_ignore_ascii_case(n))
+                    .map(|(i, _)| *i)
+            })
+            .unwrap_or(id);
+        let max = self.max_view_radius();
+        let reply = match sub {
+            "get" => {
+                let g = self.inner.lock().unwrap();
+                let Some(e) = g.players.get(&target) else {
+                    return Ok(());
+                };
+                Msg::key("server.commands.player.viewradius.info")
+                    .int(
+                        "radius",
+                        crate::visibility::effective_chunks(e.view_chunks, max),
+                    )
+                    .int("clientRadius", e.view_chunks)
+                    .int("radiusBlocks", e.view_blocks)
+            }
+            _ => {
+                let word = args.iter().find(|a| !a.starts_with("--")).copied();
+                let flag = |f: &str| args.iter().any(|a| *a == f);
+                let chunks = match word {
+                    Some(w) if w.eq_ignore_ascii_case("default") => {
+                        Some(crate::visibility::DEFAULT_MAX_CHUNKS)
+                    }
+                    Some(w) => w.parse::<i32>().ok().map(|v| {
+                        if flag("--blocks") {
+                            crate::visibility::chunks_from_blocks(v)
+                        } else {
+                            v
+                        }
+                    }),
+                    None => None,
+                };
+                match chunks {
+                    None => Msg::key("server.commands.player.viewradius.set.invalidNumber")
+                        .text("value", word.unwrap_or("")),
+                    Some(c) if c > max && !flag("--bypass") => {
+                        Msg::key("server.commands.player.viewradius.set.noHigherThan")
+                            .int("radius", max)
+                    }
+                    Some(c) => {
+                        let blocks = c.saturating_mul(crate::visibility::CHUNK);
+                        {
+                            let mut g = self.inner.lock().unwrap();
+                            if let Some(e) = g.players.get_mut(&target) {
+                                e.view_chunks = c.max(0);
+                                e.view_blocks = blocks;
+                            }
+                        }
+                        self.send(
+                            target,
+                            packet(id::VIEW_RADIUS, &proto::ViewRadius { value: blocks })?,
+                        );
+                        Msg::key("server.commands.player.viewradius.set.success")
+                            .int("radius", c)
+                            .int("radiusBlocks", blocks)
+                    }
+                }
+            }
+        };
+        self.tell_msg(id, reply);
+        Ok(())
+    }
+
+    pub fn with_max_players(self, n: i32) -> Self {
+        self.max_players
+            .store(n, std::sync::atomic::Ordering::Relaxed);
+        self
+    }
+
+    /// How many players may be in at once; zero or less means no limit.
+    pub fn max_players(&self) -> i32 {
+        self.max_players.load(std::sync::atomic::Ordering::Relaxed)
+    }
+
     pub fn with_creative(mut self, on: bool) -> Self {
         self.creative = on;
+        self
+    }
+
+    pub fn with_safety_net(mut self, on: bool) -> Self {
+        self.safety_net = on;
         self
     }
 
@@ -1558,6 +2008,12 @@ impl Hub {
                 }
             }
             let slots = self.saved_slots(uuid).unwrap_or([0, -1, -1]);
+            let data = self.saved_data(uuid);
+            let dir = |f: [f32; 3]| proto::Direction {
+                yaw: f[0],
+                pitch: f[1],
+                roll: f[2],
+            };
             g.players.insert(
                 id,
                 Entry {
@@ -1570,15 +2026,21 @@ impl Hub {
                     outbox: tx,
                     position: None,
                     teleport_id: 0,
+                    acks: Default::default(),
                     inv: {
                         let mut inv = self.saved_inventory(uuid).unwrap_or_default();
                         inv.set_tools(&self.tool_stacks());
                         inv
                     },
-                    creative: self.creative,
+                    creative: data.creative.unwrap_or(self.creative),
+                    returning: data.creative.is_some(),
                     view: None,
-                    body: None,
-                    look: None,
+                    body: data.body.map(dir),
+                    look: data.look.map(dir),
+                    spawn_facing: data.body.zip(data.look).map(|(b, l)| (dir(b), dir(l))),
+                    saved_data: String::new(),
+                    sent: None,
+                    pages: Default::default(),
                     window: None,
                     queue: Default::default(),
                     next_window: 0,
@@ -1590,6 +2052,7 @@ impl Hub {
                     utility_slot: slots[1],
                     tools_slot: slots[2],
                     saved_carry: None,
+                    known: self.saved_known(uuid),
                     stats: {
                         let mut m = crate::stats::StatMap::new(&self.stat_types);
                         if let Some(t) = self.saved_stats(uuid) {
@@ -1600,17 +2063,33 @@ impl Hub {
                     mods_dirty: true,
                     stats_to_clear: Vec::new(),
                     hotbar_slot: slots[0],
+                    slot_strikes: Vec::new(),
                     last_held: (None, None),
                     equipment: None,
                     equipment_pending: None,
+                    equipment_outdated: false,
+                    armor_worn: false,
+                    weapon_worn: false,
                     sprinting: false,
                     gliding: false,
                     creative_distance: 10,
                     no_physics: false,
                     placed_ops: Default::default(),
                     chains: Default::default(),
-                    effects: Default::default(),
+                    effects: {
+                        let mut c = crate::effects::Controller::default();
+                        c.restore(&self.effects, &data.effects);
+                        c
+                    },
                     movement: Default::default(),
+                    view_chunks: crate::visibility::DEFAULT_CLIENT_CHUNKS,
+                    view_blocks: crate::visibility::CHUNK
+                        * crate::visibility::effective_chunks(
+                            crate::visibility::DEFAULT_CLIENT_CHUNKS,
+                            self.max_view_radius(),
+                        ),
+                    tracked: Default::default(),
+                    life: Default::default(),
                     inv_dirty: Default::default(),
                 },
             );
@@ -1650,6 +2129,7 @@ impl Hub {
             self.save_inventory(e.uuid, &e.inv);
             self.save_slots(e.uuid, [e.hotbar_slot, e.utility_slot, e.tools_slot]);
             self.save_stats(e.uuid, &e.stats);
+            self.save_data(e);
             if let Some(p) = &e.position {
                 self.save_position(e.uuid, p);
             }
@@ -1764,6 +2244,17 @@ impl Hub {
             if let Some(p) = crate::playerlist::add(&all, crate::join::WORLD_UUID) {
                 out.to.push((pid, p));
             }
+            // The builder tools it may use, right after the list: the
+            // assets have no builder tool a survival player could use, so
+            // the list is empty (spec 05).
+            if let Ok(p) = packet(
+                id::BUILDER_TOOLS_ENABLED_TOOLS,
+                &proto::BuilderToolsEnabledTools {
+                    tool_ids: Some(Vec::new()),
+                },
+            ) {
+                out.to.push((pid, p));
+            }
             if let Some(me) = all.iter().find(|i| i.uuid == uuid)
                 && let Some(p) =
                     crate::playerlist::add(std::slice::from_ref(me), crate::join::WORLD_UUID)
@@ -1793,14 +2284,19 @@ impl Hub {
 
     pub fn leave(&self, id: i32) {
         let gone = self.inner.lock().unwrap().players.remove(&id);
+        self.tp.forget(id);
         if let Some(e) = gone {
             self.save_inventory(e.uuid, &e.inv);
             self.save_slots(e.uuid, [e.hotbar_slot, e.utility_slot, e.tools_slot]);
             self.save_stats(e.uuid, &e.stats);
+            self.save_data(&e);
             if let Some(p) = &e.position {
                 self.save_position(e.uuid, p);
             }
+            // Only the players that were sent it are told it is gone.
             if e.view.is_some() {
+                let mut g = self.inner.lock().unwrap();
+                g.snap.remove(&id);
                 if let Ok(p) = packet(
                     id::ENTITY_UPDATES,
                     &proto::EntityUpdates {
@@ -1808,7 +2304,11 @@ impl Hub {
                         updates: None,
                     },
                 ) {
-                    self.broadcast(&p);
+                    for o in g.players.values_mut() {
+                        if o.tracked.remove(&id) {
+                            let _ = o.outbox.send(p.clone());
+                        }
+                    }
                 }
             }
             if let Some(p) = crate::playerlist::remove(e.uuid) {
@@ -1868,9 +2368,17 @@ impl Hub {
     /// `SmartMoveItemStack`) and dropping them (`DropItemStack`,
     /// `DropCreativeItem`) in front of the player.
     pub fn inventory_action(&self, id: i32, packet_id: u32, payload: &[u8]) -> Result<()> {
+        self.validate_window(id);
         match packet_id {
             self::id::MOVE_ITEM_STACK => {
                 let (m, _) = proto::MoveItemStack::decode(payload, 0)?;
+                let (from, to) = (
+                    (m.from_section_id, m.from_slot_id),
+                    (m.to_section_id, m.to_slot_id),
+                );
+                if !self.prepare_cores(id, from, Some(to)) {
+                    return Ok(());
+                }
                 if !self.swap_move(id, &m) {
                     self.inventory_move(id, |inv, items, _, _| {
                         inv.move_to_slot(
@@ -1885,6 +2393,16 @@ impl Hub {
             }
             self::id::SMART_MOVE_ITEM_STACK => {
                 let (m, _) = proto::SmartMoveItemStack::decode(payload, 0)?;
+                let from = (m.from_section_id, m.from_slot_id);
+                let has = self
+                    .with_inventory(id, |inv| inv.get(from.0, from.1).is_some())?
+                    .unwrap_or(false);
+                if has
+                    && m.move_type.0 != inventory::EQUIP_OR_MERGE
+                    && !self.prepare_cores(id, from, None)
+                {
+                    return Ok(());
+                }
                 self.inventory_move(id, |inv, items, prefs, window| {
                     inv.smart_move(
                         items,
@@ -1910,6 +2428,9 @@ impl Hub {
             }
             self::id::DROP_ITEM_STACK => {
                 let (m, _) = proto::DropItemStack::decode(payload, 0)?;
+                if !self.prepare_cores(id, (m.inventory_section_id, m.slot_id), None) {
+                    return Ok(());
+                }
                 // All of the quantity or nothing, as the official remove.
                 if let Some(Some(st)) = self.with_inventory(id, |inv| {
                     let have = inv
@@ -1954,6 +2475,27 @@ impl Hub {
             _ => {}
         }
         Ok(())
+    }
+
+    /// Before a move out of or into a core ability slot: evicts the
+    /// supports that no longer fit (spec 14). False when the move must not
+    /// happen; the sections are then sent again unchanged.
+    fn prepare_cores(&self, id: i32, from: (i32, i32), to: Option<(i32, i32)>) -> bool {
+        if from.0 != inventory::ABILITIES && to.is_none_or(|t| t.0 != inventory::ABILITIES) {
+            return true;
+        }
+        let ok = std::cell::Cell::new(true);
+        self.inventory_move(id, |inv, items, _, _| {
+            if !inv.prepare_core_change(items, from, to) {
+                ok.set(false);
+                inv.resync(from.0);
+                if let Some(t) = to {
+                    inv.resync(t.0);
+                }
+                inv.resync(inventory::ABILITIES);
+            }
+        });
+        ok.get()
     }
 
     /// Runs an inventory move with the open structural window's slots
@@ -2013,6 +2555,11 @@ impl Hub {
             .as_ref()
             .map(|(_, _, b)| self.book.processing_recipes(b, 1))
             .unwrap_or_default();
+        // A diagram bench's window: its input slots and the output.
+        let diag = e.window.as_ref().and_then(|w| {
+            let d = w.diagram.as_ref()?;
+            Some((w.id, d.slots(), d.accepts(), d.input.len()))
+        });
         let bench = window.as_ref().map(|(_, _, b)| b.clone());
         let proc_bench = proc_at.as_ref().map(|(_, _, b)| b.clone());
         let items = ItemsView {
@@ -2023,8 +2570,13 @@ impl Hub {
                 .as_ref()
                 .and_then(|b| Some((b.processing.as_ref()?, recipes.as_slice()))),
             container: cont_at.is_some(),
+            diagram: diag.as_ref().map(|d| d.2.clone()),
         };
         let mut wid = window.as_ref().map(|(i, _, _)| *i);
+        if let Some((did, slots, _, _)) = &diag {
+            e.inv.attach(*did, slots.clone());
+            wid = Some(*did);
+        }
         if let Some((cid, at)) = &cont_at
             && let Some(slots) = containers.get(at)
         {
@@ -2074,6 +2626,17 @@ impl Hub {
             if let Some(w) = e.window.as_mut() {
                 w.slots = st.slots();
                 w.dirty = true;
+            }
+        } else if let Some((did, _, _, n)) = &diag {
+            let slots = e.inv.detach(*did).unwrap_or_default();
+            let inventory_last = touched.last().is_some_and(|s| *s < 0);
+            let input: Vec<_> = slots.into_iter().take(*n).collect();
+            if let Some(d) = e.window.as_mut().and_then(|w| w.diagram.as_mut())
+                && d.input != input
+            {
+                d.input = input;
+                // What does not fit back is not dropped here yet (spec 09).
+                self.diagram_changed(e, id, &mut Outgoing::default(), inventory_last);
             }
         } else if let Some(wid) = wid {
             let slots = e.inv.detach(wid).unwrap_or_default();
@@ -2187,6 +2750,7 @@ impl Hub {
                 0 => w.input.clone(),
                 _ => w.options.get(i - 1).map(|(s, _)| s.clone()),
             },
+            crate::crafting::Kind::Diagram => w.diagram.as_ref()?.slots().get(i)?.clone(),
             _ => None,
         }
     }
@@ -2223,23 +2787,90 @@ impl Hub {
 
     /// `SetActiveSlot` (spec 14): the utility or tools slot in use. The
     /// hotbar only changes through interactions, so asking for it ends the
-    /// connection, as does a slot out of range or the one already active.
-    pub fn set_active_slot(&self, id: i32, payload: &[u8]) -> Result<bool> {
+    /// connection, as do an unknown section, a slot out of range and the
+    /// slot already active, each with the official reason. With the safety
+    /// net on, the client is told its slot again (or the request is
+    /// dropped) and only a client that keeps doing it is let go.
+    pub fn set_active_slot(&self, id: i32, payload: &[u8]) -> Result<()> {
         let (m, _) = proto::SetActiveSlot::decode(payload, 0)?;
+        let section = m.inventory_section_id;
         let mut g = self.inner.lock().unwrap();
+        let tick = g.tick;
         let Some(e) = g.players.get_mut(&id) else {
-            return Ok(true);
+            return Ok(());
         };
-        let (slot, cap) = match m.inventory_section_id {
-            inventory::UTILITY => (&mut e.utility_slot, 4),
-            -8 => (&mut e.tools_slot, 23),
-            _ => return Ok(false),
+        let refused = match section {
+            inventory::HOTBAR => Some((
+                Msg::key("server.general.disconnect.hotbarChangeWithoutInteraction"),
+                Some(e.hotbar_slot),
+            )),
+            inventory::UTILITY | inventory::TOOLS => {
+                let (slot, cap) = if section == inventory::UTILITY {
+                    (&mut e.utility_slot, 4)
+                } else {
+                    (&mut e.tools_slot, 23)
+                };
+                if m.active_slot < -1 || m.active_slot >= cap {
+                    Some((
+                        Msg::key("server.general.disconnect.hotbarSlotOutOfRange")
+                            .int("inventorySectionId", section),
+                        Some(*slot),
+                    ))
+                } else if m.active_slot == *slot {
+                    Some((
+                        Msg::key("server.general.disconnect.hotbarSlotAlreadySelected"),
+                        None,
+                    ))
+                } else {
+                    *slot = m.active_slot;
+                    None
+                }
+            }
+            _ => Some((
+                Msg::key("server.general.disconnect.invalidInventorySection")
+                    .int("inventorySectionId", section),
+                None,
+            )),
         };
-        if m.active_slot < -1 || m.active_slot >= cap || m.active_slot == *slot {
-            return Ok(false);
+        let Some((reason, current)) = refused else {
+            return Ok(());
+        };
+        let name = e.name.clone();
+        let end = !self.safety_net || {
+            e.slot_strikes.retain(|&t| t + SAFETY_WINDOW_TICKS > tick);
+            e.slot_strikes.push(tick);
+            e.slot_strikes.len() > SAFETY_MAX_STRIKES
+        };
+        drop(g);
+        if end {
+            warn!(
+                "{name}: SetActiveSlot {section}/{} refused, disconnecting",
+                m.active_slot
+            );
+            let bye = proto::ServerDisconnect {
+                reason: Some(reason.into_inner()),
+                r#type: proto::DisconnectType::DISCONNECT,
+            };
+            self.send(id, packet(<aerie_protocol::packets::ServerDisconnect as aerie_protocol::packets::Outgoing>::ID, &bye)?);
+        } else {
+            warn!(
+                "{name}: SetActiveSlot {section}/{} refused, kept (safety net)",
+                m.active_slot
+            );
+            if let Some(slot) = current {
+                self.send(
+                    id,
+                    packet(
+                        id::SET_ACTIVE_SLOT,
+                        &proto::SetActiveSlot {
+                            inventory_section_id: section,
+                            active_slot: slot,
+                        },
+                    )?,
+                );
+            }
         }
-        *slot = m.active_slot;
-        Ok(true)
+        Ok(())
     }
 
     /// `SyncPlayerPreferences`: where picked-up items go first.
@@ -2327,21 +2958,23 @@ impl Hub {
         }
         let found = {
             let b = self.block_in_world(x, y, z);
-            self.keys_by_id
-                .get(&b)
-                .and_then(|key| Some((key.clone(), self.book.bench(key)?.clone(), (x, y, z))))
+            // A bench in one of its states is the bench of its base block.
+            self.keys_by_id.get(&b).and_then(|key| {
+                let key = self.rules.base(b).map_or(key.as_str(), |b| b.key.as_str());
+                Some((key.to_owned(), self.book.bench(key)?.clone(), (x, y, z)))
+            })
         };
-        let Some((key, bench, at)) = found else {
+        let Some((key, mut bench, at)) = found else {
             return Ok(false);
         };
         let window_type = match proto::BenchType(bench.kind) {
             proto::BenchType::STRUCTURAL_CRAFTING => proto::WindowType::STRUCTURAL_CRAFTING,
             proto::BenchType::CRAFTING => proto::WindowType::BASIC_CRAFTING,
+            proto::BenchType::DIAGRAM_CRAFTING => proto::WindowType::DIAGRAM_CRAFTING,
             proto::BenchType::PROCESSING if bench.processing.is_some() => {
                 return self.open_processing(id, &key, bench, at);
             }
             _ => {
-                // Diagram benches: not done yet (PARITY).
                 info!("{key} ({}) cannot be opened yet", bench.id);
                 return Ok(true);
             }
@@ -2355,6 +2988,10 @@ impl Hub {
                 return Ok(true);
             }
             e.next_window = e.next_window.max(0) + 1;
+            bench.tier = self.bench_level(&g, at);
+            let Some(e) = g.players.get_mut(&id) else {
+                return Ok(true);
+            };
             let Some(mut w) = self.book.bench_window(e.next_window, &key, at, &bench) else {
                 return Ok(true);
             };
@@ -2362,7 +2999,9 @@ impl Hub {
                 let hints = self.book.inventory_hints(&bench, &e.inv);
                 w.data.set("inventoryHints", json_ints(&hints));
             }
+            self.diagram_open(e, &mut w);
             e.window = Some(w.clone());
+            e.pages.replaced();
             w
         };
         self.sound_2d(id, bench.open_sound)?;
@@ -2534,6 +3173,7 @@ impl Hub {
                 bench: None,
                 processing: None,
                 container: false,
+                diagram: None,
             };
             let order = e.prefs.order_for(inventory::Items::kind(&view, &item));
             let left = e.inv.add_to(&view, &order, &st);
@@ -2867,6 +3507,7 @@ impl Hub {
                 extra_resources: None,
             };
             e.window = Some(w);
+            e.pages.replaced();
             for p in [
                 packet(self::id::SET_PAGE, &page),
                 packet(self::id::OPEN_WINDOW, &open),
@@ -2923,7 +3564,7 @@ impl Hub {
     }
 
     /// A container block is gone: what it held drops, its windows close.
-    fn drop_container(&self, g: &mut Inner, at: Pos, out: &mut Outgoing) {
+    fn drop_container(&self, g: &mut Inner, ground: &Ground, at: Pos, out: &mut Outgoing) {
         let Some(slots) = g.containers.remove(&at) else {
             return;
         };
@@ -2933,13 +3574,17 @@ impl Hub {
             out.drops
                 .push((stacks, [at.0 as f64 + 0.5, at.1 as f64, at.2 as f64 + 0.5]));
         }
-        for (pid, e) in g.players.iter_mut() {
-            if self.has_container_open(e, at)
-                && let Some(w) = e.window.take()
-                && let Ok(p) = packet(self::id::CLOSE_WINDOW, &proto::CloseWindow { id: w.id })
-            {
-                out.to.push((*pid, p));
+        let open: Vec<(i32, i32)> = g
+            .players
+            .iter()
+            .filter(|(_, e)| self.has_container_open(e, at))
+            .filter_map(|(pid, e)| Some((*pid, e.window.as_ref()?.id)))
+            .collect();
+        for (pid, wid) in open {
+            if let Ok(p) = packet(self::id::CLOSE_WINDOW, &proto::CloseWindow { id: wid }) {
+                out.to.push((pid, p));
             }
+            self.close_steps(g, ground, pid, out);
         }
     }
 
@@ -2998,6 +3643,7 @@ impl Hub {
                 crate::processing::mask(&st.processing_fuel_slots).to_string(),
             );
             e.window = Some(w.clone());
+            e.pages.replaced();
             w
         };
         let page = proto::SetPage {
@@ -3023,7 +3669,7 @@ impl Hub {
     /// A processing bench is gone: everything inside falls out at the
     /// block's bottom centre, with the whole seconds of fuel left as the
     /// bench's fuel drop item.
-    fn drop_processing(&self, g: &mut Inner, at: Pos, out: &mut Outgoing) {
+    fn drop_processing(&self, g: &mut Inner, ground: &Ground, at: Pos, out: &mut Outgoing) {
         let Some(mut st) = g.processing.remove(&at) else {
             return;
         };
@@ -3041,15 +3687,21 @@ impl Hub {
                 .push((stacks, [at.0 as f64 + 0.5, at.1 as f64, at.2 as f64 + 0.5]));
         }
         // Windows open on it close.
-        for (pid, e) in g.players.iter_mut() {
-            if e.window.as_ref().is_some_and(|w| {
-                w.kind == crate::crafting::Kind::Processing
-                    && w.block.as_ref().is_some_and(|(_, p)| *p == at)
-            }) && let Some(w) = e.window.take()
-                && let Ok(p) = packet(self::id::CLOSE_WINDOW, &proto::CloseWindow { id: w.id })
-            {
-                out.to.push((*pid, p));
+        let open: Vec<(i32, i32)> = g
+            .players
+            .iter()
+            .filter_map(|(pid, e)| {
+                let w = e.window.as_ref()?;
+                (w.kind == crate::crafting::Kind::Processing
+                    && w.block.as_ref().is_some_and(|(_, p)| *p == at))
+                .then_some((*pid, w.id))
+            })
+            .collect();
+        for (pid, wid) in open {
+            if let Ok(p) = packet(self::id::CLOSE_WINDOW, &proto::CloseWindow { id: wid }) {
+                out.to.push((pid, p));
             }
+            self.close_steps(g, ground, pid, out);
         }
     }
 
@@ -3094,7 +3746,7 @@ impl Hub {
                 .filter(|b| b.processing.is_some())
                 .cloned();
             let Some(bench) = bench else {
-                self.drop_processing(g, at, out);
+                self.drop_processing(g, ground, at, out);
                 continue;
             };
             let cfg = bench.processing.as_ref().unwrap();
@@ -3222,48 +3874,116 @@ impl Hub {
         let (m, _) = proto::CloseWindow::decode(payload, 0)?;
         self.send(id, packet(self::id::CLOSE_WINDOW, &m)?);
         self.world_step(|hub, g, ground, out| {
-            let Some(e) = g.players.get_mut(&id) else {
-                return;
-            };
-            if !e.window.as_ref().is_some_and(|w| w.id == m.id) {
-                return;
-            }
-            let w = e.window.take().unwrap();
-            let refunded = hub.cancel_crafting(e);
-            let input = w.input.clone();
-            if w.kind == crate::crafting::Kind::Container {
-                if let Some((_, at)) = &w.block {
-                    hub.container_closed(g, ground, *at, out);
-                }
-                return;
-            }
-            if let Some((_, at)) = &w.block {
-                hub.set_block_state(g, ground, *at, "default", out);
-            }
-            if refunded
-                && w.bench.failed_sound > 0
-                && let Ok(p) = sound_2d_packet(w.bench.failed_sound)
+            if g.players
+                .get(&id)
+                .is_some_and(|e| e.window.as_ref().is_some_and(|w| w.id == m.id))
             {
-                out.to.push((id, p));
-            }
-            if w.bench.close_sound > 0
-                && let Ok(p) = sound_2d_packet(w.bench.close_sound)
-            {
-                out.to.push((id, p));
-            }
-            if let Some(st) = input
-                && let Some(e) = g.players.get_mut(&id)
-            {
-                let before = e.inv.clone();
-                let left = e.inv.add(&st, hub.book.max_stack(&st.item));
-                let changed = e.inv.changed_since(&before);
-                e.inv_dirty.extend(changed);
-                if left > 0 {
-                    out.throws.push((id, st.with_n(left)));
-                }
+                hub.close_steps(g, ground, id, out);
             }
         });
         Ok(())
+    }
+
+    /// A player's window is closed (by the client, by the checks of
+    /// `validate_window`, or because its block is gone): the window is
+    /// taken away and the close steps run: a container block shown closed
+    /// when no window is left on it, a bench's block back to its default
+    /// state, the queue cancelled, the sounds, a structural input given
+    /// back. The `CloseWindow` packet is the caller's.
+    fn close_steps(&self, g: &mut Inner, ground: &Ground, id: i32, out: &mut Outgoing) {
+        let Some(e) = g.players.get_mut(&id) else {
+            return;
+        };
+        let Some(w) = e.window.take() else {
+            return;
+        };
+        if let Some(d) = w.diagram.clone() {
+            self.diagram_close(e, d, out, id);
+        }
+        let refunded = self.cancel_crafting(e);
+        let input = w.input.clone();
+        if w.kind == crate::crafting::Kind::Container {
+            if let Some((_, at)) = &w.block {
+                self.container_closed(g, ground, *at, out);
+            }
+            return;
+        }
+        if let Some(e) = g.players.get_mut(&id) {
+            e.queue.upgrade = None;
+        }
+        if let Some((_, at)) = &w.block {
+            let rest = self.rest_state(g, ground, *at);
+            self.set_block_state(g, ground, *at, &rest, out);
+            if rest != "default" {
+                self.resend_cell(g, ground, *at);
+            }
+        }
+        if refunded
+            && w.bench.failed_sound > 0
+            && let Ok(p) = sound_2d_packet(w.bench.failed_sound)
+        {
+            out.to.push((id, p));
+        }
+        if w.bench.close_sound > 0
+            && let Ok(p) = sound_2d_packet(w.bench.close_sound)
+        {
+            out.to.push((id, p));
+        }
+        if let Some(st) = input
+            && let Some(e) = g.players.get_mut(&id)
+        {
+            let before = e.inv.clone();
+            let left = e.inv.add(&st, self.book.max_stack(&st.item));
+            let changed = e.inv.changed_since(&before);
+            e.inv_dirty.extend(changed);
+            if left > 0 {
+                out.throws.push((id, st.with_n(left)));
+            }
+        }
+    }
+
+    /// The official window checks (spec 21): a window open on a block
+    /// closes when the player is more than 7 blocks from it (squared
+    /// distance to the block's corner over 49) or the block there is no
+    /// longer the one it was opened on (any interaction state of it
+    /// counts). Run when the player moves, acts in the window or moves
+    /// items in it.
+    pub fn validate_window(&self, id: i32) {
+        self.world_step(|hub, g, ground, out| hub.validate_window_in(g, ground, id, out));
+    }
+
+    fn validate_window_in(&self, g: &mut Inner, ground: &Ground, id: i32, out: &mut Outgoing) {
+        use crate::support::World;
+        let Some(e) = g.players.get(&id) else {
+            return;
+        };
+        let Some(w) = e.window.as_ref() else {
+            return;
+        };
+        let Some((key, at)) = w.block.clone() else {
+            return;
+        };
+        let (wid, pos) = (w.id, e.position.clone());
+        let far = pos.is_some_and(|p| {
+            let (dx, dy, dz) = (p.x - at.0 as f64, p.y - at.1 as f64, p.z - at.2 as f64);
+            dx * dx + dy * dy + dz * dz > 49.0
+        });
+        let (block, _) = View {
+            g,
+            ground,
+            hub_rules: &self.rules,
+        }
+        .block(at.0, at.1, at.2);
+        let item_of = |b: i32| self.rules.block(b).and_then(|x| x.item.clone());
+        let opened = self.blocks.get(&key.to_lowercase()).copied().unwrap_or(-1);
+        if !far && crate::windows::same_block(item_of(block).as_deref(), item_of(opened).as_deref())
+        {
+            return;
+        }
+        if let Ok(p) = packet(self::id::CLOSE_WINDOW, &proto::CloseWindow { id: wid }) {
+            out.to.push((id, p));
+        }
+        self.close_steps(g, ground, id, out);
     }
 
     /// Cancels a player's crafting queue: the running craft's inputs come
@@ -3321,6 +4041,7 @@ impl Hub {
     /// cycling a structural input through its block group.
     pub fn window_action(&self, id: i32, payload: &[u8]) -> Result<()> {
         let (m, _) = proto::SendWindowAction::decode(payload, 0)?;
+        self.validate_window(id);
         let mut unknown = None;
         self.world_step(|hub, g, ground, out| {
             let Some(e) = g.players.get_mut(&id) else {
@@ -3422,9 +4143,23 @@ impl Hub {
                             "CraftCompletedInstant"
                         };
                         let at = *at;
+                        use crate::support::World;
+                        let (_, rot) = View {
+                            g,
+                            ground,
+                            hub_rules: &hub.rules,
+                        }
+                        .block(at.0, at.1, at.2);
                         hub.set_block_state(g, ground, at, state, out);
                         if w.bench.completed_sound > 0 {
-                            let center = [at.0 as f64 + 0.5, at.1 as f64 + 0.5, at.2 as f64 + 0.5];
+                            // The centre of the block the window was opened on.
+                            let opened = w
+                                .block
+                                .as_ref()
+                                .and_then(|(k, _)| hub.blocks.get(&k.to_lowercase()))
+                                .copied()
+                                .unwrap_or(0);
+                            let center = hub.block_center(opened, rot, at);
                             if let Ok(p) = sound_3d_packet(
                                 w.bench.completed_sound,
                                 proto::SoundCategory::SFX,
@@ -3434,6 +4169,10 @@ impl Hub {
                             }
                         }
                     }
+                }
+                (a, Kind::Diagram) => hub.diagram_action(g, ground, id, a, out),
+                (proto::WindowAction::TierUpgradeAction(_), Kind::Simple) => {
+                    hub.tier_upgrade_action(g, ground, id, out)
                 }
                 (proto::WindowAction::SetActiveAction(a), Kind::Processing) => {
                     // On needs fuel; a refusal resends the window.
@@ -3504,9 +4243,10 @@ impl Hub {
     ) -> bool {
         let quantity = requested.min(self.book.ceiling(recipe));
         if quantity < 1
+            || e.queue.upgrade.is_some()
             || self
                 .book
-                .allowed(recipe, w.bench.kind, &w.bench.id)
+                .allowed(recipe, w.bench.kind, &w.bench.id, w.bench.level(), &e.known)
                 .is_err()
         {
             return false;
@@ -3548,10 +4288,11 @@ impl Hub {
         requested: i32,
         from_input: bool,
     ) -> bool {
-        if self
-            .book
-            .allowed(recipe, w.bench.kind, &w.bench.id)
-            .is_err()
+        if e.queue.upgrade.is_some()
+            || self
+                .book
+                .allowed(recipe, w.bench.kind, &w.bench.id, w.bench.level(), &e.known)
+                .is_err()
         {
             return false;
         }
@@ -3564,14 +4305,21 @@ impl Hub {
         if quantity < 1 || e.queue.jobs.len() >= 32 {
             return false;
         }
+        let seconds = self.book.seconds(recipe);
+        let seconds = if seconds > 0.0 && w.bench.level() > 1 {
+            seconds - (seconds as f64 * w.bench.time_saved()) as f32
+        } else {
+            seconds
+        };
         e.queue.jobs.push_back(crate::crafting::Job {
             recipe: recipe.to_owned(),
             quantity,
             started: 0,
             completed: 0,
             seconds_done: 0.0,
-            seconds: self.book.seconds(recipe),
+            seconds,
             from_input,
+            ordered: false,
             taken: Vec::new(),
         });
         true
@@ -3668,6 +4416,10 @@ impl Hub {
     fn crafting_step(&self, g: &mut Inner, ground: &Ground, dt: f32, out: &mut Outgoing) {
         let ids: Vec<i32> = g.players.keys().copied().collect();
         for pid in ids {
+            // A bench being upgraded does not craft meanwhile.
+            if self.tier_step(g, ground, pid, dt, out) {
+                continue;
+            }
             let mut left_dt = dt;
             let mut emptied = None;
             {
@@ -3680,7 +4432,7 @@ impl Hub {
                     if job.started < job.quantity && job.started <= job.completed {
                         job.started += 1;
                         if !creative {
-                            match self.take_job_unit(e, &job) {
+                            match self.take_job_unit(e, &job, pid, out) {
                                 Some(t) => job.taken.push(t),
                                 None => {
                                     self.missing_ingredient(pid, &job.recipe.clone(), out);
@@ -3765,6 +4517,12 @@ impl Hub {
                 w.data.set("inventoryHints", json_ints(&hints));
                 w.dirty = true;
             }
+            if (e.inv_dirty.contains(&inventory::HOTBAR)
+                || e.inv_dirty.contains(&inventory::STORAGE))
+                && e.window.as_ref().is_some_and(|w| w.diagram.is_some())
+            {
+                self.diagram_inventory_changed(e);
+            }
             if !e.inv_dirty.is_empty() {
                 if e.inv_dirty.contains(&inventory::ARMOR) {
                     e.mods_dirty = true;
@@ -3788,6 +4546,7 @@ impl Hub {
                     inventory: w.section(),
                     extra_resources: extra,
                 };
+                w.data.remove("needRebuild");
                 if let Ok(p) = packet(self::id::UPDATE_WINDOW, &u) {
                     out.to.push((pid, p));
                 }
@@ -3800,7 +4559,12 @@ impl Hub {
         &self,
         e: &mut Entry,
         job: &crate::crafting::Job,
+        pid: i32,
+        out: &mut Outgoing,
     ) -> Option<Vec<(String, i32)>> {
+        if job.ordered {
+            return self.diagram_take(e, pid, out, &job.recipe);
+        }
         if !job.from_input {
             let before = e.inv.clone();
             let t = self.book.take_unit(&mut e.inv, &job.recipe)?;
@@ -3860,7 +4624,11 @@ impl Hub {
             })
             .map(|l| format!("{l}\n"))
             .collect();
-        Some(Inventory::from_text(&text, |i| self.book.max_durability(i)))
+        Some(Inventory::from_text(
+            &text,
+            |i| self.book.max_durability(i),
+            |i| self.book.quality_of(i),
+        ))
     }
 
     /// The active hotbar, utility and tools slots a player left with
@@ -3984,6 +4752,7 @@ impl Hub {
     /// by key, since ids move when the assets change.
     pub fn with_world(mut self, dir: std::path::PathBuf) -> Result<Self> {
         std::fs::create_dir_all(&dir)?;
+        self.tp.open(dir.join("warps.txt"));
         let file = dir.join("blocks.txt");
         if let Ok(text) = std::fs::read_to_string(&file) {
             let mut n = 0;
@@ -4028,10 +4797,12 @@ impl Hub {
             let mut g = self.inner.lock().unwrap();
             let mut at = None;
             let mut chest: Option<Pos> = None;
+            let mut bench: Option<Pos> = None;
             for l in text.lines() {
                 let w: Vec<&str> = l.split_whitespace().collect();
                 if let ["@", x, y, z, "container", n] = w[..] {
                     at = None;
+                    bench = None;
                     chest = match (x.parse(), y.parse(), z.parse()) {
                         (Ok(x), Ok(y), Ok(z)) => Some((x, y, z)),
                         _ => None,
@@ -4045,17 +4816,39 @@ impl Hub {
                         && i < slots.len()
                     {
                         slots[i] = Some(Stack {
-                            item: (*item).to_owned(),
-                            n,
                             durability: d.parse().unwrap_or(0.0),
                             max: m.parse().unwrap_or(0.0),
+                            quality: self.book.quality_of(item),
+                            ..Stack::new(item, n, 0.0)
                         });
+                    }
+                } else if let ["@", x, y, z, "bench"] = w[..] {
+                    chest = None;
+                    at = None;
+                    bench = match (x.parse(), y.parse(), z.parse()) {
+                        (Ok(x), Ok(y), Ok(z)) => Some((x, y, z)),
+                        _ => None,
+                    };
+                    if let Some(b) = bench {
+                        g.benches.insert(
+                            b,
+                            tier::BenchBlock {
+                                level: 1,
+                                items: Vec::new(),
+                            },
+                        );
+                    }
+                } else if let (Some(b), ["level" | "item", ..]) = (bench, &w[..]) {
+                    if let Some(st) = g.benches.get_mut(&b) {
+                        st.load(l);
                     }
                 } else if l.is_empty() {
                     chest = None;
                     at = None;
+                    bench = None;
                 } else if let ["@", x, y, z, "processing"] = w[..] {
                     chest = None;
+                    bench = None;
                     at = match (x.parse(), y.parse(), z.parse()) {
                         (Ok(x), Ok(y), Ok(z)) => Some((x, y, z)),
                         _ => None,
@@ -4159,6 +4952,14 @@ impl Hub {
                 self.save_slots(e.uuid, slots);
                 e.saved_carry = Some((text, slots));
             }
+            // Stats, game mode, facing and effects change all the time:
+            // written when they did.
+            let data = self.player_data(e).text();
+            if e.saved_data != data {
+                self.save_stats(e.uuid, &e.stats);
+                self.write_data(e.uuid, &data);
+                e.saved_data = data;
+            }
         }
         let mut text = String::new();
         for (at, st) in &g.processing {
@@ -4172,6 +4973,9 @@ impl Hub {
         }
         for (at, st) in &g.saved_states {
             text += &format!("@ {} {} {} processing\n{}\n", at.0, at.1, at.2, st);
+        }
+        for (at, b) in &g.benches {
+            text += &format!("@ {} {} {} bench\n{}\n", at.0, at.1, at.2, b.to_text());
         }
         for (at, slots) in &g.containers {
             if slots.iter().all(Option::is_none) {
@@ -4262,18 +5066,33 @@ impl Hub {
 
     /// Reads a `ClientMovement` and keeps the player's position.
     pub fn movement(&self, id: i32, payload: &[u8]) -> Result<()> {
+        self.movement_inner(id, payload)?;
+        self.validate_window(id);
+        Ok(())
+    }
+
+    fn movement_inner(&self, id: i32, payload: &[u8]) -> Result<()> {
         let (m, _) = proto::ClientMovement::decode(payload, 0)?;
         let mut g = self.inner.lock().unwrap();
         let Some(e) = g.players.get_mut(&id) else {
             return Ok(());
         };
-        if let Some(ack) = &m.teleport_ack
-            && ack.teleport_id == e.teleport_id
-        {
-            tracing::debug!("{} acknowledged teleport {}", e.name, ack.teleport_id);
+        // Until the client has confirmed every teleport it was sent, what it
+        // says about where it is and where it looks is about the place it
+        // was moved from (spec 31).
+        if let (Some(ack), Some(p)) = (&m.teleport_ack, &m.absolute_position) {
+            if e.acks.ack(ack.teleport_id, [p.x, p.y, p.z]) {
+                tracing::debug!("{} acknowledged teleport {}", e.name, ack.teleport_id);
+            } else if e.acks.waiting() {
+                tracing::warn!("{} sent a teleport ack that does not fit", e.name);
+            }
         }
+        let held = e.acks.waiting();
+        // What a fall needs, in the order the server takes it (spec 39).
+        let y_before = e.position.as_ref().map(|p| p.y);
         // Absolute, or a delta in 1/10000 of a block.
-        if let Some(p) = m.absolute_position {
+        if held {
+        } else if let Some(p) = m.absolute_position {
             e.position = Some(p);
         } else if let (Some(d), Some(p)) = (&m.relative_position, e.position.as_mut())
             && (d.x, d.y, d.z) != (0, 0, 0)
@@ -4282,7 +5101,11 @@ impl Hub {
             p.y += d.y as f64 / 10000.0;
             p.z += d.z as f64 / 10000.0;
         }
-        if m.body_orientation.is_some() {
+        let y_after = e.position.as_ref().map(|p| p.y);
+        let vy = m.velocity.as_ref().map(|v| v.y);
+        let moved = (!held && y_after != y_before).then_some(y_after).flatten();
+        e.life.fall.report(m.movement_states.as_ref(), vy, moved);
+        if m.body_orientation.is_some() && !held {
             e.body = m.body_orientation.clone();
         }
         if let Some(ms) = &m.movement_states {
@@ -4299,45 +5122,10 @@ impl Hub {
             e.gliding = ms.gliding;
             e.movement = ms.clone();
         }
-        if m.look_orientation.is_some() {
+        if m.look_orientation.is_some() && !held {
             e.look = m.look_orientation.clone();
         }
-        if e.view.is_none() {
-            return Ok(());
-        }
-        // Others see it move.
-        let mut parts = vec![proto::ComponentUpdate::TransformUpdate(Box::new(
-            proto::TransformUpdate {
-                transform: proto::ModelTransform {
-                    position: e.position.clone(),
-                    body_orientation: e.body.clone(),
-                    look_orientation: e.look.clone(),
-                },
-            },
-        ))];
-        if let Some(ms) = m.movement_states {
-            parts.push(proto::ComponentUpdate::MovementStatesUpdate(Box::new(
-                proto::MovementStatesUpdate {
-                    movement_states: ms,
-                },
-            )));
-        }
-        let p = packet(
-            id::ENTITY_UPDATES,
-            &proto::EntityUpdates {
-                removed: None,
-                updates: Some(vec![proto::EntityUpdate {
-                    network_id: id,
-                    removed: None,
-                    updates: Some(parts),
-                }]),
-            },
-        )?;
-        for (other, o) in &g.players {
-            if *other != id && o.view.is_some() {
-                let _ = o.outbox.send(p.clone());
-            }
-        }
+        // Others are told at the next tick, if anything changed (spec 31).
         drop(g);
         Ok(())
     }
@@ -4351,20 +5139,43 @@ impl Hub {
         let Some(e) = g.players.get_mut(&id) else {
             return Ok(());
         };
+        // Safe from harm for a moment after spawning (spec 39).
+        e.life.protected_for = crate::damage::SPAWN_PROTECTION;
+        if let Some(p) = &e.position {
+            e.life.fall.placed(p.y);
+        }
         // Its own client sees it once more as the entity tracker shows it
         // (spec 17): model, name plate, hitbox collision, equipment, UI
         // components, every stat, effects.
         {
             use proto::ComponentUpdate as C;
+            // The effects it came with have run one tick by now.
+            self.effects_tick_player(e, 1.0 / 30.0);
+            e.effects.take_changes();
+            // So have its stats: a creative player's health regeneration
+            // fires at once, and the update shows the result.
+            let who = StatWho {
+                creative: e.creative,
+                sprinting: e.sprinting,
+                gliding: e.gliding,
+                alive: e.life.dead.is_none(),
+                since_damage: e.life.since_damage,
+            };
+            self.recalculate_modifiers(e);
+            e.stats
+                .regenerate(&self.stat_types, &who, 1.0 / 30.0, e.creative);
+            e.stats.take_updates();
+            let fx = e.effects.init();
             let all = e.stats.init(&self.stat_types, true);
             let rank = |c: &C| match c {
                 C::ModelUpdate(_) => Some(0),
                 C::NameplateUpdate(_) => Some(1),
-                C::HitboxCollisionUpdate(_) => Some(2),
-                C::EquipmentUpdate(_) => Some(3),
-                C::UIComponentsUpdate(_) => Some(4),
-                C::EntityStatsUpdate(_) => Some(5),
-                C::EntityEffectsUpdate(_) => Some(6),
+                C::InvulnerableUpdate(_) => Some(2),
+                C::HitboxCollisionUpdate(_) => Some(3),
+                C::EquipmentUpdate(_) => Some(4),
+                C::UIComponentsUpdate(_) => Some(5),
+                C::EntityStatsUpdate(_) => Some(6),
+                C::EntityEffectsUpdate(_) => Some(7),
                 _ => None,
             };
             let mut parts: Vec<(i32, C)> = view
@@ -4378,6 +5189,7 @@ impl Hub {
                 .into_iter()
                 .map(|(_, c)| match c {
                     C::EntityStatsUpdate(_) => C::EntityStatsUpdate(Box::new(all.clone())),
+                    C::EntityEffectsUpdate(_) => C::EntityEffectsUpdate(Box::new(fx.clone())),
                     c => c,
                 })
                 .collect();
@@ -4395,18 +5207,31 @@ impl Hub {
                 let _ = e.outbox.send(p);
             }
         }
-        // Others see its shared stats only, at their current values.
+        // Others see its shared stats only, at their current values, in
+        // the order the official tracker sends a player (spec 33).
         let mut view = view;
         let shared = e.stats.init(&self.stat_types, false);
         for c in view.updates.iter_mut().flatten() {
-            if let proto::ComponentUpdate::EntityStatsUpdate(s) = c {
-                **s = shared.clone();
+            match c {
+                proto::ComponentUpdate::EntityStatsUpdate(s) => **s = shared.clone(),
+                proto::ComponentUpdate::EntityEffectsUpdate(f) => **f = e.effects.init(),
+                _ => {}
             }
         }
+        sort_for_viewers(&mut view);
         // The view already shows the name plate.
         e.plate.take();
         e.in_world = true;
+        e.sent = Some(sent_of(&view, e));
         e.view = Some(view.clone());
+        e.tracked.insert(id);
+        let me = crate::visibility::Subject {
+            id,
+            at: pos_of(e),
+            thickness: thickness_of(&view),
+        };
+        let my_radius = self.radius_of(e);
+        g.snap.insert(id, me.at);
         let mine = packet(
             id::ENTITY_UPDATES,
             &proto::EntityUpdates {
@@ -4414,47 +5239,46 @@ impl Hub {
                 updates: Some(vec![view]),
             },
         )?;
-        let mut theirs = Vec::new();
-        for (other, o) in &g.players {
-            if *other == id {
-                continue;
-            }
-            if let Some(v) = &o.view {
+        // The players whose view it is in see it now.
+        let lod = crate::visibility::LOD_RATIO;
+        let seers: Vec<i32> = g
+            .players
+            .iter()
+            .filter(|(other, o)| {
+                **other != id
+                    && o.view.is_some()
+                    && crate::visibility::in_view(pos_of(o), self.radius_of(o), lod, &me)
+            })
+            .map(|(other, _)| *other)
+            .collect();
+        for other in seers {
+            if let Some(o) = g.players.get_mut(&other) {
+                o.tracked.insert(id);
                 let _ = o.outbox.send(mine.clone());
-                let mut v = v.clone();
-                // Where it is now, with its stats as they are.
-                let stats = o.stats.init(&self.stat_types, false);
-                for c in v.updates.iter_mut().flatten() {
-                    if let proto::ComponentUpdate::EntityStatsUpdate(s) = c {
-                        **s = stats.clone();
-                    }
-                    if let proto::ComponentUpdate::TransformUpdate(t) = c {
-                        t.transform.position = o.position.clone().or(t.transform.position.take());
-                        if o.body.is_some() {
-                            t.transform.body_orientation = o.body.clone();
-                        }
-                        if o.look.is_some() {
-                            t.transform.look_orientation = o.look.clone();
-                        }
-                    }
-                }
-                theirs.push(v);
             }
         }
-        // Blocks falling right now.
-        theirs.extend(
-            g.falling
-                .iter()
-                .filter(|(_, f)| f.announced)
-                .map(|(n, f)| falling_entity(*n, f)),
-        );
-        // Items lying around.
-        theirs.extend(
-            g.items
-                .iter()
-                .filter(|(_, d)| d.announced)
-                .map(|(n, d)| item_entity(*n, &d.stack(), d.pos)),
-        );
+        // It sees the entities in its own view: players, blocks falling
+        // right now, items lying around.
+        let subjects = self.subjects(&g);
+        let mut in_sight = crate::visibility::visible(me.at, my_radius, lod, &subjects);
+        in_sight.remove(&id);
+        let mut theirs = Vec::new();
+        let mut falling = Vec::new();
+        let mut items = Vec::new();
+        for n in &in_sight {
+            if let Some(o) = g.players.get(n) {
+                theirs.extend(self.player_spawn(o, *n));
+            } else if let Some(f) = g.falling.get(n) {
+                falling.push(falling_entity(*n, f));
+            } else if let Some(d) = g.items.get(n) {
+                items.push(item_entity(*n, &d.stack(), d.pos));
+            }
+        }
+        theirs.extend(falling);
+        theirs.extend(items);
+        if let Some(e) = g.players.get_mut(&id) {
+            e.tracked.extend(in_sight);
+        }
         if !theirs.is_empty() {
             let p = packet(
                 id::ENTITY_UPDATES,
@@ -4466,6 +5290,79 @@ impl Hub {
             let _ = g.players[&id].outbox.send(p);
         }
         Ok(())
+    }
+
+    /// How far a player sees, in blocks: the radius its client asked for,
+    /// within the server's limit.
+    fn radius_of(&self, e: &Entry) -> f64 {
+        e.view_blocks as f64
+    }
+
+    /// Every entity clients can be sent, where it is now.
+    fn subjects(&self, g: &Inner) -> Vec<crate::visibility::Subject> {
+        use crate::visibility::{BLOCK_THICKNESS, ITEM_THICKNESS, Subject};
+        let mut v: Vec<Subject> = Vec::new();
+        for (n, e) in &g.players {
+            if let Some(view) = &e.view {
+                v.push(Subject {
+                    id: *n,
+                    at: pos_of(e),
+                    thickness: thickness_of(view),
+                });
+            }
+        }
+        for (n, f) in g.falling.iter().filter(|(_, f)| f.announced) {
+            let b = f.bbox;
+            let side = (b[3] - b[0]).max(b[4] - b[1]).max(b[5] - b[2]);
+            v.push(Subject {
+                id: *n,
+                at: f.pos,
+                thickness: if side > 0.0 { side } else { BLOCK_THICKNESS },
+            });
+        }
+        for (n, d) in g.items.iter().filter(|(_, d)| d.announced) {
+            v.push(Subject {
+                id: *n,
+                at: d.pos,
+                thickness: ITEM_THICKNESS,
+            });
+        }
+        for (n, f) in g.flights.iter().filter(|(_, f)| f.announced) {
+            v.push(Subject {
+                id: *n,
+                at: f.pos,
+                thickness: ITEM_THICKNESS,
+            });
+        }
+        self.npc_subjects(g, &mut v);
+        v
+    }
+
+    /// A player as another player is sent it when it comes into view:
+    /// where it is now, its shared stats and its movement states.
+    fn player_spawn(&self, o: &Entry, id: i32) -> Option<proto::EntityUpdate> {
+        let mut v = o.view.clone()?;
+        let stats = o.stats.init(&self.stat_types, false);
+        for c in v.updates.iter_mut().flatten() {
+            match c {
+                proto::ComponentUpdate::EntityStatsUpdate(s) => **s = stats.clone(),
+                proto::ComponentUpdate::MovementStatesUpdate(m) => {
+                    m.movement_states = o.movement.clone();
+                }
+                proto::ComponentUpdate::TransformUpdate(t) => {
+                    t.transform.position = o.position.clone().or(t.transform.position.take());
+                    if o.body.is_some() {
+                        t.transform.body_orientation = o.body.clone();
+                    }
+                    if o.look.is_some() {
+                        t.transform.look_orientation = o.look.clone();
+                    }
+                }
+                _ => {}
+            }
+        }
+        v.network_id = id;
+        Some(v)
     }
 
     /// Reads a `SyncInteractionChains` and changes blocks, simplified as in
@@ -4729,7 +5626,7 @@ impl Hub {
             // The world's gameplay configuration may forbid placing (spec
             // 15): the item goes back and the block is resent, without a
             // message.
-            if !hub.gather.world.placement {
+            if !hub.gameplay.lock().unwrap().rules().placement {
                 fail(g, out);
                 return;
             }
@@ -4870,17 +5767,30 @@ impl Hub {
     }
 
     /// Moves a player (a `ClientTeleport` with a new id).
-    pub fn teleport(&self, id: i32, to: proto::Position) -> Result<()> {
+    fn teleport_inner(
+        &self,
+        id: i32,
+        to: proto::Position,
+        facing: Option<(proto::Direction, proto::Direction)>,
+    ) -> Result<()> {
         let teleport_id = {
             let mut g = self.inner.lock().unwrap();
             let Some(e) = g.players.get_mut(&id) else {
                 return Ok(());
             };
             e.teleport_id = e.teleport_id.wrapping_add(1);
+            e.life.fall.placed(to.y);
             e.position = Some(to.clone());
             e.teleport_id
         };
-        self.send(id, teleport_packet(teleport_id, to)?);
+        let mut p = teleport_packet(teleport_id, to)?;
+        if let Some((body, look)) = facing {
+            let (mut t, _) = proto::ClientTeleport::decode(&p.1, 0)?;
+            t.model_transform.body_orientation = Some(body);
+            t.model_transform.look_orientation = Some(look);
+            p = packet(id::CLIENT_TELEPORT, &t)?;
+        }
+        self.send(id, p);
         Ok(())
     }
 
@@ -4893,6 +5803,61 @@ impl Hub {
             if let Err(e) = self.command(id, &line) {
                 warn!("command /{line} failed: {e:#}");
             }
+        }
+        let events = std::mem::take(&mut *self.page_events.lock().unwrap());
+        for (id, ev) in events {
+            let hit = {
+                let mut g = self.inner.lock().unwrap();
+                g.players.get_mut(&id).and_then(|e| e.pages.event(ev))
+            };
+            match hit {
+                Some((crate::pages::Active::Warps, data)) => self.tp.page_event(self, id, &data),
+                Some((crate::pages::Active::Respawn, data)) => self.respawn_page_event(id, &data),
+                _ => {}
+            }
+        }
+    }
+
+    /// What a client sent about its custom page (`CustomPageEvent`); it is
+    /// answered with the commands at the next tick.
+    pub fn custom_page_event(&self, id: i32, payload: &[u8]) {
+        match crate::pages::Event::parse(payload) {
+            Some(ev) => self.page_events.lock().unwrap().push((id, ev)),
+            None => warn!("unreadable page event from {id}"),
+        }
+    }
+
+    /// Opens a custom page for a player (replacing any other).
+    pub fn open_page(&self, id: i32, active: crate::pages::Active, page: &proto::CustomPage) {
+        if let Some(e) = self.inner.lock().unwrap().players.get_mut(&id) {
+            e.pages.open(active);
+        }
+        if let Ok(p) = packet(self::id::CUSTOM_PAGE, page) {
+            self.send(id, p);
+        }
+    }
+
+    /// Changes the page a player has open.
+    pub fn update_page(&self, id: i32, page: &proto::CustomPage) {
+        if let Some(e) = self.inner.lock().unwrap().players.get_mut(&id) {
+            e.pages.update();
+        }
+        if let Ok(p) = packet(self::id::CUSTOM_PAGE, page) {
+            self.send(id, p);
+        }
+    }
+
+    /// Closes whatever page a player has open.
+    pub fn close_page(&self, id: i32) {
+        if let Some(e) = self.inner.lock().unwrap().players.get_mut(&id) {
+            e.pages.replaced();
+        }
+        let none = proto::SetPage {
+            page: proto::Page::NONE,
+            can_close_through_interaction: false,
+        };
+        if let Ok(p) = packet(self::id::SET_PAGE, &none) {
+            self.send(id, p);
         }
     }
 
@@ -4958,7 +5923,7 @@ impl Hub {
     fn command(&self, id: i32, line: &str) -> Result<()> {
         // Words, types and counts are checked by `commands`; what reaches
         // the match below is a valid line (or one of Aerie's own commands).
-        let line = match crate::commands::handle(line, self) {
+        let line = match crate::commands::handle_as(line, self, &|n| self.can(id, n)) {
             crate::commands::Outcome::Replies(v) => {
                 for m in v {
                     self.tell_msg(id, m);
@@ -4966,7 +5931,7 @@ impl Hub {
                 return Ok(());
             }
             crate::commands::Outcome::Page(p) => {
-                self.send(id, packet(id::CUSTOM_PAGE, &p)?);
+                self.open_page(id, crate::pages::Active::Help, &p);
                 return Ok(());
             }
             crate::commands::Outcome::Unavailable => {
@@ -4981,6 +5946,11 @@ impl Hub {
         let name = words.next().unwrap_or("");
         let args: Vec<&str> = words.collect();
         match (name, args.as_slice()) {
+            ("kick" | "maxplayers" | "stop" | "op", _) => self.admin(id, name, &args),
+            ("npc", _) => self.npc_command(id, &args),
+            ("damage", _) => self.damage_command(id, &args),
+            ("kill", _) => self.kill_command(id, &args),
+            ("player", ["respawn", rest @ ..]) => self.respawn_command(id, rest),
             ("perf", _) => {
                 let on = self.toggle_perf(id);
                 self.tell(
@@ -5059,6 +6029,38 @@ impl Hub {
                     self.tell(id, &format!("No item is called {item}"));
                     return Ok(());
                 }
+                let mut stack = self.book.stack(&key, qty);
+                // The document is read before anything is given: a bad
+                // one stops the command.
+                let doc = rest
+                    .iter()
+                    .find_map(|a| a.strip_prefix("--metadata="))
+                    .map(|h| {
+                        let bytes: Vec<u8> = (0..h.len() / 2)
+                            .filter_map(|i| u8::from_str_radix(h.get(i * 2..i * 2 + 2)?, 16).ok())
+                            .collect();
+                        crate::meta::parse(&String::from_utf8_lossy(&bytes))
+                    });
+                match doc {
+                    Some(Ok(d)) => stack = stack.with_metadata(Some(d)),
+                    Some(Err(e)) => {
+                        self.send(
+                            id,
+                            Msg::key("server.commands.give.invalidMetadata")
+                                .text("error", &e)
+                                .packet()?,
+                        );
+                        return Ok(());
+                    }
+                    None => {}
+                }
+                if let Some(q) = rest
+                    .iter()
+                    .find_map(|a| a.strip_prefix("--quality="))
+                    .and_then(|q| self.book.quality_index(q))
+                {
+                    stack = stack.with_quality(q);
+                }
                 let left = {
                     let mut g = self.inner.lock().unwrap();
                     let Some((_, e)) = g.players.iter_mut().find(|(pid, e)| {
@@ -5076,15 +6078,16 @@ impl Hub {
                         bench: None,
                         processing: None,
                         container: false,
+                        diagram: None,
                     };
                     let order = e.prefs.order_for(inventory::Items::kind(&items, &key));
                     let before = e.inv.clone();
-                    let left = e.inv.add_to(&items, &order, &self.book.stack(&key, qty));
+                    let left = e.inv.add_to(&items, &order, &stack);
                     let changed = e.inv.changed_since(&before);
                     e.inv_dirty.extend(changed);
                     left
                 };
-                let name = Msg::key(&self.book.item_name(&key));
+                let name = self.book.item_msg(&key);
                 let msg = if left > 0 {
                     Msg::key("server.commands.give.insufficientInvSpace").int("quantity", qty)
                 } else if own {
@@ -5138,35 +6141,15 @@ impl Hub {
                 Some(p) => self.tell(id, &format!("You are at {:.1} {:.1} {:.1}", p.x, p.y, p.z)),
                 None => self.tell(id, "Your position is not known yet"),
             },
-            ("tp", [x, y, z]) => {
-                let here = self.position(id);
-                let coord = |s: &str, base: Option<f64>| -> Option<f64> {
-                    match s.strip_prefix('~') {
-                        Some(rest) => {
-                            let d = if rest.is_empty() {
-                                0.0
-                            } else {
-                                rest.parse().ok()?
-                            };
-                            Some(base? + d)
-                        }
-                        None => s.parse().ok(),
-                    }
-                };
-                let to = (
-                    coord(x, here.as_ref().map(|p| p.x)),
-                    coord(y, here.as_ref().map(|p| p.y)),
-                    coord(z, here.as_ref().map(|p| p.z)),
-                );
-                match to {
-                    (Some(x), Some(y), Some(z)) => {
-                        self.teleport(id, proto::Position { x, y, z })?;
-                        self.tell(id, &format!("Teleported to {x:.1} {y:.1} {z:.1}"));
-                    }
-                    _ => self.tell(id, "Usage: /tp <x> <y> <z> (numbers, or ~ for relative)"),
-                }
+            ("tp" | "spawn" | "warp", _) => {
+                let words: Vec<&str> = std::iter::once(name).chain(args.iter().copied()).collect();
+                self.tp.run(self, id, &words);
+            }
+            ("player", ["viewradius", sub, rest @ ..]) => {
+                self.view_radius_command(id, sub, rest)?
             }
             ("player", ["stats", rest @ ..]) => self.stats_command(id, rest)?,
+            ("recipe", [sub, rest @ ..]) => self.recipe_command(id, sub, rest)?,
             ("gamemode", [mode]) => {
                 let m = match mode.to_ascii_lowercase().as_str() {
                     "creative" | "c" | "1" => Some(proto::GameMode::CREATIVE),
@@ -5197,7 +6180,10 @@ impl Hub {
                         );
                         let change = self.gamemodes.on_change(creative);
                         self.inner.lock().unwrap().markers.push((id, creative));
-                        if let Some(m) = change.movement {
+                        // The movement of the world's gameplay configuration
+                        // now in effect (spec 15).
+                        let movement = self.gameplay.lock().unwrap().movement(creative);
+                        if let Some(m) = movement.or(change.movement) {
                             self.send(id, crate::gamemode::movement_packet(m));
                         }
                         let name = if creative { "creative" } else { "adventure" };
@@ -5215,6 +6201,13 @@ impl Hub {
                     None => self.tell(id, "Usage: /gamemode <creative|adventure>"),
                 }
             }
+            ("world", ["settings", "gameplayconfig", rest @ ..]) => {
+                self.gameplay_command(id, rest);
+            }
+            ("world", ["settings", "timepaused", rest @ ..]) => {
+                self.time_paused_setting(id, rest);
+            }
+            ("time", rest) => self.time_command(id, rest),
             _ => self.tell(id, &format!("Unknown command /{name}; try /help")),
         }
         Ok(())
@@ -5224,6 +6217,15 @@ impl Hub {
 impl crate::commands::Env for Hub {
     fn players(&self) -> Vec<String> {
         self.names()
+    }
+
+    fn name_of(&self, uuid: &str) -> Option<String> {
+        let u = uuid.parse::<uuid::Uuid>().ok()?;
+        let g = self.inner.lock().unwrap();
+        g.players
+            .values()
+            .find(|e| e.uuid == u)
+            .map(|e| e.name.clone())
     }
 
     fn block_key(&self, name: &str) -> Option<String> {
@@ -5246,6 +6248,18 @@ impl crate::commands::Env for Hub {
             .cloned()
             .unwrap_or_else(|| name.to_owned());
         self.book.known(&key).then_some(key)
+    }
+
+    fn quality_key(&self, name: &str) -> Option<String> {
+        let keys = self.book.quality_keys();
+        if keys.is_empty() {
+            return Some(name.to_owned());
+        }
+        keys.into_iter().find(|k| k.eq_ignore_ascii_case(name))
+    }
+
+    fn quality_keys(&self) -> Vec<String> {
+        self.book.quality_keys()
     }
 
     fn stat_key(&self, name: &str) -> Option<String> {
@@ -5272,6 +6286,137 @@ impl crate::commands::Env for Hub {
             .iter()
             .map(|t| t.key.clone())
             .collect()
+    }
+}
+
+impl crate::teleport::Host for Hub {
+    fn find(&self, name: &str) -> Option<i32> {
+        let g = self.inner.lock().unwrap();
+        g.players
+            .iter()
+            .find(|(_, e)| e.name == name)
+            .map(|(&id, _)| id)
+    }
+
+    fn name(&self, id: i32) -> String {
+        let g = self.inner.lock().unwrap();
+        g.players
+            .get(&id)
+            .map(|e| e.name.clone())
+            .unwrap_or_default()
+    }
+
+    fn pose(&self, id: i32) -> Option<crate::teleport::Pose> {
+        let g = self.inner.lock().unwrap();
+        let e = g.players.get(&id)?;
+        let p = e.position.as_ref()?;
+        // A player that has not turned yet faces the spawn's way.
+        let dir = |d: &Option<proto::Direction>| {
+            d.as_ref()
+                .map_or([0.0, crate::teleport::SPAWN_HEAD[1], 0.0], |d| {
+                    [d.pitch, d.yaw, d.roll]
+                })
+        };
+        Some(crate::teleport::Pose {
+            pos: [p.x, p.y, p.z],
+            body: dir(&e.body),
+            head: dir(&e.look),
+        })
+    }
+
+    fn players(&self) -> Vec<i32> {
+        let g = self.inner.lock().unwrap();
+        let mut v: Vec<i32> = g
+            .players
+            .iter()
+            .filter(|(_, e)| e.in_world)
+            .map(|(&id, _)| id)
+            .collect();
+        v.sort_unstable();
+        v
+    }
+
+    fn move_to(&self, id: i32, mv: &crate::teleport::Move) {
+        let Some(from) = crate::teleport::Host::pose(self, id) else {
+            return;
+        };
+        let to = mv.apply(&from);
+        let dir = |r: [f32; 3]| proto::Direction {
+            pitch: r[0],
+            yaw: r[1],
+            roll: r[2],
+        };
+        let position = proto::Position {
+            x: to.pos[0],
+            y: to.pos[1],
+            z: to.pos[2],
+        };
+        let mut g = self.inner.lock().unwrap();
+        let Some(e) = g.players.get_mut(&id) else {
+            return;
+        };
+        e.teleport_id = e.teleport_id.wrapping_add(1);
+        e.acks.queue(e.teleport_id, to.pos);
+        e.life.fall.placed(position.y);
+        e.position = Some(position.clone());
+        e.body = Some(dir(to.body));
+        e.look = Some(dir(to.head));
+        let transform = proto::ModelTransform {
+            position: Some(position),
+            body_orientation: Some(dir(to.body)),
+            look_orientation: Some(dir(to.head)),
+        };
+        let own = packet(
+            id::CLIENT_TELEPORT,
+            &proto::ClientTeleport {
+                teleport_id: e.teleport_id,
+                ignored_transform_fields: 0,
+                relative_transform_fields: 0,
+                model_transform: transform,
+                reset_velocity: true,
+            },
+        );
+        if let Ok(p) = own {
+            let _ = e.outbox.send(p);
+        }
+        // Others see it where it is now at the next tick (spec 32).
+    }
+
+    fn say(&self, id: i32, m: Msg) {
+        self.tell_msg(id, m);
+    }
+
+    fn open_page(&self, id: i32, page: &proto::CustomPage) {
+        Hub::open_page(self, id, crate::pages::Active::Warps, page);
+    }
+
+    fn update_page(&self, id: i32, page: &proto::CustomPage) {
+        Hub::update_page(self, id, page);
+    }
+
+    fn close_page(&self, id: i32) {
+        Hub::close_page(self, id);
+    }
+
+    fn may(&self, id: i32, node: &str) -> bool {
+        self.can(id, node)
+    }
+
+    fn notify(&self, id: i32, m: Msg) {
+        let n = proto::Notification {
+            message: Some(m.into_inner()),
+            icon: Some("teleportation".into()),
+            ..Default::default()
+        };
+        if let Ok(p) = packet(id::NOTIFICATION, &n) {
+            self.send(id, p);
+        }
+    }
+
+    fn top(&self, x: i32, z: i32) -> Option<i32> {
+        (0..crate::support::WORLD_HEIGHT)
+            .rev()
+            .find(|&y| self.opaque(self.block_in_world(x, y, z)))
     }
 }
 
@@ -5372,6 +6517,105 @@ fn falling_transform(f: &crate::falling::Falling) -> proto::ComponentUpdate {
             }),
         },
     }))
+}
+
+/// Where an entity of a player is: what its client reported, else where its
+/// entity was first shown.
+fn pos_of(e: &Entry) -> [f64; 3] {
+    let from_view = || {
+        e.view
+            .as_ref()?
+            .updates
+            .iter()
+            .flatten()
+            .find_map(|c| match c {
+                proto::ComponentUpdate::TransformUpdate(t) => t.transform.position.clone(),
+                _ => None,
+            })
+    };
+    e.position
+        .clone()
+        .or_else(from_view)
+        .map_or([0.0; 3], |p| [p.x, p.y, p.z])
+}
+
+/// The largest side of a player's hitbox, from its model (spec 33).
+fn thickness_of(view: &proto::EntityUpdate) -> f64 {
+    view.updates
+        .iter()
+        .flatten()
+        .find_map(|c| match c {
+            proto::ComponentUpdate::ModelUpdate(m) => m.model.as_ref()?.hitbox.as_ref(),
+            _ => None,
+        })
+        .map_or(1.8, |h| {
+            [h.max_x - h.min_x, h.max_y - h.min_y, h.max_z - h.min_z]
+                .into_iter()
+                .fold(0.0f32, f32::max) as f64
+        })
+}
+
+/// A player's components in the order the official tracker sends them to
+/// other players (spec 33); a skin that was never set is not sent.
+fn sort_for_viewers(view: &mut proto::EntityUpdate) {
+    use proto::ComponentUpdate as C;
+    let Some(parts) = view.updates.as_mut() else {
+        return;
+    };
+    parts.retain(|c| !matches!(c, C::PlayerSkinUpdate(s) if s.skin.is_none()));
+    let rank = |c: &C| match c {
+        C::ModelUpdate(_) => 0,
+        C::NameplateUpdate(_) => 1,
+        C::InvulnerableUpdate(_) => 2,
+        C::HitboxCollisionUpdate(_) => 3,
+        C::EquipmentUpdate(_) => 4,
+        C::UIComponentsUpdate(_) => 5,
+        C::MovementStatesUpdate(_) => 6,
+        C::EntityStatsUpdate(_) => 7,
+        C::EntityEffectsUpdate(_) => 8,
+        C::TransformUpdate(_) => 9,
+        _ => 10,
+    };
+    parts.sort_by_key(rank);
+}
+
+/// An item on its way to a player as clients first hear of it.
+fn flight_entity(nid: i32, f: &crate::items::Flight) -> proto::EntityUpdate {
+    proto::EntityUpdate {
+        network_id: nid,
+        removed: None,
+        updates: Some(vec![
+            item_update(&f.stack),
+            proto::ComponentUpdate::IntangibleUpdate(Box::default()),
+            transform_update(f.pos),
+        ]),
+    }
+}
+
+/// What viewers first learn of a player's movement: what its entity update
+/// (`view`) says, and the movement states it has.
+fn sent_of(view: &proto::EntityUpdate, e: &Entry) -> crate::movement::Sent {
+    let (mut position, mut body, mut look) = (None, None, None);
+    let mut movement = proto::MovementStates::default();
+    for c in view.updates.iter().flatten() {
+        match c {
+            proto::ComponentUpdate::TransformUpdate(t) => {
+                position = t.transform.position.clone();
+                body = t.transform.body_orientation.clone();
+                look = t.transform.look_orientation.clone();
+            }
+            proto::ComponentUpdate::MovementStatesUpdate(m) => {
+                movement = m.movement_states.clone();
+            }
+            _ => {}
+        }
+    }
+    crate::movement::Sent::new(
+        position.or(e.position.clone()),
+        body.or(e.body.clone()),
+        look.or(e.look.clone()),
+        movement,
+    )
 }
 
 fn item_update(st: &Stack) -> proto::ComponentUpdate {
@@ -5491,24 +6735,354 @@ mod tests {
     }
 
     #[test]
-    fn tp_relative_and_pos() {
+    fn the_gameplay_command_switches_rules_and_tells_players_the_time() {
+        const WORLD: &str = "worldName=default";
+        let table = crate::gather::Table::parse("W Default 1 1 1 -\nW Hub 0 0 0 -\n");
+        let settings = |day: i32| {
+            let mut b = Vec::new();
+            proto::UpdateTimeSettings {
+                daytime_duration_seconds: day,
+                nighttime_duration_seconds: 1152,
+                total_moon_phases: 5,
+                time_paused: false,
+            }
+            .encode(&mut b)
+            .unwrap();
+            b
+        };
+        let extras = [
+            ("time_settings:Default".to_owned(), settings(1728)),
+            ("time_settings:Hub".to_owned(), settings(100)),
+        ];
+        let gameplay = crate::gameplay::Gameplay::new(&extras, "Default", &table);
+        let hub = Hub::default().with_gather(table).with_gameplay(gameplay);
+        let (a, mut ra) = hub.join("Ana", uuid::Uuid::from_u128(1));
+        let (_b, mut rb) = hub.join("Bia", uuid::Uuid::from_u128(2));
+        hub.inner
+            .lock()
+            .unwrap()
+            .players
+            .get_mut(&a)
+            .unwrap()
+            .in_world = true;
+        texts(&mut ra);
+        texts(&mut rb);
+        assert!(hub.gameplay.lock().unwrap().rules().placement);
+        let run = |line: &str| {
+            hub.chat(a, &chat(line)).unwrap();
+            hub.run_commands();
+        };
+        // The clock's first tick takes the settings in effect as the ones
+        // the players have.
+        hub.time_step(&hub.inner.lock().unwrap(), 0.0, &mut Outgoing::default());
+        run("/world settings gameplayconfig set hub");
+        // Stored as typed, answered to the sender only, rules at once.
+        let reply = texts(&mut ra);
+        assert_eq!(reply.len(), 1);
+        assert!(reply[0].contains(WORLD) && reply[0].contains("newValue=hub"));
+        assert!(reply[0].contains("oldValue=Default"));
+        assert!(texts(&mut rb).is_empty());
+        assert!(!hub.gameplay.lock().unwrap().rules().placement);
+        // The time settings go to the players in the world, once.
+        let mut out = Outgoing::default();
+        hub.time_step(&hub.inner.lock().unwrap(), 0.0, &mut out);
+        assert_eq!(out.to.len(), 1);
+        assert_eq!(
+            out.to[0].1,
+            (
+                crate::join::settings_id::UPDATE_TIME_SETTINGS,
+                settings(100)
+            )
+        );
+        let mut out = Outgoing::default();
+        hub.time_step(&hub.inner.lock().unwrap(), 0.0, &mut out);
+        assert!(out.to.is_empty());
+        run("/world settings gameplayconfig");
+        assert!(texts(&mut ra)[0].contains("currentValue=hub"));
+        run("/world settings gameplayconfig reset");
+        let reply = texts(&mut ra);
+        assert!(reply[0].contains("newValue=Default") && reply[0].contains("oldValue=hub"));
+        assert!(reply[0].starts_with("server.commands.world.settings.displaySetDefault"));
+        assert!(hub.gameplay.lock().unwrap().rules().placement);
+    }
+
+    #[test]
+    fn tp_moves_the_player_and_relative_words_follow_it() {
         let hub = Hub::default();
         let (a, mut ra) = hub.join("Ana", uuid::Uuid::from_u128(1));
-        hub.chat(a, &chat("/tp ~ 10 ~")).unwrap();
-        hub.run_commands();
-        assert_eq!(
-            texts(&mut ra).last().unwrap(),
-            "Usage: /tp <x> <y> <z> (numbers, or ~ for relative)"
-        );
+        // The player stands somewhere before it is moved.
+        let m = proto::ClientMovement {
+            absolute_position: Some(proto::Position {
+                x: 10.0,
+                y: 20.0,
+                z: 30.0,
+            }),
+            ..Default::default()
+        };
+        hub.movement(a, &packet(id::CLIENT_MOVEMENT, &m).unwrap().1)
+            .unwrap();
+        texts(&mut ra);
+        // Absolute: a `ClientTeleport` and the answer.
         hub.chat(a, &chat("/tp 1 2 3")).unwrap();
         hub.run_commands();
-        assert_eq!(texts(&mut ra), ["#109", "Teleported to 1.0 2.0 3.0"]);
+        let got = texts(&mut ra);
+        assert_eq!(got.len(), 2, "{got:?}");
+        assert_eq!(got[0], "#109");
+        assert!(got[1].starts_with("server.commands.teleport.teleportedToCoordinates"));
+        let p = hub.position(a).unwrap();
+        assert_eq!((p.x, p.y, p.z), (1.0, 2.0, 3.0));
+        // Relative to where the player is now.
         hub.chat(a, &chat("/tp ~5 ~ ~-1")).unwrap();
         hub.run_commands();
-        assert_eq!(texts(&mut ra), ["#109", "Teleported to 6.0 2.0 2.0"]);
+        texts(&mut ra);
+        let p = hub.position(a).unwrap();
+        assert_eq!((p.x, p.y, p.z), (6.0, 2.0, 2.0));
+        // Words that are no coordinates move nobody.
+        hub.chat(a, &chat("/tp 1 abc 3")).unwrap();
+        hub.run_commands();
+        let got = texts(&mut ra);
+        assert_eq!(got.len(), 1, "{got:?}");
+        assert!(got[0].starts_with("server.commands.parsing"));
+        let p = hub.position(a).unwrap();
+        assert_eq!((p.x, p.y, p.z), (6.0, 2.0, 2.0));
+        // `/pos` still answers with the position.
         hub.chat(a, &chat("/pos")).unwrap();
         hub.run_commands();
         assert_eq!(texts(&mut ra), ["You are at 6.0 2.0 2.0"]);
+    }
+
+    #[test]
+    fn refused_active_slot_disconnects_unless_the_safety_net_is_on() {
+        let disc =
+            <aerie_protocol::packets::ServerDisconnect as aerie_protocol::packets::Outgoing>::ID;
+        let ask = |hub: &Hub, id: i32, section: i32, slot: i32| {
+            let m = proto::SetActiveSlot {
+                inventory_section_id: section,
+                active_slot: slot,
+            };
+            hub.set_active_slot(id, &packet(id::SET_ACTIVE_SLOT, &m).unwrap().1)
+                .unwrap();
+        };
+        let ids = |r: &mut mpsc::UnboundedReceiver<Packet>| {
+            let mut v = Vec::new();
+            while let Ok((i, _)) = r.try_recv() {
+                v.push(i);
+            }
+            v
+        };
+        // As the official server: the hotbar, out of range, already active.
+        let hub = Hub::default();
+        let (a, mut ra) = hub.join("Ana", uuid::Uuid::from_u128(1));
+        ids(&mut ra);
+        for (section, slot) in [
+            (inventory::HOTBAR, 2),
+            (inventory::UTILITY, 9),
+            (inventory::UTILITY, -1),
+            (-42, 0),
+        ] {
+            ask(&hub, a, section, slot);
+            assert_eq!(ids(&mut ra), vec![disc], "{section}/{slot}");
+        }
+        // A valid change is taken quietly.
+        ask(&hub, a, inventory::UTILITY, 1);
+        assert!(ids(&mut ra).is_empty());
+        // Safety net: told its slot again, or nothing, until it keeps going.
+        let hub = Hub::default().with_safety_net(true);
+        let (b, mut rb) = hub.join("Bia", uuid::Uuid::from_u128(2));
+        ids(&mut rb);
+        ask(&hub, b, inventory::UTILITY, 9);
+        assert_eq!(ids(&mut rb), vec![id::SET_ACTIVE_SLOT]);
+        ask(&hub, b, inventory::UTILITY, -1);
+        assert!(ids(&mut rb).is_empty());
+        for _ in 0..SAFETY_MAX_STRIKES - 2 {
+            ask(&hub, b, inventory::HOTBAR, 3);
+        }
+        assert!(!ids(&mut rb).contains(&disc));
+        ask(&hub, b, inventory::HOTBAR, 3);
+        assert_eq!(ids(&mut rb).last(), Some(&disc));
+    }
+
+    #[test]
+    fn movement_reaches_others_once_per_tick_when_it_changed() {
+        let hub = Hub::default();
+        let (a, mut ra) = hub.join("Ana", uuid::Uuid::from_u128(1));
+        let (b, mut rb) = hub.join("Bia", uuid::Uuid::from_u128(2));
+        for who in [a, b] {
+            let view = proto::EntityUpdate {
+                network_id: who,
+                removed: None,
+                updates: Some(Vec::new()),
+            };
+            hub.enter_world(who, view).unwrap();
+        }
+        let go = |x: f64| {
+            let m = proto::ClientMovement {
+                absolute_position: Some(proto::Position { x, y: 70.0, z: 0.0 }),
+                ..Default::default()
+            };
+            hub.movement(a, &packet(id::CLIENT_MOVEMENT, &m).unwrap().1)
+                .unwrap();
+        };
+        let updates = |r: &mut mpsc::UnboundedReceiver<Packet>| {
+            texts(r).iter().filter(|t| *t == "#161").count()
+        };
+        hub.tick();
+        updates(&mut ra);
+        updates(&mut rb);
+        // Three reports in one tick: one update, for the other player only.
+        go(1.0);
+        go(2.0);
+        go(3.0);
+        assert_eq!(updates(&mut rb), 0);
+        hub.tick();
+        assert_eq!(updates(&mut rb), 1);
+        assert_eq!(updates(&mut ra), 0);
+        // The same place again says nothing.
+        go(3.0);
+        hub.tick();
+        assert_eq!(updates(&mut rb), 0);
+    }
+
+    /// Two players in the world at the given x positions (y 70, z 0), and
+    /// what each has been sent since.
+    fn apart(xs: [f64; 2]) -> (Hub, [i32; 2], [mpsc::UnboundedReceiver<Packet>; 2]) {
+        apart_in(Hub::default(), xs)
+    }
+
+    fn apart_in(hub: Hub, xs: [f64; 2]) -> (Hub, [i32; 2], [mpsc::UnboundedReceiver<Packet>; 2]) {
+        let (a, ra) = hub.join("Ana", uuid::Uuid::from_u128(1));
+        let (b, rb) = hub.join("Bia", uuid::Uuid::from_u128(2));
+        for (who, x) in [a, b].into_iter().zip(xs) {
+            move_to(&hub, who, x);
+            let view = proto::EntityUpdate {
+                network_id: who,
+                removed: None,
+                updates: Some(Vec::new()),
+            };
+            hub.enter_world(who, view).unwrap();
+        }
+        (hub, [a, b], [ra, rb])
+    }
+
+    fn move_to(hub: &Hub, who: i32, x: f64) {
+        let m = proto::ClientMovement {
+            absolute_position: Some(proto::Position { x, y: 70.0, z: 0.0 }),
+            ..Default::default()
+        };
+        hub.movement(who, &packet(id::CLIENT_MOVEMENT, &m).unwrap().1)
+            .unwrap();
+    }
+
+    /// The entities each `EntityUpdates` this player got named: spawned or
+    /// updated ids, and removed ids.
+    fn entity_news(rx: &mut mpsc::UnboundedReceiver<Packet>) -> (Vec<i32>, Vec<i32>) {
+        let (mut seen, mut gone) = (Vec::new(), Vec::new());
+        while let Ok((i, p)) = rx.try_recv() {
+            if i == id::ENTITY_UPDATES {
+                let (m, _) = proto::EntityUpdates::decode(&p, 0).unwrap();
+                seen.extend(m.updates.into_iter().flatten().map(|u| u.network_id));
+                gone.extend(m.removed.into_iter().flatten());
+            }
+        }
+        (seen, gone)
+    }
+
+    #[test]
+    fn players_far_apart_are_not_sent_to_each_other() {
+        let (hub, [a, b], [mut ra, mut rb]) = apart([0.0, 1000.0]);
+        // Each got its own entity when it entered, nothing of the other.
+        assert_eq!(entity_news(&mut ra), (vec![a], vec![]));
+        assert_eq!(entity_news(&mut rb), (vec![b], vec![]));
+        hub.tick();
+        hub.tick();
+        assert_eq!(entity_news(&mut ra), (vec![], vec![]));
+        assert_eq!(entity_news(&mut rb), (vec![], vec![]));
+    }
+
+    #[test]
+    fn players_in_view_see_each_other_when_entering() {
+        let (_hub, [a, b], [mut ra, mut rb]) = apart([0.0, 100.0]);
+        assert_eq!(entity_news(&mut ra), (vec![a, b], vec![]));
+        assert_eq!(entity_news(&mut rb), (vec![b, a], vec![]));
+    }
+
+    #[test]
+    fn a_player_enters_and_leaves_view_a_tick_after_it_moved() {
+        let (hub, [a, b], [mut ra, mut rb]) = apart([0.0, 1000.0]);
+        entity_news(&mut ra);
+        entity_news(&mut rb);
+        hub.tick();
+        // Bia steps inside the view: the tracker still works from where she
+        // was, so nothing yet; the next tick sends her in full.
+        move_to(&hub, b, 100.0);
+        hub.tick();
+        assert_eq!(entity_news(&mut ra), (vec![], vec![]));
+        hub.tick();
+        assert_eq!(entity_news(&mut ra), (vec![b], vec![]));
+        assert_eq!(entity_news(&mut rb), (vec![a], vec![]));
+        // Then she walks out of it: the move itself is sent, and the tick
+        // after that she is removed.
+        move_to(&hub, b, 1000.0);
+        hub.tick();
+        assert_eq!(entity_news(&mut ra), (vec![b], vec![]));
+        hub.tick();
+        assert_eq!(entity_news(&mut ra), (vec![], vec![b]));
+        assert_eq!(entity_news(&mut rb), (vec![], vec![a]));
+        hub.tick();
+        assert_eq!(entity_news(&mut ra), (vec![], vec![]));
+    }
+
+    #[test]
+    fn the_view_radius_a_client_asks_for_decides_who_is_in_view() {
+        let (hub, [a, b], [mut ra, mut rb]) = apart([0.0, 100.0]);
+        hub.tick();
+        entity_news(&mut ra);
+        entity_news(&mut rb);
+        // Two chunks (64 blocks): Bia, 100 away, drops out of Ana's view;
+        // Ana, still within Bia's, stays in hers.
+        hub.set_view_radius(a, 64);
+        hub.tick();
+        assert_eq!(entity_news(&mut ra), (vec![], vec![b]));
+        assert_eq!(entity_news(&mut rb), (vec![], vec![]));
+        // Rounded up to whole chunks: 97 blocks asks for 128.
+        hub.set_view_radius(a, 97);
+        hub.tick();
+        assert_eq!(entity_news(&mut ra), (vec![b], vec![]));
+    }
+
+    #[test]
+    fn the_server_limit_caps_the_radius_a_client_asks_for() {
+        // 3 chunks (96 blocks) at most: Bia, 100 away, is out of view
+        // however much Ana asks for.
+        let hub = Hub::default().with_max_view_radius(3);
+        let (hub, [a, b], [mut ra, _rb]) = apart_in(hub, [0.0, 100.0]);
+        hub.set_view_radius(a, 1024);
+        hub.tick();
+        assert_eq!(entity_news(&mut ra), (vec![a], vec![]));
+        move_to(&hub, b, 95.0);
+        hub.tick();
+        hub.tick();
+        assert_eq!(entity_news(&mut ra), (vec![b], vec![]));
+    }
+
+    #[test]
+    fn leaving_removes_the_player_only_for_those_who_were_sent_it() {
+        let (hub, [a, b], [mut ra, mut rb]) = apart([0.0, 100.0]);
+        let (c, mut rc) = hub.join("Cai", uuid::Uuid::from_u128(3));
+        move_to(&hub, c, 5000.0);
+        let view = proto::EntityUpdate {
+            network_id: c,
+            removed: None,
+            updates: Some(Vec::new()),
+        };
+        hub.enter_world(c, view).unwrap();
+        entity_news(&mut ra);
+        entity_news(&mut rb);
+        entity_news(&mut rc);
+        hub.leave(b);
+        assert_eq!(entity_news(&mut ra), (vec![], vec![b]));
+        assert_eq!(entity_news(&mut rc), (vec![], vec![]));
+        let _ = a;
     }
 
     #[test]
@@ -5571,6 +7145,119 @@ mod tests {
             ]
         );
         assert_eq!(hub.names(), ["Bia"]);
+    }
+    fn guarded(allow_op: bool) -> Hub {
+        let access = crate::permissions::Access::in_memory(crate::commands::virtual_groups());
+        Hub::default().with_access(access, allow_op)
+    }
+
+    #[test]
+    fn commands_are_refused_without_the_group() {
+        const NO: &str = "server.commands.parsing.error.noPermissionForCommand";
+        let hub = guarded(true);
+        let (a, mut ra) = hub.join("Ana", uuid::Uuid::from_u128(1));
+        texts(&mut ra);
+        for line in ["/block set 1 2 3 Rock_Stone", "/kick Ana", "/gamemode c"] {
+            hub.chat(a, &chat(line)).unwrap();
+            hub.run_commands();
+            assert_eq!(texts(&mut ra), [NO], "{line}");
+        }
+        hub.chat(a, &chat("/who")).unwrap();
+        hub.run_commands();
+        assert_ne!(texts(&mut ra), [NO]);
+        // `/op self` makes her an operator, and the command then runs.
+        hub.chat(a, &chat("/op self")).unwrap();
+        hub.run_commands();
+        assert_eq!(texts(&mut ra), ["server.commands.op.self.added"]);
+        hub.chat(a, &chat("/gamemode c")).unwrap();
+        hub.run_commands();
+        assert_ne!(texts(&mut ra), [NO]);
+        hub.chat(a, &chat("/op self")).unwrap();
+        hub.run_commands();
+        assert_eq!(texts(&mut ra), ["server.commands.op.self.removed"]);
+    }
+
+    #[test]
+    fn op_self_only_explains_without_the_flag() {
+        let hub = guarded(false);
+        let (a, mut ra) = hub.join("Ana", uuid::Uuid::from_u128(1));
+        texts(&mut ra);
+        hub.chat(a, &chat("/op self")).unwrap();
+        hub.run_commands();
+        assert_eq!(
+            texts(&mut ra),
+            [
+                "server.commands.op.self.multiplayerTip launchArg=--allow-op permissionFile=permissions.json uuidCommand=uuid"
+            ]
+        );
+    }
+
+    #[test]
+    fn op_add_remove_and_kick() {
+        let hub = guarded(true);
+        let (a, mut ra) = hub.join("Ana", uuid::Uuid::from_u128(1));
+        let (_b, mut rb) = hub.join("Bia", uuid::Uuid::from_u128(2));
+        let run = |line: &str| {
+            hub.chat(a, &chat(line)).unwrap();
+            hub.run_commands();
+        };
+        run("/op self");
+        texts(&mut ra);
+        texts(&mut rb);
+        run("/op add bia");
+        assert_eq!(texts(&mut ra), ["server.commands.op.added username=[Bia]"]);
+        assert_eq!(texts(&mut rb), ["server.commands.op.added.target"]);
+        run("/op add Bia");
+        assert_eq!(
+            texts(&mut ra),
+            ["server.commands.op.already username=[Bia]"]
+        );
+        run("/op remove Bia");
+        assert_eq!(
+            texts(&mut ra),
+            ["server.commands.op.removed username=[Bia]"]
+        );
+        texts(&mut rb);
+        run("/op remove Bia");
+        assert_eq!(texts(&mut ra), ["server.commands.op.notOp username=[Bia]"]);
+        run("/kick Bia");
+        assert_eq!(
+            texts(&mut ra),
+            ["server.commands.kick.success username=Bia"]
+        );
+        // The kicked player is sent a disconnect.
+        let (i, _) = rb.try_recv().unwrap();
+        assert_eq!(
+            i,
+            <aerie_protocol::packets::ServerDisconnect as aerie_protocol::packets::Outgoing>::ID
+        );
+    }
+
+    #[test]
+    fn maxplayers_tells_and_sets_the_limit() {
+        let hub = guarded(true).with_max_players(20);
+        let (a, mut ra) = hub.join("Ana", uuid::Uuid::from_u128(1));
+        let run = |line: &str| {
+            hub.chat(a, &chat(line)).unwrap();
+            hub.run_commands();
+        };
+        run("/op self");
+        texts(&mut ra);
+        run("/maxplayers");
+        assert_eq!(
+            texts(&mut ra),
+            ["server.commands.maxplayers.get maxPlayers=20"]
+        );
+        run("/maxplayers --amount=3");
+        assert_eq!(
+            texts(&mut ra),
+            ["server.commands.maxplayers.set maxPlayers=3"]
+        );
+        assert_eq!(hub.max_players(), 3);
+        run("/maxplayers --amount=0");
+        assert_eq!(texts(&mut ra), ["server.commands.maxplayers.setInfinite"]);
+        run("/maxplayers");
+        assert_eq!(texts(&mut ra), ["server.commands.maxplayers.getInfinite"]);
     }
 }
 
@@ -5836,6 +7523,33 @@ impl ChainHost<'_> {
     fn player(&self) -> Option<&Entry> {
         self.g.players.get(&self.pid)
     }
+
+    /// A `LearnRecipe` step (spec 09): learns what the held item teaches
+    /// and tells the player, as `/recipe learn` does.
+    /// False (the step fails) when nothing was learned.
+    fn learn_recipe(&mut self, ctx: &crate::chains::Ctx) -> bool {
+        let hub = self.hub;
+        let Some(e) = self.g.players.get_mut(&self.pid) else {
+            return false;
+        };
+        let learned = ctx.held.as_deref().and_then(|h| hub.book.learns(h));
+        let (msg, changed) = crate::crafting::learn_reply(&hub.book, &mut e.known, learned);
+        if changed {
+            hub.save_known(e.uuid, &e.known);
+            if let Ok(p) = packet(
+                crate::join::settings_id::UPDATE_KNOWN_RECIPES,
+                &proto::UpdateKnownRecipes {
+                    known: Some(hub.book.known_recipes(&e.known)),
+                },
+            ) {
+                let _ = e.outbox.send(p);
+            }
+        }
+        if let Ok(p) = msg.packet() {
+            let _ = e.outbox.send(p);
+        }
+        changed
+    }
 }
 
 impl crate::chains::Host for ChainHost<'_> {
@@ -5960,7 +7674,7 @@ impl crate::chains::Host for ChainHost<'_> {
     ) -> bool {
         // The world's gameplay configuration may forbid gathering and
         // breaking (spec 12): the chain fails.
-        let world = &self.hub.gather.world;
+        let world = self.hub.gameplay.lock().unwrap().rules().clone();
         if !(if harvest {
             world.gathering
         } else {
@@ -5990,13 +7704,21 @@ impl crate::chains::Host for ChainHost<'_> {
             .use_door(self.g, self.ground, self.out, self.pid, pos, horizontal)
     }
 
-    fn other(&mut self, ty: &str, ctx: &crate::chains::Ctx) {
+    fn damage_entity(&mut self, damage: &serde_json::Value, ctx: &crate::chains::Ctx) -> bool {
+        self.hub.melee(self.g, self.pid, damage, ctx, self.out)
+    }
+
+    fn other(&mut self, ty: &str, ctx: &crate::chains::Ctx) -> bool {
+        if ty == "LearnRecipe" {
+            return self.learn_recipe(ctx);
+        }
         // A block's own interaction that opens something: benches.
         if ty.starts_with("Open")
             && let Some(at) = ctx.target_block
         {
             self.out.uses.push((self.pid, at));
         }
+        true
     }
 
     fn cancel(&mut self, chain: i32, fork: Option<proto::ForkedChainId>) {
@@ -6157,36 +7879,19 @@ impl crate::chains::Host for ChainHost<'_> {
         }
     }
 
-    fn apply_effect(&mut self, effect: i32, duration: Option<f32>) {
-        let (book, types) = (&self.hub.effects, &self.hub.stat_types);
-        let Some(e) = self.g.players.get_mut(&self.pid) else {
-            return;
-        };
-        let who = StatWho {
-            creative: e.creative,
-            sprinting: e.sprinting,
-            gliding: e.gliding,
-        };
-        let ok = book
-            .get(effect)
-            .is_some_and(|x| e.stats.met(types, &who, &x.conditions));
-        if e.effects.add(book, effect, duration, ok) {
-            e.mods_dirty = true;
-        }
+    fn apply_effect(&mut self, on: Option<i32>, effect: i32, duration: Option<f32>) {
+        self.hub
+            .effect_on(self.g, on.unwrap_or(self.pid), effect, duration);
     }
 
-    fn has_effect(&self, effect: i32) -> bool {
-        self.player().is_some_and(|e| e.effects.has(effect))
+    fn has_effect(&self, on: Option<i32>, effect: i32) -> bool {
+        self.hub
+            .has_effect_on(self.g, on.unwrap_or(self.pid), effect)
     }
 
-    fn clear_effect(&mut self, effect: i32) {
-        let Some(how) = self.hub.effects.get(effect).map(|x| x.removal) else {
-            return;
-        };
-        if let Some(e) = self.g.players.get_mut(&self.pid) {
-            e.effects.remove(effect, how);
-            e.mods_dirty = true;
-        }
+    fn clear_effect(&mut self, on: Option<i32>, effect: i32) {
+        self.hub
+            .clear_effect_on(self.g, on.unwrap_or(self.pid), effect);
     }
 
     fn stat(&self, index: i32) -> Option<(f32, f32, f32)> {
@@ -6230,6 +7935,10 @@ impl crate::chains::Host for ChainHost<'_> {
 
     fn network_id(&self) -> i32 {
         self.pid
+    }
+
+    fn body(&self, id: i32) -> Option<crate::hitzone::Body> {
+        self.hub.body_of(self.g, id)
     }
 }
 
@@ -6452,7 +8161,15 @@ impl Hub {
                     .map(|b| b.id.clone())
             };
             if bench_of(id).is_none() || bench_of(id) != bench_of(old) {
-                self.drop_processing(g, (x, y, z), out);
+                self.drop_processing(g, ground, (x, y, z), out);
+            }
+        }
+        // A bench block replaced by anything but one of its own states
+        // drops what upgrading it took (spec 09).
+        if g.benches.contains_key(&(x, y, z)) {
+            let item = |b: i32| self.rules.block(b).and_then(|b| b.item.clone());
+            if item(id).is_none() || item(id) != item(old) {
+                self.drop_bench(g, (x, y, z), out);
             }
         }
         // A container replaced by anything but one of its own states
@@ -6460,8 +8177,23 @@ impl Hub {
         if g.containers.contains_key(&(x, y, z)) {
             let base = |b: i32| self.rules.container(b).map(|(_, base)| base.key.clone());
             if base(id).is_none() || base(id) != base(old) {
-                self.drop_container(g, (x, y, z), out);
+                self.drop_container(g, ground, (x, y, z), out);
             }
+        }
+        // Windows open on this block stay only while it is the same block
+        // (spec 21).
+        let watching: Vec<i32> = g
+            .players
+            .iter()
+            .filter(|(_, e)| {
+                e.window
+                    .as_ref()
+                    .is_some_and(|w| w.block.as_ref().is_some_and(|(_, at)| *at == (x, y, z)))
+            })
+            .map(|(pid, _)| *pid)
+            .collect();
+        for pid in watching {
+            self.validate_window_in(g, ground, pid, out);
         }
         // The old block's other parts go (spec 10, fillers).
         if old != 0 {
@@ -6583,6 +8315,7 @@ impl Hub {
         } else {
             old_top
         };
+        g.lit.changed((x, y, z), old_top, new_top);
         if new_top != old_top {
             g.tops.insert((x, z), new_top);
             g.heights
@@ -6684,13 +8417,19 @@ impl Hub {
             Some(t) => (now - t).as_secs_f32(),
             None => crate::items::DT,
         };
+        // `/time dilation` scales the whole tick.
+        let dt = dt * self.time_scale();
         self.world_step(|hub, g, ground, out| {
+            hub.time_step(g, dt, out);
+            hub.worn_armor_step(g);
             hub.send_player_updates(g, out);
             g.in_tick = true;
             // Effects tick before the chains that may add new ones; their
             // updates go out after.
             hub.effects_step(g, dt);
             hub.chains_step(g, ground, dt, out);
+            hub.npc_chains_step(g, ground, dt, out);
+            hub.hurt_step(g, dt, out);
             hub.effects_updates(g);
             let todo = std::mem::take(&mut g.ticking);
             for (sec, index) in todo {
@@ -6700,12 +8439,15 @@ impl Hub {
             // this tick's block changes, ahead of its window.
             hub.processing_step(g, ground, dt, out);
             hub.falling_step(g, ground, dt, out);
+            // The queues too: a bench's block state they change goes out
+            // with the tick's block changes.
+            hub.crafting_step(g, ground, dt, out);
             hub.flush(g, ground, out);
             hub.health_step(g, dt, out);
             hub.stats_step(g, dt);
             hub.nameplate_step(g);
+            hub.movement_step(g);
             hub.items_step(g, ground, dt, out);
-            hub.crafting_step(g, ground, dt, out);
             hub.send_player_updates(g, out);
             hub.playerlist_step(g, dt, out);
             g.in_tick = false;
@@ -6714,42 +8456,54 @@ impl Hub {
                 hub.save_states(g);
             }
         });
+        self.death_drops();
     }
 
     /// Every player's effects run one tick (spec 19): their stat changes,
     /// the ones that end, and the updates for viewers.
     fn effects_step(&self, g: &mut Inner, dt: f32) {
+        for e in g.players.values_mut() {
+            // Effects run once the player is in the world.
+            if e.view.is_some() {
+                self.effects_tick_player(e, dt);
+            }
+        }
+        self.npc_effects_step(g, dt);
+    }
+
+    fn effects_tick_player(&self, e: &mut Entry, dt: f32) {
         use crate::stats::Predictable::All;
         let types = &self.stat_types;
-        for e in g.players.values_mut() {
-            if !e.effects.is_empty() {
-                let who = StatWho {
-                    creative: e.creative,
-                    sprinting: e.sprinting,
-                    gliding: e.gliding,
+        if e.effects.is_empty() {
+            return;
+        }
+        let who = StatWho {
+            creative: e.creative,
+            sprinting: e.sprinting,
+            gliding: e.gliding,
+            alive: e.life.dead.is_none(),
+            since_damage: e.life.since_damage,
+        };
+        let Entry { effects, stats, .. } = e;
+        let mut changes = Vec::new();
+        let left = effects.tick(
+            &self.effects,
+            dt,
+            |x| stats.met(types, &who, &x.conditions),
+            |list, percent| changes.push((list.to_vec(), percent)),
+        );
+        for (list, percent) in changes {
+            for (i, amount) in list {
+                let Ok(i) = usize::try_from(i) else { continue };
+                let amount = match (percent, stats.max(i), stats.min(i)) {
+                    (true, Some(max), Some(min)) => amount * (max - min) / 100.0,
+                    _ => amount,
                 };
-                let Entry { effects, stats, .. } = e;
-                let mut changes = Vec::new();
-                let left = effects.tick(
-                    &self.effects,
-                    dt,
-                    |x| stats.met(types, &who, &x.conditions),
-                    |list, percent| changes.push((list.to_vec(), percent)),
-                );
-                for (list, percent) in changes {
-                    for (i, amount) in list {
-                        let Ok(i) = usize::try_from(i) else { continue };
-                        let amount = match (percent, stats.max(i), stats.min(i)) {
-                            (true, Some(max), Some(min)) => amount * (max - min) / 100.0,
-                            _ => amount,
-                        };
-                        stats.add(types, i, amount, All);
-                    }
-                }
-                if left {
-                    e.mods_dirty = true;
-                }
+                stats.add(types, i, amount, All);
             }
+        }
+        if left {
+            e.mods_dirty = true;
         }
     }
 
@@ -7345,6 +9099,10 @@ impl Hub {
                 .players
                 .iter()
                 .filter_map(|(pid, e)| {
+                    // The dead pick nothing up (spec 39).
+                    if e.life.dead.is_some() {
+                        return None;
+                    }
                     let p = e.position.as_ref()?;
                     let d2 = dist2([p.x, p.y, p.z], it.pos);
                     (d2 <= items::PICKUP_RADIUS * items::PICKUP_RADIUS).then_some((d2, *pid))
@@ -7363,6 +9121,7 @@ impl Hub {
                     bench: None,
                     processing: None,
                     container: false,
+                    diagram: None,
                 };
                 let order = e.prefs.order_for(inventory::Items::kind(&items, &it.item));
                 let left = e.inv.add_to(&items, &order, &it.stack());
@@ -7463,6 +9222,9 @@ impl Hub {
             }
             g.flights.insert(fid, f);
         }
+        self.npcs_step(g, ground, dt, &mut updates);
+        out.to.extend(std::mem::take(&mut g.npc_sends));
+        self.npc_stat_updates(g, &mut updates);
         // What clients see of the falling blocks.
         let falling_moved = std::mem::take(&mut g.falling_moved);
         for (nid, f) in g.falling.iter_mut() {
@@ -7504,7 +9266,9 @@ impl Hub {
                 });
             }
         }
-        let gone = std::mem::take(&mut g.gone);
+        // Ids that left the world need no list: whoever was sent one
+        // stops knowing it when it is no longer in view.
+        g.gone.clear();
         if let Ok(p) = packet(
             crate::join::settings_id::NETWORK_TICK,
             &proto::NetworkTick {
@@ -7515,23 +9279,19 @@ impl Hub {
             out.all.push(p);
         }
         let stat_updates = std::mem::take(&mut g.stat_updates);
+        let only_for = std::mem::take(&mut g.only_for);
         let marker_gone = std::mem::take(&mut g.marker_gone);
-        if stat_updates.is_empty() && marker_gone.is_empty() {
-            if (!updates.is_empty() || !gone.is_empty())
-                && let Ok(p) = packet(
-                    id::ENTITY_UPDATES,
-                    &proto::EntityUpdates {
-                        removed: (!gone.is_empty()).then_some(gone),
-                        updates: (!updates.is_empty()).then_some(updates),
-                    },
-                )
-            {
-                out.all.push(p);
-            }
-            return;
-        }
-        // Stats changed: each player gets its own stats in full and the
-        // others' shared stats, with the tick's other entity updates.
+        let moves = std::mem::take(&mut g.moves);
+        // Who is in view, from where everything was a tick ago (spec 33).
+        let subjects = self.subjects(g);
+        let seen: Vec<crate::visibility::Subject> = subjects
+            .iter()
+            .map(|s| crate::visibility::Subject {
+                at: g.snap.get(&s.id).copied().unwrap_or(s.at),
+                ..*s
+            })
+            .collect();
+        let lod = crate::visibility::LOD_RATIO;
         let viewers: Vec<i32> = g
             .players
             .iter()
@@ -7539,9 +9299,47 @@ impl Hub {
             .map(|(i, _)| *i)
             .collect();
         for viewer in viewers {
-            let mut mine = updates.clone();
+            let Some(me) = seen.iter().find(|s| s.id == viewer) else {
+                continue;
+            };
+            let radius = g.players.get(&viewer).map_or(0.0, |e| self.radius_of(e));
+            let in_sight = crate::visibility::visible(me.at, radius, lod, &seen);
+            let tracked = g
+                .players
+                .get_mut(&viewer)
+                .map(|e| std::mem::take(&mut e.tracked))
+                .unwrap_or_default();
+            let (removed, arrived) = crate::visibility::changes(&tracked, &in_sight);
+            let mut mine: Vec<proto::EntityUpdate> = Vec::new();
+            // Entities that have just come into view are sent in full, in
+            // the place of their first change; the rest as they changed.
+            let mut spawned: std::collections::BTreeSet<i32> = Default::default();
+            let mut keep = |mine: &mut Vec<proto::EntityUpdate>, u: proto::EntityUpdate| {
+                let n = u.network_id;
+                if !in_sight.contains(&n) {
+                    return;
+                }
+                if tracked.contains(&n) {
+                    mine.push(u);
+                } else if spawned.insert(n)
+                    && let Some(full) = self.entity_full(g, n, viewer)
+                {
+                    mine.push(full);
+                }
+            };
+            for u in &updates {
+                keep(&mut mine, u.clone());
+            }
+            // The others' movement, in one update each (never its own).
+            for m in moves.iter().filter(|m| m.network_id != viewer) {
+                keep(&mut mine, m.clone());
+            }
             // A marker joins the next update of its player (spec 30).
             let mut held: Option<(i32, proto::ComponentUpdate)> = None;
+            // A player's changes of the tick go out in one update, its
+            // stats ahead of its effects (as the official tracker sends
+            // them); `grouped`: where each player's update is in `mine`.
+            let mut grouped: BTreeMap<i32, usize> = BTreeMap::new();
             for (pid, audience, u) in &stat_updates {
                 let sees = match audience {
                     Audience::Own => *pid == viewer,
@@ -7553,56 +9351,185 @@ impl Hub {
                 }
                 let mut parts = vec![u.clone()];
                 if matches!(u, proto::ComponentUpdate::InvulnerableUpdate(_)) {
-                    mine.extend(held.replace((*pid, u.clone())).map(|(p, m)| {
-                        proto::EntityUpdate {
-                            network_id: p,
-                            removed: None,
-                            updates: Some(vec![m]),
-                        }
-                    }));
+                    if let Some((p, m)) = held.replace((*pid, u.clone())) {
+                        keep(
+                            &mut mine,
+                            proto::EntityUpdate {
+                                network_id: p,
+                                removed: None,
+                                updates: Some(vec![m]),
+                            },
+                        );
+                    }
                     continue;
                 }
                 if let Some((p, m)) = held.take() {
                     if p == *pid {
                         parts.insert(0, m);
                     } else {
-                        mine.push(proto::EntityUpdate {
-                            network_id: p,
-                            removed: None,
-                            updates: Some(vec![m]),
-                        });
+                        keep(
+                            &mut mine,
+                            proto::EntityUpdate {
+                                network_id: p,
+                                removed: None,
+                                updates: Some(vec![m]),
+                            },
+                        );
                     }
                 }
-                mine.push(proto::EntityUpdate {
-                    network_id: *pid,
-                    removed: None,
-                    updates: Some(parts),
-                });
+                if let Some(list) = grouped
+                    .get(pid)
+                    .and_then(|&i| mine.get_mut(i))
+                    .and_then(|u| u.updates.as_mut())
+                {
+                    for c in parts {
+                        let stats = matches!(c, proto::ComponentUpdate::EntityStatsUpdate(_));
+                        let at = list
+                            .iter()
+                            .position(|x| {
+                                stats && matches!(x, proto::ComponentUpdate::EntityEffectsUpdate(_))
+                            })
+                            .unwrap_or(list.len());
+                        list.insert(at, c);
+                    }
+                    continue;
+                }
+                if tracked.contains(pid) && in_sight.contains(pid) {
+                    grouped.insert(*pid, mine.len());
+                }
+                keep(
+                    &mut mine,
+                    proto::EntityUpdate {
+                        network_id: *pid,
+                        removed: None,
+                        updates: Some(parts),
+                    },
+                );
             }
             if let Some((p, m)) = held {
-                mine.push(proto::EntityUpdate {
-                    network_id: p,
-                    removed: None,
-                    updates: Some(vec![m]),
-                });
+                keep(
+                    &mut mine,
+                    proto::EntityUpdate {
+                        network_id: p,
+                        removed: None,
+                        updates: Some(vec![m]),
+                    },
+                );
+            }
+            // What only this viewer gets: joined to the entity's update
+            // when it has one.
+            for (_, entity, c) in only_for.iter().filter(|o| o.0 == viewer) {
+                if !tracked.contains(entity) || !in_sight.contains(entity) {
+                    continue;
+                }
+                match mine.iter_mut().rev().find(|u| u.network_id == *entity) {
+                    // Queued at the hit: ahead of the stat changes the
+                    // tick's end adds.
+                    Some(u) => {
+                        let list = u.updates.get_or_insert_with(Vec::new);
+                        let at = list
+                            .iter()
+                            .position(|x| matches!(x, proto::ComponentUpdate::EntityStatsUpdate(_)))
+                            .unwrap_or(list.len());
+                        list.insert(at, c.clone());
+                    }
+                    None => mine.push(proto::EntityUpdate {
+                        network_id: *entity,
+                        removed: None,
+                        updates: Some(vec![c.clone()]),
+                    }),
+                }
             }
             for pid in &marker_gone {
-                mine.push(proto::EntityUpdate {
-                    network_id: *pid,
-                    removed: Some(vec![proto::ComponentUpdateType::INVULNERABLE]),
-                    updates: None,
-                });
+                keep(
+                    &mut mine,
+                    proto::EntityUpdate {
+                        network_id: *pid,
+                        removed: Some(vec![proto::ComponentUpdateType::INVULNERABLE]),
+                        updates: None,
+                    },
+                );
             }
-            if (!mine.is_empty() || !gone.is_empty())
+            // Anything else that came into view without a change of its
+            // own this tick.
+            for n in arrived {
+                if spawned.insert(n)
+                    && let Some(full) = self.entity_full(g, n, viewer)
+                {
+                    mine.push(full);
+                }
+            }
+            if let Some(e) = g.players.get_mut(&viewer) {
+                e.tracked = in_sight;
+            }
+            if (!mine.is_empty() || !removed.is_empty())
                 && let Ok(p) = packet(
                     id::ENTITY_UPDATES,
                     &proto::EntityUpdates {
-                        removed: (!gone.is_empty()).then_some(gone.clone()),
+                        removed: (!removed.is_empty()).then_some(removed),
                         updates: (!mine.is_empty()).then_some(mine),
                     },
                 )
             {
                 out.to.push((viewer, p));
+            }
+            for a in &g.npc_anims {
+                if g.players
+                    .get(&viewer)
+                    .is_some_and(|e| e.tracked.contains(&a.entity_id))
+                    && let Ok(p) = packet(id::PLAY_ANIMATION, a)
+                {
+                    out.to.push((viewer, p));
+                }
+            }
+        }
+        g.npc_anims.clear();
+        g.snap = subjects.iter().map(|s| (s.id, s.at)).collect();
+    }
+
+    /// An entity as a player is sent it when it comes into view. A player
+    /// is not told its own movement states.
+    fn entity_full(&self, g: &Inner, id: i32, viewer: i32) -> Option<proto::EntityUpdate> {
+        if let Some(o) = g.players.get(&id) {
+            let mut v = self.player_spawn(o, id)?;
+            if id == viewer {
+                if let Some(u) = v.updates.as_mut() {
+                    u.retain(|c| !matches!(c, proto::ComponentUpdate::MovementStatesUpdate(_)));
+                }
+            }
+            return Some(v);
+        }
+        if let Some(f) = g.falling.get(&id) {
+            return Some(falling_entity(id, f));
+        }
+        if let Some(d) = g.items.get(&id) {
+            return Some(item_entity(id, &d.stack(), d.pos));
+        }
+        if let Some(full) = self.npc_full(g, id) {
+            return Some(full);
+        }
+        g.flights.get(&id).map(|f| flight_entity(id, f))
+    }
+
+    /// What each player's viewers must be told of its movement this tick:
+    /// only what differs from what they were last told (spec 31).
+    fn movement_step(&self, g: &mut Inner) {
+        for (pid, e) in g.players.iter_mut() {
+            let Some(sent) = e.sent.as_mut() else {
+                continue;
+            };
+            let parts = sent.changes(crate::movement::Now {
+                position: e.position.as_ref(),
+                body: e.body.as_ref(),
+                look: e.look.as_ref(),
+                movement: &e.movement,
+            });
+            if !parts.is_empty() {
+                g.moves.push(proto::EntityUpdate {
+                    network_id: *pid,
+                    removed: None,
+                    updates: Some(parts),
+                });
             }
         }
     }
@@ -7686,10 +9613,31 @@ impl Hub {
                 x: sec.0,
                 y: sec.1,
                 z: sec.2,
+                // Not measured on the official server yet (spec 38, "Not
+                // done yet"): the empty form, as before.
                 local_light: Some(vec![0]),
                 global_light: None,
                 data: s.encode().map(|d| d.into_iter().map(|b| b as i8).collect()),
             },
         )
+    }
+}
+
+impl crate::light::Source for Hub {
+    fn lit(&self, cx: i32, cy: i32, cz: i32) -> bool {
+        self.inner.lock().unwrap().lit.contains(cx, cy, cz)
+    }
+
+    fn opacity(&self, block: i32) -> u8 {
+        if block == 0 {
+            return crate::light::TRANSPARENT;
+        }
+        self.rules
+            .block(block)
+            .map_or(crate::light::SOLID, |b| b.opacity)
+    }
+
+    fn emission(&self, block: i32) -> [u8; 3] {
+        self.rules.block(block).map_or([0; 3], |b| b.light)
     }
 }

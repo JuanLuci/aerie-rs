@@ -153,13 +153,39 @@ starts. Making the terrain for a join then takes about 5 ms instead of
 player's packets instead of 1.4 s, with the same bytes.
 
 The spawn teleport waits for the gameplay flag of `ClientReady`; the list
-update of spec 27 comes with it.
+update of spec 27 comes with it, and right after it `BuilderToolsEnabledTools`
+(an empty list), for every player.
+
+**The builder tools' sound set** is sent to every joining player, adventure
+ones included, right after the game mode packet: the index of the gameplay
+configuration's creative play sound set in the sound set registry (0 when it
+names none; 1 with the default configuration). `aerie-assets` builds the
+packet per gameplay configuration (`creative_sound_set` in the server
+tables), so a world switched to another configuration sends that one.
+
+**A creative player's entity.** Whatever the way it came to be creative (the
+saved mode, or the world's default), the invulnerable marker is part of its
+entity: first in its own first update, and between the name plate and the
+hitbox collision in the second update and in what other players are shown.
+A player that has been here before (its saved data exists) also has its name
+plate first in its own first update, before the model (after the marker), in
+every game mode. Before its second update the player's stats are ticked
+once, as its effects are: a creative player's health regeneration fires on
+that tick, so a creative player that left below full health shows its full
+health in the second update.
+
+The official server sends no game mode swap chain when a player joins, in
+any mode: the interactions on enter run only when the mode changes later
+(spec 30).
 
 ### Not done yet
 
-- `CommandTreeSync` (the command tree, about 250 KB), the builder tools'
-  sound set, the spawn particles (from the gameplay configuration's spawn
-  settings) and `BuilderToolsEnabledTools` after the teleport are not sent.
+- `CommandTreeSync` (the command tree, about 250 KB) and the spawn
+  particles (from the gameplay configuration's spawn settings) are not sent.
+- `BuilderToolsEnabledTools` is always sent empty. The official server fills
+  it with the builder tool items the player's permissions allow in survival;
+  the assets have none that qualify, so the list is empty here too, but a
+  permission change later does not resend it.
 - The world map settings, post-processing settings, voice settings and
   memories are Aerie's constants (the default values), not read from a
   world configuration.
@@ -190,8 +216,24 @@ official world's animals and periodic time packets left out).
   `JoinWorld` to the player packets 1 to 4 ms (official 10 to 25 ms), first
   `ClientTeleport` 1.50 s after `JoinWorld` (official 1.52 s). Before, Aerie
   needed 0.8 to 1.1 s before `JoinWorld`.
-- Different: `CommandTreeSync`, the builder tools sound set and the spawn
-  particles are missing (above); `JoinWorld` carries Aerie's world id.
+- Different: `CommandTreeSync` and the spawn particles are missing (above);
+  `JoinWorld` carries Aerie's world id.
+
+Creative joins (issue 95): the same script on both servers, one visit in
+adventure (new player), one with `/gamemode creative` and a second visit of
+the same player (saved mode), and a hand-written save in creative with
+health 40 (written as an official save and as an Aerie one), each visit
+listening 4 s. From `SetGameMode` to the first entity updates: the same
+packets in the same order (`BuilderToolsSetSoundSet` after the mode,
+`BuilderToolsEnabledTools` after the teleport and the list), the same
+components in the player's first and second entity updates (marker, name
+plate, order), health 40 in the first update and 100 in the second in creative, and in
+adventure (hand-written save, health 40 and stamina 4) 40 and 40 with
+stamina 4.0 then 4.3, the same on both. A second probe watching the player's join sees
+the same entity (marker after the name plate). A world whose default mode
+is creative could only be run on Aerie (the official server is shared and
+not restarted): the same packets as the saved-mode join, except that the
+first update has no name plate (a new player).
 
 `ServerTags` and `UpdateFeatures` are byte-identical on both servers.
 Live registration of features after start-up is not done and not compared.

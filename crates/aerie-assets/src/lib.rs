@@ -9,6 +9,7 @@
 pub mod chm;
 pub mod contained;
 pub mod ctx;
+pub mod npc_expr;
 pub mod pack;
 pub mod registries;
 pub mod schema;
@@ -19,6 +20,10 @@ pub mod values;
 /// Hash of the code registries are built from (see `build.rs`): the
 /// server's start-up cache is keyed by it.
 pub const CODE_HASH: &str = env!("AERIE_ASSETS_CODE_HASH");
+
+/// The world generator's fixed tables (`worldgen.tsv` from `tools/gen.py`),
+/// empty when the generated tables predate them (spec 40).
+pub const WORLDGEN_TABLES: &str = include_str!(concat!(env!("OUT_DIR"), "/worldgen.tsv"));
 
 use thiserror::Error;
 

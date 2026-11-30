@@ -1,0 +1,981 @@
+//! The client's main loop: the window (and its comings and goings on
+//! Android), what the connection says, the meshes, and the frame.
+
+use std::{
+    collections::HashMap,
+    path::{Path, PathBuf},
+    sync::{Arc, Mutex, mpsc},
+    time::{Duration, Instant},
+};
+
+use aerie_assets::pack::Pack;
+use anyhow::{Context, Result, anyhow};
+use winit::{
+    application::ApplicationHandler,
+    event::{DeviceEvent, ElementState, MouseScrollDelta, TouchPhase, WindowEvent},
+    event_loop::{ActiveEventLoop, ControlFlow, EventLoop},
+    keyboard::{Key, KeyCode, NamedKey, PhysicalKey},
+    window::{CursorGrabMode, Window, WindowId},
+};
+
+use crate::blocks::Blocks;
+use crate::config::{Config, default_data_dir};
+use crate::device;
+use crate::gfx::{Gfx, Renderer, render_to_pixels};
+use crate::input::{Controls, TOUCH_FILE};
+use crate::menu::{Action, Menu, Screen, with_port};
+use crate::mesh::{Mesh, Snapshot};
+use crate::meshjobs::MeshJobs;
+use crate::net::{self, Event, Pose};
+use crate::platform;
+use crate::setup::{self, Setup};
+use crate::touch::{ButtonArt, Settings, bedrock};
+use crate::world::{Dirty, Section, World, with_neighbours};
+
+/// The camera is this far above the position the server gives (feet).
+const EYE_HEIGHT: f64 = 1.6;
+
+/// Everything the client knows, apart from the GPU.
+pub struct Session {
+    pub world: World,
+    pub blocks: Blocks,
+    dirty: Dirty,
+    /// Meshing on the worker pool.
+    jobs: MeshJobs,
+    /// `blocks.info` as the workers read it, made again when it changes.
+    info: Arc<HashMap<u16, crate::blocks::BlockInfo>>,
+    /// The newest request for each section's mesh, to drop answers to old ones.
+    wanted: HashMap<(i32, i32, i32), u64>,
+    next_gen: u64,
+    pub controls: Controls,
+    rx: mpsc::Receiver<Event>,
+    pose: Arc<Mutex<Pose>>,
+    /// Meshes built and not yet given to the renderer (`None`: remove).
+    pub ready: Vec<((i32, i32, i32), Option<Mesh>)>,
+    pub atlas_changed: bool,
+    pub joined: bool,
+    pub closed: Option<String>,
+    pub chunks: usize,
+    pub last_chunk: Instant,
+    follow_spawn: bool,
+}
+
+impl Session {
+    pub fn start(cfg: &Config, assets: Option<Pack>) -> Result<Self> {
+        let server = std::net::ToSocketAddrs::to_socket_addrs(cfg.server.as_str())
+            .with_context(|| format!("the server address {}", cfg.server))?
+            .next()
+            .ok_or_else(|| anyhow!("no address for {}", cfg.server))?;
+        let mut controls = Controls::new();
+        // The touch settings and the button art (icons from Assets.zip, read
+        // before the blocks take the pack).
+        controls.setup_touch(&data_dir(cfg), assets.as_ref());
+        if let Some((p, yaw, pitch)) = cfg.at {
+            controls.pos = p;
+            controls.yaw = yaw;
+            controls.pitch = pitch;
+            controls.moved = true;
+        }
+        let pose = Arc::new(Mutex::new(Pose {
+            pos: controls.pos,
+            yaw: controls.yaw,
+            pitch: controls.pitch,
+        }));
+        let rx = net::start(
+            net::Options {
+                server,
+                name: cfg.name.clone(),
+                view_radius: cfg.view,
+            },
+            pose.clone(),
+        );
+        Ok(Self {
+            world: World::default(),
+            blocks: Blocks::new(assets),
+            dirty: Dirty::default(),
+            jobs: MeshJobs::new(),
+            info: Arc::default(),
+            wanted: HashMap::new(),
+            next_gen: 0,
+            follow_spawn: cfg.at.is_none(),
+            controls,
+            rx,
+            pose,
+            ready: Vec::new(),
+            atlas_changed: false,
+            joined: false,
+            closed: None,
+            chunks: 0,
+            last_chunk: Instant::now(),
+        })
+    }
+
+    /// Takes in what the connection has said.
+    pub fn pump(&mut self) {
+        while let Ok(e) = self.rx.try_recv() {
+            match e {
+                Event::BlockTypes(b) => {
+                    self.blocks.update(&b);
+                    self.atlas_changed |= self.blocks.build_atlas();
+                    self.info = Arc::new(self.blocks.info.clone());
+                    let keys: Vec<_> = self.world.sections.keys().copied().collect();
+                    for k in keys {
+                        self.dirty.add(k);
+                    }
+                }
+                Event::Chunk(c) => match Section::decode(c.data.as_ref().map(|d| as_bytes(d))) {
+                    Ok(s) => {
+                        let k = (c.x, c.y, c.z);
+                        self.world.sections.insert(k, s);
+                        for n in with_neighbours(k) {
+                            if self.world.sections.contains_key(&n) {
+                                self.dirty.add(n);
+                            }
+                        }
+                        self.chunks += 1;
+                        self.last_chunk = Instant::now();
+                    }
+                    Err(e) => log::warn!("section {},{},{}: {e}", c.x, c.y, c.z),
+                },
+                Event::UnloadColumn { x, z } => {
+                    let gone = self.world.remove_where(|k| k.0 == x && k.2 == z);
+                    self.forget(gone);
+                }
+                Event::UnloadSection { x, y, z } => {
+                    let gone = self.world.remove_where(|k| *k == (x, y, z));
+                    self.forget(gone);
+                }
+                Event::Clear => {
+                    let gone = self.world.remove_where(|_| true);
+                    self.forget(gone);
+                }
+                Event::SetBlock(b) => {
+                    if let Some(k) = self.world.set_block(b.x, b.y, b.z, b.block_id as u16) {
+                        for n in with_neighbours(k) {
+                            self.dirty.add(n);
+                        }
+                    }
+                }
+                Event::Teleport(p) => {
+                    if self.follow_spawn && !self.controls.moved {
+                        self.controls.pos = [p[0], p[1] + EYE_HEIGHT, p[2]];
+                    }
+                }
+                Event::Joined => self.joined = true,
+                Event::Closed(why) => self.closed = Some(why),
+            }
+        }
+    }
+
+    fn forget(&mut self, gone: Vec<(i32, i32, i32)>) {
+        for k in gone {
+            self.wanted.remove(&k);
+            self.ready.push((k, None));
+            for n in with_neighbours(k) {
+                if self.world.sections.contains_key(&n) {
+                    self.dirty.add(n);
+                }
+            }
+        }
+    }
+
+    /// Hands the nearest dirty sections to the workers (as many as they have
+    /// room for) and takes what they finished. With a `budget` of a second or
+    /// more it waits until nothing is left, for a screenshot.
+    pub fn mesh_for(&mut self, budget: Duration) {
+        let t = Instant::now();
+        loop {
+            self.collect();
+            let mut room = self.jobs.room();
+            while room > 0 {
+                let Some(k) = self.dirty.take_nearest(self.controls.pos) else {
+                    break;
+                };
+                let Some(snap) = Snapshot::take(&self.world, k) else {
+                    // Gone or air: nothing to show there.
+                    self.wanted.remove(&k);
+                    if self.world.sections.contains_key(&k) {
+                        self.ready.push((k, None));
+                    }
+                    continue;
+                };
+                self.next_gen += 1;
+                self.wanted.insert(k, self.next_gen);
+                let d = |s: i32, f: f64| (s as f64 * 32.0 + 16.0 - f).powi(2);
+                let p = self.controls.pos;
+                let dist = (d(k.0, p[0]) + d(k.1, p[1]) + d(k.2, p[2])) as i64;
+                self.jobs.submit(k, self.next_gen, dist, snap, &self.info);
+                room -= 1;
+            }
+            let waiting = !self.dirty.is_empty() || self.jobs.pending() > 0;
+            if !waiting || budget < Duration::from_secs(1) || t.elapsed() >= budget {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(1));
+        }
+    }
+
+    /// Moves the finished meshes that are still wanted to `ready`.
+    fn collect(&mut self) {
+        for d in self.jobs.take_done() {
+            if self.wanted.get(&d.key) == Some(&d.seq) {
+                self.ready.push((d.key, d.mesh));
+            }
+        }
+    }
+
+    pub fn idle(&self) -> bool {
+        self.dirty.is_empty() && self.jobs.pending() == 0
+    }
+
+    /// Tells the connection where the camera is.
+    pub fn publish_pose(&self) {
+        *self.pose.lock().unwrap() = Pose {
+            pos: self.controls.pos,
+            yaw: self.controls.yaw,
+            pitch: self.controls.pitch,
+        };
+    }
+
+    /// Gives the renderer the atlas and the meshes that are ready.
+    pub fn upload(&mut self, g: &Gfx, r: &mut Renderer) {
+        if self.atlas_changed && !self.blocks.atlas.is_empty() {
+            r.set_atlas(
+                &g.device,
+                &g.queue,
+                &self.blocks.atlas,
+                self.blocks.atlas_size,
+            );
+            self.atlas_changed = false;
+        }
+        for (k, m) in self.ready.drain(..) {
+            r.set_mesh(&g.device, k, m.as_ref());
+        }
+    }
+}
+
+fn as_bytes(v: &[i8]) -> &[u8] {
+    bytemuck::cast_slice(v)
+}
+
+/// Where `Assets.zip` may be: named by the person, in the app's folder (where
+/// the download puts it), in an installed game, or next to the program.
+fn asset_candidates(cfg: &Config, data: &Path) -> Vec<PathBuf> {
+    let mut c: Vec<PathBuf> = Vec::new();
+    c.extend(cfg.assets.clone());
+    c.push(setup::assets_file(data));
+    c.extend(Pack::default_path());
+    c.push("Assets.zip".into());
+    c
+}
+
+pub fn open_assets(cfg: &Config, data: &Path) -> Option<Pack> {
+    for c in asset_candidates(cfg, data) {
+        match Pack::open(&c) {
+            Ok(p) => {
+                log::info!("block textures from {}", c.display());
+                return Some(p);
+            }
+            Err(e) => log::debug!("{}: {e}", c.display()),
+        }
+    }
+    log::error!(
+        "no Assets.zip found: blocks will show the missing-texture pattern (--assets FILE)"
+    );
+    None
+}
+
+fn data_dir(cfg: &Config) -> PathBuf {
+    cfg.data.clone().unwrap_or_else(default_data_dir)
+}
+
+/// A menu screen with sample text, for `--screenshot --screen NAME`.
+fn demo_menu(name: &str) -> Result<Menu> {
+    let mut m = Menu::new(Screen::SignIn);
+    m.touch = false;
+    let code = |m: &mut Menu| {
+        m.apply(Setup::Code {
+            code: "ABCD-1234".into(),
+            link: "https://oauth.example.invalid/device".into(),
+            open_link: "https://oauth.example.invalid/device?user_code=ABCD-1234".into(),
+            minutes: 15,
+        })
+    };
+    match name {
+        "signin" => {
+            code(&mut m);
+            // The phone's buttons, so the layout can be looked at on a desktop.
+            m.can_copy = true;
+        }
+        "retrying" => {
+            m.apply(Setup::SignedIn("Player".into()));
+            m.apply(Setup::Progress {
+                done: 640_000_000,
+                total: Some(1_900_000_000),
+            });
+            m.apply(Setup::Retrying);
+        }
+        "download" | "unpacking" | "download-popup" | "unpacking-popup" => {
+            m.apply(Setup::SignedIn("Player".into()));
+            m.apply(Setup::Progress {
+                done: 640_000_000,
+                total: Some(1_900_000_000),
+            });
+            if name.starts_with("unpacking") {
+                m.apply(Setup::Unpacking);
+            }
+        }
+        "server" | "keys" | "server-popup" => {
+            m.apply(Setup::Ready);
+            m.address = "play.example.org:5540".into();
+            m.cursor = m.address.len();
+            m.touch = name == "keys";
+        }
+        "failed" => m.apply(Setup::Failed(
+            "http: error sending request for url (https://account-data.example.invalid/): connection refused".into(),
+        )),
+        other => anyhow::bail!("no screen named {other}"),
+    }
+    if name.ends_with("-popup") {
+        // On a phone, Bedrock's buttons not asked about yet.
+        m.touch = true;
+        m.ask_buttons = true;
+    }
+    Ok(m)
+}
+
+/// The touch controls for `--screenshot --screen touch[-dpad|-held|-popup|-settings]`,
+/// drawn with the art the app's folder and Assets.zip give (`--dp`: the density).
+fn demo_touch(
+    name: &str,
+    cfg: &Config,
+    data: &Path,
+    size: (f32, f32),
+) -> Result<Vec<crate::gfx::UiVertex>> {
+    use crate::touch::{Control, Mode, popup::Panel};
+    let pack = open_assets(cfg, data);
+    let mut c = Controls::new();
+    c.setup_touch(data, pack.as_ref());
+    c.touch_seen = true;
+    let dp = cfg.dp.unwrap_or(2.625);
+    c.wait_for_buttons(Duration::from_secs(60));
+    match name {
+        // As saved: not asked yet stays so (the game asks nothing; the
+        // setup screens do).
+        "touch" | "touch-held" | "touch-dpad" => {
+            if name == "touch-dpad" {
+                c.touch.settings.mode = Mode::Dpad;
+            }
+        }
+        "touch-popup" => c.open_panel(Panel::Consent),
+        "touch-settings" => c.open_panel(Panel::Settings),
+        other => anyhow::bail!("no screen named {other}"),
+    }
+    c.update(0.0, size, dp);
+    if name != "touch" {
+        // Fingers on the stick (forward and right) and on the up button.
+        let px = |p: [f32; 2]| (p[0] * size.0, p[1] * size.1);
+        let home = c.touch.placement(Control::Move);
+        let side = c.touch.side(home);
+        let pushed = [
+            home.center[0] + side * 0.3 / size.0,
+            home.center[1] - side * 0.3 / size.1,
+        ];
+        c.touch(0, 1, px(home.center), size);
+        c.touch(1, 1, px(pushed), size);
+        c.touch(0, 2, px(c.touch.placement(Control::Up).center), size);
+    }
+    log::info!("touch controls drawn with {:?}", c.art_style());
+    Ok(c.ui(size))
+}
+
+/// `--screenshot`: no window, one frame.
+pub fn screenshot(cfg: &Config) -> Result<()> {
+    let shot = cfg.shot.as_ref().unwrap();
+    let data = data_dir(cfg);
+    if let Some(name) = cfg.screen.as_ref().filter(|n| n.starts_with("touch")) {
+        let size = (shot.size.0 as f32, shot.size.1 as f32);
+        let ui = demo_touch(name, cfg, &data, size)?;
+        let g = Gfx::headless()?;
+        let mut r = Renderer::new(&g.device, wgpu::TextureFormat::Rgba8UnormSrgb);
+        let eye = glam::Vec3::new(0.0, 100.0, 0.0);
+        let px = render_to_pixels(&g, &mut r, shot.size, eye, 0.0, -0.3, &ui)?;
+        image::save_buffer(
+            &shot.file,
+            &px,
+            shot.size.0,
+            shot.size.1,
+            image::ColorType::Rgba8,
+        )?;
+        return Ok(());
+    }
+    if let Some(name) = &cfg.screen {
+        let mut menu = demo_menu(name)?;
+        let g = Gfx::headless()?;
+        let mut r = Renderer::new(&g.device, wgpu::TextureFormat::Rgba8UnormSrgb);
+        let ui = menu.draw((shot.size.0 as f32, shot.size.1 as f32));
+        let eye = glam::Vec3::new(0.0, 100.0, 0.0);
+        let px = render_to_pixels(&g, &mut r, shot.size, eye, 0.0, -0.3, &ui)?;
+        image::save_buffer(
+            &shot.file,
+            &px,
+            shot.size.0,
+            shot.size.1,
+            image::ColorType::Rgba8,
+        )?;
+        return Ok(());
+    }
+    let mut s = Session::start(cfg, open_assets(cfg, &data))?;
+    let g = Gfx::headless()?;
+    let mut r = Renderer::new(&g.device, wgpu::TextureFormat::Rgba8UnormSrgb);
+    r.fog = (cfg.view as f32 * 0.6, cfg.view as f32);
+    let began = Instant::now();
+    // The terrain is here when nothing new has arrived for a while and
+    // every section that arrived has its mesh.
+    let quiet = Duration::from_secs(4);
+    loop {
+        s.pump();
+        s.mesh_for(Duration::from_millis(50));
+        s.publish_pose();
+        if let Some(why) = &s.closed {
+            if s.chunks == 0 {
+                anyhow::bail!("connection ended before any terrain: {why}");
+            }
+            break;
+        }
+        if s.chunks > 0 && s.idle() && s.last_chunk.elapsed() > quiet {
+            break;
+        }
+        if began.elapsed() > Duration::from_secs(120) {
+            log::warn!("giving up waiting for the terrain; drawing what there is");
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    s.pump();
+    s.mesh_for(Duration::from_secs(60));
+    s.upload(&g, &mut r);
+    log::info!(
+        "{} sections received, {} meshes, after {:.1}s",
+        s.chunks,
+        r.mesh_count(),
+        began.elapsed().as_secs_f32()
+    );
+    // `--at`, or where the server put the player.
+    let (eye, yaw, pitch) = (s.controls.eye(), s.controls.yaw, s.controls.pitch);
+    let px = render_to_pixels(&g, &mut r, shot.size, eye, yaw, pitch, &[])?;
+    image::save_buffer(
+        &shot.file,
+        &px,
+        shot.size.0,
+        shot.size.1,
+        image::ColorType::Rgba8,
+    )?;
+    log::info!("saved {}", shot.file.display());
+    Ok(())
+}
+
+pub fn run_window(cfg: Config, event_loop: EventLoop<()>) -> Result<()> {
+    event_loop.set_control_flow(ControlFlow::Poll);
+    let data = data_dir(&cfg);
+    let mut menu = Menu::new(Screen::SignIn);
+    // Bedrock's buttons: asked about on the setup screens if never asked;
+    // when chosen and missing or damaged, fetched again alongside the setup.
+    let touch = Settings::load(&data.join(TOUCH_FILE));
+    menu.ask_buttons = touch.button_art == ButtonArt::Ask && !cfg.direct;
+    if touch.button_art == ButtonArt::Bedrock
+        && !bedrock::installed(&data, &bedrock::Manifest::builtin())
+    {
+        drop(bedrock::start(data.clone()));
+    }
+    let (mut session, mut setup_rx) = (None, None);
+    if cfg.direct {
+        session = Some(Session::start(&cfg, open_assets(&cfg, &data))?);
+    } else if asset_candidates(&cfg, &data)
+        .iter()
+        .any(|p| Pack::open(p).is_ok())
+    {
+        menu.screen = Screen::Server;
+    } else {
+        menu.apply(Setup::Status("Starting...".into()));
+        setup_rx = Some(setup::start(data.clone()));
+    }
+    menu.address = std::fs::read_to_string(data.join(SERVER_FILE))
+        .map(|t| t.trim().to_owned())
+        .unwrap_or_default();
+    menu.cursor = menu.address.len();
+    let failures = platform::startup_failures();
+    if failures > 0 {
+        log::warn!("the last {failures} start(s) were cut short before the first frame");
+        menu.notice = Some(if failures == 1 {
+            "The last start did not finish. If it keeps happening, restart the phone or reinstall the app.".into()
+        } else {
+            format!(
+                "The last {failures} starts did not finish. Restart the phone or reinstall the app."
+            )
+        });
+    }
+    let mut app = App {
+        cfg,
+        data,
+        display: event_loop.owned_display_handle(),
+        window: None,
+        gfx: None,
+        renderer: None,
+        format: None,
+        session,
+        menu,
+        setup_rx,
+        cursor: (0.0, 0.0),
+        frames: 0,
+        fps_at: Instant::now(),
+        worst: 0.0,
+        last: Instant::now(),
+        grabbed: false,
+        error: None,
+        shown: false,
+        working: None,
+    };
+    event_loop.run_app(&mut app)?;
+    match app.error {
+        Some(e) => Err(e),
+        None => Ok(()),
+    }
+}
+
+/// The last server joined, in the app's folder.
+const SERVER_FILE: &str = "server.txt";
+
+struct App {
+    cfg: Config,
+    data: PathBuf,
+    display: winit::event_loop::OwnedDisplayHandle,
+    window: Option<Arc<Window>>,
+    gfx: Option<Gfx>,
+    renderer: Option<Renderer>,
+    format: Option<wgpu::TextureFormat>,
+    /// `None` while the menus are up.
+    session: Option<Session>,
+    menu: Menu,
+    setup_rx: Option<mpsc::Receiver<Setup>>,
+    cursor: (f32, f32),
+    frames: u32,
+    fps_at: Instant,
+    /// The longest frame since the last report, in milliseconds.
+    worst: f32,
+    last: Instant,
+    grabbed: bool,
+    error: Option<anyhow::Error>,
+    /// The first frame was drawn (`platform::first_frame` told).
+    shown: bool,
+    /// The line the background-service notification shows, while the app holds it.
+    working: Option<&'static str>,
+}
+
+impl App {
+    fn grab(&mut self, on: bool) {
+        let Some(w) = &self.window else { return };
+        if on {
+            let ok = w.set_cursor_grab(CursorGrabMode::Locked).is_ok()
+                || w.set_cursor_grab(CursorGrabMode::Confined).is_ok();
+            w.set_cursor_visible(!ok);
+            self.grabbed = ok;
+        } else {
+            let _ = w.set_cursor_grab(CursorGrabMode::None);
+            w.set_cursor_visible(true);
+            self.grabbed = false;
+        }
+    }
+
+    /// What the menus asked for.
+    fn act(&mut self, a: Action) {
+        match a {
+            Action::Retry => {
+                self.menu.restart();
+                self.setup_rx = Some(setup::start(self.data.clone()));
+            }
+            Action::OpenLink(link) => {
+                if let Err(e) = platform::open_link(&link) {
+                    log::warn!("could not open {link}: {e}");
+                    let why: String = e.chars().take(120).collect();
+                    self.menu.say(format!(
+                        "Could not open the browser ({why}): open the page above by hand."
+                    ));
+                }
+            }
+            Action::CopyCode(code) => match platform::copy_text(&code) {
+                Ok(()) => self.menu.say("Code copied."),
+                Err(e) => {
+                    log::warn!("could not copy the code: {e}");
+                    self.menu.say("Could not copy the code.");
+                }
+            },
+            Action::BedrockButtons(yes) => self.choose_buttons(yes),
+            Action::EditAddress => {
+                self.menu.editing = true;
+                self.menu.generation += 1;
+                platform::show_text(&self.menu.field());
+            }
+            Action::Join(address) => {
+                self.stop_editing();
+                let mut cfg = self.cfg.clone();
+                cfg.server = with_port(&address);
+                match Session::start(&cfg, open_assets(&cfg, &self.data)) {
+                    Ok(s) => {
+                        if let Err(e) = std::fs::write(self.data.join(SERVER_FILE), &address) {
+                            log::warn!("could not remember the server: {e}");
+                        }
+                        self.session = Some(s);
+                        // A new renderer: nothing of an earlier visit stays.
+                        self.renderer = None;
+                    }
+                    Err(e) => self.menu.error = Some(format!("{e:#}")),
+                }
+            }
+        }
+    }
+
+    /// Saves the answer to "Download Bedrock buttons?" and, on a yes, fetches
+    /// them now, beside the game files (the game finds them, or the download
+    /// still under way, when it starts).
+    fn choose_buttons(&mut self, yes: bool) {
+        let file = self.data.join(TOUCH_FILE);
+        let mut s = Settings::load(&file);
+        s.button_art = if yes {
+            ButtonArt::Bedrock
+        } else {
+            ButtonArt::Game
+        };
+        if let Err(e) = std::fs::create_dir_all(&self.data).and_then(|_| s.save(&file)) {
+            log::warn!("could not save the touch settings: {e}");
+        }
+        if yes && !bedrock::installed(&self.data, &bedrock::Manifest::builtin()) {
+            drop(bedrock::start(self.data.clone()));
+        }
+    }
+
+    fn stop_editing(&mut self) {
+        if self.menu.editing {
+            self.menu.editing = false;
+            platform::hide_text();
+        }
+    }
+
+    /// What the phone needs to know each turn: the service that keeps the sign-in and the
+    /// download alive in the background, and what the keyboard's editor said.
+    fn sync_platform(&mut self) {
+        let want = match (
+            self.session.is_some(),
+            self.setup_rx.is_some(),
+            self.menu.screen,
+        ) {
+            (false, true, Screen::SignIn) => Some("Waiting for the sign-in"),
+            (false, true, Screen::Download) => Some("Downloading the game files"),
+            _ => None,
+        };
+        if want != self.working {
+            match want {
+                Some(line) => platform::keep_working("setup", line, true),
+                None => platform::keep_working("setup", "", false),
+            }
+            self.working = want;
+        }
+        if self.menu.editing && (self.session.is_some() || self.menu.screen != Screen::Server) {
+            self.stop_editing();
+        }
+        for e in platform::take_text_events() {
+            if !self.menu.editing {
+                continue;
+            }
+            match e {
+                platform::TextEvent::Edit { text, cursor, .. } => {
+                    if self.menu.set_address(&text, cursor) {
+                        // What the field kept is not what the editor holds: tell it.
+                        self.menu.generation += 1;
+                        platform::update_text(&self.menu.field());
+                    }
+                }
+                platform::TextEvent::Action => {
+                    if let Some(a) = self.menu.enter() {
+                        self.act(a);
+                    }
+                }
+                platform::TextEvent::Key(_) => {}
+            }
+        }
+    }
+
+    fn frame(&mut self, event_loop: &ActiveEventLoop) {
+        let cpu_start = Instant::now();
+        // The sign-in and the download run on their own thread and go on
+        // while the app is in the background; what they say is taken in
+        // here, whether or not there is a window to draw it in.
+        while let Some(e) = self.setup_rx.as_ref().and_then(|rx| rx.try_recv().ok()) {
+            self.menu.apply(e);
+        }
+        let (Some(window), Some(g)) = (self.window.clone(), self.gfx.as_mut()) else {
+            return;
+        };
+        let now = Instant::now();
+        let dt = (now - self.last).as_secs_f32().min(0.25);
+        self.worst = self.worst.max(dt * 1000.0);
+        self.last = now;
+        let size = window.inner_size();
+        let fsize = (size.width as f32, size.height as f32);
+        let mut insets = platform::safe_insets();
+        // The keyboard covers the bottom: the menus keep above it.
+        insets[3] = insets[3].max(platform::ime_height());
+        self.menu.insets = insets;
+        if let Some(s) = self.session.as_mut() {
+            s.controls.touch.set_insets(insets);
+            s.pump();
+        }
+        if let Some(why) = self.session.as_ref().and_then(|s| s.closed.clone()) {
+            if self.cfg.direct {
+                self.error = Some(anyhow!("disconnected: {why}"));
+                event_loop.exit();
+                return;
+            }
+            // Back to the server choice, with the reason.
+            self.session = None;
+            self.renderer = None;
+            self.menu.screen = Screen::Server;
+            self.menu.error = Some(format!("Disconnected: {why}"));
+        }
+        let (eye, yaw, pitch, ui) = match self.session.as_mut() {
+            Some(s) => {
+                s.controls.update(dt, fsize, window.scale_factor() as f32);
+                s.publish_pose();
+                s.mesh_for(Duration::from_millis(6));
+                let ui = s.controls.ui(fsize);
+                (s.controls.eye(), s.controls.yaw, s.controls.pitch, ui)
+            }
+            None => (
+                glam::Vec3::new(0.0, 100.0, 0.0),
+                0.0,
+                -0.3,
+                self.menu.draw(fsize),
+            ),
+        };
+        let Some(surface) = g.surface.as_ref() else {
+            return;
+        };
+        let format = surface.config.format;
+        if self.format != Some(format) || self.renderer.is_none() {
+            let mut r = Renderer::new(&g.device, format);
+            r.fog = (self.cfg.view as f32 * 0.6, self.cfg.view as f32);
+            self.renderer = Some(r);
+            self.format = Some(format);
+            // New renderer: every mesh and the atlas go in again.
+            if let Some(s) = self.session.as_mut() {
+                s.atlas_changed = true;
+                let keys: Vec<_> = s.world.sections.keys().copied().collect();
+                for k in keys {
+                    s.dirty.add(k);
+                }
+            }
+        }
+        let r = self.renderer.as_mut().unwrap();
+        if let Some(s) = self.session.as_mut() {
+            s.upload(g, r);
+        }
+        if let Some(frame) = g.next_frame() {
+            let view = frame.texture.create_view(&Default::default());
+            r.render(
+                &g.device,
+                &g.queue,
+                &view,
+                (size.width.max(1), size.height.max(1)),
+                eye,
+                yaw,
+                pitch,
+                &ui,
+            );
+            window.pre_present_notify();
+            g.queue.present(frame);
+            self.frames += 1;
+            if !self.shown {
+                self.shown = true;
+                platform::first_frame();
+            }
+            device::frame_hint(cpu_start.elapsed(), device::cap_from_arg(self.cfg.fps));
+        }
+        if self.fps_at.elapsed() >= Duration::from_secs(2) {
+            if let Some(s) = &self.session {
+                let fps = self.frames as f32 / self.fps_at.elapsed().as_secs_f32();
+                let p = s.controls.pos;
+                let text = format!(
+                    "{fps:.0} fps (worst frame {:.0} ms), {} sections drawn of {}, at {:.0} {:.0} {:.0}",
+                    self.worst,
+                    r.drawn,
+                    r.mesh_count(),
+                    p[0],
+                    p[1],
+                    p[2]
+                );
+                let thermal = device::thermal_status()
+                    .map(|t| format!(", thermal {}", device::thermal_name(t)))
+                    .unwrap_or_default();
+                log::info!("{text}{thermal}");
+                window.set_title(&format!("Aerie - {text}"));
+            }
+            self.frames = 0;
+            self.worst = 0.0;
+            self.fps_at = Instant::now();
+        }
+    }
+}
+
+impl ApplicationHandler for App {
+    fn resumed(&mut self, event_loop: &ActiveEventLoop) {
+        // Android: the window is new every time the app comes back.
+        log::info!("back in the foreground");
+        let window =
+            match event_loop.create_window(Window::default_attributes().with_title("Aerie")) {
+                Ok(w) => Arc::new(w),
+                Err(e) => {
+                    self.error = Some(anyhow!("window: {e}"));
+                    event_loop.exit();
+                    return;
+                }
+            };
+        let r = match self.gfx.as_mut() {
+            Some(g) => g.resume(&window),
+            None => Gfx::for_window(self.display.clone(), window.clone()).map(|g| {
+                self.gfx = Some(g);
+            }),
+        };
+        if let Err(e) = r {
+            self.error = Some(e);
+            event_loop.exit();
+            return;
+        }
+        window.request_redraw();
+        self.window = Some(window);
+    }
+
+    fn suspended(&mut self, _: &ActiveEventLoop) {
+        log::info!("in the background: the sign-in and the download go on");
+        // The surface goes with the window; the device stays.
+        if let Some(g) = self.gfx.as_mut() {
+            g.suspend();
+        }
+        self.window = None;
+    }
+
+    fn window_event(&mut self, event_loop: &ActiveEventLoop, _: WindowId, event: WindowEvent) {
+        match event {
+            WindowEvent::CloseRequested => event_loop.exit(),
+            WindowEvent::Resized(size) => {
+                if let Some(g) = self.gfx.as_mut() {
+                    g.resize(size);
+                }
+            }
+            WindowEvent::CursorMoved { position, .. } => {
+                self.cursor = (position.x as f32, position.y as f32);
+            }
+            WindowEvent::KeyboardInput { event, .. } => {
+                let down = event.state == ElementState::Pressed;
+                if let Some(s) = self.session.as_mut() {
+                    if let PhysicalKey::Code(code) = event.physical_key {
+                        if code == KeyCode::Escape && down {
+                            self.grab(false);
+                        } else {
+                            s.controls.key(code, down);
+                        }
+                    }
+                } else if down {
+                    let mut action = None;
+                    match event.logical_key {
+                        Key::Named(NamedKey::Enter) => action = self.menu.enter(),
+                        Key::Named(NamedKey::Backspace) => self.menu.backspace(),
+                        _ => {
+                            for c in event.text.iter().flat_map(|t| t.chars()) {
+                                self.menu.type_char(c);
+                            }
+                        }
+                    }
+                    if let Some(a) = action {
+                        self.act(a);
+                    }
+                }
+            }
+            WindowEvent::MouseInput {
+                state: ElementState::Pressed,
+                ..
+            } => {
+                if let Some(s) = self.session.as_mut() {
+                    // A panel over the controls takes the click.
+                    let (taken, link) = s.controls.click(self.cursor);
+                    if let Some(link) = link {
+                        self.act(Action::OpenLink(link));
+                    } else if !taken {
+                        self.grab(true);
+                    }
+                } else if let Some(a) = self.menu.press(self.cursor) {
+                    self.act(a);
+                }
+            }
+            WindowEvent::MouseWheel { delta, .. } if self.session.is_some() => {
+                let l = match delta {
+                    MouseScrollDelta::LineDelta(_, y) => y,
+                    MouseScrollDelta::PixelDelta(p) => p.y as f32 / 40.0,
+                };
+                if let Some(s) = self.session.as_mut() {
+                    s.controls.scroll(l);
+                }
+            }
+            WindowEvent::Touch(t) => {
+                let size = self
+                    .window
+                    .as_ref()
+                    .map(|w| w.inner_size())
+                    .unwrap_or_default();
+                let phase = match t.phase {
+                    TouchPhase::Started => 0,
+                    TouchPhase::Moved => 1,
+                    _ => 2,
+                };
+                let at = (t.location.x as f32, t.location.y as f32);
+                match self.session.as_mut() {
+                    Some(s) => {
+                        let size = (size.width as f32, size.height as f32);
+                        if let Some(link) = s.controls.touch(phase, t.id, at, size) {
+                            self.act(Action::OpenLink(link));
+                        }
+                    }
+                    None if phase == 0 => {
+                        self.menu.touch = true;
+                        if let Some(a) = self.menu.press(at) {
+                            self.act(a);
+                        }
+                    }
+                    None => {}
+                }
+            }
+            WindowEvent::RedrawRequested => self.frame(event_loop),
+            _ => {}
+        }
+    }
+
+    fn device_event(&mut self, _: &ActiveEventLoop, _: winit::event::DeviceId, event: DeviceEvent) {
+        if let DeviceEvent::MouseMotion { delta } = event
+            && self.grabbed
+            && let Some(s) = self.session.as_mut()
+        {
+            s.controls.mouse(delta.0 as f32, delta.1 as f32);
+        }
+    }
+
+    fn about_to_wait(&mut self, _: &ActiveEventLoop) {
+        if self.window.is_none() {
+            while let Some(e) = self.setup_rx.as_ref().and_then(|rx| rx.try_recv().ok()) {
+                self.menu.apply(e);
+            }
+        }
+        self.sync_platform();
+        if let Some(w) = &self.window {
+            w.request_redraw();
+        }
+    }
+}

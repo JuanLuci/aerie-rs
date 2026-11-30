@@ -1,0 +1,1441 @@
+//! Caves: networks of shapes grown from entry points, carved into the
+//! block columns (ore veins are caves too: short shapes filled with ore).
+//!
+//! Each cave type of a zone scatters entry points on a grid. Where a point
+//! falls in that zone and passes the type's noise mask and height rule, a
+//! cave grows from the ground height there: an entry node, then children
+//! chosen at random (direction, length, radius, depth), each a shape (a
+//! tapered pipe or cylinder, an ellipsoid, or an empty line that only moves
+//! the next node). A chunk then fills the cells of every node overlapping
+//! it with the node's filling (air, ore...), under the type's block mask,
+//! and puts the node's covers on the floors and ceilings it made.
+
+use std::collections::HashMap;
+
+use anyhow::{Result, anyhow, bail};
+use serde_json::Value;
+
+use super::blocks::{Cell, Chunk, Mask, parse_block, parse_cells};
+use super::java::{self, Lcg, Text, floor};
+use super::load::{Node, SeedPath, Source, json_f32, json_f64};
+use super::noise::{Prop, Range};
+use super::zones::{Curve, HEIGHT, PointGen};
+
+const SALT_CAVES: Text = Text::known(2003130424, 14);
+const SALT_TYPE: Text = Text::known(-1366669643, 9);
+const SALT_NODE: Text = Text::known(-2122979146, 14);
+const SALT_COVER: Text = Text::known(537249880, 19);
+/// The name prefix of an entry node written inside its cave type.
+const NAME_ENTRY: Text = Text::known(1032600700, 9);
+/// The name prefix of a child node written inside its parent.
+const NAME_CHILD: Text = Text::known(-1529146624, 14);
+
+/// Properties of blocks the carving needs.
+pub trait BlockInfo {
+    /// Light passes through (plants): not the ground for surface limits.
+    fn transparent(&self, block: u16) -> bool;
+    /// Needs support from below (`down`) or above.
+    fn needs_support(&self, block: u16, rotation: u8, down: bool) -> bool;
+}
+
+/// A float range picked at random (in degrees in the files, radians here
+/// when `rad`).
+#[derive(Clone, Copy, Debug)]
+struct FRange {
+    min: f32,
+    range: f32,
+    constant: bool,
+}
+
+impl FRange {
+    fn read(n: Option<&Node>, d: (f32, f32), rad: bool) -> Result<FRange> {
+        let conv = |v: f32| {
+            if rad {
+                v * (std::f64::consts::PI / 180.0) as f32
+            } else {
+                v
+            }
+        };
+        let pair = |a: f32, b: f32, one: bool| FRange {
+            min: conv(a),
+            range: if one { 0.0 } else { conv(b) - conv(a) },
+            constant: one,
+        };
+        let Some(n) = n else {
+            return Ok(pair(d.0, d.1, d.0 == d.1));
+        };
+        match &n.v {
+            Value::Null => Ok(pair(d.0, d.1, d.0 == d.1)),
+            Value::Array(a) if a.len() == 1 => Ok(pair(json_f32(&a[0])?, 0.0, true)),
+            Value::Array(a) if a.len() == 2 => Ok(pair(json_f32(&a[0])?, json_f32(&a[1])?, false)),
+            Value::Object(_) => Ok(pair(
+                json_f32(n.raw("Min"))?,
+                json_f32(n.raw("Max"))?,
+                false,
+            )),
+            v => Ok(pair(json_f32(v)?, 0.0, true)),
+        }
+    }
+
+    fn get(&self, r: &mut Lcg) -> f32 {
+        if self.constant {
+            self.min
+        } else {
+            self.min + self.range * r.next_float()
+        }
+    }
+}
+
+/// A range picked with a draw only when it is not a single value.
+fn range_draw(r: &Range, rng: &mut Lcg) -> f64 {
+    match r {
+        Range::Constant(c) => *c,
+        r => r.value(rng.next_double()),
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum ShapeKind {
+    Line,
+    /// Pipe (rounded ends) or cylinder (flat ends).
+    Tube {
+        rounded: bool,
+    },
+    Ellipsoid,
+    Unsupported,
+}
+
+struct ShapeGen {
+    kind: ShapeKind,
+    radius: Range,
+    radius_xyz: [Range; 3],
+    middle: Option<Range>,
+    length: Range,
+    inherit: bool,
+}
+
+/// A cave node's shape in the world.
+#[derive(Clone, Debug)]
+enum Shape {
+    Line {
+        o: [f64; 3],
+        v: [f64; 3],
+    },
+    Tube {
+        o: [f64; 3],
+        v: [f64; 3],
+        r1: f64,
+        r2: f64,
+        rm: f64,
+        rounded: bool,
+        low: [i32; 3],
+        high: [i32; 3],
+    },
+    Ellipsoid {
+        o: [f64; 3],
+        r: [f64; 3],
+        low: [i32; 3],
+        high: [i32; 3],
+    },
+}
+
+impl Shape {
+    fn end(&self) -> [f64; 3] {
+        match self {
+            Shape::Line { o, v } | Shape::Tube { o, v, .. } => {
+                [o[0] + v[0], o[1] + v[1], o[2] + v[2]]
+            }
+            Shape::Ellipsoid { o, low, .. } => [o[0], low[1] as f64, o[2]],
+        }
+    }
+
+    fn bounds(&self) -> Option<([i32; 3], [i32; 3])> {
+        match self {
+            Shape::Line { .. } => None,
+            Shape::Tube { low, high, .. } | Shape::Ellipsoid { low, high, .. } => {
+                Some((*low, *high))
+            }
+        }
+    }
+
+    fn tube_radius(t: f64, r1: f64, r2: f64, rm: f64) -> f64 {
+        if t < 0.5 {
+            (rm - r1) * 2.0 * t + r1
+        } else {
+            (r2 - rm) * 2.0 * (t - 0.5) + rm
+        }
+    }
+
+    /// A point given as fractions of the shape (where children attach).
+    fn anchor(&self, a: [f64; 3]) -> [f64; 3] {
+        match self {
+            Shape::Line { o, v } => [o[0] + v[0] * a[0], o[1] + v[1] * a[0], o[2] + v[2] * a[0]],
+            Shape::Tube {
+                o, v, r1, r2, rm, ..
+            } => {
+                let t = a[0];
+                let r = Shape::tube_radius(t, *r1, *r2, *rm);
+                let p = [o[0] + v[0] * t, o[1] + v[1] * t, o[2] + v[2] * t];
+                let len = (v[0] * v[0] + v[1] * v[1] + v[2] * v[2]).sqrt();
+                let (nx, ny, nz) = (v[0] / len, v[1] / len, v[2] / len);
+                let fv = 2.0 * a[1] - 1.0;
+                let fh = 2.0 * a[2] - 1.0;
+                radial(p, [r, r, r], [-ny * fv - nz * fh, nx * fv, nx * fh])
+            }
+            Shape::Ellipsoid { o, r, .. } => radial(
+                *o,
+                *r,
+                [a[0] * 2.0 - 1.0, a[1] * 2.0 - 1.0, a[2] * 2.0 - 1.0],
+            ),
+        }
+    }
+
+    fn replaces(&self, t: &CaveType, seed: i32, x: f64, z: f64, y: i32) -> bool {
+        match self {
+            Shape::Line { .. } => false,
+            Shape::Tube {
+                o,
+                v,
+                r1,
+                r2,
+                rm,
+                rounded,
+                ..
+            } => {
+                let yf = y as f64;
+                let mut s = (x - o[0]) * v[0] + (yf - o[1]) * v[1] + (z - o[2]) * v[2];
+                s /= v[0] * v[0] + v[1] * v[1] + v[2] * v[2];
+                let (p, r) = if s < 0.0 || s > 1.0 {
+                    if !rounded {
+                        return false;
+                    }
+                    if s < 0.0 {
+                        (*o, *r1)
+                    } else {
+                        ([o[0] + v[0], o[1] + v[1], o[2] + v[2]], *r2)
+                    }
+                } else {
+                    (
+                        [o[0] + v[0] * s, o[1] + v[1] * s, o[2] + v[2] * s],
+                        Shape::tube_radius(s, *r1, *r2, *rm),
+                    )
+                };
+                let r = r * t.height_factor(seed, x, z, floor(p[1])) as f64;
+                let (dx, dy, dz) = (p[0] - x, p[1] - yf, p[2] - z);
+                dx * dx + dy * dy + dz * dz < r * r
+            }
+            Shape::Ellipsoid { o, r, .. } => {
+                let fx = (x - o[0]) / r[0];
+                let fy = (y as f64 - o[1]) / r[1];
+                let fz = (z - o[2]) / r[2];
+                let f = t.height_factor(seed, x, z, y) as f64;
+                fx * fx + fy * fy + fz * fz <= f * f
+            }
+        }
+    }
+}
+
+fn radial(p: [f64; 3], r: [f64; 3], t: [f64; 3]) -> [f64; 3] {
+    let len2 = t[0] * t[0] + t[1] * t[1] + t[2] * t[2];
+    if len2 == 0.0 {
+        return p;
+    }
+    let inv = (1.0 / len2).sqrt();
+    let d = [
+        t[0].abs() * r[0] * inv,
+        t[1].abs() * r[1] * inv,
+        t[2].abs() * r[2] * inv,
+    ];
+    [p[0] + d[0] * t[0], p[1] + d[1] * t[1], p[2] + d[2] * t[2]]
+}
+
+fn ceil(d: f64) -> i32 {
+    let i = d as i32;
+    if (i as f64) >= d { i } else { i + 1 }
+}
+
+#[derive(Clone, Copy)]
+enum Orient {
+    Keep,
+    Add(FRange),
+    Set(FRange),
+}
+
+impl Orient {
+    fn apply(&self, current: f32, r: &mut Lcg) -> f32 {
+        match self {
+            Orient::Keep => current,
+            Orient::Add(a) => current + a.get(r),
+            Orient::Set(s) => s.get(r),
+        }
+    }
+}
+
+struct ChildEntry {
+    /// (node index, weight)
+    types: Vec<(usize, f64)>,
+    anchor: [f64; 3],
+    offset: [f64; 3],
+    limit: Option<Range>,
+    repeat: Range,
+    pitch: Orient,
+    yaw: Orient,
+    chance: f64,
+}
+
+struct CoverEntry {
+    /// (cell, offset, weight)
+    parts: Vec<(Cell, i32, f64)>,
+    height: Option<Curve>,
+    mask: Mask,
+    density: Option<f64>,
+    /// `None`: anything but air.
+    parents: Option<Vec<(u16, u16)>>,
+    ceiling: bool,
+}
+
+struct NodeType {
+    /// (cell, weight)
+    fillings: Vec<(Cell, f64)>,
+    shape: ShapeGen,
+    height: Option<Curve>,
+    child_count: Option<Range>,
+    covers: Vec<CoverEntry>,
+    priority: i32,
+    children: Vec<ChildEntry>,
+}
+
+/// Picks among weighted things: no draw when there is one.
+fn pick<T: Copy>(list: &[(T, f64)], r: &mut Lcg) -> T {
+    if list.len() == 1 {
+        return list[0].0;
+    }
+    let sum = list.iter().fold(0.0, |a, e| a + e.1);
+    let mut left = r.next_double().min(0.99999) * sum;
+    for e in list {
+        left -= e.1;
+        if left <= 9.99999999995449E-6 {
+            return e.0;
+        }
+    }
+    list[list.len() - 1].0
+}
+
+/// A height rule: the curve's value at a cell against a hash of it.
+fn height_ok(c: &Option<Curve>, seed: i32, x: i32, y: i32, z: i32) -> bool {
+    let Some(c) = c else {
+        return true;
+    };
+    let t = c.at(
+        seed,
+        x as f64,
+        z as f64,
+        y,
+        c.context(seed, x as f64, z as f64),
+    ) as f64;
+    t >= java::random4(seed as i64, x as i64, y as i64, z as i64)
+}
+
+/// The block mask of a cave type: which blocks it may replace, by what it
+/// puts there.
+pub struct BlockMask {
+    default: MaskRule,
+    /// Rules by what is put (base name, fluid).
+    specific: Vec<((String, u16), MaskRule)>,
+}
+
+struct MaskRule {
+    match_empty: bool,
+    /// (blocks or any, replace); blocks as (base name, fluid): a name
+    /// covers the block and its state variants.
+    entries: Vec<(Option<Vec<(String, u16)>>, bool)>,
+}
+
+/// Whether `block` is `base` or one of its state variants.
+fn is_variant(block: u16, base: &str) -> bool {
+    let name = super::blocks::block_name(block);
+    name == base
+        || name
+            .strip_prefix('*')
+            .and_then(|n| n.strip_prefix(base))
+            .is_some_and(|r| r.starts_with("_State_Definitions_"))
+}
+
+impl MaskRule {
+    fn replaces(&self, block: u16, fluid: u16) -> bool {
+        for (blocks, replace) in &self.entries {
+            if blocks.as_ref().is_none_or(|b| {
+                b.iter().any(|(n, f)| {
+                    *f == fluid
+                        && (if n.is_empty() {
+                            block == 0
+                        } else {
+                            is_variant(block, n)
+                        })
+                })
+            }) {
+                return *replace;
+            }
+        }
+        self.match_empty && (block == 0 || fluid == 0)
+    }
+
+    fn read(arr: &[Value]) -> Result<MaskRule> {
+        let n = arr.len();
+        let mut slots: Vec<Option<(Option<Vec<(String, u16)>>, bool)>> = vec![None; n];
+        let (mut head, mut tail) = (0, n);
+        for e in arr {
+            match e {
+                Value::Object(o) => {
+                    let replace = o.get("Replace").and_then(Value::as_bool).unwrap_or(true);
+                    let c = parse_cells(e)?.into_iter().next().unwrap_or_default();
+                    let base = if c.block == 0 {
+                        String::new()
+                    } else {
+                        super::blocks::block_name(c.block)
+                    };
+                    let list = vec![(base, c.fluid)];
+                    slots[head] = Some((Some(list), replace));
+                    head += 1;
+                }
+                Value::String(s) => {
+                    let (replace, name) = match s.strip_prefix('!') {
+                        Some(r) => (false, r),
+                        None => (true, s.as_str()),
+                    };
+                    if name == "*" {
+                        if tail < n {
+                            for i in tail..n {
+                                slots[i - 1] = slots[i].take();
+                            }
+                        }
+                        slots[n - 1] = Some((None, replace));
+                        tail -= 1;
+                    } else {
+                        let list = vec![(name.to_string(), 0)];
+                        slots[head] = Some((Some(list), replace));
+                        head += 1;
+                    }
+                }
+                _ => bail!("bad block mask entry {e}"),
+            }
+        }
+        Ok(MaskRule {
+            match_empty: false,
+            entries: slots.into_iter().flatten().collect(),
+        })
+    }
+}
+
+impl BlockMask {
+    /// Reads a block mask: `Default` rules and rules `Specific` to what is
+    /// put.
+    pub fn read(m: &Node) -> Result<BlockMask> {
+        let default = match m.get("Default")? {
+            Some(d) => MaskRule::read(&d.array()?)?,
+            None => BlockMask::allow().default,
+        };
+        let mut specific = Vec::new();
+        if let Some(sp) = m.get("Specific")? {
+            for s in sp.array()? {
+                let s = Node::new(m.src, &s)?;
+                let rule_v = s.req("Rule")?.array()?;
+                for c in parse_cells(&s.req("Block")?.v)? {
+                    specific.push((
+                        (super::blocks::block_name(c.block), c.fluid),
+                        MaskRule::read(&rule_v)?,
+                    ));
+                }
+            }
+        }
+        Ok(BlockMask { default, specific })
+    }
+
+    fn allow() -> BlockMask {
+        BlockMask {
+            default: MaskRule {
+                match_empty: true,
+                entries: vec![],
+            },
+            specific: vec![],
+        }
+    }
+
+    pub fn replaces(&self, cur: Cell, next: Cell) -> bool {
+        self.specific
+            .iter()
+            .find(|((n, f), _)| *f == next.fluid && is_variant(next.block, n))
+            .map_or(&self.default, |(_, r)| r)
+            .replaces(cur.block, cur.fluid)
+    }
+}
+
+pub struct CaveType {
+    pub name: String,
+    nodes: Vec<NodeType>,
+    entry: usize,
+    yaw: FRange,
+    pitch: FRange,
+    depth: FRange,
+    factors: Curve,
+    points: PointGen,
+    mask: BlockMask,
+    map: Mask,
+    height: Option<Curve>,
+    fixed_entry: Option<(Range, Option<Prop>)>,
+    fluid: (Cell, i32),
+    surface_limited: bool,
+    pub max_size: f64,
+    /// Everything in it is something Aerie can build yet.
+    pub supported: bool,
+}
+
+impl CaveType {
+    fn height_factor(&self, seed: i32, x: f64, z: f64, y: i32) -> f32 {
+        self.factors
+            .at(seed, x, z, y, self.factors.context(seed, x, z))
+    }
+
+    fn filling(&self, node: &NodeType, y: i32, r: &mut Lcg) -> Cell {
+        if self.fluid.1 >= y {
+            self.fluid.0
+        } else {
+            pick(&node.fillings, r)
+        }
+    }
+}
+
+/// Counters behind the names given to nodes written inline.
+#[derive(Default)]
+pub struct Names {
+    entry: u32,
+    child: u32,
+}
+
+struct Loader<'a> {
+    src: &'a Source,
+    dir: String,
+    seed: SeedPath,
+    by_name: HashMap<String, usize>,
+    nodes: Vec<Option<NodeType>>,
+    supported: bool,
+}
+
+impl Loader<'_> {
+    fn named(&mut self, name: &str, names: &mut Names) -> Result<usize> {
+        if let Some(&i) = self.by_name.get(name) {
+            return Ok(i);
+        }
+        let path = format!("{}{}.node.json", self.dir, name.replace('.', "/"));
+        let v = self.src.json(&path)?;
+        self.load(Text::of(name), Some(name), &v, names)
+    }
+
+    fn load(
+        &mut self,
+        name: Text,
+        key: Option<&str>,
+        v: &Value,
+        names: &mut Names,
+    ) -> Result<usize> {
+        let n = Node::new(self.src, v)?;
+        let seed = self.seed.append(SALT_NODE).append(name);
+        let fillings = match n.get("Filling")? {
+            None => vec![(Cell::default(), 1.0)],
+            Some(f) => match &f.v {
+                Value::Null => vec![(Cell::default(), 1.0)],
+                Value::Object(_) => {
+                    let types = parse_cells(&f.req("Types")?.v)?;
+                    let w = f.req("Weight")?.array()?;
+                    types
+                        .into_iter()
+                        .zip(w.iter())
+                        .map(|(c, w)| Ok((c, json_f64(w)?)))
+                        .collect::<Result<_>>()?
+                }
+                Value::Array(_) => parse_cells(&f.v)?.into_iter().map(|c| (c, 1.0)).collect(),
+                Value::String(s) => vec![(parse_block(s)?, 1.0)],
+                v => bail!("bad filling {v}"),
+            },
+        };
+        let kind = match n.get("Type")? {
+            None => ShapeKind::Tube { rounded: true },
+            Some(t) => match t.as_str()?.to_uppercase().as_str() {
+                "PIPE" => ShapeKind::Tube { rounded: true },
+                "CYLINDER" => ShapeKind::Tube { rounded: false },
+                "ELLIPSOID" => ShapeKind::Ellipsoid,
+                "EMPTY_LINE" => ShapeKind::Line,
+                _ => ShapeKind::Unsupported,
+            },
+        };
+        if kind == ShapeKind::Unsupported {
+            self.supported = false;
+        }
+        let r = |k: &str, d: (f64, f64)| -> Result<Range> { Range::read(n.get(k)?.as_ref(), d) };
+        let default_radius = if kind == ShapeKind::Ellipsoid {
+            5.0
+        } else {
+            3.0
+        };
+        let radius = r("Radius", (default_radius, default_radius))?;
+        let axis = |k: &str| -> Result<Range> {
+            if n.has(k) {
+                r(k, (5.0, 5.0))
+            } else {
+                r("Radius", (5.0, 5.0))
+            }
+        };
+        let shape = ShapeGen {
+            kind,
+            radius_xyz: if kind == ShapeKind::Ellipsoid {
+                [axis("RadiusX")?, axis("RadiusY")?, axis("RadiusZ")?]
+            } else {
+                [
+                    Range::Constant(0.0),
+                    Range::Constant(0.0),
+                    Range::Constant(0.0),
+                ]
+            },
+            radius,
+            middle: if n.has("MiddleRadius") {
+                Some(r("MiddleRadius", (0.0, 0.0))?)
+            } else {
+                None
+            },
+            length: if kind == ShapeKind::Line {
+                r("Length", (0.0, 0.0))?
+            } else {
+                r("Length", (5.0, 15.0))?
+            },
+            inherit: match n.get("InheritParentRadius")? {
+                Some(b) => b.v.as_bool().unwrap_or(true),
+                None => true,
+            },
+        };
+        let height = match n.get("HeightThreshold")? {
+            Some(h) => Some(Curve::read(seed, &h)?),
+            None => None,
+        };
+        let child_count = if n.has("ChildCountBounds") {
+            Some(r("ChildCountBounds", (0.0, 0.0))?)
+        } else {
+            None
+        };
+        let mut covers = Vec::new();
+        if let Some(c) = n.get("Cover")? {
+            match &c.v {
+                Value::Array(a) => {
+                    for (i, e) in a.iter().enumerate() {
+                        covers.push(read_cover(
+                            seed.append_str(&format!("-cover#{i}")),
+                            &Node::new(self.src, e)?,
+                        )?);
+                    }
+                }
+                _ => covers.push(read_cover(seed, &c)?),
+            }
+        }
+        let idx = self.nodes.len();
+        self.nodes.push(Some(NodeType {
+            fillings,
+            shape,
+            height,
+            child_count,
+            covers,
+            priority: n.i32_or("Priority", 0)?,
+            children: vec![],
+        }));
+        if let Some(k) = key {
+            self.by_name.insert(k.to_string(), idx);
+        }
+        let mut children = Vec::new();
+        if let Some(c) = n.get("Children")? {
+            let list = match &c.v {
+                Value::Array(a) => a.clone(),
+                v => vec![v.clone()],
+            };
+            for e in &list {
+                let e = Node::new(self.src, e)?;
+                children.push(self.child(&e, names)?);
+            }
+        }
+        self.nodes[idx].as_mut().unwrap().children = children;
+        Ok(idx)
+    }
+
+    fn child(&mut self, e: &Node, names: &mut Names) -> Result<ChildEntry> {
+        let node_v = e.req("Node")?;
+        let mut types = Vec::new();
+        let resolve = |this: &mut Self, v: &Value, names: &mut Names| -> Result<usize> {
+            match v {
+                Value::Object(_) => {
+                    let name = NAME_CHILD.then_str(&names.child.to_string());
+                    names.child += 1;
+                    this.load(name, None, v, names)
+                }
+                Value::String(s) => this.named(s, names),
+                v => bail!("bad cave node {v}"),
+            }
+        };
+        match &node_v.v {
+            Value::Array(a) => {
+                let w = match e.get("Weights")? {
+                    Some(w) => Some(w.array()?),
+                    None => None,
+                };
+                for (i, v) in a.iter().enumerate() {
+                    let v = e.src.resolve(v)?;
+                    let idx = resolve(self, &v, names)?;
+                    let weight = w.as_ref().map_or(Ok(1.0), |w| json_f64(&w[i]))?;
+                    types.push((idx, weight));
+                }
+            }
+            v => types.push((resolve(self, v, names)?, 1.0)),
+        }
+        let vec3 = |k: &str| -> Result<[f64; 3]> {
+            match e.get(k)? {
+                None => Ok([0.0; 3]),
+                Some(a) => {
+                    let a = a.array()?;
+                    Ok([json_f64(&a[0])?, json_f64(&a[1])?, json_f64(&a[2])?])
+                }
+            }
+        };
+        let orient = |add: &str, set: &str| -> Result<Orient> {
+            if e.has(add) {
+                Ok(Orient::Add(FRange::read(
+                    e.get(add)?.as_ref(),
+                    (0.0, 0.0),
+                    true,
+                )?))
+            } else if e.has(set) {
+                Ok(Orient::Set(FRange::read(
+                    e.get(set)?.as_ref(),
+                    (0.0, 0.0),
+                    true,
+                )?))
+            } else {
+                Ok(Orient::Keep)
+            }
+        };
+        if e.has("Rotation") && e.req("Rotation")?.v != Value::String("ROTATION_0".into()) {
+            self.supported = false;
+        }
+        Ok(ChildEntry {
+            types,
+            anchor: vec3("Anchor")?,
+            offset: vec3("Offset")?,
+            limit: if e.has("ChildrenLimit") {
+                Some(Range::read(e.get("ChildrenLimit")?.as_ref(), (0.0, 0.0))?)
+            } else {
+                None
+            },
+            repeat: if e.has("Repeat") {
+                Range::read(e.get("Repeat")?.as_ref(), (0.0, 0.0))?
+            } else {
+                Range::Constant(1.0)
+            },
+            pitch: orient("PitchAdd", "PitchSet")?,
+            yaw: orient("YawAdd", "YawSet")?,
+            chance: e.f64_or("Chance", 1.0)?,
+        })
+    }
+}
+
+fn read_cover(seed: SeedPath, n: &Node) -> Result<CoverEntry> {
+    let seed = seed.append(SALT_COVER);
+    let types = parse_cells(&n.req("Type")?.v)?;
+    let weights: Vec<f64> = match n.get("Weight")? {
+        Some(w) => w.array()?.iter().map(json_f64).collect::<Result<_>>()?,
+        None => vec![1.0; types.len()],
+    };
+    let offset = n.i32_or("Offset", 0)?;
+    Ok(CoverEntry {
+        parts: types
+            .into_iter()
+            .zip(weights)
+            .map(|(c, w)| (c, offset, w))
+            .collect(),
+        height: match n.get("HeightThreshold")? {
+            Some(h) => Some(Curve::read(seed, &h)?),
+            None => None,
+        },
+        mask: Mask::read(seed, n.get("NoiseMask")?.as_ref())?,
+        density: if n.has("Density") {
+            Some(n.req("Density")?.as_f64()?)
+        } else {
+            None
+        },
+        parents: match n.get("Parent")? {
+            Some(p) => Some(
+                parse_cells(&p.v)?
+                    .iter()
+                    .map(|c| (c.block, c.fluid))
+                    .collect(),
+            ),
+            None => None,
+        },
+        ceiling: n.str_or("AnchorType", "FLOOR")? == "CEILING",
+    })
+}
+
+/// Reads the cave types of a zone (`Zones/<zone>/Cave/Caves.json`).
+pub fn read_zone(
+    src: &Source,
+    zone_seed: SeedPath,
+    zone: &str,
+    names: &mut Names,
+) -> Result<Vec<CaveType>> {
+    let dir = format!("Zones/{zone}/Cave/");
+    let path = format!("{dir}Caves.json");
+    if !src.exists(&path) {
+        return Ok(vec![]);
+    }
+    let caves = Node::new(src, &*src.json(&path)?)?;
+    let seed = zone_seed.append(SALT_CAVES);
+    let mut out = Vec::new();
+    for t in caves.req("Types")?.array()? {
+        let t = Node::new(src, &t)?;
+        let name = t.req("Name")?.as_str()?.to_string();
+        let tseed = seed.append_str(&format!("-\"{name}\"")).append(SALT_TYPE);
+        out.push(
+            read_type(src, tseed, &dir, &name, &t, names)
+                .map_err(|e| anyhow!("cave type {name}: {e:#}"))?,
+        );
+    }
+    Ok(out)
+}
+
+fn read_type(
+    src: &Source,
+    seed: SeedPath,
+    dir: &str,
+    name: &str,
+    t: &Node,
+    names: &mut Names,
+) -> Result<CaveType> {
+    let points = PointGen::read(seed, &t.req("EntryPoints")?)?;
+    let mut l = Loader {
+        src,
+        dir: dir.to_string(),
+        seed,
+        by_name: HashMap::new(),
+        nodes: vec![],
+        supported: true,
+    };
+    let entry_v = t.req("Entry")?;
+    let entry = match &entry_v.v {
+        Value::Object(_) => {
+            let n = NAME_ENTRY.then_str(&names.entry.to_string());
+            names.entry += 1;
+            l.load(n, None, &entry_v.v, names)?
+        }
+        Value::String(s) => {
+            if s.starts_with("Zones.") {
+                // Entries in another zone's folder: not built yet.
+                l.supported = false;
+                0
+            } else {
+                l.named(s, names)?
+            }
+        }
+        v => bail!("bad entry {v}"),
+    };
+    let yaw = FRange::read(t.get("Yaw")?.as_ref(), (-180.0, 180.0), true)?;
+    let pitch = FRange::read(t.get("Pitch")?.as_ref(), (-15.0, -15.0), true)?;
+    let depth = FRange::read(t.get("Depth")?.as_ref(), (80.0, 80.0), false)?;
+    let factors = Curve::read(seed, &t.req("HeightRadiusFactor")?)?;
+    if t.has("BiomeMask") {
+        l.supported = false;
+    }
+    let mask = match t.get("BlockMask")? {
+        None => BlockMask::allow(),
+        Some(m) => BlockMask::read(&m)?,
+    };
+    let map = Mask::read(seed, t.get("NoiseMask")?.as_ref())?;
+    let height = match t.get("HeightThreshold")? {
+        Some(h) => Some(Curve::read(seed, &h)?),
+        None => None,
+    };
+    let fixed_entry = if t.has("FixedEntryHeight") {
+        let r = Range::read(t.get("FixedEntryHeight")?.as_ref(), (0.0, 0.0))?;
+        let noise = match t.get("FixedEntryHeightNoise")? {
+            Some(p) => Some(Prop::read(seed, &p)?),
+            None => None,
+        };
+        Some((r, noise))
+    } else {
+        None
+    };
+    let fluid = match t.get("FluidLevel")? {
+        None => (Cell::default(), -1),
+        Some(f) => {
+            let mut c = match f.get("Block")? {
+                Some(b) => parse_block(b.as_str()?)?,
+                None => Cell::default(),
+            };
+            if let Some(fl) = f.get("Fluid")? {
+                c.fluid = super::blocks::fluid_id(fl.as_str()?);
+            }
+            (c, f.req("Height")?.as_i32()?)
+        }
+    };
+    let max_size = match t.get("MaximumSize")? {
+        Some(m) => m.as_f64()?.trunc(),
+        None => floor(points.interval()) as f64,
+    };
+    let nodes: Vec<NodeType> = l.nodes.into_iter().map(|n| n.unwrap()).collect();
+    if nodes.is_empty() {
+        l.supported = false;
+    }
+    Ok(CaveType {
+        name: name.to_string(),
+        nodes,
+        entry,
+        yaw,
+        pitch,
+        depth,
+        factors,
+        points,
+        mask,
+        map,
+        height,
+        fixed_entry,
+        fluid,
+        surface_limited: t.raw("SurfaceLimited").as_bool().unwrap_or(true),
+        max_size,
+        supported: l.supported,
+    })
+}
+
+/// One node of a grown cave.
+pub struct CaveNode {
+    node: usize,
+    shape: Shape,
+    seed_offset: i32,
+    yaw: f32,
+    pitch: f32,
+}
+
+/// A grown cave: its nodes with geometry, by chunk, in carving order.
+pub struct Cave {
+    nodes: Vec<CaveNode>,
+    by_chunk: HashMap<(i32, i32), Vec<usize>>,
+}
+
+/// What growing a cave needs from the world: heights and biome checks.
+pub trait Ground {
+    fn height(&mut self, x: i32, z: i32) -> i32;
+}
+
+fn direction(pitch: f32, yaw: f32, l: f64) -> [f64; 3] {
+    let (sp, cp) = (crate::trig::sin(pitch), crate::trig::cos(pitch));
+    let (sy, cy) = (crate::trig::sin(yaw), crate::trig::cos(yaw));
+    [(sp * cy) as f64 * l, cp as f64 * l, (sp * sy) as f64 * l]
+}
+
+impl CaveType {
+    fn shape(
+        &self,
+        nt: &NodeType,
+        r: &mut Lcg,
+        parent: Option<&CaveNode>,
+        child: Option<&ChildEntry>,
+        origin: [f64; 3],
+        yaw: f32,
+        pitch: f32,
+    ) -> Shape {
+        let g = &nt.shape;
+        let offset = child.map_or([0.0; 3], |c| c.offset);
+        let with = |o: [f64; 3]| [o[0] + offset[0], o[1] + offset[1], o[2] + offset[2]];
+        match g.kind {
+            ShapeKind::Line | ShapeKind::Unsupported => {
+                let l = g.length.value(r.next_double());
+                Shape::Line {
+                    o: origin,
+                    v: direction(pitch, yaw, l),
+                }
+            }
+            ShapeKind::Tube { rounded } => {
+                let l = g.length.value(r.next_double());
+                let v = direction(pitch, yaw, l);
+                let r1 = if g.inherit {
+                    match parent.map(|p| &p.shape) {
+                        Some(Shape::Tube { r2, .. }) => *r2,
+                        _ => range_draw(&g.radius, r),
+                    }
+                } else {
+                    g.radius.value(r.next_double())
+                };
+                let r2 = g.radius.value(r.next_double());
+                let mut rm = (r2 - r1) * 0.5 + r1;
+                if let Some(m) = &g.middle {
+                    rm = m.value(r.next_double());
+                }
+                let o = with(origin);
+                let big = r1.max(r2);
+                let low = [
+                    floor(o[0].min(o[0] + v[0]) - big),
+                    floor(o[1].min(o[1] + v[1]) - big),
+                    floor(o[2].min(o[2] + v[2]) - big),
+                ];
+                let high = [
+                    ceil(o[0].max(o[0] + v[0]) + big),
+                    ceil(o[1].max(o[1] + v[1]) + big),
+                    ceil(o[2].max(o[2] + v[2]) + big),
+                ];
+                Shape::Tube {
+                    o,
+                    v,
+                    r1,
+                    r2,
+                    rm,
+                    rounded,
+                    low,
+                    high,
+                }
+            }
+            ShapeKind::Ellipsoid => {
+                let rr = [
+                    range_draw(&g.radius_xyz[0], r),
+                    range_draw(&g.radius_xyz[1], r),
+                    range_draw(&g.radius_xyz[2], r),
+                ];
+                let o = with(origin);
+                let low = [
+                    floor((o[0] - rr[0]).min(o[0] + rr[0])),
+                    floor((o[1] - rr[1]).min(o[1] + rr[1])),
+                    floor((o[2] - rr[2]).min(o[2] + rr[2])),
+                ];
+                let high = [
+                    ceil((o[0] - rr[0]).max(o[0] + rr[0])),
+                    ceil((o[1] - rr[1]).max(o[1] + rr[1])),
+                    ceil((o[2] - rr[2]).max(o[2] + rr[2])),
+                ];
+                Shape::Ellipsoid {
+                    o,
+                    r: rr,
+                    low,
+                    high,
+                }
+            }
+        }
+    }
+
+    /// Grows the cave whose entry point is (x, z), from ground height `y`.
+    pub fn grow(&self, seed: i32, x: i32, y: i32, z: i32) -> Cave {
+        let off = java::mix(java::mix4(seed as i64, x as i64, y as i64, z as i64)) as i32;
+        let mut r = Lcg::new(off as i64);
+        let oy = match &self.fixed_entry {
+            None => y,
+            Some((range, noise)) => {
+                let v = match noise {
+                    Some(p) => p.get2(seed.wrapping_add(off), x as f64, z as f64),
+                    None => 0.5,
+                };
+                floor(range.value(v))
+            }
+        };
+        let mut cave = Cave {
+            nodes: vec![],
+            by_chunk: HashMap::new(),
+        };
+        let origin = [x as f64, oy as f64, z as f64];
+        let depth = floor(self.depth.get(&mut r) as f64);
+        let nt = &self.nodes[self.entry];
+        let yaw = self.yaw.get(&mut r);
+        let pitch = self.pitch.get(&mut r);
+        let so = r.next_i32();
+        let shape = self.shape(nt, &mut r, None, None, origin, yaw, pitch);
+        let node = CaveNode {
+            node: self.entry,
+            shape,
+            seed_offset: seed.wrapping_add(so),
+            yaw,
+            pitch,
+        };
+        let idx = cave.add(node);
+        self.grow_from(seed, &mut cave, idx, depth, &mut r);
+        cave.compile(self);
+        cave
+    }
+
+    fn grow_from(&self, seed: i32, cave: &mut Cave, parent: usize, depth: i32, r: &mut Lcg) {
+        if depth <= 0 {
+            return;
+        }
+        let pt = &self.nodes[cave.nodes[parent].node];
+        let mut order: Vec<usize> = (0..pt.children.len()).collect();
+        if pt.child_count.is_some() && !order.is_empty() {
+            for i in (1..order.len()).rev() {
+                let j = r.next_int(i as i32 + 1) as usize;
+                order.swap(i, j);
+            }
+        }
+        let count = match &pt.child_count {
+            None => i32::MAX,
+            Some(c) => floor(range_draw(c, r)),
+        };
+        let mut made = 0;
+        for ci in order {
+            let ce = &pt.children[ci];
+            let repeat = floor(range_draw(&ce.repeat, r));
+            for _ in 0..repeat {
+                if !(r.next_double() < ce.chance) {
+                    continue;
+                }
+                if made >= count {
+                    return;
+                }
+                let p = &cave.nodes[parent];
+                let origin = if ce.anchor == [0.0; 3] {
+                    p.shape.end()
+                } else {
+                    p.shape.anchor(ce.anchor)
+                };
+                let ti = pick(&ce.types, r);
+                let nt = &self.nodes[ti];
+                let at = |v: [f64; 3]| (floor(v[0]), floor(v[1]), floor(v[2]));
+                let (ox, oy, oz) = at(origin);
+                if !height_ok(&nt.height, seed, ox, oy, oz) {
+                    continue;
+                }
+                let yaw = ce.yaw.apply(p.yaw, r);
+                let pitch = ce.pitch.apply(p.pitch, r);
+                let hash = r.next_i32();
+                let shape = self.shape(
+                    nt,
+                    r,
+                    Some(&cave.nodes[parent]),
+                    Some(ce),
+                    origin,
+                    yaw,
+                    pitch,
+                );
+                let (ex, ey, ez) = at(shape.end());
+                if !height_ok(&nt.height, seed, ex, ey, ez) {
+                    continue;
+                }
+                let idx = cave.add(CaveNode {
+                    node: ti,
+                    shape,
+                    seed_offset: hash,
+                    yaw,
+                    pitch,
+                });
+                let mut next = depth - 1;
+                if let Some(l) = &ce.limit {
+                    let lim = floor(range_draw(l, r));
+                    if lim < next {
+                        next = lim;
+                    }
+                }
+                self.grow_from(seed, cave, idx, next, r);
+                made += 1;
+            }
+        }
+    }
+}
+
+impl Cave {
+    fn add(&mut self, n: CaveNode) -> usize {
+        self.nodes.push(n);
+        self.nodes.len() - 1
+    }
+
+    /// Lists, per chunk, the nodes with geometry that reach it, by node
+    /// priority (stable).
+    fn compile(&mut self, t: &CaveType) {
+        for (i, n) in self.nodes.iter().enumerate() {
+            let Some((low, high)) = n.shape.bounds() else {
+                continue;
+            };
+            for cx in low[0] >> 5..=high[0] >> 5 {
+                for cz in low[2] >> 5..=high[2] >> 5 {
+                    self.by_chunk.entry((cx, cz)).or_default().push(i);
+                }
+            }
+        }
+        for v in self.by_chunk.values_mut() {
+            v.sort_by_key(|&i| t.nodes[self.nodes[i].node].priority);
+        }
+    }
+
+    /// Carves the nodes reaching chunk (cx, cz) into it.
+    pub fn carve(
+        &self,
+        t: &CaveType,
+        seed: i32,
+        cx: i32,
+        cz: i32,
+        out: &mut Chunk,
+        info: &dyn BlockInfo,
+    ) {
+        let Some(list) = self.by_chunk.get(&(cx, cz)) else {
+            return;
+        };
+        for &i in list {
+            let n = &self.nodes[i];
+            let mut r = Lcg::new(seed.wrapping_add(n.seed_offset) as i64);
+            carve_node(t, n, seed, cx, cz, out, info, &mut r);
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn carve_node(
+    t: &CaveType,
+    n: &CaveNode,
+    seed: i32,
+    cx: i32,
+    cz: i32,
+    out: &mut Chunk,
+    info: &dyn BlockInfo,
+    r: &mut Lcg,
+) {
+    let nt = &t.nodes[n.node];
+    let Some((low, high)) = n.shape.bounds() else {
+        return;
+    };
+    let (bx, bz) = (cx * 32, cz * 32);
+    for x in low[0].max(bx)..=high[0].min(bx + 31) {
+        let lx = (x - bx) as usize;
+        for z in low[2].max(bz)..=high[2].min(bz + 31) {
+            let lz = (z - bz) as usize;
+            let mut top = high[1];
+            let mut limited = false;
+            if t.surface_limited {
+                let h = out.height(lx, lz, info);
+                if top >= h {
+                    top = h;
+                    limited = true;
+                }
+            }
+            let (mut lowest, mut lowest_p) = (i32::MAX, i32::MAX);
+            let (mut highest, mut highest_p) = (i32::MIN, i32::MIN);
+            for y in low[1]..=top {
+                if !n.shape.replaces(t, seed, x as f64, z as f64, y) {
+                    continue;
+                }
+                lowest_p = lowest_p.min(y);
+                highest_p = highest_p.max(y);
+                let cur = out.get(lx, y, lz);
+                if t.surface_limited && cur.block == 0 {
+                    continue;
+                }
+                let fill = t.filling(nt, y, r);
+                if t.mask.replaces(cur, fill) {
+                    if out.set_block_cave(lx, y, lz, 6, fill) {
+                        lowest = lowest.min(y);
+                        highest = highest.max(y);
+                    }
+                    if out.set_fluid_cave(lx, y, lz, 6, fill.fluid) {
+                        lowest = lowest.min(y);
+                        highest = highest.max(y);
+                    }
+                }
+            }
+            for c in &nt.covers {
+                let (cell, off) = pick_part(&c.parts, r);
+                let y = if !c.ceiling {
+                    if lowest != i32::MAX && lowest_p == lowest {
+                        lowest - 1 + off
+                    } else {
+                        -1
+                    }
+                } else if limited {
+                    -1
+                } else if highest != i32::MIN && highest_p == highest {
+                    highest + 1 - off
+                } else {
+                    -1
+                };
+                if y < 0 {
+                    continue;
+                }
+                if let Some(d) = c.density {
+                    if !(java::random3(seed.wrapping_add(n.seed_offset) as i64, x as i64, z as i64)
+                        <= d)
+                    {
+                        continue;
+                    }
+                }
+                if let Some(h) = &c.height {
+                    let v = h.at(
+                        seed,
+                        x as f64,
+                        z as f64,
+                        y,
+                        h.context(seed, x as f64, z as f64),
+                    ) as f64;
+                    if !(v > 0.0 && (v >= 1.0 || v > r.next_double())) {
+                        continue;
+                    }
+                }
+                if !c.mask.test(seed, x, z) {
+                    continue;
+                }
+                let py = y + if c.ceiling { 1 } else { -1 };
+                if !(0..HEIGHT as i32).contains(&py) {
+                    continue;
+                }
+                let p = out.get(lx, py, lz);
+                let ok = match &c.parents {
+                    None => !(p.block == 0 && p.fluid == 0),
+                    Some(ps) => ps.contains(&(p.block, p.fluid)),
+                };
+                if ok {
+                    out.set_block_cave(lx, y, lz, 5, cell);
+                    out.set_fluid_cave(lx, y, lz, 5, cell.fluid);
+                }
+            }
+            for (y, ceiling) in [
+                (lowest.wrapping_sub(1), true),
+                (highest.wrapping_add(1), false),
+            ] {
+                if !(0..HEIGHT as i32).contains(&y) {
+                    continue;
+                }
+                let prio = out.prio(lx, y, lz);
+                let drop = prio == 3
+                    || (prio == 5 && {
+                        let c = out.get(lx, y, lz);
+                        info.needs_support(c.block, c.rotation, !ceiling)
+                    });
+                if drop {
+                    let fill = t.filling(nt, y, r);
+                    out.override_cell(lx, y, lz, 6, fill);
+                }
+            }
+        }
+    }
+}
+
+fn pick_part(parts: &[(Cell, i32, f64)], r: &mut Lcg) -> (Cell, i32) {
+    let list: Vec<((Cell, i32), f64)> = parts.iter().map(|p| ((p.0, p.1), p.2)).collect();
+    pick(&list, r)
+}
+
+/// The cave types of all zones, and the caves grown so far.
+pub struct Caves {
+    /// Per zone, its cave types.
+    pub zones: Vec<Vec<CaveType>>,
+    grown: HashMap<(usize, usize, i32, i32), Cave>,
+}
+
+impl Caves {
+    pub fn new(zones: Vec<Vec<CaveType>>) -> Self {
+        Caves {
+            zones,
+            grown: HashMap::new(),
+        }
+    }
+
+    /// Carves every supported cave reaching chunk (cx, cz), zone by zone and
+    /// type by type. `zone_at` names the zone of a column, `height` its
+    /// ground height.
+    #[allow(clippy::too_many_arguments)]
+    pub fn carve(
+        &mut self,
+        seed: i32,
+        cx: i32,
+        cz: i32,
+        out: &mut Chunk,
+        info: &dyn BlockInfo,
+        zone_at: &mut dyn FnMut(i32, i32) -> usize,
+        height: &mut dyn FnMut(i32, i32) -> i32,
+        only: &dyn Fn(usize, usize) -> bool,
+    ) {
+        for zi in 0..self.zones.len() {
+            for ti in 0..self.zones[zi].len() {
+                let t = &self.zones[zi][ti];
+                if !t.supported || !only(zi, ti) {
+                    continue;
+                }
+                let m = t.max_size;
+                let mut points = Vec::new();
+                t.points.collect(
+                    seed,
+                    ((cx * 32) as f64 - m, (cz * 32) as f64 - m),
+                    ((cx * 32 + 31) as f64 + m, (cz * 32 + 31) as f64 + m),
+                    |x, z| points.push((x, z)),
+                );
+                for (px, pz) in points {
+                    let (x, z) = (floor(px), floor(pz));
+                    let t = &self.zones[zi][ti];
+                    if zone_at(x, z) != zi || !t.map.test(seed, x, z) {
+                        continue;
+                    }
+                    let h = height(x, z);
+                    if let Some(c) = &t.height {
+                        if !height_ok(&Some(c.clone()), seed.wrapping_add(-173220171), x, h, z) {
+                            continue;
+                        }
+                    }
+                    let key = (zi, ti, x, z);
+                    if !self.grown.contains_key(&key) {
+                        let cave = t.grow(seed, x, h, z);
+                        self.grown.insert(key, cave);
+                    }
+                    self.grown[&key].carve(t, seed, cx, cz, out, info);
+                }
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn tubes_round_or_flat_at_their_ends() {
+        let mk = |rounded| Shape::Tube {
+            o: [0.0, 100.0, 0.0],
+            v: [10.0, 0.0, 0.0],
+            r1: 2.0,
+            r2: 2.0,
+            rm: 2.0,
+            rounded,
+            low: [-2, 98, -2],
+            high: [12, 102, 2],
+        };
+        let t = CaveType {
+            name: String::new(),
+            nodes: vec![],
+            entry: 0,
+            yaw: FRange {
+                min: 0.0,
+                range: 0.0,
+                constant: true,
+            },
+            pitch: FRange {
+                min: 0.0,
+                range: 0.0,
+                constant: true,
+            },
+            depth: FRange {
+                min: 0.0,
+                range: 0.0,
+                constant: true,
+            },
+            factors: Curve::Table {
+                values: vec![1.0; HEIGHT],
+                lowest_non_one: HEIGHT as i32,
+                highest_non_zero: HEIGHT as i32 - 1,
+            },
+            points: PointGen::empty(),
+            mask: BlockMask::allow(),
+            map: Mask::Always,
+            height: None,
+            fixed_entry: None,
+            fluid: (Cell::default(), -1),
+            surface_limited: false,
+            max_size: 0.0,
+            supported: true,
+        };
+        assert!(mk(true).replaces(&t, 0, -1.0, 0.0, 100));
+        assert!(!mk(false).replaces(&t, 0, -1.0, 0.0, 100));
+        assert!(mk(false).replaces(&t, 0, 5.0, 1.0, 100));
+    }
+}

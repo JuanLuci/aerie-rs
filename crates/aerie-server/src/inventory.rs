@@ -173,30 +173,59 @@ pub const PUT_ALL: i32 = 1;
 pub const QUICK_STACK: i32 = 2;
 pub const SORT: i32 = 3;
 
-/// One slot's content: an item, how many, and its durability (the
-/// official `ItemStack`: a new stack starts at the item's
-/// `MaxDurability`; a max of 0 never wears).
+/// One slot's content: an item, how many, its durability (the official
+/// `ItemStack`: a new stack starts at the item's `MaxDurability`; a max of
+/// 0 never wears), its quality and its metadata (spec 14).
 #[derive(Clone, Debug, PartialEq)]
 pub struct Stack {
     pub item: String,
     pub n: i32,
     pub durability: f64,
     pub max: f64,
+    /// The quality index the stack counts as: the override, else the
+    /// item's own. Stacks of different quality do not merge.
+    pub quality: i32,
+    /// The quality was set on the stack itself: only then it is sent (an
+    /// item's own quality is sent as -1).
+    pub quality_set: bool,
+    /// A document kept with the stack (display name, stored block state,
+    /// anything else): stacks merge only when theirs are equal.
+    pub metadata: Option<std::sync::Arc<crate::meta::Doc>>,
 }
 
 impl Stack {
-    /// A new stack at full durability.
+    /// A new stack at full durability, with its item's own quality
+    /// (`quality`) and no metadata.
     pub fn new(item: &str, n: i32, max: f64) -> Self {
         Self {
             item: item.to_owned(),
             n,
             durability: max,
             max,
+            quality: 0,
+            quality_set: false,
+            metadata: None,
         }
     }
 
     pub fn with_n(&self, n: i32) -> Self {
         Self { n, ..self.clone() }
+    }
+
+    /// The same stack with a quality of its own.
+    pub fn with_quality(&self, quality: i32) -> Self {
+        Self {
+            quality,
+            quality_set: true,
+            ..self.clone()
+        }
+    }
+
+    pub fn with_metadata(&self, doc: Option<crate::meta::Doc>) -> Self {
+        Self {
+            metadata: doc.map(std::sync::Arc::new),
+            ..self.clone()
+        }
     }
 
     pub fn unbreakable(&self) -> bool {
@@ -215,9 +244,14 @@ impl Stack {
         }
     }
 
-    /// The official stacking rule: same item, durability and max.
+    /// The official stacking rule: same item, durability, max, quality
+    /// and metadata.
     pub fn stacks_with(&self, o: &Stack) -> bool {
-        self.item == o.item && self.durability == o.durability && self.max == o.max
+        self.item == o.item
+            && self.durability == o.durability
+            && self.max == o.max
+            && self.quality == o.quality
+            && self.metadata == o.metadata
     }
 
     pub fn packet(&self) -> proto::ItemWithAllMetadata {
@@ -226,9 +260,9 @@ impl Stack {
             quantity: self.n,
             durability: self.durability,
             max_durability: self.max,
-            quality: -1,
+            quality: if self.quality_set { self.quality } else { -1 },
             override_dropped_item_animation: false,
-            metadata: None,
+            metadata: self.metadata.as_ref().map(|m| m.to_json()),
         }
     }
 }
@@ -390,7 +424,7 @@ impl Inventory {
         }
     }
 
-    fn capacity(&self, sec: i32) -> usize {
+    pub fn capacity(&self, sec: i32) -> usize {
         self.sections
             .iter()
             .find(|(i, _)| *i == sec)
@@ -533,7 +567,9 @@ impl Inventory {
                     }
                     let have = here.as_ref().map_or(0, |h| h.n);
                     let k = n.min(max - have);
-                    self.set(sec, i, Some(st.with_n(have + k)));
+                    // Joining a stack keeps that stack's own data.
+                    let base = here.as_ref().unwrap_or(st);
+                    self.set(sec, i, Some(base.with_n(have + k)));
                     n -= k;
                 }
             }
@@ -575,6 +611,127 @@ impl Inventory {
             self.set(from.0, from.1, Some(moved.with_n(back)));
         }
         Some(rest)
+    }
+
+    /// Before a stack leaves or enters a core slot of the abilities section
+    /// (the first of each line of three), the supports on that line that no
+    /// longer fit the line's core are sent to the rune bag, storage and
+    /// hotbar (spec 14). `from` is the slot a stack leaves; `to` the slot
+    /// it goes to (`None`: it just leaves, as a drop or a shift click
+    /// does). `false` when the move must not happen: the evicted supports
+    /// have no room.
+    pub fn prepare_core_change(
+        &mut self,
+        items: &impl Items,
+        from: (i32, i32),
+        to: Option<(i32, i32)>,
+    ) -> bool {
+        let is_core = |at: (i32, i32)| at.0 == ABILITIES && at.1 % ABILITY_LINE == 0;
+        let mut evict = Vec::new();
+        let Some(to) = to else {
+            if !is_core(from) {
+                return true;
+            }
+            self.collect_invalid_supports(items, from.1, None, &mut evict);
+            return self.rehome(items, &evict);
+        };
+        let (to_core, from_core) = (is_core(to), is_core(from));
+        if !to_core && !from_core || to_core && from_core && from.1 == to.1 {
+            return true;
+        }
+        if to_core {
+            let Some(incoming) = self.get(from.0, from.1) else {
+                return true;
+            };
+            let Some(core) = items.ability(&incoming.item).filter(|a| a.core) else {
+                return true;
+            };
+            if self.on_another_line(to.1, &incoming) {
+                return true;
+            }
+            self.collect_invalid_supports(items, to.1, Some(&core), &mut evict);
+        }
+        if from_core {
+            if to.0 == ABILITIES && !to_core {
+                return true;
+            }
+            let mut new_core = None;
+            if let Some(back) = self.get(to.0, to.1) {
+                let Some(core) = items.ability(&back.item).filter(|a| a.core) else {
+                    return true;
+                };
+                if self.on_another_line(from.1, &back) {
+                    return true;
+                }
+                new_core = Some(core);
+            }
+            self.collect_invalid_supports(items, from.1, new_core.as_ref(), &mut evict);
+        }
+        self.rehome(items, &evict)
+    }
+
+    /// Whether a copy of `st` is the core of another line.
+    fn on_another_line(&self, core_slot: i32, st: &Stack) -> bool {
+        (0..self.capacity(ABILITIES) as i32)
+            .step_by(ABILITY_LINE as usize)
+            .any(|i| i != core_slot && self.get(ABILITIES, i).is_some_and(|s| s.item == st.item))
+    }
+
+    /// The supports after a core slot that do not suit `new_core` (any of
+    /// them when there is none).
+    fn collect_invalid_supports(
+        &self,
+        items: &impl Items,
+        core_slot: i32,
+        new_core: Option<&Ability>,
+        out: &mut Vec<i32>,
+    ) {
+        for slot in core_slot + 1..core_slot + ABILITY_LINE {
+            let Some(st) = self.get(ABILITIES, slot) else {
+                continue;
+            };
+            let fits = new_core.is_some_and(|c| {
+                items
+                    .ability(&st.item)
+                    .is_some_and(|a| !a.core && a.supports(c))
+            });
+            if !fits {
+                out.push(slot);
+            }
+        }
+    }
+
+    /// Moves evicted supports to the rune bag, storage and hotbar, one
+    /// container after the other. Needs as many empty slots as stacks
+    /// (nothing is moved otherwise).
+    fn rehome(&mut self, items: &impl Items, slots: &[i32]) -> bool {
+        if slots.is_empty() {
+            return true;
+        }
+        let dest = [RUNE_BAG, STORAGE, HOTBAR];
+        let free: usize = dest
+            .iter()
+            .map(|&d| self.sections_iter(d).filter(|s| s.is_none()).count())
+            .sum();
+        if free < slots.len() {
+            return false;
+        }
+        for &slot in slots {
+            for d in dest {
+                let n = self.get(ABILITIES, slot).map_or(0, |s| s.n);
+                if n == 0 || self.move_into(items, (ABILITIES, slot), n, &[d]) == Some(0) {
+                    break;
+                }
+            }
+        }
+        true
+    }
+
+    /// Asks for a section to be sent again at the end of the tick.
+    pub fn resync(&mut self, sec: i32) {
+        if sec < 0 {
+            self.touch(sec);
+        }
     }
 
     /// Gathers stacks of the target's kind from `sources` into it (the
@@ -959,15 +1116,25 @@ impl Inventory {
         }
     }
 
-    /// Text form for saving: `section slot item quantity durability max`
-    /// per line.
+    /// Text form for saving: `section slot item quantity durability max
+    /// quality metadata` per line (the quality is `-` unless the stack has
+    /// its own, the metadata `-` or the document in its exact text, hex).
     pub fn to_text(&self) -> String {
         let mut s = String::new();
         for (id, v) in &self.sections {
             for (i, x) in v.iter().enumerate() {
                 if let Some(st) = x {
+                    let q = if st.quality_set {
+                        st.quality.to_string()
+                    } else {
+                        "-".to_owned()
+                    };
+                    let m = match &st.metadata {
+                        Some(d) => d.to_exact().bytes().map(|b| format!("{b:02x}")).collect(),
+                        None => "-".to_owned(),
+                    };
                     s += &format!(
-                        "{id} {i} {} {} {} {}\n",
+                        "{id} {i} {} {} {} {} {q} {m}\n",
                         st.item, st.n, st.durability, st.max
                     );
                 }
@@ -977,8 +1144,13 @@ impl Inventory {
     }
 
     /// Reads [`Self::to_text`]; lines saved before durability was kept get
-    /// the item's full durability from `max_of`.
-    pub fn from_text(text: &str, max_of: impl Fn(&str) -> f64) -> Self {
+    /// the item's full durability from `max_of`, and a stack without its own
+    /// quality gets the item's from `quality_of`.
+    pub fn from_text(
+        text: &str,
+        max_of: impl Fn(&str) -> f64,
+        quality_of: impl Fn(&str) -> i32,
+    ) -> Self {
         let mut inv = Self::default();
         for l in text.lines() {
             let w: Vec<&str> = l.split_whitespace().collect();
@@ -989,15 +1161,31 @@ impl Inventory {
             let (Ok(sec), Ok(slot), Ok(n)) = (sec.parse(), slot.parse(), n.parse()) else {
                 continue;
             };
-            let st = match w[..] {
-                [_, _, _, _, d, m] => Stack {
-                    item: item.to_owned(),
-                    n,
+            let mut st = match w[..] {
+                [_, _, _, _, d, m, ..] => Stack {
                     durability: d.parse().unwrap_or(0.0),
                     max: m.parse().unwrap_or(0.0),
+                    ..Stack::new(item, n, 0.0)
                 },
                 _ => Stack::new(item, n, max_of(item)),
             };
+            st.quality = quality_of(item);
+            if let [_, _, _, _, _, _, q, m] = w[..] {
+                if let Ok(q) = q.parse() {
+                    st.quality = q;
+                    st.quality_set = true;
+                }
+                if m != "-" {
+                    let bytes: Vec<u8> = (0..m.len() / 2)
+                        .filter_map(|i| u8::from_str_radix(m.get(i * 2..i * 2 + 2)?, 16).ok())
+                        .collect();
+                    if let Ok(text) = String::from_utf8(bytes)
+                        && let Ok(doc) = crate::meta::parse(&text)
+                    {
+                        st.metadata = Some(std::sync::Arc::new(doc));
+                    }
+                }
+            }
             inv.set(sec, slot, Some(st));
         }
         inv
@@ -1171,13 +1359,49 @@ mod tests {
         let mut inv = Inventory::default();
         inv.set(STORAGE, 0, s("Stone", 3));
         inv.set(HOTBAR, 1, s("Wood", 3));
-        assert!(inv.to_text().contains("-2 0 Stone 3 0 0"));
-        let back = Inventory::from_text(&inv.to_text(), |_| 9.0);
+        assert!(inv.to_text().contains("-2 0 Stone 3 0 0 - -"));
+        let back = Inventory::from_text(&inv.to_text(), |_| 9.0, |_| 0);
         assert_eq!(back.get(STORAGE, 0), s("Stone", 3));
-        let old = Inventory::from_text("-1 0 Axe 1\n", |_| 9.0);
+        let old = Inventory::from_text("-1 0 Axe 1\n", |_| 9.0, |_| 0);
         assert_eq!(old.get(HOTBAR, 0), Some(Stack::new("Axe", 1, 9.0)));
         assert_eq!(inv.take(HOTBAR, 1, 10), s("Wood", 3));
         assert_eq!(inv.get(HOTBAR, 1), None);
+    }
+
+    #[test]
+    fn quality_and_metadata_decide_stacking() {
+        let plain = Stack::new("Wood", 1, 0.0);
+        let doc = |t: &str| crate::meta::parse(t).unwrap();
+        let named = plain.with_metadata(Some(doc(r#"{"Name":"x"}"#)));
+        let reordered = plain.with_metadata(Some(doc(r#"{"b":1,"a":2}"#)));
+        let same = plain.with_metadata(Some(doc(r#"{"a":2, "b":1}"#)));
+        assert!(!plain.stacks_with(&named));
+        assert!(reordered.stacks_with(&same));
+        // An override equal to the item's own quality still merges, and is
+        // sent; the item's own quality is not.
+        let own = plain.with_quality(0);
+        assert!(plain.stacks_with(&own));
+        assert_eq!(plain.packet().quality, -1);
+        assert_eq!(own.packet().quality, 0);
+        assert!(!plain.stacks_with(&plain.with_quality(8)));
+        assert_eq!(named.packet().metadata.as_deref(), Some(r#"{"Name": "x"}"#));
+        // Joining a stack keeps what it already holds.
+        let mut inv = Inventory::default();
+        inv.add(&reordered, 100);
+        inv.add_to(&T, &[HOTBAR], &same);
+        assert_eq!(inv.get(HOTBAR, 0).unwrap().n, 2);
+        assert_eq!(inv.get(HOTBAR, 0).unwrap().metadata, reordered.metadata);
+    }
+
+    #[test]
+    fn saves_quality_and_metadata() {
+        let mut inv = Inventory::default();
+        let st = Stack::new("Wood", 3, 0.0)
+            .with_quality(8)
+            .with_metadata(crate::meta::parse(r#"{"a":{"$numberLong":"5"},"n":"x y"}"#).ok());
+        inv.set(STORAGE, 0, Some(st.clone()));
+        let back = Inventory::from_text(&inv.to_text(), |_| 0.0, |_| 0);
+        assert_eq!(back.get(STORAGE, 0), Some(st));
     }
 
     #[test]
@@ -1191,5 +1415,62 @@ mod tests {
         assert!(axe.worn(-500.0).broken());
         inv.add(&worn, 1);
         assert_eq!(inv.get(HOTBAR, 1), Some(worn));
+    }
+
+    /// Abilities: cores "Fire" (keyword 1) and "Ice" (keyword 2); supports
+    /// "Burn" needs keyword 1, "Chill" needs keyword 2.
+    struct A;
+    impl Items for A {
+        fn max_stack(&self, _item: &str) -> i32 {
+            1
+        }
+        fn ability(&self, item: &str) -> Option<Ability> {
+            let (core, k) = match item {
+                "Fire" => (true, 1),
+                "Ice" => (true, 2),
+                "Burn" => (false, 1),
+                "Chill" => (false, 2),
+                _ => return None,
+            };
+            Some(Ability {
+                core,
+                keywords: if core { vec![k] } else { vec![] },
+                requires_any: (!core).then(|| vec![k]),
+                ..Default::default()
+            })
+        }
+    }
+
+    #[test]
+    fn core_leaving_takes_its_supports() {
+        let mut inv = Inventory::default();
+        inv.set(ABILITIES, 0, s("Fire", 1));
+        inv.set(ABILITIES, 1, s("Burn", 1));
+        inv.set(ABILITIES, 2, s("Burn2", 1));
+        // Dropped or shift clicked: every support leaves, to the rune bag.
+        assert!(inv.prepare_core_change(&A, (ABILITIES, 0), None));
+        assert_eq!(inv.get(ABILITIES, 1), None);
+        assert_eq!(inv.get(RUNE_BAG, 0), s("Burn", 1));
+        // A support slot is not a core slot.
+        inv.set(ABILITIES, 4, s("Chill", 1));
+        assert!(inv.prepare_core_change(&A, (ABILITIES, 4), None));
+        assert_eq!(inv.get(ABILITIES, 4), s("Chill", 1));
+        // Swapping in another core evicts only the supports that no longer fit.
+        inv.set(ABILITIES, 3, s("Ice", 1));
+        inv.set(ABILITIES, 0, None);
+        inv.set(STORAGE, 0, s("Fire", 1));
+        assert!(inv.prepare_core_change(&A, (STORAGE, 0), Some((ABILITIES, 3))));
+        assert_eq!(inv.get(ABILITIES, 4), None);
+        // No room: nothing is evicted and the move is refused.
+        let mut full = Inventory::default();
+        full.set(ABILITIES, 0, s("Fire", 1));
+        full.set(ABILITIES, 1, s("Burn", 1));
+        for sec in [RUNE_BAG, STORAGE, HOTBAR] {
+            for i in 0..full.capacity(sec) as i32 {
+                full.set(sec, i, s("Wood", 1));
+            }
+        }
+        assert!(!full.prepare_core_change(&A, (ABILITIES, 0), None));
+        assert_eq!(full.get(ABILITIES, 1), s("Burn", 1));
     }
 }

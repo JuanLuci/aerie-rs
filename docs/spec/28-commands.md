@@ -84,6 +84,28 @@ each with tag, type and description) and argument types with examples.
 Buttons carry events (`Command`, `Subcommand`, `Variant`, `NavigateUp`,
 `SendToChat`, `@SearchQuery`) the client sends back to change the page.
 
+## `/world settings`
+
+`/world` (alias `worlds`) holds `settings` (alias `ws`, only under
+`world`), a group with one sub-command per world setting: `worldgentype`,
+`worldmaptype`, `chunkstoragetype`, `ticking`, `blockticking`, `pvp`,
+`timepaused`, `spawningnpc`, `spawnmarkers`, `freezeallnpcs`,
+`compassupdating`, `playersaving`, `chunksaving`, `chunkunloading`,
+`gamemode`, `gameplayconfig`, `pregenerate`, `keeploaded` and
+`disabledfluidtickers`. Each takes the `--world` option. A plain setting
+answers its current value when called with nothing, `set VALUE` changes it
+and `reset` puts back the value a fresh world has; the replies are
+`server.commands.world.settings.currentValue` (`worldName`, `currentValue`,
+and the setting's display name as a message parameter), `displaySet` and
+`displaySetDefault` (`worldName`, `newValue`, `oldValue`, display). The
+region settings (`pregenerate`, `keeploaded`) take four numbers, and the
+list setting (`disabledfluidtickers`) has `add`, `remove` and `clear`. The
+world's name is `default`.
+
+`gameplayconfig` takes any text: it is stored as typed and read back as
+typed, whether or not such a configuration exists. What it changes is in
+spec 15 ("Switching the configuration while the world runs").
+
 ## When a command runs
 
 A world command runs on the world's thread during a tick: it makes its
@@ -99,19 +121,52 @@ tick's end (issue #70).
 `commands.rs` holds the tree for the commands Aerie knows: `block` (all its
 sub-commands, as usage; `set` and `setticking` run), `give` (self form,
 other form, `armor` as usage), `gamemode` (self form), `player` (the whole
-tree as usage; `stats add/get/set/settomax/reset` run), `help`, `who`. It
+tree as usage; `stats add/get/set/settomax/reset` run), `help`, `who`, and
+the management commands `kick`, `maxplayers`, `stop` and `op` (spec 25, which
+also says who may run what). It
 splits the words, finds the command, counts and checks the words and
 answers every failure above. A valid line is handed to `world.rs` with the
 main spelling of the command, players by their real names and the options
 Aerie understands. `/help` opens the page for the commands in the tree.
+
+The page builder `/help` uses is shared with the other custom pages
+(spec 33).
+
+`world settings gameplayconfig` (current value, `set`, `reset`) runs; the
+other settings are in the tree (usage, wrong counts and types are answered)
+but answer "not available". Only `settings` is in the tree of `world`.
 
 Commands outside the tree (`/pos`, `/perf`, `/setblock`, `/fill`, `/clear`,
 `/tp`, `/entity`) are passed on untouched: the official server answers
 `/pos`, `/perf` and `/setblock` as unknown, and has other commands under
 `/fill` and `/clear`; Aerie keeps its own for tests and tools.
 
+## `/give` options `--quality` and `--metadata`
+
+`--quality=KEY` names an item quality (any letter case); the stack then has
+that quality as its override (spec 14). An unknown name answers
+`server.commands.notfound` (type `ItemQuality`) and `didYouMean` with the
+five best fuzzy matches. Ties in the fuzzy score keep the order of the
+official asset map of qualities: an open hash table on the lower-cased
+keys (31-multiplier hash, 32 slots, read from the last slot down).
+
+`--metadata=TEXT` is read as a document (spec 14, "Reading a document") when
+the command runs, after the item and the other options passed their checks.
+A text with spaces or quotes must be written as a quoted word (with `\"`
+for inner quotes: a quote taking its escape makes the next character skip
+the escape check, so a backslash that comes right after an escaped quote
+must be preceded by a character). A failure answers
+`server.commands.give.invalidMetadata` with the reader's message as `error`
+and gives nothing. Without a quality the stack has the item's own;
+`--durability` is not read yet. The invalid escape answers
+(`invalidEscapeForSymbol`) carry the character's code as a number.
+
 ## Not done yet
 
+- `/give --metadata` whose whole value is a lone `,` or `]`: the official
+  parser drops it as a list mark and answers with a wrong-number-of-values
+  line (zero given); Aerie hands the character on and answers with the
+  document reader's message.
 - `--help` on any command (the long usage with argument types) answers a
   plain "not available" line.
 - The page of `/help` lists only the commands in Aerie's tree (the official
@@ -121,12 +176,25 @@ Commands outside the tree (`/pos`, `/perf`, `/setblock`, `/fill`, `/clear`,
   `player stats dump`, `block get`, … answer a plain "not available" line.
 - "Did you mean" lists for blocks, items and stats: the order of equal
   scores follows the official asset maps, which Aerie does not reproduce,
-  so the lists can differ after the first entries. Item qualities are not
-  checked.
+  so the lists can differ after the first entries. Item qualities are
+  checked; their lists follow the official order (above).
 - Everything for `/tp` (spec of the teleport family, issue 33).
-- Permissions: every player may run every command.
+- Permissions: see spec 25. Commands outside the tree are not checked.
+- The other sub-commands of `/world` (`list`, `remove`, `prune`, `load`,
+  `add`, `setdefault`, `save`, `pause`, `config`, `perf`, `tps`,
+  `rocksdb`), so `/world` alone and a mistyped word list a shorter usage and
+  fewer suggestions than the official server. The values of the provider
+  settings (`worldgentype` …) are not checked as keys.
+- Running the other `world settings` forms.
 
 ## Checked against the official server
+
+`/world settings gameplayconfig` with nothing, `set` a shipped
+configuration, a name that is no asset and the default's name in lower case,
+`reset`, `--world=default`, an unknown world, missing and extra words, an
+unknown option, `/world settings` alone and with an unknown word, `/ws`
+(unknown at the top, as on the official server): the same decoded chat
+lines, parameters and usage text on both servers.
 
 Scripts of `cmd` lines (valid and invalid forms of each command, unknown
 commands, missing, wrong and extra arguments, odd quoting, lists), run on

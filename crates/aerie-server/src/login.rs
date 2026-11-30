@@ -30,7 +30,6 @@ mod close {
 pub struct Settings {
     pub name: String,
     pub motd: String,
-    pub max_players: i32,
     /// Chunks (spec 25); the client is told this times 32 blocks.
     pub max_view_radius: i32,
     pub password: Option<String>,
@@ -245,12 +244,12 @@ pub async fn handle(conn: quinn::Connection, settings: &Settings) -> Result<()> 
     // refused for it.
     if settings.account.is_some()
         && connect.identity_token.is_some()
-        && settings.max_players > 0
-        && settings.hub.player_count() >= settings.max_players as usize
+        && settings.hub.max_players() > 0
+        && settings.hub.player_count() >= settings.hub.max_players() as usize
     {
         info!(
             "refusing a join: {} players, the most allowed",
-            settings.max_players
+            settings.hub.max_players()
         );
         return g
             .kick(
@@ -495,15 +494,18 @@ async fn setup(
     g.send(&ServerInfo {
         name: Some(settings.name.clone()),
         motd: Some(settings.motd.clone()),
-        max_players: settings.max_players,
+        max_players: settings.hub.max_players(),
         fallback: None,
     })
     .await?;
 
+    // The view radius the client asks for in setup (spec 33); the radius
+    // it has until then is the default.
+    let mut view_blocks = None;
     loop {
         match g.next_packet().await? {
             ToServer::RequestAssets(_) => break,
-            ToServer::ViewRadius(_) => {}
+            ToServer::ViewRadius(v) => view_blocks = Some(v.blocks),
             ToServer::ClientDisconnect(_) => return Ok(()),
             other => bail!("expected RequestAssets, got {other:?}"),
         }
@@ -540,11 +542,12 @@ async fn setup(
     loop {
         match g.next_packet().await? {
             ToServer::SetupFinalize => break,
-            ToServer::ViewRadius(_) | ToServer::Other { .. } => {}
+            ToServer::ViewRadius(v) => view_blocks = Some(v.blocks),
+            ToServer::Other { .. } => {}
             ToServer::ClientDisconnect(_) => return Ok(()),
             other => bail!("expected SetupFinalize, got {other:?}"),
         }
     }
     info!("setup finished for {}", player.username);
-    crate::join::run(g, conn, settings, player).await
+    crate::join::run(g, conn, settings, player, view_blocks).await
 }

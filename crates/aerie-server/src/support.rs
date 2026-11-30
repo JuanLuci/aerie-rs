@@ -176,6 +176,10 @@ pub struct Block {
     pub key: String,
     pub transparent: bool,
     pub solid: bool,
+    /// `Opacity` of the block (0 solid … 3 transparent) and the colour it
+    /// lights (spec 37).
+    pub opacity: u8,
+    pub light: [u8; 3],
     pub unknown: bool,
     pub hitbox: i32,
     support: Faces<Req>,
@@ -273,6 +277,8 @@ pub struct Rules {
     /// Hitbox index → its boxes (min, max).
     boxes: HashMap<i32, Vec<[f32; 6]>>,
     sound_distance: HashMap<i32, f32>,
+    /// Sound events by name.
+    sound_ids: HashMap<String, i32>,
     templates: HashMap<String, crate::connected::Template>,
     rule_sets: HashMap<String, proto::ConnectedBlockRuleSetAsset>,
     lists: HashMap<String, Value>,
@@ -366,6 +372,9 @@ impl Rules {
                     if let Ok((m, _)) = proto::UpdateSoundEvents::decode(payload, 0) {
                         for (i, s) in m.sound_events.into_iter().flatten() {
                             r.sound_distance.insert(i, s.max_distance);
+                            if let Some(name) = s.id {
+                                r.sound_ids.insert(name, i);
+                            }
                         }
                     }
                 }
@@ -408,6 +417,11 @@ impl Rules {
                 r.blocks[i] = Some(Block {
                     key: b.name.clone().unwrap_or_default(),
                     transparent: b.opacity == proto::Opacity::TRANSPARENT,
+                    opacity: b.opacity.0 as u8,
+                    light: b
+                        .light
+                        .as_ref()
+                        .map_or([0; 3], |l| [l.red as u8, l.green as u8, l.blue as u8]),
                     solid: b.material == proto::BlockMaterial::SOLID,
                     states: b.states.clone().unwrap_or_default(),
                     connected: b.connected_block_rule_set.clone(),
@@ -661,6 +675,11 @@ impl Rules {
         self.sound_distance.get(&index).copied().unwrap_or(0.0)
     }
 
+    /// The index of the sound event called `name` (0: none).
+    pub fn sound_index(&self, name: &str) -> i32 {
+        self.sound_ids.get(name).copied().unwrap_or(0)
+    }
+
     /// The block's rules for a rotation (requirements with `Rotate` turn,
     /// supporting faces turn unless the block supports fully).
     fn rotated(&self, id: i32, rot: i32) -> Option<(Faces<Req>, Faces<Sup>)> {
@@ -776,10 +795,15 @@ impl Rules {
     /// A solid block's hitbox boxes for a rotation (block-local), for
     /// collisions; `None` when it is not solid.
     pub fn solid_boxes(&self, id: i32, rot: i32) -> Option<Vec<[f64; 6]>> {
-        let b = self.block(id)?;
-        if !b.solid {
+        if !self.block(id)?.solid {
             return None;
         }
+        self.hit_boxes(id, rot)
+    }
+
+    /// A block's hitbox boxes for a rotation (block-local), solid or not.
+    pub fn hit_boxes(&self, id: i32, rot: i32) -> Option<Vec<[f64; 6]>> {
+        let b = self.block(id)?;
         let unit = [0.0, 0.0, 0.0, 1.0, 1.0, 1.0];
         if b.hitbox == 0 {
             return Some(vec![unit]);

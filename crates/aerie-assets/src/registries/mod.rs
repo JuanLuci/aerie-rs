@@ -31,6 +31,8 @@ pub mod materials;
 pub mod model_particles;
 pub mod models;
 pub mod music;
+pub mod npc_brain;
+pub mod npc_roles;
 pub mod particle_spawners;
 pub mod particles;
 pub mod physics;

@@ -551,6 +551,22 @@ pub fn life_table(ctx: &Ctx) -> Result<String> {
         {
             out.push_str(&format!("LIFE {k} {t}\n"));
         }
+        // What a death does to it (spec 39), when not the default: it drops
+        // (`DropOnDeath`), it keeps its durability (`DurabilityLossOnDeath`).
+        let flag = |f: &str| {
+            chain(&store, k).iter().find_map(|c| {
+                store
+                    .own
+                    .get(c)
+                    .and_then(|o| o.get(f))
+                    .and_then(Value::as_bool)
+            })
+        };
+        let drops = flag("DropOnDeath").unwrap_or(false);
+        let wears = flag("DurabilityLossOnDeath").unwrap_or(true);
+        if drops || !wears {
+            out.push_str(&format!("DEATH {k} {} {}\n", drops as u8, wears as u8));
+        }
     }
     Ok(out)
 }

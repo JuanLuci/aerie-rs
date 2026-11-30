@@ -33,6 +33,10 @@ pub const DEFAULT_LIFE: f32 = 120.0;
 pub struct Lifetimes {
     default: f32,
     items: std::collections::HashMap<String, f32>,
+    /// Items that drop when their carrier dies, and items that lose no
+    /// durability then (the `DEATH` lines, spec 39).
+    pub drops_on_death: std::collections::HashSet<String>,
+    pub keeps_durability: std::collections::HashSet<String>,
 }
 
 impl Default for Lifetimes {
@@ -40,6 +44,8 @@ impl Default for Lifetimes {
         Self {
             default: DEFAULT_LIFE,
             items: Default::default(),
+            drops_on_death: Default::default(),
+            keeps_durability: Default::default(),
         }
     }
 }
@@ -49,6 +55,15 @@ impl Lifetimes {
     pub fn parse(text: &str) -> Self {
         let mut l = Self::default();
         for line in text.lines() {
+            if let ["DEATH", key, drops, wears] = line.split_whitespace().collect::<Vec<_>>()[..] {
+                if drops == "1" {
+                    l.drops_on_death.insert(key.to_owned());
+                }
+                if wears == "0" {
+                    l.keeps_durability.insert(key.to_owned());
+                }
+                continue;
+            }
             if let ["LIFE", key, secs] = line.split_whitespace().collect::<Vec<_>>()[..]
                 && let Ok(secs) = secs.parse::<f32>()
             {
@@ -81,6 +96,10 @@ pub struct Item {
     /// The stack's durability and max (kept as it was dropped).
     pub durability: f64,
     pub max: f64,
+    /// Its quality and metadata (spec 14), kept as dropped.
+    pub quality: i32,
+    pub quality_set: bool,
+    pub metadata: Option<std::sync::Arc<crate::meta::Doc>>,
     pub pos: [f64; 3],
     pub vel: [f64; 3],
     pub merge_delay: f32,
@@ -103,6 +122,9 @@ impl Item {
             quantity: stack.n,
             durability: stack.durability,
             max: stack.max,
+            quality: stack.quality,
+            quality_set: stack.quality_set,
+            metadata: stack.metadata.clone(),
             pos,
             vel,
             merge_delay: MERGE_DELAY,
@@ -122,6 +144,9 @@ impl Item {
             n: self.quantity,
             durability: self.durability,
             max: self.max,
+            quality: self.quality,
+            quality_set: self.quality_set,
+            metadata: self.metadata.clone(),
         }
     }
 

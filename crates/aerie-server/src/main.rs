@@ -14,36 +14,60 @@
 //! ```
 
 mod account;
+mod astar;
+mod brain;
 mod cache;
 mod chains;
 mod changes;
 mod chunk;
+mod collision;
 mod commands;
 mod common;
 mod config;
 mod connected;
 mod crafting;
+mod damage;
 mod effects;
 mod falling;
 mod fetch;
+mod find;
 mod gamemode;
+mod gameplay;
 mod gather;
+mod hitzone;
 mod inventory;
 mod items;
 mod join;
+mod light;
 mod login;
 mod messages;
+mod meta;
+mod motions;
+mod movement;
+mod npc;
+mod npc_ai;
+mod npc_path;
+mod pages;
 mod perf;
+mod permissions;
+mod playerdata;
 mod playerlist;
 mod probe;
 mod processing;
 mod proxy;
+mod sense;
 mod stats;
 mod support;
+mod teleport;
 mod terrain;
 mod tls;
 mod trig;
+mod visibility;
+mod walk;
+mod windows;
 mod world;
+mod worldgen;
+mod worldtime;
 
 use std::{net::SocketAddr, path::PathBuf, sync::Arc};
 
@@ -72,6 +96,9 @@ async fn main() -> Result<()> {
         .parse()
         .context("--bind")?;
 
+    if args.first().map(String::as_str) == Some("worldgen") {
+        return worldgen::cli(&args[1..]);
+    }
     if args.first().map(String::as_str) == Some("proxy") {
         let upstream: SocketAddr = arg(&args, "--upstream")
             .context("proxy needs --upstream")?
@@ -168,6 +195,7 @@ async fn main() -> Result<()> {
             join::TIME_SETTINGS,
             join::MOVEMENT_SETTINGS,
             gamemode::MOVEMENT_ADVENTURE,
+            join::CREATIVE_SOUND_SET,
         ] {
             let key = format!("{base}:{name}");
             if let Some(b) = extras
@@ -393,10 +421,18 @@ async fn main() -> Result<()> {
             .and_then(|(_, b)| effects::Book::build(b, &table).ok())
             .unwrap_or_default()
     };
+    // Who may run which command (spec 25): `permissions.json` next to the
+    // config file, as on the official server.
+    let access = if args.first().map(String::as_str) == Some("check") {
+        permissions::Access::open()
+    } else {
+        let path =
+            PathBuf::from(arg(&args, "--permissions").unwrap_or_else(|| "permissions.json".into()));
+        permissions::Access::load(&path, commands::virtual_groups()).map_err(anyhow::Error::msg)?
+    };
     let settings = Arc::new(login::Settings {
         name: conf.name.clone(),
         motd: conf.motd.clone(),
-        max_players: conf.max_players,
         max_view_radius: conf.max_view_radius,
         password: Some(conf.password.clone()).filter(|p| !p.is_empty()),
         account,
@@ -407,10 +443,15 @@ async fn main() -> Result<()> {
                 .iter()
                 .find(|(n, _)| n == gather::TABLE)
                 .map(|(_, b)| gather::Table::parse(&String::from_utf8_lossy(b)))
-                .unwrap_or_default()
-                .for_gameplay(gameplay.as_deref().unwrap_or("Default"));
+                .unwrap_or_default();
+            let gameplay = gameplay::Gameplay::new(
+                &extras,
+                gameplay.as_deref().unwrap_or(gameplay::DEFAULT_NAME),
+                &gather,
+            );
             let hub = world::Hub::with_names(blocks, block_names)
                 .with_gather(gather)
+                .with_gameplay(gameplay)
                 .with_perf_hud(args.iter().any(|a| a == "--perf-hud"))
                 .with_stats(stats::Types::parse(
                     &extras
@@ -420,6 +461,10 @@ async fn main() -> Result<()> {
                         .unwrap_or_default(),
                 ))
                 .with_creative(conf.creative)
+                .with_safety_net(conf.safety_net)
+                .with_max_players(conf.max_players)
+                .with_max_view_radius(conf.max_view_radius)
+                .with_access(access, args.iter().any(|a| a == "--allow-op"))
                 .with_gamemodes({
                     let get = |n: &str| extras.iter().find(|(k, _)| k == n).map(|(_, b)| b.clone());
                     gamemode::Types::parse(
@@ -438,6 +483,17 @@ async fn main() -> Result<()> {
                 .with_consume(&consume)
                 .with_lifetimes(&lifetimes)
                 .with_tools(&tools)
+                .with_npcs(
+                    &extras
+                        .iter()
+                        .find(|(n, _)| n == npc::TABLE)
+                        .map(|(_, b)| String::from_utf8_lossy(b).into_owned())
+                        .unwrap_or_default(),
+                    extras
+                        .iter()
+                        .find(|(n, _)| n == npc::MODELS)
+                        .map_or(&[][..], |(_, b)| b.as_slice()),
+                )
                 .with_rules(rules)
                 .with_eye_height(eye_height);
             // Changed blocks are kept on disk (`--world DIR`, default `aerie-world`).
@@ -523,6 +579,7 @@ async fn main() -> Result<()> {
         let incoming = tokio::select! {
             i = endpoint.accept() => i,
             _ = &mut stop => break,
+            _ = settings.hub.stop.notified() => break,
         };
         let Some(incoming) = incoming else { break };
         let settings = settings.clone();
@@ -546,6 +603,13 @@ async fn main() -> Result<()> {
     endpoint.close(0u32.into(), b"");
     let _ = tokio::time::timeout(std::time::Duration::from_secs(2), endpoint.wait_idle()).await;
     info!("stopped");
+    if settings
+        .hub
+        .stop_crash
+        .load(std::sync::atomic::Ordering::Relaxed)
+    {
+        std::process::exit(1);
+    }
     Ok(())
 }
 
@@ -671,6 +735,19 @@ fn build_registries(assets: Option<String>, capture: Option<&[(u32, Vec<u8>)]>) 
         Ok(t) => extras.push((items::LIFE_TABLE.to_string(), t.into_bytes())),
         Err(e) => warn!("item lifetime table not built: {e}"),
     }
+    // The NPC roles and their models (spec 37).
+    match registries::npc_roles::build(&ctx) {
+        Ok((t, models)) => {
+            info!(
+                "npc roles: {} roles, {} models",
+                t.lines().filter(|l| l.starts_with("R ")).count(),
+                t.lines().filter(|l| l.starts_with("M ")).count()
+            );
+            extras.push((npc::TABLE.to_string(), t.into_bytes()));
+            extras.push((npc::MODELS.to_string(), models));
+        }
+        Err(e) => warn!("npc roles not built: {e}"),
+    }
     // The editor tools players start with.
     match registries::builder_tools::table(&ctx) {
         Ok(t) => extras.push(("tools".to_string(), t.into_bytes())),
@@ -708,11 +785,19 @@ fn build_registries(assets: Option<String>, capture: Option<&[(u32, Vec<u8>)]>) 
     }
     // World settings for the built world, from the gameplay configuration:
     // the default one, and each named one (`world_gameplay_config:NAME`,
-    // for a world set to another configuration, `--gameplay NAME`).
+    // for a world set to another configuration, `--gameplay NAME` or the
+    // world settings command).
     let mut configs: Vec<(String, Option<String>)> = vec![(String::new(), None)];
     for n in registries::world_config::names(&ctx).unwrap_or_default() {
         configs.push((format!(":{n}"), Some(n)));
     }
+    // The built-in configuration, for a world set to a name that is no
+    // asset (`/world settings gameplayconfig set`, spec 15): no asset has
+    // the name `*`, so it is built from the schema's defaults.
+    configs.push((
+        format!(":{}", gameplay::BUILTIN),
+        Some(gameplay::BUILTIN.into()),
+    ));
     for (suffix, name) in configs {
         let g = match &name {
             None => registries::world_config::config(&ctx),
@@ -729,6 +814,12 @@ fn build_registries(assets: Option<String>, capture: Option<&[(u32, Vec<u8>)]>) 
                 let mut b = Vec::new();
                 aerie_protocol::wire::Wire::encode(&registries::world_config::time(&g), &mut b)?;
                 extras.push((format!("{}{suffix}", join::TIME_SETTINGS), b));
+                let mut b = Vec::new();
+                aerie_protocol::wire::Wire::encode(
+                    &registries::world_config::creative_sound_set(&ctx, &g)?,
+                    &mut b,
+                )?;
+                extras.push((format!("{}{suffix}", join::CREATIVE_SOUND_SET), b));
                 if let Ok(Some(m)) = registries::world_config::movement(&ctx, &g, false) {
                     let mut b = Vec::new();
                     aerie_protocol::wire::Wire::encode(

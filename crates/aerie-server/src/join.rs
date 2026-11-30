@@ -35,6 +35,7 @@ mod id {
     pub const NETWORK_TICK: u32 = 5;
     pub const SET_CLIENT_ID: u32 = 100;
     pub const SET_GAME_MODE: u32 = 101;
+    pub const BUILDER_TOOLS_SET_SOUND_SET: u32 = 418;
     pub const JOIN_WORLD: u32 = 104;
     pub const CLIENT_READY: u32 = 105;
     pub const SET_CHUNK: u32 = 131;
@@ -95,6 +96,9 @@ pub const WORLD_GAMEPLAY: &str = "world_gameplay_config";
 pub const TIME_SETTINGS: &str = "time_settings";
 /// `UpdateMovementSettings` from the movement configuration asset.
 pub const MOVEMENT_SETTINGS: &str = "movement_settings";
+/// `BuilderToolsSetSoundSet` from the gameplay configuration's creative play
+/// sound set.
+pub const CREATIVE_SOUND_SET: &str = "creative_sound_set";
 
 /// Packet ids of the world settings sent with the player.
 pub(crate) mod settings_id {
@@ -133,9 +137,40 @@ pub struct PlayerParts {
     gameplay: Option<Vec<u8>>,
     time: Option<Vec<u8>>,
     movement: Option<Vec<u8>>,
+    /// Encoded `BuilderToolsSetSoundSet`, sent to every player.
+    sound_set: Option<Vec<u8>>,
+    /// Joining in creative: the entity carries the invulnerable marker.
+    invulnerable: bool,
+    /// A player that was here before (its saved data was read) has its name
+    /// plate in the first entity update already.
+    nameplate: Option<String>,
+    /// Encoded `UpdateKnownRecipes` of this player, when it knows any.
+    known: Option<Vec<u8>>,
+    /// The way it faced when it left, and its saved effects (spec 35).
+    facing: Option<(proto::Direction, proto::Direction)>,
+    effects: Vec<proto::EntityEffectUpdate>,
+    /// The world clock as it is now: game time (epoch seconds, nanos) and
+    /// the dilation of its tick (spec 36). Unset: the start of a world.
+    clock: Option<((i64, i64), f32)>,
 }
 
 impl PlayerParts {
+    /// The gameplay, time and movement settings of the configuration the
+    /// world is set to now (it can change while the world runs).
+    pub fn with_gameplay(&mut self, c: crate::gameplay::Config) {
+        self.gameplay = c.gameplay.or(self.gameplay.take());
+        self.time = c.time.or(self.time.take());
+        self.movement = c.creative_movement.or(self.movement.take());
+        self.sound_set = c.creative_sound_set.or(self.sound_set.take());
+    }
+
+    /// The world clock now: the time settings (the configuration's, with
+    /// the world's pause), the game time and the tick's dilation.
+    pub fn with_clock(&mut self, settings: Vec<u8>, game_time: (i64, i64), dilation: f32) {
+        self.time = Some(settings);
+        self.clock = Some((game_time, dilation));
+    }
+
     pub fn new(registries: &[(u32, Vec<u8>)], extras: &[(String, Vec<u8>)]) -> Self {
         let model = extras
             .iter()
@@ -181,7 +216,25 @@ impl PlayerParts {
             gameplay: extra(WORLD_GAMEPLAY),
             time: extra(TIME_SETTINGS),
             movement: extra(MOVEMENT_SETTINGS),
+            sound_set: extra(CREATIVE_SOUND_SET),
+            invulnerable: false,
+            nameplate: None,
+            known: None,
+            facing: None,
+            effects: Vec::new(),
+            clock: None,
         }
+    }
+
+    /// With what the player's saved data says (spec 35).
+    fn joined(&self, j: Option<&crate::world::JoinData>) -> PlayerParts {
+        let mut p = self.clone();
+        if let Some(j) = j {
+            p.facing = j.facing.clone();
+            p.effects = j.effects.clone();
+            p.invulnerable = j.creative;
+        }
+        p
     }
 }
 
@@ -193,7 +246,9 @@ fn world_settings(parts: &PlayerParts) -> Result<Vec<Out>> {
     let mut v = vec![
         Out::new(
             settings_id::SET_TIME_DILATION,
-            &proto::SetTimeDilation { time_dilation: 1.0 },
+            &proto::SetTimeDilation {
+                time_dilation: parts.clock.map_or(1.0, |c| c.1),
+            },
         )?,
         Out::new(
             settings_id::UPDATE_FEATURES,
@@ -322,35 +377,41 @@ fn hud_and_time(parts: &PlayerParts) -> Result<Vec<Out>> {
             payload: b.clone(),
         });
     }
-    v.extend([
-        Out::new(
-            settings_id::UPDATE_VISIBLE_HUD,
-            &proto::UpdateVisibleHudComponents {
-                visible_components: Some(visible),
-            },
-        )?,
-        Out::new(
+    v.extend([Out::new(
+        settings_id::UPDATE_VISIBLE_HUD,
+        &proto::UpdateVisibleHudComponents {
+            visible_components: Some(visible),
+        },
+    )?]);
+    v.push(match &parts.known {
+        Some(b) => Out {
+            id: settings_id::UPDATE_KNOWN_RECIPES,
+            payload: b.clone(),
+        },
+        None => Out::new(
             settings_id::UPDATE_KNOWN_RECIPES,
             &proto::UpdateKnownRecipes {
                 known: Some(Vec::new()),
             },
         )?,
-    ]);
+    });
     if let Some(b) = &parts.time {
         v.push(Out {
             id: settings_id::UPDATE_TIME_SETTINGS,
             payload: b.clone(),
         });
     }
-    // Game time counts from 0001-01-01 00:00 (the captured clock reads in
-    // those seconds): noon of the first day.
-    const YEAR_ONE: i64 = -62_135_596_800;
+    // Game time counts from 0001-01-01 00:00 UTC (spec 36); a world that
+    // has no clock yet is at the start of a new one.
+    let (seconds, nanos) = parts
+        .clock
+        .map_or((crate::worldtime::START_OF_WORLD, 0), |c| c.0);
     v.push(Out::new(
         settings_id::UPDATE_TIME,
         &proto::UpdateTime {
             game_time: Some(proto::InstantData {
-                seconds: YEAR_ONE + 12 * 3600,
-                nanos: 0,
+                seconds,
+                nanos: nanos as i32,
             }),
         },
     )?);
@@ -386,6 +447,11 @@ fn seen_by_others(
         .unwrap_or_default();
     let mut out = Vec::new();
     for c in e.updates.take().unwrap_or_default() {
+        // The first update's own marker and name plate are placed again
+        // here, in the order of the tracker's view.
+        if matches!(c, C::InvulnerableUpdate(_) | C::NameplateUpdate(_)) {
+            continue;
+        }
         let after_model = matches!(c, C::ModelUpdate(_));
         let after_equipment = matches!(c, C::EquipmentUpdate(_));
         out.push(c);
@@ -393,6 +459,9 @@ fn seen_by_others(
             out.push(C::NameplateUpdate(Box::new(proto::NameplateUpdate {
                 text: name.to_owned(),
             })));
+            if parts.invulnerable {
+                out.push(C::InvulnerableUpdate(Box::default()));
+            }
             out.push(C::HitboxCollisionUpdate(Box::new(
                 proto::HitboxCollisionUpdate {
                     hitbox_collision_config_index: 0,
@@ -418,11 +487,14 @@ pub fn player_entity_packet_for_check(client_id: i32, parts: &PlayerParts) -> Re
 
 fn player_entity(client_id: i32, parts: &PlayerParts, at: (f64, f64, f64)) -> Result<Out> {
     use proto::ComponentUpdate as C;
-    let facing = proto::Direction {
-        yaw: 0.0,
-        pitch: 0.0,
-        roll: 0.0,
-    };
+    let (body, look) = parts.facing.clone().unwrap_or_else(|| {
+        let none = proto::Direction {
+            yaw: 0.0,
+            pitch: 0.0,
+            roll: 0.0,
+        };
+        (none.clone(), none)
+    });
     let stats = parts
         .stats
         .iter()
@@ -440,7 +512,16 @@ fn player_entity(client_id: i32, parts: &PlayerParts, at: (f64, f64, f64)) -> Re
             )
         })
         .collect();
-    let updates = vec![
+    let mut updates = Vec::new();
+    if parts.invulnerable {
+        updates.push(C::InvulnerableUpdate(Box::default()));
+    }
+    if let Some(name) = &parts.nameplate {
+        updates.push(C::NameplateUpdate(Box::new(proto::NameplateUpdate {
+            text: name.clone(),
+        })));
+    }
+    updates.extend([
         C::ModelUpdate(Box::new(proto::ModelUpdate {
             model: parts.model.clone(),
             entity_scale: 0.0,
@@ -458,17 +539,17 @@ fn player_entity(client_id: i32, parts: &PlayerParts, at: (f64, f64, f64)) -> Re
                     y: at.1,
                     z: at.2,
                 }),
-                body_orientation: Some(facing.clone()),
-                look_orientation: Some(facing),
+                body_orientation: Some(body),
+                look_orientation: Some(look),
             },
         })),
         C::EntityEffectsUpdate(Box::new(proto::EntityEffectsUpdate {
-            entity_effect_updates: Vec::new(),
+            entity_effect_updates: parts.effects.clone(),
         })),
         C::EntityStatsUpdate(Box::new(proto::EntityStatsUpdate {
             entity_stat_updates: stats,
         })),
-    ];
+    ]);
     Out::new(
         id::ENTITY_UPDATES,
         &proto::EntityUpdates {
@@ -652,6 +733,7 @@ fn column(
     generator: Option<&crate::terrain::Generator>,
     overlay: Overlay,
     opaque: &dyn Fn(i32) -> bool,
+    light: &dyn crate::light::Source,
 ) -> Result<Vec<Out>> {
     let changes: Vec<_> = (0..BUILT_SECTIONS).map(|cy| overlay(cx, cy, cz)).collect();
     // A generated column nobody changed is the same at every join: kept
@@ -717,21 +799,27 @@ fn encode_column(
         &proto::SetColumn {
             x: cx,
             z: cz,
-            heightmap,
+            heightmap: heightmap.clone(),
             tintmap: uniform_tint(GRASS_TINT),
         },
     )?];
     for (cy, section) in sections.into_iter().enumerate() {
         let cy = cy as i32;
         let data = section.encode();
+        // One zero byte, unless a block changed in or above the section
+        // (spec 37).
+        let local_light = if light.lit(cx, cy, cz) {
+            crate::light::section_light(&section.blocks, &heightmap, cy, light)
+        } else {
+            vec![0]
+        };
         out.push(Out::new(
             id::SET_CHUNK,
             &proto::SetChunk {
                 x: cx,
                 y: cy,
                 z: cz,
-                // As the official server sends it (one zero byte).
-                local_light: Some(vec![0]),
+                local_light: Some(local_light.into_iter().map(|b| b as i8).collect()),
                 global_light: None,
                 data: data.map(|d| d.into_iter().map(|b| b as i8).collect()),
             },
@@ -852,6 +940,14 @@ fn built(
                 },
             },
         )?);
+        // The builder tools' sound set follows the game mode for every
+        // player, adventure ones too (spec 05).
+        if let Some(b) = &parts.sound_set {
+            v.push(Out {
+                id: id::BUILDER_TOOLS_SET_SOUND_SET,
+                payload: b.clone(),
+            });
+        }
         v.extend(hud_and_time(parts)?);
         Ok(v)
     };
@@ -909,9 +1005,10 @@ fn terrain_column(
     generator: Option<&crate::terrain::Generator>,
     overlay: Overlay,
     opaque: &dyn Fn(i32) -> bool,
+    light: &dyn crate::light::Source,
     damage: &dyn Fn(i32, i32) -> Vec<(u32, Vec<u8>)>,
 ) -> Result<Vec<Out>> {
-    let mut out = column(cx, cz, layers, generator, overlay, opaque)?;
+    let mut out = column(cx, cz, layers, generator, overlay, opaque, light)?;
     out.extend(
         damage(cx, cz)
             .into_iter()
@@ -1045,8 +1142,12 @@ pub async fn run(
     conn: &quinn::Connection,
     settings: &Settings,
     player: &Player,
+    view_blocks: Option<i32>,
 ) -> Result<()> {
     let (client_id, mut outbox) = settings.hub.join(&player.username, player.uuid);
+    if let Some(b) = view_blocks {
+        settings.hub.set_view_radius(client_id, b);
+    }
     let streams = tokio::spawn(client_streams(conn.clone(), player.username.clone()));
     let result = in_world(g, conn, settings, player, client_id, &mut outbox).await;
     streams.abort();
@@ -1209,6 +1310,7 @@ async fn in_world(
     if replayed {
         hub.announce_join(client_id);
     }
+    let joined = hub.join_data(client_id);
     let world = match world.take() {
         Some(w) => w,
         None => {
@@ -1218,14 +1320,29 @@ async fn in_world(
                 &{
                     // The player's own stats as saved (spec 17).
                     let mut p = settings.player.clone();
+                    p.with_gameplay(hub.gameplay_config());
+                    let (settings, at, dilation) = hub.clock_for_join();
+                    p.with_clock(settings, at, dilation);
                     if let Some(s) = hub.stat_values(client_id) {
                         p.stats = s;
                     }
+                    p.known = hub.known_recipes_payload(client_id);
+                    p.facing = joined.as_ref().and_then(|j| j.facing.clone());
+                    p.effects = joined.as_ref().map_or_else(Vec::new, |j| j.effects.clone());
+                    p.invulnerable = joined
+                        .as_ref()
+                        .map_or(hub.default_creative(), |j| j.creative);
+                    p.nameplate = joined
+                        .as_ref()
+                        .filter(|j| j.returning)
+                        .map(|_| player.username.clone());
                     p
                 },
                 captured,
                 start,
-                hub.default_creative(),
+                joined
+                    .as_ref()
+                    .map_or(hub.default_creative(), |j| j.creative),
                 settings.max_view_radius,
             )?;
             w
@@ -1277,7 +1394,12 @@ async fn in_world(
         hub.send_active_slots(client_id)?;
         hub.enter_world(
             client_id,
-            seen_by_others(client_id, &settings.player, &player.username, start)?,
+            seen_by_others(
+                client_id,
+                &settings.player.joined(joined.as_ref()),
+                &player.username,
+                start,
+            )?,
         )?;
     } else {
         // The view radius first, then the player up to its game mode, its
@@ -1293,6 +1415,16 @@ async fn in_world(
             .iter()
             .position(|p| p.id == id::SET_GAME_MODE)
             .map_or(player_packets.len(), |i| i + 1);
+        // The builder tools' sound set follows the game mode packet, before the
+        // inventory.
+        let split = if player_packets
+            .get(split)
+            .is_some_and(|p| p.id == id::BUILDER_TOOLS_SET_SOUND_SET)
+        {
+            split + 1
+        } else {
+            split
+        };
         let rest = player_packets.split_off(split);
         for p in &player_packets {
             write_out(g, &mut streams, p.id, &p.payload).await?;
@@ -1323,7 +1455,12 @@ async fn in_world(
         hub.send_changed_inventory(client_id)?;
         hub.enter_world(
             client_id,
-            seen_by_others(client_id, &settings.player, &player.username, start)?,
+            seen_by_others(
+                client_id,
+                &settings.player.joined(joined.as_ref()),
+                &player.username,
+                start,
+            )?,
         )?;
         // The spawn teleport goes out when the client says it is ready for
         // gameplay: now if it already did, else with that packet.
@@ -1335,7 +1472,7 @@ async fn in_world(
         if ready.gameplay
             && let Some(at) = ready.spawn.take()
         {
-            hub.teleport(client_id, at)?;
+            hub.spawn_teleport(client_id, at)?;
         }
         // The terrain last: it takes the longest to make. The client is
         // answered between columns.
@@ -1354,6 +1491,7 @@ async fn in_world(
                 generator.as_ref(),
                 &overlay,
                 &|b| hub.opaque(b),
+                hub,
                 &|x, z| hub.damage_packets(x, z),
             )?;
             build_t += t0.elapsed();
@@ -1402,6 +1540,12 @@ async fn in_world(
             }
             Some((id, payload)) = outbox.recv() => {
                 write_out(g, &mut streams, id, &payload).await?;
+                // A disconnect (a kick, spec 25) ends the visit.
+                if id == aerie_protocol::packets::ServerDisconnect::ID {
+                    tokio::time::sleep(Duration::from_millis(100)).await;
+                    conn.close(0u32.into(), b"");
+                    break;
+                }
             }
             _ = stream_tick.tick(), if !replayed => {
                 // Columns around the player that it does not have yet, the
@@ -1415,7 +1559,15 @@ async fn in_world(
                     todo.sort_by_key(|(x, z)| (x - pcx).pow(2) + (z - pcz).pow(2));
                     for (cx, cz) in todo.into_iter().take(STREAM_PER_ROUND) {
                         let overlay = |x, y, z| hub.changes_in(x, y, z);
-                        for p in column(cx, cz, &layers, generator.as_ref(), &overlay, &|b| hub.opaque(b))? {
+                        for p in column(
+                            cx,
+                            cz,
+                            &layers,
+                            generator.as_ref(),
+                            &overlay,
+                            &|b| hub.opaque(b),
+                            hub,
+                        )? {
                             let mut wire = Vec::new();
                             frame::encode(p.id, &p.payload, &mut wire)?;
                             streams.chunks.write_all(&wire).await?;
@@ -1451,6 +1603,10 @@ async fn in_world(
 fn client_packet(f: &Frame, hub: &Hub, client_id: i32, ready: &mut Ready, seen: &mut Seen) -> bool {
     seen.record(f);
     let handled = match f.id {
+        world::id::VIEW_RADIUS => Some(match proto::ViewRadius::decode(&f.payload, 0) {
+            Ok((m, _)) => Ok(hub.set_view_radius(client_id, m.value)),
+            Err(e) => Err(e.into()),
+        }),
         world::id::CLIENT_MOVEMENT => Some(hub.movement(client_id, &f.payload)),
         world::id::CHAT_MESSAGE => Some(hub.chat(client_id, &f.payload)),
         world::id::MOVE_ITEM_STACK
@@ -1461,18 +1617,16 @@ fn client_packet(f: &Frame, hub: &Hub, client_id: i32, ready: &mut Ready, seen: 
         world::id::CLIENT_OPEN_WINDOW => Some(hub.client_open_window(client_id, &f.payload)),
         world::id::SEND_WINDOW_ACTION => Some(hub.window_action(client_id, &f.payload)),
         world::id::CLOSE_WINDOW => Some(hub.close_window(client_id, &f.payload)),
+        world::id::CUSTOM_PAGE_EVENT => {
+            hub.custom_page_event(client_id, &f.payload);
+            Some(Ok(()))
+        }
         world::id::SET_CREATIVE_ITEM | world::id::SMART_GIVE_CREATIVE_ITEM => {
             Some(hub.creative_item(client_id, f.id, &f.payload))
         }
         world::id::SYNC_INTERACTION_CHAINS => Some(hub.interactions(client_id, &f.payload)),
         world::id::SYNC_PLAYER_PREFERENCES => Some(hub.player_preferences(client_id, &f.payload)),
-        world::id::SET_ACTIVE_SLOT => Some(hub.set_active_slot(client_id, &f.payload).map(|ok| {
-            if !ok {
-                // The official server disconnects here; Aerie keeps the
-                // client and ignores the request.
-                warn!("refused SetActiveSlot from {client_id}");
-            }
-        })),
+        world::id::SET_ACTIVE_SLOT => Some(hub.set_active_slot(client_id, &f.payload)),
         _ => None,
     };
     if let Some(r) = handled {
@@ -1493,7 +1647,7 @@ fn client_packet(f: &Frame, hub: &Hub, client_id: i32, ready: &mut Ready, seen: 
                 ready.gameplay = true;
                 hub.player_ready(client_id);
                 if let Some(at) = ready.spawn.take()
-                    && let Err(e) = hub.teleport(client_id, at)
+                    && let Err(e) = hub.spawn_teleport(client_id, at)
                 {
                     warn!("cannot send the spawn teleport: {e:#}");
                 }
@@ -1559,6 +1713,7 @@ mod tests {
                     None,
                     &|_, _, _| Vec::new(),
                     &|_| true,
+                    &crate::light::Dark,
                     &|_, _| Vec::new(),
                 )
                 .unwrap()
@@ -1599,5 +1754,52 @@ mod tests {
         assert_eq!(head.before.iter().map(|p| p.id).collect::<Vec<_>>(), [238]);
         assert_eq!(head.join.payload, [3]);
         assert_eq!(w.after.iter().map(|p| p.id).collect::<Vec<_>>(), [131, 100]);
+    }
+
+    #[test]
+    fn a_creative_join_carries_the_marker_and_a_returning_one_its_name() {
+        use proto::ComponentUpdate as C;
+        let names = |parts: &PlayerParts, own: bool| -> Vec<&'static str> {
+            let out = if own {
+                player_entity(7, parts, SPAWN).unwrap()
+            } else {
+                let e = seen_by_others(7, parts, "Ann", SPAWN).unwrap();
+                Out::new(
+                    id::ENTITY_UPDATES,
+                    &proto::EntityUpdates {
+                        removed: None,
+                        updates: Some(vec![e]),
+                    },
+                )
+                .unwrap()
+            };
+            let (u, _) = proto::EntityUpdates::decode(&out.payload, 0).unwrap();
+            u.updates.unwrap()[0]
+                .updates
+                .iter()
+                .flatten()
+                .map(|c| match c {
+                    C::InvulnerableUpdate(_) => "invulnerable",
+                    C::NameplateUpdate(_) => "nameplate",
+                    C::ModelUpdate(_) => "model",
+                    C::HitboxCollisionUpdate(_) => "hitbox",
+                    _ => "other",
+                })
+                .collect()
+        };
+        let mut p = PlayerParts::default();
+        assert_eq!(&names(&p, true)[..1], ["model"]);
+        p.invulnerable = true;
+        assert_eq!(&names(&p, true)[..2], ["invulnerable", "model"]);
+        p.nameplate = Some("Ann".into());
+        assert_eq!(
+            &names(&p, true)[..3],
+            ["invulnerable", "nameplate", "model"]
+        );
+        // Others see the marker after the name plate, once.
+        assert_eq!(
+            &names(&p, false)[..4],
+            ["model", "nameplate", "invulnerable", "hitbox"]
+        );
     }
 }
