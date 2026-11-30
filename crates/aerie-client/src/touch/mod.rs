@@ -122,7 +122,6 @@ impl TouchControls {
     /// The parts of the surface the system covers (a notch, rounded corners,
     /// the navigation bar), in pixels: left, top, right, bottom. The controls
     /// stay inside the rest. Hook for the Java layer (#117), which knows them.
-    #[allow(dead_code)]
     pub fn set_insets(&mut self, insets: [f32; 4]) {
         self.insets = insets.map(|v| if v.is_finite() { v.max(0.0) } else { 0.0 });
     }
