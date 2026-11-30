@@ -4,14 +4,16 @@ that holds it, signed with a debug key.
 
     python3 crates/aerie-client/android/build-apk.py [--release]
 
-Needs: the Android SDK (ANDROID_HOME) with build-tools and a platform, the NDK (ANDROID_NDK_HOME,
-else ANDROID_HOME/ndk/<version>), the aarch64-linux-android Rust target, cargo-ndk, a JDK
-(keytool) and AERIE_GEN_DIR (the generated tables the protocol crate reads, see docs/PROJECT.md).
+Needs: the Android SDK (ANDROID_HOME) with build-tools (d8) and a platform (android.jar), the NDK
+(ANDROID_NDK_HOME, else ANDROID_HOME/ndk/<version>), the aarch64-linux-android Rust target,
+cargo-ndk, a JDK (javac, keytool) and AERIE_GEN_DIR (the generated tables the protocol crate
+reads, see docs/PROJECT.md). The Java of the app (android/java: the activity, the keyboard
+editor, the service) is compiled with javac and turned into classes.dex with d8.
 Output: <target dir>/android/aerie-client.apk
 
 Adapted from the Android packaging of the MIT snapshot (THIRD_PARTY_NOTICES.md): the steps
-(cargo ndk, aapt2 compile and link, the library added to the APK, zipalign, apksigner) and the
-16 KB page flag are its; the rest is Aerie's.
+(cargo ndk, aapt2 compile and link, the library added to the APK, zipalign, apksigner), the 16 KB
+page flag and the javac plus d8 step are its; the rest is Aerie's.
 """
 
 import os
@@ -39,6 +41,26 @@ PAGE_FLAGS = "-C link-arg=-Wl,-z,max-page-size=16384"
 def run(*args, **kwargs):
     print("+", " ".join(str(a) for a in args), flush=True)
     subprocess.run([str(a) for a in args], check=True, **kwargs)
+
+
+def build_dex(build_tools, android_jar, out):
+    """javac (Java 8 level, against the platform's android.jar) then d8: out/dex/classes.dex."""
+    sources = sorted((HERE / "java").rglob("*.java"))
+    if not sources:
+        sys.exit("build-apk: no Java sources in android/java")
+    classes = out / "classes"
+    dex = out / "dex"
+    classes.mkdir()
+    dex.mkdir()
+    run("javac", "--release", "8", "-Xlint:-options", "-encoding", "UTF-8",
+        "-classpath", android_jar, "-d", classes, *sources)
+    class_files = sorted(classes.rglob("*.class"))
+    run(build_tools / "d8", "--lib", android_jar, "--min-api", MIN_SDK, "--output", dex,
+        *class_files)
+    result = dex / "classes.dex"
+    if not result.is_file():
+        sys.exit("build-apk: d8 made no classes.dex")
+    return result
 
 
 def newest(folder):
@@ -81,6 +103,7 @@ def main():
     compiled.mkdir()
     aapt2 = build_tools / "aapt2"
     run(aapt2, "compile", "--dir", HERE / "res", "-o", compiled)
+    dex = build_dex(build_tools, android_jar, out)
     base = out / "base.apk"
     run(aapt2, "link", "-o", base, "--manifest", out / "AndroidManifest.xml", "-I", android_jar,
         "--min-sdk-version", MIN_SDK, "--target-sdk-version", TARGET_SDK,
@@ -89,6 +112,7 @@ def main():
     unsigned = out / "unsigned.apk"
     shutil.copyfile(base, unsigned)
     with zipfile.ZipFile(unsigned, "a") as apk:
+        apk.write(dex, "classes.dex", compress_type=zipfile.ZIP_DEFLATED)
         apk.write(lib, f"lib/{ABI}/{LIBRARY}", compress_type=zipfile.ZIP_DEFLATED)
     aligned = out / "aligned.apk"
     run(build_tools / "zipalign", "-f", "-P", "16", "4", unsigned, aligned)

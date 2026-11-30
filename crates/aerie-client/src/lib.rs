@@ -1,6 +1,8 @@
 //! Aerie's client: a wgpu renderer for Android and desktop that joins a
 //! server and draws the terrain around the camera.
 
+#[cfg(target_os = "android")]
+mod android;
 mod app;
 mod blocks;
 mod config;
@@ -64,6 +66,8 @@ fn android_main(app: winit::platform::android::activity::AndroidApp) {
     use winit::platform::android::EventLoopBuilderExtAndroid;
     // The event loop is made once in a process: a second start ends it (device.rs).
     device::begin(&app);
+    // The Java side's activity: the browser, the clipboard, the keyboard and the service go through it.
+    platform::set_activity(app.activity_as_ptr());
     // The log file, the panic hook and the record of how the last run ended, in the app's
     // private folder; logcat still gets every line.
     if let Some(root) = app.internal_data_path() {
@@ -78,6 +82,13 @@ fn android_main(app: winit::platform::android::activity::AndroidApp) {
             android_logger::Config::default()
                 .with_max_level(log::LevelFilter::Info)
                 .with_tag("aerie"),
+        );
+    }
+    let failures = platform::startup_failures();
+    if failures > 0 {
+        diag::crash::note(
+            "Starts cut short before the first frame",
+            &failures.to_string(),
         );
     }
     // Public to the person (Android/data/<app>/files): the args file, and an Assets.zip put by hand.
