@@ -436,6 +436,9 @@ enum Audience {
 
 /// What stat regeneration asks about a player.
 struct StatWho {
+    /// It holds a guard (a wielding step): whether that guard is left out
+    /// of flagged conditions.
+    wielding: Option<bool>,
     creative: bool,
     sprinting: bool,
     gliding: bool,
@@ -458,6 +461,9 @@ impl crate::stats::Who for StatWho {
     }
     fn gliding(&self) -> bool {
         self.gliding
+    }
+    fn wielding(&self) -> Option<bool> {
+        self.wielding
     }
 }
 
@@ -1371,6 +1377,14 @@ impl Hub {
         self
     }
 
+    /// The guard a player holds, if any: whether it is left out of flagged
+    /// conditions (spec 39).
+    fn wielding_of(&self, e: &Entry) -> Option<bool> {
+        e.chains
+            .wielding(&self.chains)
+            .map(|w| w.get("Ignore").and_then(|v| v.as_bool()) == Some(true))
+    }
+
     /// A player's stat values in the order of its first update (spec 17).
     pub fn stat_values(&self, id: i32) -> Option<Vec<(i32, f32)>> {
         let g = self.inner.lock().unwrap();
@@ -1563,6 +1577,7 @@ impl Hub {
     fn stats_step(&self, g: &mut Inner, dt: f32) {
         for (pid, e) in g.players.iter_mut() {
             let who = StatWho {
+            wielding: self.wielding_of(e),
                 creative: e.creative,
                 sprinting: e.sprinting,
                 gliding: e.gliding,
@@ -5155,6 +5170,7 @@ impl Hub {
             // So have its stats: a creative player's health regeneration
             // fires at once, and the update shows the result.
             let who = StatWho {
+            wielding: self.wielding_of(e),
                 creative: e.creative,
                 sprinting: e.sprinting,
                 gliding: e.gliding,
@@ -7704,7 +7720,7 @@ impl crate::chains::Host for ChainHost<'_> {
             .use_door(self.g, self.ground, self.out, self.pid, pos, horizontal)
     }
 
-    fn damage_entity(&mut self, damage: &serde_json::Value, ctx: &crate::chains::Ctx) -> bool {
+    fn damage_entity(&mut self, damage: &serde_json::Value, ctx: &crate::chains::Ctx) -> usize {
         self.hub.melee(self.g, self.pid, damage, ctx, self.out)
     }
 
@@ -7872,8 +7888,8 @@ impl crate::chains::Host for ChainHost<'_> {
             };
             match behaviour {
                 proto::ChangeStatBehaviour::SET => e.stats.set(types, i, amount, Own),
-                proto::ChangeStatBehaviour::MIN => e.stats.set(types, i, cur.min(amount), Own),
-                proto::ChangeStatBehaviour::MAX => e.stats.set(types, i, cur.max(amount), Own),
+                proto::ChangeStatBehaviour::MIN => e.stats.bound(types, i, amount, false, Own),
+                proto::ChangeStatBehaviour::MAX => e.stats.bound(types, i, amount, true, Own),
                 _ => e.stats.add(types, i, amount, Own),
             };
         }
@@ -8478,6 +8494,7 @@ impl Hub {
             return;
         }
         let who = StatWho {
+            wielding: self.wielding_of(e),
             creative: e.creative,
             sprinting: e.sprinting,
             gliding: e.gliding,

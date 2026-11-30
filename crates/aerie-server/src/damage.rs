@@ -281,6 +281,8 @@ pub struct Damage {
     /// What the amount is multiplied by once resistances took their part
     /// (a select step's later hits deal less).
     pub later: f32,
+    /// What a guard makes of the amount, before resistances.
+    pub guarded: f32,
 }
 
 /// Where a melee hit came from and where it landed, and what it shows
@@ -304,6 +306,7 @@ impl Damage {
             amount,
             hit: None,
             later: 1.0,
+            guarded: 1.0,
         }
     }
 
@@ -350,6 +353,8 @@ pub struct HitEffects {
     /// A camera effect the player that was hit gets instead of its
     /// cause's.
     pub camera_effect: Option<String>,
+    /// What a blocked hit's stamina cost is multiplied by (none: 1).
+    pub stamina_drain: Option<f32>,
 }
 
 impl HitEffects {
@@ -384,8 +389,118 @@ impl HitEffects {
             view_distance: v.f64_or("ViewDistance", HIT_VIEW_DISTANCE),
             knockback: v.get("Knockback").and_then(Knockback::parse),
             camera_effect: v.str_at("CameraEffect"),
+            stamina_drain: v.opt_f32("StaminaDrainMultiplier"),
         }
     }
+
+    /// A blocked hit's effects: the guard's own (its `BlockedEffects`)
+    /// take the place of the step's for what they set.
+    pub fn blocked(base: Option<&HitEffects>, guard: &HitEffects) -> HitEffects {
+        let mut fx = base.cloned().unwrap_or(HitEffects {
+            view_distance: HIT_VIEW_DISTANCE,
+            ..Default::default()
+        });
+        if guard.world_sound.is_some() {
+            fx.world_sound = guard.world_sound.clone();
+        }
+        if guard.player_sound.is_some() {
+            fx.player_sound = guard.player_sound.clone();
+        }
+        if !guard.world_particles.is_empty() || !guard.model_particles.is_empty() {
+            fx.world_particles = guard.world_particles.clone();
+            fx.model_particles = guard.model_particles.clone();
+            fx.view_distance = guard.view_distance;
+        }
+        if guard.camera_effect.is_some() {
+            fx.camera_effect = guard.camera_effect.clone();
+        }
+        if guard.stamina_drain.is_some_and(|m| m != 1.0) {
+            fx.stamina_drain = guard.stamina_drain;
+        }
+        fx
+    }
+}
+
+/// A guard (a wielding step) against one hit (spec 39): what it does to
+/// the hit's damage and knockback, and whether the hit counts as blocked.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Guarded {
+    pub damage: f32,
+    pub knockback: f64,
+    pub blocked: bool,
+}
+
+/// What a guard does to a hit of `cause` from an attacker standing at
+/// `from`, on a target at `at` whose body turns `yaw`: its damage
+/// modifier for the cause (any damage modifier blocks the hit), and its
+/// angled ones when the attacker is within the guard's angle (they block
+/// it too); the knockback modifiers likewise (a cause without one: 1).
+pub fn guard(g: &Value, cause: &str, from: [f64; 3], at: [f64; 3], yaw: f32) -> Guarded {
+    let num = |m: &Value| m.get(cause).and_then(Value::as_f64);
+    let mut out = Guarded {
+        damage: 1.0,
+        knockback: 1.0,
+        blocked: false,
+    };
+    if let Some(m) = g.get("DamageModifiers").and_then(Value::as_object)
+        && !m.is_empty()
+    {
+        out.damage = m.get(cause).and_then(Value::as_f64).unwrap_or(1.0) as f32;
+        out.blocked = true;
+    }
+    out.knockback = g.get("KnockbackModifiers").and_then(num).unwrap_or(1.0);
+    let Some(angled) = g.get("AngledWielding").filter(|a| a.is_object()) else {
+        return out;
+    };
+    let rad = |k: &str| {
+        (angled.get(k).and_then(Value::as_f64).unwrap_or(0.0) as f32) * (std::f64::consts::PI / 180.0) as f32
+    };
+    let within = || {
+        let pi = std::f64::consts::PI as f32;
+        let a = crate::trig::atan2((from[0] - at[0]) as f32, (from[2] - at[2]) as f32);
+        let a = wrap_angle(a + pi - yaw) as f64;
+        let diff = rad("Angle") as f64 - a;
+        let tau = std::f64::consts::TAU;
+        let d = (diff + std::f64::consts::PI).rem_euclid(tau) - std::f64::consts::PI;
+        d.abs() < rad("AngleDistance") as f64
+    };
+    if let Some(m) = angled.get("DamageModifiers").and_then(num)
+        && within()
+    {
+        out.damage *= m as f32;
+        out.blocked = true;
+    }
+    if let Some(m) = angled.get("KnockbackModifiers").and_then(num)
+        && within()
+    {
+        out.knockback *= m;
+    }
+    out
+}
+
+/// An angle brought within (-π, π], in single precision.
+pub fn wrap_angle(a: f32) -> f32 {
+    let tau = std::f64::consts::TAU as f32;
+    let pi = std::f64::consts::PI as f32;
+    let mut a = a % tau;
+    if a <= -pi {
+        a += tau;
+    } else if a > pi {
+        a -= tau;
+    }
+    a
+}
+
+/// What blocking a hit costs in stamina: its first amount over what a
+/// stamina point is worth, in damage (`Damage`) or in a share of the
+/// maximum health (the default, 0.04).
+pub fn guard_stamina(g: &Value, initial: f32, max_health: f32) -> Option<f32> {
+    let c = g.get("StaminaCost").filter(|c| c.is_object())?;
+    let value = c.get("Value").and_then(Value::as_f64).unwrap_or(0.04) as f32;
+    Some(match c.get("CostType").and_then(Value::as_str) {
+        Some("Damage") => initial / value,
+        _ => initial / (value * max_health),
+    })
 }
 
 /// How a knockback's direction is found.

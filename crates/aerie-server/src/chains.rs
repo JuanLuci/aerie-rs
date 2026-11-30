@@ -344,6 +344,10 @@ pub struct Inter {
     pub use_latest: bool,
     /// A damage entity step's damage calculator and effects (spec 39).
     pub damage: Option<serde_json::Value>,
+    /// A wielding step's guard (spec 39): its damage and knockback
+    /// modifiers by cause, its angled ones, its stamina cost and the
+    /// effects of a blocked hit.
+    pub wield: Option<serde_json::Value>,
     /// Whether a chain with this interaction needs the client: always,
     /// never, or when the next or failed interaction does.
     remote: Option<bool>,
@@ -917,6 +921,16 @@ impl Book {
                     "StatsOnHit": stats_on_hit,
                 })
             }),
+            wield: matches!(x, I::WieldingInteraction(_)).then(|| {
+                serde_json::json!({
+                    "DamageModifiers": extra.get("DamageModifiers"),
+                    "KnockbackModifiers": extra.get("KnockbackModifiers"),
+                    "AngledWielding": extra.get("AngledWielding"),
+                    "StaminaCost": extra.get("StaminaCost"),
+                    "BlockedEffects": extra.get("BlockedEffects"),
+                    "Ignore": extra.get("IgnoreForFlaggedConditions"),
+                })
+            }),
             remote,
         }
     }
@@ -1221,9 +1235,11 @@ pub trait Host {
     /// A damage entity step starts (spec 39): the hit on the chain's
     /// target entity, from the step's calculator and effects; false when
     /// the target cannot be hit at all (none, gone, dead, invulnerable).
-    fn damage_entity(&mut self, damage: &serde_json::Value, ctx: &Ctx) -> bool {
+    /// The branch the step takes: 0 the target could not be hit, 1 it
+    /// was hit, 2 the hit was blocked.
+    fn damage_entity(&mut self, damage: &serde_json::Value, ctx: &Ctx) -> usize {
         let _ = (damage, ctx);
-        true
+        1
     }
     /// A type the server does not run itself starts a step; false when
     /// the step fails (a recipe already known).
@@ -1730,6 +1746,9 @@ pub struct Manager {
     /// take the choices a client makes itself (the first of a chaining
     /// step's branches).
     pub act_as_client: bool,
+    /// Acting as a client: the button is still held (a charging or
+    /// wielding step goes on until it is let go).
+    pub holding: bool,
 }
 
 impl Default for Manager {
@@ -1748,6 +1767,7 @@ impl Default for Manager {
             last_server: 0,
             starting: Vec::new(),
             act_as_client: false,
+            holding: false,
         }
     }
 }
@@ -1814,6 +1834,23 @@ impl Manager {
         let mut chain = Chain::new(ty, ctx, data, root);
         chain.requires_client = true;
         self.starting.push(chain);
+    }
+
+    /// The wielding step (a guard) a running chain is in, if any: the
+    /// step at its current operation, not finished yet (spec 39).
+    pub fn wielding<'a>(&self, book: &'a Book) -> Option<&'a serde_json::Value> {
+        self.chains.iter().find_map(|c| {
+            let e = c.entry_pos(c.op_index)?;
+            let d = c.entries[e].server.lock().unwrap().clone();
+            if d.state != St::NOT_FINISHED {
+                return None;
+            }
+            let op = book.root(d.root_interaction)?.ops.get(d.operation_counter as usize)?;
+            let Op::Run { inter, .. } = op else {
+                return None;
+            };
+            book.inter_at(*inter)?.wield.as_ref()
+        })
     }
 
     /// The states of this tick for the client, if any.
@@ -3062,9 +3099,11 @@ impl Manager {
             }
             Kind::Charging { next, forks, .. } => {
                 let Some(c) = client else {
-                    // A client's click: let go at once, the charge as far
-                    // as it got.
-                    if self.act_as_client {
+                    // A client's click: let go (at once, or when the
+                    // button is), the charge as far as it got.
+                    if self.act_as_client && self.holding {
+                        set(chain, St::NOT_FINISHED);
+                    } else if self.act_as_client {
                         chain.entries[e].server.lock().unwrap().charge_value = time;
                         set(chain, St::FINISHED);
                         let reached = next.iter().rposition(|k| time >= k.0);
@@ -3427,6 +3466,29 @@ impl Manager {
                 }
                 tail(chain);
             }
+            // A client wielding (a guard): held as long as the button is,
+            // then its first branch.
+            Kind::Other {
+                branches: Branches::Charged(keys, _),
+                ..
+            } if self.act_as_client && client.is_none() && x.ty == "Wielding" => {
+                if self.holding {
+                    let mut s = chain.entries[e].server.lock().unwrap();
+                    s.state = St::NOT_FINISHED;
+                    s.progress = time;
+                } else {
+                    {
+                        let mut s = chain.entries[e].server.lock().unwrap();
+                        s.state = St::FINISHED;
+                        s.charge_value = time;
+                    }
+                    if !keys.is_empty()
+                        && let Some(l) = labels.first()
+                    {
+                        chain.counter = *l as usize;
+                    }
+                }
+            }
             Kind::Other { .. } => self.follow(book, host, chain, e, x, labels, first, time, client),
         }
     }
@@ -3776,12 +3838,13 @@ impl Manager {
             return;
         }
         if first && let Some(d) = &x.damage {
-            let landed = host.damage_entity(d, &chain.ctx);
+            let branch = host.damage_entity(d, &chain.ctx);
             // Without a client the step picks its own branch: the failed
-            // one when the target could not be hit, else the next one.
+            // one when the target could not be hit, the blocked one when
+            // the hit was blocked, else the next one.
             if !chain.requires_client {
-                chain.entries[e].branch = Some(if landed { 1 } else { 0 });
-                if !landed {
+                chain.entries[e].branch = Some(branch);
+                if branch == 0 {
                     chain.entries[e].server.lock().unwrap().state = St::FAILED;
                 }
             }
@@ -3953,10 +4016,10 @@ mod tests {
         fn door(&mut self, _pos: Pos, _horizontal: bool) -> bool {
             false
         }
-        fn damage_entity(&mut self, _damage: &serde_json::Value, ctx: &Ctx) -> bool {
+        fn damage_entity(&mut self, _damage: &serde_json::Value, ctx: &Ctx) -> usize {
             self.hits
                 .push((self.tick, ctx.target_entity, ctx.hit_location));
-            true
+            1
         }
         fn cancel(&mut self, _chain: i32, _fork: Option<p::ForkedChainId>) {}
         fn set_active_slot(&mut self, _section: i32, _slot: i32) {}
@@ -4001,6 +4064,7 @@ mod tests {
             failed: NONE,
             use_latest: false,
             damage: None,
+            wield: None,
             remote: Some(false),
         })
     }
