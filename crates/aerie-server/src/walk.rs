@@ -686,7 +686,7 @@ impl Walk {
         self.p.max_rotation_speed * self.effect_speed_multiplier
     }
 
-    fn on_solid_ground(&self) -> bool {
+    pub fn on_solid_ground(&self) -> bool {
         self.on_ground && self.below.is_some() && self.below_solid
     }
 

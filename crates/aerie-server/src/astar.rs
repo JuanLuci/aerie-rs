@@ -174,7 +174,15 @@ pub enum Progress {
 /// What the motion using the search wants: when a node is a goal, and how
 /// far a position is from it.
 pub trait Goal {
-    fn reached(&mut self, walk: &mut Walk, env: &dyn Env, at: [f64; 3], target: [f64; 3]) -> bool;
+    /// `estimate` is the node's stored estimate to the goal.
+    fn reached(
+        &mut self,
+        walk: &mut Walk,
+        env: &dyn Env,
+        at: [f64; 3],
+        target: [f64; 3],
+        estimate: f32,
+    ) -> bool;
     fn estimate(&self, from: [f64; 3], target: [f64; 3]) -> f32;
 }
 
@@ -463,7 +471,8 @@ impl AStar {
                 budget -= 1;
                 let node = *self.open.last().unwrap();
                 let at = self.nodes[node].position;
-                if goal.reached(walk, env, at, self.target) {
+                let est = self.nodes[node].estimate;
+                if goal.reached(walk, env, at, self.target, est) {
                     break 'search if self.build_path(Some(node)) {
                         Progress::Accomplished
                     } else {
@@ -686,6 +695,248 @@ impl AStar {
         }
         let b = best?;
         self.build_path(Some(b)).then_some(b)
+    }
+}
+
+/// A waypoint of the followed path: a path node, or the last waypoint
+/// frozen at its position (its own end of the path).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Waypoint {
+    Node(usize),
+    Frozen([f64; 3]),
+}
+
+impl AStar {
+    pub fn waypoint_position(&self, w: Waypoint) -> [f64; 3] {
+        match w {
+            Waypoint::Node(n) => self.nodes[n].position,
+            Waypoint::Frozen(p) => p,
+        }
+    }
+
+    fn waypoint_next(&self, w: Waypoint) -> Option<Waypoint> {
+        match w {
+            Waypoint::Node(n) => self.nodes[n].next.map(Waypoint::Node),
+            Waypoint::Frozen(_) => None,
+        }
+    }
+
+    fn waypoint_length(&self, w: Waypoint) -> i32 {
+        match w {
+            Waypoint::Node(n) => self.nodes[n].length,
+            Waypoint::Frozen(_) => 1,
+        }
+    }
+
+    fn advance(&self, w: Waypoint, mut skip: i32) -> Option<Waypoint> {
+        let mut n = Some(w);
+        while skip > 0 && n.is_some() {
+            skip -= 1;
+            n = n.and_then(|w| self.waypoint_next(w));
+        }
+        n
+    }
+}
+
+/// Following a found path: steer at the current waypoint (pulled back
+/// towards the line from the last one), pass waypoints, smooth by skipping
+/// ahead to waypoints that can be walked to straight.
+#[derive(Clone, Debug, Default)]
+pub struct Follower {
+    pub current: Option<Waypoint>,
+    pub current_d2: f64,
+    pub frozen: bool,
+    pub last: [f64; 3],
+    pub direction: [f64; 3],
+    pub smoothing: i32,
+    pub blend_heading: f64,
+    pub relative_speed: f64,
+    pub relative_speed_waypoint: f64,
+    pub radius: f64,
+    pub rejection_weight: f64,
+    pub should_smooth: bool,
+}
+
+fn sub(a: [f64; 3], b: [f64; 3]) -> [f64; 3] {
+    [a[0] - b[0], a[1] - b[1], a[2] - b[2]]
+}
+
+impl Follower {
+    pub fn set_path(&mut self, first: Waypoint, start: [f64; 3]) {
+        self.current = Some(first);
+        self.last = start;
+        self.current_d2 = f64::MAX;
+        self.should_smooth = true;
+        self.frozen = false;
+    }
+
+    pub fn clear(&mut self) {
+        self.current = None;
+        self.frozen = false;
+    }
+
+    /// Whether only the last waypoint is left (then frozen in place).
+    pub fn final_stage(&mut self, a: &AStar) -> bool {
+        let Some(c) = self.current else {
+            return true;
+        };
+        if a.waypoint_next(c).is_some() {
+            return false;
+        }
+        self.freeze(a);
+        true
+    }
+
+    fn freeze(&mut self, a: &AStar) {
+        if let Some(c) = self.current
+            && !matches!(c, Waypoint::Frozen(_))
+        {
+            self.current = Some(Waypoint::Frozen(a.waypoint_position(c)));
+            self.frozen = true;
+        }
+    }
+
+    /// The steering towards the current waypoint.
+    pub fn execute(&mut self, a: &AStar, at: [f64; 3], out: &mut crate::walk::Steering) {
+        let Some(c) = self.current else {
+            return;
+        };
+        let target = a.waypoint_position(c);
+        let t = sub(target, at);
+        let len = (t[0] * t[0] + t[1] * t[1] + t[2] * t[2]).sqrt();
+        out.max_distance = len;
+        if len > self.radius {
+            // Rejection from the line last waypoint → target (horizontal).
+            let path = [target[0] - self.last[0], 0.0, target[2] - self.last[2]];
+            let rel = [at[0] - self.last[0], 0.0, at[2] - self.last[2]];
+            let dd = path[0] * path[0] + path[2] * path[2];
+            let dp = path[0] * rel[0] + path[2] * rel[2];
+            let k = dp / dd;
+            let rej = [
+                (rel[0] - path[0] * k) * self.rejection_weight,
+                0.0,
+                (rel[2] - path[2] * k) * self.rejection_weight,
+            ];
+            self.direction = sub(t, rej);
+            let m = self.relative_speed / len;
+            out.set_translation([
+                self.direction[0] * m,
+                self.direction[1] * m,
+                self.direction[2] * m,
+            ]);
+        } else {
+            if len > 0.1 {
+                self.direction = t;
+            }
+            let m = self.relative_speed_waypoint / len;
+            out.set_translation([
+                self.direction[0] * m,
+                self.direction[1] * m,
+                self.direction[2] * m,
+            ]);
+        }
+    }
+
+    /// Passes the waypoint when reached; `false` at the end of the path.
+    pub fn update(&mut self, a: &AStar, walk: &mut Walk, at: [f64; 3]) -> bool {
+        let Some(c) = self.current else {
+            return false;
+        };
+        let mut wp = a.waypoint_position(c);
+        let mut d2 = plane(wp, at).powi(2);
+        let reached = if d2 <= 1.0000000000000002e-10 || (d2 < 0.01 && d2 > self.current_d2) {
+            true
+        } else {
+            let proj =
+                (self.last[0] - wp[0]) * (at[0] - wp[0]) + (self.last[2] - wp[2]) * (at[2] - wp[2]);
+            proj < 0.0
+        };
+        self.current_d2 = d2;
+        if reached {
+            self.last = wp;
+            self.current = a.waypoint_next(c);
+            let Some(n) = self.current else {
+                self.frozen = false;
+                return false;
+            };
+            self.current_d2 = f64::MAX;
+            self.should_smooth = true;
+            wp = a.waypoint_position(n);
+            if self.blend_heading > 0.0 {
+                d2 = plane(wp, at).powi(2);
+            }
+        }
+        walk.requires_precise = true;
+        walk.precise_target = Some(wp);
+        if self.blend_heading <= 0.0 {
+            return true;
+        }
+        walk.blending = true;
+        walk.blend_heading = f64::NAN;
+        walk.blend_heading_position = None;
+        walk.blend_level = 0.0;
+        if d2 > self.radius * self.radius {
+            return true;
+        }
+        let Some(next) = self.current.and_then(|c| a.waypoint_next(c)) else {
+            return true;
+        };
+        let t = sub(a.waypoint_position(next), wp);
+        if t[0] * t[0] + t[2] * t[2] < 0.001 {
+            return true;
+        }
+        walk.blend_heading = crate::trig::heading_from(t[0], t[2]) as f64;
+        walk.blend_heading_position = Some(wp);
+        walk.blend_level = self.blend_heading;
+        true
+    }
+
+    /// Skips ahead to the furthest waypoint (of a few) that can be walked to
+    /// straight from `at`.
+    pub fn smooth(&mut self, a: &AStar, walk: &mut Walk, env: &dyn Env, at: [f64; 3], cons: u8) {
+        self.should_smooth = false;
+        if self.smoothing <= 0 {
+            return;
+        }
+        let Some(mut node) = self.current else {
+            return;
+        };
+        let can_move = |walk: &mut Walk, to: [f64; 3]| -> bool {
+            let mut pm = ProbeMove::new(at, sub(to, at), cons);
+            walk.probe(env, &mut pm);
+            plane(to, pm.position).powi(2) <= 9.999999994736442e-8 * 9.999999994736442e-8
+                && (to[1] - pm.position[1]).abs() <= 0.5
+        };
+        let (mut start, mut skip);
+        loop {
+            start = node;
+            let length = a.waypoint_length(start);
+            if length == 1 {
+                skip = 0;
+                break;
+            }
+            skip = self.smoothing.min(length - 1);
+            match a.advance(start, skip) {
+                Some(n) => node = n,
+                None => break,
+            }
+            if !can_move(walk, a.waypoint_position(node)) {
+                break;
+            }
+        }
+        while skip > 1 {
+            let mid = skip / 2;
+            if let Some(m) = a.advance(start, mid)
+                && can_move(walk, a.waypoint_position(m))
+            {
+                start = m;
+                skip -= mid;
+            } else {
+                skip = mid;
+            }
+        }
+        self.current = Some(start);
+        self.current_d2 = f64::MAX;
     }
 }
 

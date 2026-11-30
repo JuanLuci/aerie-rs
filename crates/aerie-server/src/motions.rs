@@ -51,13 +51,11 @@ pub struct Flee {
     erratic_jitter: f32,
     erratic_mult: f64,
     relative_speed: f64,
-    use_steering: bool,
-    use_pathfinder: bool,
     constraints: u8,
     direction: f32,
     hold_left: f64,
     blocked: bool,
-    was_steering: bool,
+    find: Option<Box<crate::find::Find>>,
 }
 
 impl Flee {
@@ -79,13 +77,14 @@ impl Flee {
                 .clamp(0.0, std::f32::consts::PI),
             erratic_mult: f("ErraticChangeDurationMultiplier", 0.5),
             relative_speed: f("RelativeSpeed", 1.0),
-            use_steering: b("UseSteering", true),
-            use_pathfinder: b("UsePathfinder", true),
             constraints: legacy_constraints(v, true),
             direction: 0.0,
             hold_left: 0.0,
             blocked: false,
-            was_steering: false,
+            find: Some(Box::new(crate::find::Find::new(
+                v,
+                legacy_constraints(v, true),
+            ))),
         }
     }
 
@@ -96,32 +95,24 @@ impl Flee {
             return true;
         }
         self.hold_left -= dt * mult;
-        let Some(t) = cx.target else {
-            self.was_steering = false;
-            return false;
+        let mut find = self.find.take().unwrap();
+        let r = 'r: {
+            let Some(t) = cx.target else {
+                find.reset_nav();
+                find.was_steering = false;
+                break 'r false;
+            };
+            find.see_target(t);
+            cx.walk.relaxed = self.constraints;
+            if waypoint_d2(cx.walk.position, t) >= self.stop * self.stop {
+                find.reset_nav();
+                find.was_steering = false;
+                break 'r false;
+            }
+            find.run(self, cx, dt, t, out)
         };
-        let me = cx.walk.position;
-        cx.walk.relaxed = self.constraints;
-        if waypoint_d2(me, t) >= self.stop * self.stop {
-            self.was_steering = false;
-            return false;
-        }
-        if self.use_steering {
-            if !cx.walk.obstructed && self.steer(cx, me, t, out) {
-                for c in &mut out.translation {
-                    *c *= self.relative_speed;
-                }
-                self.was_steering = true;
-                return true;
-            }
-            if !self.use_pathfinder {
-                self.was_steering = false;
-                return false;
-            }
-        }
-        // The path finder is not ported yet.
-        self.was_steering = false;
-        false
+        self.find = Some(find);
+        r
     }
 
     fn steer(&mut self, cx: &mut Cx, me: [f64; 3], t: [f64; 3], out: &mut Steering) -> bool {
@@ -177,8 +168,37 @@ impl Flee {
         } else {
             1.0
         };
-        out.set_translation([h[0] / len * scale, 0.0, h[2] / len * scale]);
+        let k = scale / len * self.relative_speed;
+        out.set_translation([h[0] * k, 0.0, h[2] * k]);
         true
+    }
+}
+
+impl crate::astar::Goal for Flee {
+    fn reached(
+        &mut self,
+        _walk: &mut Walk,
+        _env: &dyn walk::Env,
+        _at: [f64; 3],
+        _target: [f64; 3],
+        estimate: f32,
+    ) -> bool {
+        estimate <= 0.0
+    }
+
+    fn estimate(&self, from: [f64; 3], target: [f64; 3]) -> f32 {
+        (self.stop - waypoint_d2(from, target).sqrt()).max(0.0) as f32
+    }
+}
+
+impl crate::find::Hooks for Flee {
+    fn steer(&mut self, cx: &mut Cx, me: [f64; 3], target: [f64; 3], out: &mut Steering) -> bool {
+        Flee::steer(self, cx, me, target, out)
+    }
+
+    fn should_skip(&mut self, _cx: &mut Cx, _at: [f64; 3], _target: [f64; 3]) -> bool {
+        // Only when steering is off (the find state is held out while it runs).
+        false
     }
 }
 
@@ -204,21 +224,23 @@ fn in_view_sector(xv: f64, zv: f64, heading: f32, cone: f32, x: f64, z: f64) -> 
     -cone <= a && a <= cone
 }
 
-/// Seek: go to the sensed target (spec 41). Ported: the direct steering
-/// used when the way is clear; the path finder for when it is not is still
-/// to come (until then the motion gives up there).
+/// Seek: go to the sensed target (spec 41): straight while the way is
+/// clear, along a found path otherwise.
 #[derive(Clone, Debug)]
 pub struct Seek {
+    p: SeekParams,
+    find: crate::find::Find,
+}
+
+#[derive(Clone, Debug)]
+struct SeekParams {
     pursue: crate::npc_path::Pursue,
     stop: f64,
     height: [f64; 2],
     abort: f64,
+    switch2: f64,
     relative_speed: f64,
-    use_steering: bool,
-    skip_steering: bool,
-    use_pathfinder: bool,
     constraints: u8,
-    was_steering: bool,
 }
 
 /// Squared distance as the walking controller measures it (horizontal).
@@ -227,28 +249,7 @@ fn waypoint_d2(a: [f64; 3], b: [f64; 3]) -> f64 {
     x * x + z * z
 }
 
-impl Seek {
-    fn new(v: &Value) -> Seek {
-        let f = |k: &str, d: f64| v.get(k).and_then(Value::as_f64).unwrap_or(d);
-        let b = |k: &str, d: bool| v.get(k).and_then(Value::as_bool).unwrap_or(d);
-        let stop = f("StopDistance", 10.0);
-        let mut pursue = crate::npc_path::Pursue::default();
-        pursue.set_distances(f("SlowDownDistance", 8.0), stop);
-        pursue.set_falloff(f("Falloff", 3.0));
-        Seek {
-            pursue,
-            stop,
-            height: range(v.get("HeightDifference"), [-1.0, 1.0]),
-            abort: f("AbortDistance", 96.0),
-            relative_speed: f("RelativeSpeed", 1.0),
-            use_steering: b("UseSteering", true),
-            skip_steering: b("SkipSteering", true),
-            use_pathfinder: b("UsePathfinder", true),
-            constraints: legacy_constraints(v, true),
-            was_steering: false,
-        }
-    }
-
+impl SeekParams {
     fn goal_reached(&self, at: [f64; 3], target: [f64; 3]) -> bool {
         let dy = target[1] - at[1];
         dy >= self.height[0]
@@ -256,51 +257,118 @@ impl Seek {
             && waypoint_d2(at, target) <= self.stop * self.stop
     }
 
-    fn compute(&mut self, cx: &mut Cx, out: &mut Steering) -> bool {
-        out.clear();
-        let Some(target) = cx.target else {
-            self.was_steering = false;
-            return false;
-        };
-        let me = cx.walk.position;
-        if self.abort > 0.0 && waypoint_d2(me, target) >= self.abort * self.abort {
-            self.was_steering = false;
-            return false;
-        }
-        cx.walk.relaxed = self.constraints;
-        if self.goal_reached(me, target) {
-            self.was_steering = false;
-            return false;
-        }
-        if self.use_steering {
-            let unobstructed = !cx.walk.obstructed;
-            let can_skip = self.skip_steering || self.use_pathfinder;
-            if unobstructed && (self.was_steering || !can_skip || !self.skip(cx, me, target)) {
-                self.pursue.target = target;
-                if self.pursue.compute(me, [1.0, 0.0, 1.0], out) {
-                    for c in &mut out.translation {
-                        *c *= self.relative_speed;
-                    }
-                    self.was_steering = true;
-                    return true;
-                }
-            }
-            if !self.use_pathfinder {
-                self.was_steering = false;
-                return false;
-            }
-        }
-        // The path finder is not ported yet.
-        self.was_steering = false;
-        false
+    /// Whether the NPC's box at `at` overlaps the point `t`.
+    fn contains(hitbox: [f64; 6], at: [f64; 3], t: [f64; 3]) -> bool {
+        (0..3).all(|i| {
+            let v = t[i] - at[i];
+            v >= hitbox[i] && v < hitbox[i + 3]
+        })
+    }
+}
+
+impl crate::astar::Goal for SeekParams {
+    fn reached(
+        &mut self,
+        _walk: &mut Walk,
+        _env: &dyn walk::Env,
+        at: [f64; 3],
+        target: [f64; 3],
+        _estimate: f32,
+    ) -> bool {
+        self.goal_reached(at, target)
     }
 
-    /// Whether to skip steering: walking straight would not get there.
-    fn skip(&self, cx: &mut Cx, me: [f64; 3], target: [f64; 3]) -> bool {
+    fn estimate(&self, from: [f64; 3], target: [f64; 3]) -> f32 {
+        ((target[0] - from[0]).powi(2)
+            + (target[1] - from[1]).powi(2)
+            + (target[2] - from[2]).powi(2))
+        .sqrt() as f32
+    }
+}
+
+impl crate::find::Hooks for SeekParams {
+    fn steer(&mut self, _cx: &mut Cx, me: [f64; 3], target: [f64; 3], out: &mut Steering) -> bool {
+        self.pursue.target = target;
+        if !self.pursue.compute(me, [1.0, 0.0, 1.0], out) {
+            return false;
+        }
+        for c in &mut out.translation {
+            *c *= self.relative_speed;
+        }
+        true
+    }
+
+    fn should_skip(&mut self, cx: &mut Cx, at: [f64; 3], target: [f64; 3]) -> bool {
+        let dir = [target[0] - at[0], target[1] - at[1], target[2] - at[2]];
+        let mut pm = ProbeMove::new(at, dir, self.constraints);
+        cx.walk.probe(cx.env, &mut pm);
+        !self.goal_reached(pm.position, target)
+    }
+
+    fn can_switch_to_steering(&mut self, cx: &mut Cx, me: [f64; 3], target: [f64; 3]) -> bool {
+        if waypoint_d2(me, target) > self.switch2 {
+            return false;
+        }
+        // The target's own box is not known here: its position stands in.
+        let hb = cx.walk.hitbox;
+        if Self::contains(hb, me, target) {
+            return true;
+        }
         let dir = [target[0] - me[0], target[1] - me[1], target[2] - me[2]];
         let mut pm = ProbeMove::new(me, dir, self.constraints);
         cx.walk.probe(cx.env, &mut pm);
-        !self.goal_reached(pm.position, target)
+        Self::contains(hb, pm.position, target)
+    }
+
+    fn looks_at_target(&self) -> bool {
+        true
+    }
+}
+
+impl Seek {
+    fn new(v: &Value) -> Seek {
+        let f = |k: &str, d: f64| v.get(k).and_then(Value::as_f64).unwrap_or(d);
+        let stop = f("StopDistance", 10.0);
+        let mut pursue = crate::npc_path::Pursue::default();
+        pursue.set_distances(f("SlowDownDistance", 8.0), stop);
+        pursue.set_falloff(f("Falloff", 3.0));
+        let constraints = legacy_constraints(v, true);
+        let switch = f("SwitchToSteeringDistance", 20.0);
+        Seek {
+            p: SeekParams {
+                pursue,
+                stop,
+                height: range(v.get("HeightDifference"), [-1.0, 1.0]),
+                abort: f("AbortDistance", 96.0),
+                switch2: switch * switch,
+                relative_speed: f("RelativeSpeed", 1.0),
+                constraints,
+            },
+            find: crate::find::Find::new(v, constraints),
+        }
+    }
+
+    fn compute(&mut self, cx: &mut Cx, dt: f64, out: &mut Steering) -> bool {
+        out.clear();
+        let Some(target) = cx.target else {
+            self.find.reset_nav();
+            self.find.was_steering = false;
+            return false;
+        };
+        let me = cx.walk.position;
+        if self.p.abort > 0.0 && waypoint_d2(me, target) >= self.p.abort * self.p.abort {
+            self.find.reset_nav();
+            self.find.was_steering = false;
+            return false;
+        }
+        self.find.see_target(target);
+        cx.walk.relaxed = self.p.constraints;
+        if self.p.goal_reached(me, target) {
+            self.find.reset_nav();
+            self.find.was_steering = false;
+            return false;
+        }
+        self.find.run(&mut self.p, cx, dt, target, out)
     }
 }
 
@@ -470,11 +538,13 @@ pub fn build(v: &Value, unsupported: &mut Vec<String>) -> Motion {
 impl Motion {
     pub fn activate(&mut self, cx: &mut Cx) {
         match self {
-            Motion::Seek(s) => s.was_steering = false,
+            Motion::Seek(s) => s.find.activate(),
             Motion::Flee(f) => {
                 f.hold_left = 0.0;
                 f.blocked = false;
-                f.was_steering = false;
+                if let Some(find) = &mut f.find {
+                    find.activate();
+                }
             }
             Motion::Sequence(s) => {
                 if s.restart_on_activate {
@@ -500,6 +570,12 @@ impl Motion {
         match self {
             Motion::Sequence(s) => s.deactivate(cx),
             Motion::Timer(t) => t.motion.deactivate(cx),
+            Motion::Seek(s) => s.find.deactivate(),
+            Motion::Flee(f) => {
+                if let Some(find) = &mut f.find {
+                    find.deactivate();
+                }
+            }
             _ => {}
         }
     }
@@ -524,7 +600,7 @@ impl Motion {
                 true
             }
             Motion::Wander(w) => w.compute(cx, dt, out),
-            Motion::Seek(s) => s.compute(cx, out),
+            Motion::Seek(s) => s.compute(cx, dt, out),
             Motion::Flee(f) => f.compute(cx, dt, out),
             Motion::Unsupported(_) => {
                 out.clear();

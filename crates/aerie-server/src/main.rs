@@ -29,6 +29,7 @@ mod crafting;
 mod effects;
 mod falling;
 mod fetch;
+mod find;
 mod gamemode;
 mod gameplay;
 mod gather;
