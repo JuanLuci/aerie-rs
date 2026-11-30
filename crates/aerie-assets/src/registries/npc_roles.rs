@@ -626,6 +626,15 @@ pub fn build(ctx: &Ctx) -> Result<(String, Vec<u8>)> {
     }
     out += &attitude_lines(ctx, &roles.own);
     out += &memory_lines(ctx);
+    // The player's hit box height range (creatures aim within it).
+    if let Ok(models) = ctx.file_store(super::models::MODELS)
+        && let Some(hb) = models.own.get("Player").and_then(|m| m.get("HitBox"))
+    {
+        let y = |k: &str| hb.get(k).and_then(|v| v.get("Y")).and_then(Value::as_f64);
+        if let (Some(lo), Some(hi)) = (y("Min"), y("Max")) {
+            out += &format!("X playerbox {lo} {hi}\n");
+        }
+    }
     // The attack tags creatures read running chains by.
     for t in ["Attack", "Attack=Melee", "Attack=Ranged", "Attack=Block"] {
         if let Some(i) = ctx.tag_known(t) {

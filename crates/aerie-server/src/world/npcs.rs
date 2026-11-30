@@ -380,6 +380,7 @@ impl Hub {
             at: c.position,
             body: (c.body.pitch, c.body.yaw),
             head_yaw: c.look.yaw,
+            head_pitch: c.look.pitch,
             eye: c.model.eye_height as f64,
             role: c.role.key.clone(),
             played: Vec::new(),
@@ -656,6 +657,7 @@ struct Seer<'a, 'b> {
     at: [f64; 3],
     body: (f32, f32),
     head_yaw: f32,
+    head_pitch: f32,
     eye: f64,
     role: String,
     played: Vec<(String, Option<String>)>,
@@ -699,6 +701,7 @@ impl Seer<'_, '_> {
             main_hand: item(crate::inventory::HOTBAR, e.hotbar_slot),
             off_hand: item(crate::inventory::UTILITY, e.utility_slot),
             combat: e.chains.combat_view(self.chains, &self.book.combat_tags),
+            box_y: self.book.player_box_y,
             ..Default::default()
         })
     }
@@ -723,6 +726,11 @@ impl Seer<'_, '_> {
                 .map_or(0, |f| if f.leader == Some(id) { 2 } else { 1 }),
             main_hand: (c.equipment.1 != "Empty").then(|| c.equipment.1.clone()),
             off_hand: (c.equipment.2 != "Empty").then(|| c.equipment.2.clone()),
+            box_y: c
+                .model
+                .hitbox
+                .as_ref()
+                .map_or([0.0, 0.0], |h| [h.min_y as f64, h.max_y as f64]),
             ..Default::default()
         })
     }
@@ -883,6 +891,9 @@ impl crate::brain::World for Seer<'_, '_> {
     }
     fn head_yaw(&self) -> f32 {
         self.head_yaw
+    }
+    fn head_pitch(&self) -> f32 {
+        self.head_pitch
     }
     fn attitude(
         &self,
