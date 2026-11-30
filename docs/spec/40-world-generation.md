@@ -650,3 +650,7 @@ of these chunks. After the surface and unique prefabs too, 136 chunks
 are equal; the other two differ in 2 and 3 cells where the official
 server has a wooden block of a surface prefab that Aerie does not place
 (also with no caves at all: a surface prefab matter, not a cave one).
+
+With all 229 cave types: 90 more chunks at random within 16,000 blocks
+(30 per seed, three seeds), with block population, caves, cave prefabs,
+surface and unique prefabs: every cell equal.
