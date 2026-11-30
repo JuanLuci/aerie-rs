@@ -397,7 +397,10 @@ impl Filter {
                     ],
                     _ => [-f64::MAX, f64::MAX],
                 },
-                eye: v.get("UseEyePosition").and_then(|e| e.as_bool()).unwrap_or(true),
+                eye: v
+                    .get("UseEyePosition")
+                    .and_then(|e| e.as_bool())
+                    .unwrap_or(true),
             },
             "SpotsMe" => Filter::SpotsMe {
                 angle: (v.get("ViewAngle").and_then(|a| a.as_f64()).unwrap_or(90.0) as f32)
@@ -412,7 +415,10 @@ impl Filter {
                     Some("NONE") => 2,
                     _ => 0,
                 },
-                line_of_sight: v.get("TestLineOfSight").and_then(|e| e.as_bool()).unwrap_or(true),
+                line_of_sight: v
+                    .get("TestLineOfSight")
+                    .and_then(|e| e.as_bool())
+                    .unwrap_or(true),
             },
             "Stat" => {
                 let t = |k: &str| match v.get(k).and_then(|x| x.as_str()) {
@@ -542,7 +548,9 @@ impl Filter {
             } => {
                 let me = cx.me();
                 let seen = match test {
-                    0 => in_view_sector(s.position[0], s.position[2], s.head.1, *angle, me[0], me[2]),
+                    0 => {
+                        in_view_sector(s.position[0], s.position[2], s.head.1, *angle, me[0], me[2])
+                    }
                     1 => {
                         let cos = crate::trig::cos(*angle / 2.0);
                         if cos >= 1.0 {
@@ -550,7 +558,11 @@ impl Filter {
                         } else {
                             let v = crate::trig::direction(s.head.0, s.head.1);
                             let l = (v[0] * v[0] + v[1] * v[1] + v[2] * v[2]).sqrt();
-                            let o = [me[0] - s.position[0], me[1] - s.position[1], me[2] - s.position[2]];
+                            let o = [
+                                me[0] - s.position[0],
+                                me[1] - s.position[1],
+                                me[2] - s.position[2],
+                            ];
                             let len = (o[0] * o[0] + o[1] * o[1] + o[2] * o[2]).sqrt();
                             len < 1.0e-6
                                 || (v[0] * o[0] + v[1] * o[1] + v[2] * o[2]) / l > cos as f64 * len

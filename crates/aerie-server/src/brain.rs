@@ -2413,8 +2413,10 @@ impl Sensor {
                         let Some(t) = r.world.entity(id) else {
                             return false;
                         };
-                        let ok = (include.is_empty() || include.iter().any(|g| r.world.in_group(g, &t)))
-                            && (exclude.is_empty() || !exclude.iter().any(|g| r.world.in_group(g, &t)));
+                        let ok = (include.is_empty()
+                            || include.iter().any(|g| r.world.in_group(g, &t)))
+                            && (exclude.is_empty()
+                                || !exclude.iter().any(|g| r.world.in_group(g, &t)));
                         if ok {
                             found += 1;
                         }
@@ -4257,6 +4259,8 @@ mod tests {
             attacking: u32,
             /// Head pitch and yaw (from the walk).
             head: (f32, f32),
+            /// Where the player looks (pitch, yaw).
+            player_head: (f32, f32),
         }
         impl World for One {
             fn play_animation(&mut self, slot: &str, a: Option<&str>) {
@@ -4306,6 +4310,7 @@ mod tests {
                     eye_height: self.player_eye,
                     // The player model's hit box height.
                     box_y: [0.0, 1.85],
+                    head: self.player_head,
                     ..Seen::default()
                 })
             }
@@ -4333,6 +4338,7 @@ mod tests {
             nav: (crate::walk::nav::INIT, 0.0, 0.0),
             attacking: 0,
             head: (0.0, 0.0),
+            player_head: (0.0, 0.0),
         };
         let mut rng = Fixed(case["phase"].as_f64().unwrap_or(0.0));
         let mut brain = Brain::build(&role, &mut rng);
@@ -4345,11 +4351,20 @@ mod tests {
         for u in &brain.unsupported {
             println!("unsupported: {u}");
         }
-        let moves: Vec<(i64, [f64; 3])> = case["moves"]
+        // A move may also turn the player's head: [tick, at, [pitch, yaw]].
+        let moves: Vec<(i64, [f64; 3], Option<(f32, f32)>)> = case["moves"]
             .as_array()
             .unwrap()
             .iter()
-            .map(|m| (m[0].as_i64().unwrap(), v3(&m[1])))
+            .map(|m| {
+                let look = m.get(2).and_then(Value::as_array).map(|l| {
+                    (
+                        l[0].as_f64().unwrap_or(0.0) as f32,
+                        l[1].as_f64().unwrap_or(0.0) as f32,
+                    )
+                });
+                (m[0].as_i64().unwrap(), v3(&m[1]), look)
+            })
             .collect();
         let ticks = case["ticks"].as_i64().unwrap();
         let mut lock = role
@@ -4395,9 +4410,12 @@ mod tests {
             let dt = dts.get(&tick).copied().unwrap_or(dt);
             // The cache refreshes before the players' moves of the tick land.
             brain.sense(dt, &w);
-            for (t, at) in &moves {
+            for (t, at, look) in &moves {
                 if *t == tick {
                     w.player = *at;
+                    if let Some(l) = look {
+                        w.player_head = *l;
+                    }
                 }
             }
             let (mut body, mut head) = (Steering::default(), Steering::default());
