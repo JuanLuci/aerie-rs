@@ -8,11 +8,10 @@
 //! the reverse of the order its entries first appear in the archive,
 //! folders walked depth first.
 
-use std::cell::RefCell;
 use std::collections::HashMap;
 use std::io::Read;
 use std::path::Path;
-use std::rc::Rc;
+use std::sync::{Arc, Mutex};
 
 use anyhow::{Context, Result, anyhow, bail};
 use serde_json::Value;
@@ -386,14 +385,14 @@ impl Prefab {
 
 /// The prefab files of the assets, read on demand.
 pub struct Store {
-    zip: RefCell<zip::ZipArchive<std::io::BufReader<std::fs::File>>>,
+    zip: Mutex<zip::ZipArchive<std::io::BufReader<std::fs::File>>>,
     /// Folder (with trailing `/`) -> children names in listing order.
     tree: HashMap<String, Vec<(String, bool)>>,
     files: HashMap<String, usize>,
     migrations: HashMap<i32, HashMap<String, String>>,
-    loaded: RefCell<HashMap<String, Rc<Prefab>>>,
+    loaded: Mutex<HashMap<String, Arc<Prefab>>>,
     /// Horizontal bounds with spawned prefabs, by path.
-    spreads: RefCell<HashMap<String, [i32; 4]>>,
+    spreads: Mutex<HashMap<String, [i32; 4]>>,
 }
 
 impl Store {
@@ -455,12 +454,12 @@ impl Store {
             })
             .collect();
         Ok(Store {
-            zip: RefCell::new(zip),
+            zip: Mutex::new(zip),
             tree,
             files,
             migrations,
-            loaded: RefCell::new(HashMap::new()),
-            spreads: RefCell::new(HashMap::new()),
+            loaded: Mutex::new(HashMap::new()),
+            spreads: Mutex::new(HashMap::new()),
         })
     }
 
@@ -507,8 +506,8 @@ impl Store {
     }
 
     /// The prefab at a path from [`Store::resolve`].
-    pub fn get(&self, path: &str) -> Result<Rc<Prefab>> {
-        if let Some(p) = self.loaded.borrow().get(path) {
+    pub fn get(&self, path: &str) -> Result<Arc<Prefab>> {
+        if let Some(p) = self.loaded.lock().unwrap().get(path) {
             return Ok(p.clone());
         }
         let idx = *self
@@ -517,16 +516,20 @@ impl Store {
             .ok_or_else(|| anyhow!("no prefab {path}"))?;
         let mut s = String::new();
         self.zip
-            .borrow_mut()
+            .lock()
+            .unwrap()
             .by_index(idx)?
             .read_to_string(&mut s)?;
         let v: Value = serde_json::from_str(s.trim_start_matches('\u{feff}'))
             .with_context(|| path.to_string())?;
-        let p = Rc::new(
+        let p = Arc::new(
             Prefab::parse(path, &v, &|n, ver| self.migrate(n, ver))
                 .with_context(|| path.to_string())?,
         );
-        self.loaded.borrow_mut().insert(path.to_string(), p.clone());
+        self.loaded
+            .lock()
+            .unwrap()
+            .insert(path.to_string(), p.clone());
         Ok(p)
     }
 }
@@ -536,13 +539,13 @@ impl Store {
     /// unturned, with every prefab its spawners may spawn (each file a key
     /// names, turned as it would be), at most 10 deep.
     pub fn spread(&self, path: &str) -> Result<[i32; 4]> {
-        if let Some(b) = self.spreads.borrow().get(path) {
+        if let Some(b) = self.spreads.lock().unwrap().get(path) {
             return Ok(*b);
         }
         let p = self.get(path)?;
         let mut b = [i32::MAX, i32::MAX, i32::MIN, i32::MIN];
         self.spread_into(&p, 0, 0, Turn(0), 0, &mut b)?;
-        self.spreads.borrow_mut().insert(path.to_string(), b);
+        self.spreads.lock().unwrap().insert(path.to_string(), b);
         Ok(b)
     }
 

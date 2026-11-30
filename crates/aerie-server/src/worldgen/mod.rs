@@ -28,14 +28,17 @@ use anyhow::{Result, bail};
 
 pub use zones::{Column, Generator, Mix, Seeded};
 
-/// A loaded generator and the unique zones placed for one seed.
+/// A loaded generator and the unique zones placed for one seed. The
+/// generator, the placement and the prefabs are shared by every
+/// [`World::fork`]; only the remembered columns are a world's own, so
+/// threads can each work on a fork with one copy of the generator.
 pub struct World {
-    pub wg: Generator,
-    pub seeded: Seeded,
-    pub prefabs: std::rc::Rc<prefabs::Store>,
+    pub wg: std::sync::Arc<Generator>,
+    pub seeded: std::sync::Arc<Seeded>,
+    pub prefabs: std::sync::Arc<prefabs::Store>,
     columns: HashMap<(i32, i32), Column>,
-    /// The unique prefabs, once found.
-    uniques: Option<Vec<uniques::Placed>>,
+    /// The unique prefabs, once found (shared by the forks).
+    uniques: std::sync::Arc<std::sync::OnceLock<Vec<uniques::Placed>>>,
 }
 
 impl World {
@@ -51,14 +54,26 @@ impl World {
         blocks::set_fluid_levels(&finish::read_fluid_levels(assets)?);
         let wg = Generator::read(&src)?;
         let seeded = wg.seeded(seed as i32);
-        let prefabs = std::rc::Rc::new(prefabs::Store::open(assets)?);
+        let prefabs = std::sync::Arc::new(prefabs::Store::open(assets)?);
         Ok(World {
-            wg,
-            seeded,
+            wg: std::sync::Arc::new(wg),
+            seeded: std::sync::Arc::new(seeded),
             prefabs,
             columns: HashMap::new(),
-            uniques: None,
+            uniques: Default::default(),
         })
+    }
+
+    /// Another handle on the same generator, with columns of its own (for
+    /// another thread).
+    pub fn fork(&self) -> World {
+        World {
+            wg: self.wg.clone(),
+            seeded: self.seeded.clone(),
+            prefabs: self.prefabs.clone(),
+            columns: HashMap::new(),
+            uniques: self.uniques.clone(),
+        }
     }
 
     pub fn seed(&self) -> i32 {
@@ -170,13 +185,12 @@ impl World {
 
     /// The unique prefabs of the world (found once).
     pub fn unique_prefabs(&mut self) -> Result<Vec<uniques::Placed>> {
-        if let Some(u) = &self.uniques {
+        if let Some(u) = self.uniques.get() {
             return Ok(u.clone());
         }
         let store = self.prefabs.clone();
         let u = self.lookup().unique_prefabs(&store)?;
-        self.uniques = Some(u.clone());
-        Ok(u)
+        Ok(self.uniques.get_or_init(|| u).clone())
     }
 
     /// Where players spawn: the spawn points the unique prefabs give, in
@@ -250,12 +264,8 @@ impl World {
         only: Option<&[String]>,
     ) -> Result<blocks::Chunk> {
         let mut out = self.chunk_blocks(cx, cz)?;
-        let mut caves = self
-            .wg
-            .caves
-            .borrow_mut()
-            .take()
-            .ok_or_else(|| anyhow::anyhow!("caves busy"))?;
+        let wg = self.wg.clone();
+        let caves = &wg.caves;
         let names: Vec<String> = self.wg.zones.iter().map(|z| z.name.clone()).collect();
         let seed = self.seed();
         let store = self.prefabs.clone();
@@ -301,7 +311,6 @@ impl World {
                 &store,
             );
         }
-        *self.wg.caves.borrow_mut() = Some(caves);
         carved?;
         if let Some(e) = failed.into_inner() {
             return Err(e);
@@ -311,7 +320,7 @@ impl World {
 
     /// The cave types Aerie builds, as `zone#index`.
     pub fn supported_caves(&self) -> Vec<String> {
-        let c = self.wg.caves.borrow();
+        let c = Some(&self.wg.caves);
         let mut out = Vec::new();
         for (zi, types) in c
             .as_ref()
@@ -703,11 +712,8 @@ pub fn cli(args: &[String]) -> Result<()> {
                 .iter()
                 .map(|s| s.parse())
                 .collect::<Result<_, _>>()?;
-            let caves =
-                w.wg.caves
-                    .borrow_mut()
-                    .take()
-                    .ok_or_else(|| anyhow::anyhow!("caves busy"))?;
+            let wg = w.wg.clone();
+            let caves = &wg.caves;
             let store = w.prefabs.clone();
             let seed = w.seed();
             let r = {
@@ -734,7 +740,6 @@ pub fn cli(args: &[String]) -> Result<()> {
                     &store,
                 )
             };
-            *w.wg.caves.borrow_mut() = Some(caves);
             for ((x, z), nodes, list) in r? {
                 println!("cave {x} {z} nodes {nodes} prefabs {}", list.len());
                 for (path, turn, at) in list {

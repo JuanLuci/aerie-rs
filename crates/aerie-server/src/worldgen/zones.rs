@@ -551,7 +551,7 @@ impl Zone {
 /// The world's generator: climate, zones and biomes.
 pub struct Generator {
     /// The cave types of every zone, with the caves grown so far.
-    pub caves: std::cell::RefCell<Option<super::caves::Caves>>,
+    pub caves: super::caves::Caves,
     pub climate: Climate,
     pub zones: Vec<Zone>,
     /// Zones by mask colour.
@@ -667,7 +667,7 @@ impl Generator {
         let extents = zones.iter().map(|z| z.extents).max().unwrap_or(0);
         Ok(Generator {
             extents,
-            caves: std::cell::RefCell::new(Some(super::caves::Caves::new(caves))),
+            caves: super::caves::Caves::new(caves),
             climate,
             zones,
             colors,

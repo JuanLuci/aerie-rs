@@ -9,9 +9,9 @@
 //! in a fixed order. Candidates of a higher category priority then remove
 //! the lower ones they overlap, and what is left is pasted into the chunk.
 
-use std::cell::OnceCell;
 use std::collections::HashMap;
-use std::rc::Rc;
+use std::sync::Arc;
+use std::sync::OnceLock;
 
 use anyhow::{Result, anyhow, bail};
 use serde_json::Value;
@@ -81,7 +81,7 @@ pub struct Entry {
     /// (key, weight given in the file)
     keys: Vec<(String, Option<f64>)>,
     pub pattern: Pattern,
-    resolved: OnceCell<Resolved>,
+    resolved: OnceLock<Resolved>,
 }
 
 /// A biome's prefab entries.
@@ -308,7 +308,7 @@ impl Entry {
         Ok(Entry {
             keys,
             pattern,
-            resolved: OnceCell::new(),
+            resolved: OnceLock::new(),
         })
     }
 
@@ -371,7 +371,7 @@ struct Candidate {
     at: [i32; 3],
     turn: Turn,
     path: String,
-    prefab: Rc<Prefab>,
+    prefab: Arc<Prefab>,
     /// (zone, biome, entry)
     from: (usize, usize, usize),
 }

@@ -8,11 +8,10 @@
 //! the seed is a multiple of that text's hash. Texts are only ever hashed,
 //! so they are kept as hash and length ([`Text`]).
 
-use std::cell::RefCell;
 use std::collections::HashMap;
 use std::io::Read;
 use std::path::Path;
-use std::rc::Rc;
+use std::sync::{Arc, Mutex};
 
 use anyhow::{Context, Result, anyhow, bail};
 use serde_json::{Map, Value};
@@ -25,7 +24,7 @@ pub const WORLD_DIR: &str = "Server/World/Default/";
 /// The definition files of one world, by path under its folder.
 pub struct Source {
     raw: HashMap<String, Vec<u8>>,
-    parsed: RefCell<HashMap<String, Rc<Value>>>,
+    parsed: Mutex<HashMap<String, Arc<Value>>>,
 }
 
 impl Source {
@@ -58,26 +57,29 @@ impl Source {
     pub fn from_files(raw: HashMap<String, Vec<u8>>) -> Self {
         Self {
             raw,
-            parsed: RefCell::new(HashMap::new()),
+            parsed: Mutex::new(HashMap::new()),
         }
     }
 
     /// The parsed file at `path` (relative to the world folder).
-    pub fn json(&self, path: &str) -> Result<Rc<Value>> {
-        if let Some(v) = self.parsed.borrow().get(path) {
+    pub fn json(&self, path: &str) -> Result<Arc<Value>> {
+        if let Some(v) = self.parsed.lock().unwrap().get(path) {
             return Ok(v.clone());
         }
         let data = self
             .raw
             .get(path)
             .ok_or_else(|| anyhow!("missing file {path}"))?;
-        let v = Rc::new(parse_lenient(data).with_context(|| path.to_string())?);
-        self.parsed.borrow_mut().insert(path.to_string(), v.clone());
+        let v = Arc::new(parse_lenient(data).with_context(|| path.to_string())?);
+        self.parsed
+            .lock()
+            .unwrap()
+            .insert(path.to_string(), v.clone());
         Ok(v)
     }
 
     /// The file a `File` reference names: dots become folders.
-    pub fn reference(&self, dotted: &str) -> Result<Rc<Value>> {
+    pub fn reference(&self, dotted: &str) -> Result<Arc<Value>> {
         self.json(&format!("{}.json", dotted.replace('.', "/")))
     }
 
