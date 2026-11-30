@@ -104,7 +104,15 @@ def main():
     compiled = out / "compiled"
     compiled.mkdir()
     aapt2 = build_tools / "aapt2"
-    run(aapt2, "compile", "--dir", HERE / "res", "-o", compiled)
+    # The resources: android/res, plus the app icon (the site's), which the launcher and the
+    # background-work notification use (a notification without an icon is refused, and that
+    # ends the app).
+    res = out / "res"
+    shutil.copytree(HERE / "res", res)
+    icon_dir = res / "mipmap-xxxhdpi"
+    icon_dir.mkdir()
+    shutil.copyfile(ROOT / "site" / "aerie-192.png", icon_dir / "ic_launcher.png")
+    run(aapt2, "compile", "--dir", res, "-o", compiled)
     dex = build_dex(build_tools, android_jar, out)
     base = out / "base.apk"
     run(aapt2, "link", "-o", base, "--manifest", out / "AndroidManifest.xml", "-I", android_jar,

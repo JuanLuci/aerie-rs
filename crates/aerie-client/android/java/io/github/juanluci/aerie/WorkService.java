@@ -67,6 +67,12 @@ public final class WorkService extends Service {
         }
     }
 
+    /** The app's icon; a system one if the app has none (a notification needs one). */
+    private int icon() {
+        int icon = getApplicationInfo().icon;
+        return icon != 0 ? icon : android.R.drawable.stat_notify_sync;
+    }
+
     @Override
     public int onStartCommand(Intent intent, int flags, int startId) {
         Notification.Builder builder;
@@ -82,7 +88,7 @@ public final class WorkService extends Service {
             builder = new Notification.Builder(this);
         }
         Notification notification = builder
-                .setSmallIcon(getApplicationInfo().icon)
+                .setSmallIcon(icon())
                 .setContentTitle("Aerie")
                 .setContentText(line())
                 .setOngoing(true)
