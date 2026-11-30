@@ -214,7 +214,14 @@ impl Pattern {
     }
 }
 
-fn height_rule(c: Option<&Curve>, seed: i32, x: i32, z: i32, y: i32, rng: &mut Lcg) -> bool {
+pub(super) fn height_rule(
+    c: Option<&Curve>,
+    seed: i32,
+    x: i32,
+    z: i32,
+    y: i32,
+    rng: &mut Lcg,
+) -> bool {
     let Some(c) = c else {
         return true;
     };
@@ -223,34 +230,72 @@ fn height_rule(c: Option<&Curve>, seed: i32, x: i32, z: i32, y: i32, rng: &mut L
     t > 0.0 && (t >= 1.0 || t > rng.next_double())
 }
 
+/// The prefab keys of an entry (`Prefab`: a key or a list) with the
+/// weights given in `Weight`.
+pub(super) fn read_keys(n: &Node, prefab: &Node) -> Result<Vec<(String, Option<f64>)>> {
+    Ok(match &prefab.v {
+        Value::Array(a) => {
+            let weights = match n.raw("Weight") {
+                Value::Array(w) => Some(w),
+                Value::Null => None,
+                v => bail!("bad prefab weights {v}"),
+            };
+            if weights.is_some_and(|w| w.len() != a.len()) {
+                bail!("prefab weights and names differ in length");
+            }
+            let mut keys = Vec::new();
+            for (i, k) in a.iter().enumerate() {
+                let w = match weights {
+                    Some(w) => Some(json_f64(&w[i])?),
+                    None => None,
+                };
+                keys.push((k.as_str().unwrap_or_default().to_string(), w));
+            }
+            keys
+        }
+        v => vec![(v.as_str().unwrap_or_default().to_string(), None)],
+    })
+}
+
+/// The prefab files the keys name, each with its weight: a listed weight
+/// is shared by the files a key names.
+pub(super) fn resolve_keys(
+    store: &Store,
+    keys: &[(String, Option<f64>)],
+) -> Result<Vec<(String, f64)>> {
+    let mut list = Vec::new();
+    for (k, w) in keys {
+        let paths = store.resolve(k);
+        let weight = w.map_or(1.0, |w| w / paths.len() as f64);
+        for p in paths {
+            list.push((p, weight));
+        }
+    }
+    if list.is_empty() {
+        bail!("no prefab found for {keys:?}");
+    }
+    Ok(list)
+}
+
+/// A weighted pick among (path, weight) for a value in 0..1.
+pub(super) fn pick_weighted(list: &[(String, f64)], sum: f64, v: f64) -> Option<&str> {
+    let mut left = v.min(0.99999) * sum;
+    for (p, w) in list {
+        left -= w;
+        if left <= 9.99999999995449E-6 {
+            return Some(p);
+        }
+    }
+    None
+}
+
 impl Entry {
     fn read(seed: SeedPath, n: &Node) -> Result<Entry> {
         let seed = seed.append(SALT_ENTRY);
         let prefab = n
             .get("Prefab")?
             .ok_or_else(|| anyhow!("a prefab entry needs Prefab"))?;
-        let keys = match &prefab.v {
-            Value::Array(a) => {
-                let weights = match n.raw("Weight") {
-                    Value::Array(w) => Some(w),
-                    Value::Null => None,
-                    v => bail!("bad prefab weights {v}"),
-                };
-                if weights.is_some_and(|w| w.len() != a.len()) {
-                    bail!("prefab weights and names differ in length");
-                }
-                let mut keys = Vec::new();
-                for (i, k) in a.iter().enumerate() {
-                    let w = match weights {
-                        Some(w) => Some(json_f64(&w[i])?),
-                        None => None,
-                    };
-                    keys.push((k.as_str().unwrap_or_default().to_string(), w));
-                }
-                keys
-            }
-            v => vec![(v.as_str().unwrap_or_default().to_string(), None)],
-        };
+        let keys = read_keys(n, &prefab)?;
         let pattern = Pattern::read(
             seed,
             &n.get("Pattern")?
@@ -267,18 +312,7 @@ impl Entry {
         if let Some(r) = self.resolved.get() {
             return Ok(r);
         }
-        let mut list = Vec::new();
-        for (k, w) in &self.keys {
-            let paths = store.resolve(k);
-            // A listed weight is shared by the files a key names.
-            let weight = w.map_or(1.0, |w| w / paths.len() as f64);
-            for p in paths {
-                list.push((p, weight));
-            }
-        }
-        if list.is_empty() {
-            bail!("no prefab found for {:?}", self.keys);
-        }
+        let list = resolve_keys(store, &self.keys)?;
         let sum = list.iter().fold(0.0, |a, e| a + e.1);
         let mut extents = 0;
         for (p, _) in &list {
@@ -297,14 +331,7 @@ impl Resolved {
         if self.list.len() == 1 {
             return Some(&self.list[0].0);
         }
-        let mut left = rng.next_double().min(0.99999) * self.sum;
-        for (p, w) in &self.list {
-            left -= w;
-            if left <= 9.99999999995449E-6 {
-                return Some(p);
-            }
-        }
-        None
+        pick_weighted(&self.list, self.sum, rng.next_double())
     }
 }
 

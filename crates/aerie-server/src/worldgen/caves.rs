@@ -10,6 +10,7 @@
 //! it with the node's filling (air, ore...), under the type's block mask,
 //! and puts the node's covers on the floors and ceilings it made.
 
+use std::cell::OnceCell;
 use std::collections::HashMap;
 
 use anyhow::{Result, anyhow, bail};
@@ -19,6 +20,8 @@ use super::blocks::{Cell, Chunk, Mask, parse_block, parse_cells};
 use super::java::{self, Lcg, Text, floor};
 use super::load::{Node, SeedPath, Source, json_f32, json_f64};
 use super::noise::{Prop, Range};
+use super::placement::{height_rule, pick_weighted, read_keys, resolve_keys};
+use super::prefabs::{Paste, Store, Turn, paste};
 use super::zones::{Curve, HEIGHT, PointGen};
 
 const SALT_CAVES: Text = Text::known(2003130424, 14);
@@ -29,6 +32,9 @@ const SALT_COVER: Text = Text::known(537249880, 19);
 const NAME_ENTRY: Text = Text::known(1032600700, 9);
 /// The name prefix of a child node written inside its parent.
 const NAME_CHILD: Text = Text::known(-1529146624, 14);
+const SALT_PREFABS: Text = Text::known(1012043010, 20);
+const SALT_PREFAB_ENTRY: Text = Text::known(-2071809677, 16);
+const SALT_PREFAB_CONFIG: Text = Text::known(141884001, 17);
 
 /// Properties of blocks the carving needs.
 pub trait BlockInfo {
@@ -235,6 +241,49 @@ impl Shape {
     }
 }
 
+impl Shape {
+    /// The row under the lowest cell the shape takes in a column (-1 if
+    /// none): the first taken row from the bottom of the box (for an
+    /// ellipsoid, below its centre).
+    fn floor_at(&self, t: &CaveType, seed: i32, x: f64, z: f64) -> i32 {
+        match self {
+            Shape::Line { .. } => -1,
+            Shape::Tube { low, high, .. } => (low[1]..high[1])
+                .find(|&y| self.replaces(t, seed, x, z, y))
+                .map_or(-1, |y| y - 1),
+            Shape::Ellipsoid { o, low, .. } => {
+                let mut y = low[1];
+                while (y as f64) < o[1] {
+                    if self.replaces(t, seed, x, z, y) {
+                        return y - 1;
+                    }
+                    y += 1;
+                }
+                -1
+            }
+        }
+    }
+
+    /// The row over the highest cell the shape takes in a column (-1 if
+    /// none), searched from the top of the box down (for an ellipsoid,
+    /// above its centre).
+    fn ceiling_at(&self, t: &CaveType, seed: i32, x: f64, z: f64) -> i32 {
+        let (high, stop) = match self {
+            Shape::Line { .. } => return -1,
+            Shape::Tube { low, high, .. } => (high[1], low[1] as f64),
+            Shape::Ellipsoid { o, high, .. } => (high[1], o[1]),
+        };
+        let mut y = high;
+        while (y as f64) > stop {
+            if self.replaces(t, seed, x, z, y) {
+                return y + 1;
+            }
+            y -= 1;
+        }
+        -1
+    }
+}
+
 fn radial(p: [f64; 3], r: [f64; 3], t: [f64; 3]) -> [f64; 3] {
     let len2 = t[0] * t[0] + t[1] * t[1] + t[2] * t[2];
     if len2 == 0.0 {
@@ -294,6 +343,101 @@ struct CoverEntry {
     ceiling: bool,
 }
 
+/// Where a cave prefab stands in its node's column.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Placement {
+    /// Hanging from the row above the shape.
+    Ceiling,
+    /// On the row under the shape.
+    Floor,
+    /// At the middle height of the node's box.
+    Middle,
+}
+
+/// Prefabs a node scatters inside itself (stalactites, rocks).
+struct PrefabEntry {
+    /// (key, weight given in the file)
+    keys: Vec<(String, Option<f64>)>,
+    /// (path, weight) and their sum, once resolved.
+    list: OnceCell<(Vec<(String, f64)>, f64)>,
+    turns: Vec<Turn>,
+    placement: Placement,
+    mask: Option<BlockMask>,
+    iterations: Range,
+    displacement: Option<Range>,
+    map: Mask,
+    height: Option<Curve>,
+}
+
+impl PrefabEntry {
+    fn read(seed: SeedPath, e: &Node, supported: &mut bool) -> Result<PrefabEntry> {
+        let prefab = e
+            .get("Prefab")?
+            .ok_or_else(|| anyhow!("a cave prefab entry needs Prefab"))?;
+        let keys = read_keys(e, &prefab)?;
+        let seed = seed.append(SALT_PREFAB_CONFIG);
+        let empty = Value::Object(Default::default());
+        let c = match e.get("Config")? {
+            Some(c) => c,
+            None => Node::new(e.src, &empty)?,
+        };
+        if c.has("BiomeMask") {
+            // Biome masks of cave prefabs: not built yet.
+            *supported = false;
+        }
+        let turns = match c.get("Rotations")? {
+            None => (0..4).map(Turn).collect(),
+            Some(r) => match &r.v {
+                Value::Array(a) => {
+                    if a.is_empty() {
+                        bail!("an empty list of rotations");
+                    }
+                    a.iter()
+                        .map(|t| Turn::parse(t.as_str().unwrap_or_default()))
+                        .collect::<Result<Vec<_>>>()?
+                }
+                Value::String(t) => vec![Turn::parse(t)?],
+                v => bail!("bad rotations {v}"),
+            },
+        };
+        let placement = match c.str_or("Placement", "DEFAULT")?.as_str() {
+            "CEILING" => Placement::Ceiling,
+            "FLOOR" => Placement::Floor,
+            "DEFAULT" => Placement::Middle,
+            p => bail!("bad cave prefab placement {p}"),
+        };
+        Ok(PrefabEntry {
+            keys,
+            list: OnceCell::new(),
+            turns,
+            placement,
+            mask: match c.get("Mask")? {
+                Some(m) if !m.v.is_null() => Some(BlockMask::read(&m)?),
+                _ => None,
+            },
+            iterations: Range::read(c.get("Iterations")?.as_ref(), (5.0, 5.0))?,
+            displacement: match c.get("Displacement")? {
+                Some(d) => Some(Range::read(Some(&d), (0.0, 0.0))?),
+                None => None,
+            },
+            map: Mask::read(seed, c.get("NoiseMask")?.as_ref())?,
+            height: match c.get("HeightThreshold")? {
+                Some(h) => Some(Curve::read(seed, &h)?),
+                None => None,
+            },
+        })
+    }
+
+    fn list(&self, store: &Store) -> Result<&(Vec<(String, f64)>, f64)> {
+        if let Some(l) = self.list.get() {
+            return Ok(l);
+        }
+        let list = resolve_keys(store, &self.keys)?;
+        let sum = list.iter().fold(0.0, |a, e| a + e.1);
+        Ok(self.list.get_or_init(|| (list, sum)))
+    }
+}
+
 struct NodeType {
     /// (cell, weight)
     fillings: Vec<(Cell, f64)>,
@@ -303,6 +447,7 @@ struct NodeType {
     covers: Vec<CoverEntry>,
     priority: i32,
     children: Vec<ChildEntry>,
+    prefabs: Vec<PrefabEntry>,
 }
 
 /// Picks among weighted things: no draw when there is one.
@@ -485,6 +630,8 @@ pub struct CaveType {
     fixed_entry: Option<(Range, Option<Prop>)>,
     fluid: (Cell, i32),
     surface_limited: bool,
+    /// Its prefabs paste as submerged.
+    submerge: bool,
     pub max_size: f64,
     /// Everything in it is something Aerie can build yet.
     pub supported: bool,
@@ -635,6 +782,20 @@ impl Loader<'_> {
                 _ => covers.push(read_cover(seed, &c)?),
             }
         }
+        let mut prefabs = Vec::new();
+        if let Some(c) = n.get("Prefabs")?
+            && !c.v.is_null()
+        {
+            let pseed = seed.append(SALT_PREFABS);
+            for (i, e) in c.req("Entries")?.array()?.iter().enumerate() {
+                let e = Node::new(self.src, e)?;
+                let eseed = pseed.append_str(&format!("-{i}")).append(SALT_PREFAB_ENTRY);
+                prefabs.push(
+                    PrefabEntry::read(eseed, &e, &mut self.supported)
+                        .map_err(|err| anyhow!("cave prefab entry {i}: {err:#}"))?,
+                );
+            }
+        }
         let idx = self.nodes.len();
         self.nodes.push(Some(NodeType {
             fillings,
@@ -644,6 +805,7 @@ impl Loader<'_> {
             covers,
             priority: n.i32_or("Priority", 0)?,
             children: vec![],
+            prefabs,
         }));
         if let Some(k) = key {
             self.by_name.insert(k.to_string(), idx);
@@ -903,6 +1065,7 @@ fn read_type(
         fixed_entry,
         fluid,
         surface_limited: t.raw("SurfaceLimited").as_bool().unwrap_or(true),
+        submerge: t.raw("Submerge").as_bool().unwrap_or(false),
         max_size,
         supported: l.supported,
     })
@@ -915,6 +1078,49 @@ pub struct CaveNode {
     seed_offset: i32,
     yaw: f32,
     pitch: f32,
+    /// The shape's box grown by its prefabs' boxes: (low x, y, z, high
+    /// x, y, z).
+    bounds: Option<[i32; 6]>,
+    prefabs: Vec<CavePrefab>,
+}
+
+/// A prefab a node placed.
+struct CavePrefab {
+    path: String,
+    turn: Turn,
+    /// Its entry in the node type.
+    entry: usize,
+    at: [i32; 3],
+    /// (low x, low z, high x, high z)
+    bounds: [i32; 4],
+}
+
+impl CaveNode {
+    fn new(node: usize, shape: Shape, seed_offset: i32, yaw: f32, pitch: f32) -> CaveNode {
+        // A box that is flat along an axis has no geometry.
+        let bounds = shape
+            .bounds()
+            .filter(|(l, h)| h[0] > l[0] && h[1] > l[1] && h[2] > l[2])
+            .map(|(l, h)| [l[0], l[1], l[2], h[0], h[1], h[2]]);
+        CaveNode {
+            node,
+            shape,
+            seed_offset,
+            yaw,
+            pitch,
+            bounds,
+            prefabs: vec![],
+        }
+    }
+}
+
+/// A random offset between two bounds (no draw when they are equal).
+fn between(min: i32, max: i32, r: &mut Lcg) -> i32 {
+    if max <= min {
+        min
+    } else {
+        r.next_int(max - min) + min
+    }
 }
 
 /// A grown cave: its nodes with geometry, by chunk, in carving order.
@@ -1023,7 +1229,7 @@ impl CaveType {
     }
 
     /// Grows the cave whose entry point is (x, z), from ground height `y`.
-    pub fn grow(&self, seed: i32, x: i32, y: i32, z: i32) -> Cave {
+    pub fn grow(&self, seed: i32, x: i32, y: i32, z: i32, store: &Store) -> Result<Cave> {
         let off = java::mix(java::mix4(seed as i64, x as i64, y as i64, z as i64)) as i32;
         let mut r = Lcg::new(off as i64);
         let oy = match &self.fixed_entry {
@@ -1047,22 +1253,103 @@ impl CaveType {
         let pitch = self.pitch.get(&mut r);
         let so = r.next_i32();
         let shape = self.shape(nt, &mut r, None, None, origin, yaw, pitch);
-        let node = CaveNode {
-            node: self.entry,
-            shape,
-            seed_offset: seed.wrapping_add(so),
-            yaw,
-            pitch,
-        };
+        let node = CaveNode::new(self.entry, shape, seed.wrapping_add(so), yaw, pitch);
         let idx = cave.add(node);
-        self.grow_from(seed, &mut cave, idx, depth, &mut r);
+        self.grow_from(seed, &mut cave, idx, depth, &mut r, store)?;
         cave.compile(self);
-        cave
+        Ok(cave)
     }
 
-    fn grow_from(&self, seed: i32, cave: &mut Cave, parent: usize, depth: i32, r: &mut Lcg) {
+    /// Places the prefabs of a child node (with geometry) inside it, with
+    /// a random sequence of its own: per entry, a number of tries at random
+    /// columns of the node's box (grown by the prefabs placed so far), at
+    /// its floor, ceiling or middle height.
+    fn place_prefabs(
+        &self,
+        seed: i32,
+        parent: &Shape,
+        node: &mut CaveNode,
+        store: &Store,
+    ) -> Result<()> {
+        let nt = &self.nodes[node.node];
+        if nt.prefabs.is_empty() {
+            return Ok(());
+        }
+        let mut r = Lcg::new(seed.wrapping_add(node.seed_offset) as i64);
+        for (ei, e) in nt.prefabs.iter().enumerate() {
+            let tries = floor(e.iterations.value(r.next_double()));
+            for _ in 0..tries {
+                let Some(b) = node.bounds else {
+                    return Ok(());
+                };
+                let x = between(b[0], b[3], &mut r);
+                let z = between(b[2], b[5], &mut r);
+                if !e.map.test(seed, x, z) {
+                    continue;
+                }
+                let (xf, zf) = (x as f64, z as f64);
+                let base = match e.placement {
+                    Placement::Ceiling => node.shape.ceiling_at(self, seed, xf, zf),
+                    Placement::Floor => node.shape.floor_at(self, seed, xf, zf),
+                    Placement::Middle => ((b[4] - b[1]) as f64 * 0.5 + b[1] as f64) as i32,
+                };
+                let y = if base == -1 {
+                    -1
+                } else {
+                    let d = match &e.displacement {
+                        None => 0.0,
+                        Some(range) => range.value(java::random4(
+                            seed as i64,
+                            x as i64,
+                            z as i64,
+                            seed.wrapping_add(node.seed_offset) as i64,
+                        )),
+                    };
+                    (base as f64 + d) as i32
+                };
+                if y == -1
+                    || !height_rule(e.height.as_ref(), seed, x, z, y, &mut r)
+                    || parent.replaces(self, seed, xf, zf, y)
+                {
+                    continue;
+                }
+                let (list, sum) = e.list(store)?;
+                let path = pick_weighted(list, *sum, r.next_double())
+                    .ok_or_else(|| anyhow!("no cave prefab picked"))?
+                    .to_string();
+                let turn = e.turns[r.next_int(e.turns.len() as i32) as usize];
+                let p = store.get(&path)?;
+                let [x0, z0, x1, z1] = p.turned(turn);
+                let pb = [x + x0, y + p.min[1], z + z0, x + x1, y + p.max[1], z + z1];
+                if let Some(nb) = node.bounds.as_mut() {
+                    for k in 0..3 {
+                        nb[k] = nb[k].min(pb[k]);
+                        nb[k + 3] = nb[k + 3].max(pb[k + 3]);
+                    }
+                }
+                node.prefabs.push(CavePrefab {
+                    path,
+                    turn,
+                    entry: ei,
+                    at: [x, y, z],
+                    bounds: [pb[0], pb[2], pb[3], pb[5]],
+                });
+            }
+        }
+        Ok(())
+    }
+
+    fn grow_from(
+        &self,
+        seed: i32,
+        cave: &mut Cave,
+        parent: usize,
+        depth: i32,
+        r: &mut Lcg,
+        store: &Store,
+    ) -> Result<()> {
         if depth <= 0 {
-            return;
+            return Ok(());
         }
         let pt = &self.nodes[cave.nodes[parent].node];
         let mut order: Vec<usize> = (0..pt.children.len()).collect();
@@ -1085,7 +1372,7 @@ impl CaveType {
                     continue;
                 }
                 if made >= count {
-                    return;
+                    return Ok(());
                 }
                 let p = &cave.nodes[parent];
                 let origin = if ce.anchor == [0.0; 3] {
@@ -1116,13 +1403,11 @@ impl CaveType {
                 if !height_ok(&nt.height, seed, ex, ey, ez) {
                     continue;
                 }
-                let idx = cave.add(CaveNode {
-                    node: ti,
-                    shape,
-                    seed_offset: hash,
-                    yaw,
-                    pitch,
-                });
+                let mut node = CaveNode::new(ti, shape, hash, yaw, pitch);
+                if node.bounds.is_some() {
+                    self.place_prefabs(seed, &cave.nodes[parent].shape, &mut node, store)?;
+                }
+                let idx = cave.add(node);
                 let mut next = depth - 1;
                 if let Some(l) = &ce.limit {
                     let lim = floor(range_draw(l, r));
@@ -1130,10 +1415,11 @@ impl CaveType {
                         next = lim;
                     }
                 }
-                self.grow_from(seed, cave, idx, next, r);
+                self.grow_from(seed, cave, idx, next, r, store)?;
                 made += 1;
             }
         }
+        Ok(())
     }
 }
 
@@ -1147,11 +1433,11 @@ impl Cave {
     /// priority (stable).
     fn compile(&mut self, t: &CaveType) {
         for (i, n) in self.nodes.iter().enumerate() {
-            let Some((low, high)) = n.shape.bounds() else {
+            let Some(b) = n.bounds else {
                 continue;
             };
-            for cx in low[0] >> 5..=high[0] >> 5 {
-                for cz in low[2] >> 5..=high[2] >> 5 {
+            for cx in b[0] >> 5..=b[3] >> 5 {
+                for cz in b[2] >> 5..=b[5] >> 5 {
                     self.by_chunk.entry((cx, cz)).or_default().push(i);
                 }
             }
@@ -1161,7 +1447,9 @@ impl Cave {
         }
     }
 
-    /// Carves the nodes reaching chunk (cx, cz) into it.
+    /// Carves the nodes reaching chunk (cx, cz) into it, then pastes
+    /// their prefabs that reach it, node by node.
+    #[allow(clippy::too_many_arguments)]
     pub fn carve(
         &self,
         t: &CaveType,
@@ -1170,15 +1458,42 @@ impl Cave {
         cz: i32,
         out: &mut Chunk,
         info: &dyn BlockInfo,
-    ) {
+        store: &Store,
+    ) -> Result<()> {
         let Some(list) = self.by_chunk.get(&(cx, cz)) else {
-            return;
+            return Ok(());
         };
         for &i in list {
             let n = &self.nodes[i];
             let mut r = Lcg::new(seed.wrapping_add(n.seed_offset) as i64);
             carve_node(t, n, seed, cx, cz, out, info, &mut r);
         }
+        for &i in list {
+            let n = &self.nodes[i];
+            for cp in &n.prefabs {
+                if !super::placement::touches_chunk(cx, cz, cp.bounds) {
+                    continue;
+                }
+                let e = &t.nodes[n.node].prefabs[cp.entry];
+                let mask = e
+                    .mask
+                    .as_ref()
+                    .map(|m| move |cur: Cell, next: Cell| m.replaces(cur, next));
+                let how = Paste {
+                    at: cp.at,
+                    turn: cp.turn,
+                    priority: if t.submerge { 39 } else { 7 },
+                    fit: false,
+                    mask: mask.as_ref().map(|m| m as &dyn Fn(Cell, Cell) -> bool),
+                    seed: java::mix(java::mix2(cp.at[0] as i64, cp.at[2] as i64))
+                        .wrapping_mul(-99562191),
+                    spawn: None,
+                };
+                let p = store.get(&cp.path)?;
+                paste(store, &p, &how, cx, cz, out, &mut |_, _| 0)?;
+            }
+        }
+        Ok(())
     }
 }
 
@@ -1316,6 +1631,9 @@ fn pick_part(parts: &[(Cell, i32, f64)], r: &mut Lcg) -> (Cell, i32) {
     pick(&list, r)
 }
 
+/// The prefabs a grown cave placed: (path, quarter turns, position).
+pub type PlacedPrefabs = Vec<(String, u8, [i32; 3])>;
+
 /// The cave types of all zones, and the caves grown so far.
 pub struct Caves {
     /// Per zone, its cave types.
@@ -1329,6 +1647,46 @@ impl Caves {
             zones,
             grown: HashMap::new(),
         }
+    }
+
+    /// The caves of type `ti` of zone `zi` whose entry points fall in a
+    /// rectangle (that pass the zone, mask and height rules): their entry
+    /// point and the prefabs their nodes placed, as (path, turn, position).
+    #[allow(clippy::too_many_arguments)]
+    pub fn prefabs_in(
+        &self,
+        seed: i32,
+        zi: usize,
+        ti: usize,
+        low: (f64, f64),
+        high: (f64, f64),
+        zone_at: &mut dyn FnMut(i32, i32) -> usize,
+        height: &mut dyn FnMut(i32, i32) -> i32,
+        store: &Store,
+    ) -> Result<Vec<((i32, i32), PlacedPrefabs)>> {
+        let t = &self.zones[zi][ti];
+        let mut points = Vec::new();
+        t.points
+            .collect(seed, low, high, |x, z| points.push((x, z)));
+        let mut out = Vec::new();
+        for (px, pz) in points {
+            let (x, z) = (floor(px), floor(pz));
+            if zone_at(x, z) != zi || !t.map.test(seed, x, z) {
+                continue;
+            }
+            let h = height(x, z);
+            if t.height.is_some() && !height_ok(&t.height, seed.wrapping_add(-173220171), x, h, z) {
+                continue;
+            }
+            let cave = t.grow(seed, x, h, z, store)?;
+            let list = cave
+                .nodes
+                .iter()
+                .flat_map(|n| n.prefabs.iter().map(|p| (p.path.clone(), p.turn.0, p.at)))
+                .collect();
+            out.push(((x, z), list));
+        }
+        Ok(out)
     }
 
     /// Carves every supported cave reaching chunk (cx, cz), zone by zone and
@@ -1345,7 +1703,8 @@ impl Caves {
         zone_at: &mut dyn FnMut(i32, i32) -> usize,
         height: &mut dyn FnMut(i32, i32) -> i32,
         only: &dyn Fn(usize, usize) -> bool,
-    ) {
+        store: &Store,
+    ) -> Result<()> {
         for zi in 0..self.zones.len() {
             for ti in 0..self.zones[zi].len() {
                 let t = &self.zones[zi][ti];
@@ -1374,13 +1733,14 @@ impl Caves {
                     }
                     let key = (zi, ti, x, z);
                     if !self.grown.contains_key(&key) {
-                        let cave = t.grow(seed, x, h, z);
+                        let cave = t.grow(seed, x, h, z, store)?;
                         self.grown.insert(key, cave);
                     }
-                    self.grown[&key].carve(t, seed, cx, cz, out, info);
+                    self.grown[&key].carve(t, seed, cx, cz, out, info, store)?;
                 }
             }
         }
+        Ok(())
     }
 }
 
@@ -1431,6 +1791,7 @@ mod tests {
             fixed_entry: None,
             fluid: (Cell::default(), -1),
             surface_limited: false,
+            submerge: false,
             max_size: 0.0,
             supported: true,
         };

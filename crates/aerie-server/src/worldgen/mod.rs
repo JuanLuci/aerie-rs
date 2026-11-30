@@ -196,7 +196,9 @@ impl World {
             .ok_or_else(|| anyhow::anyhow!("caves busy"))?;
         let names: Vec<String> = self.wg.zones.iter().map(|z| z.name.clone()).collect();
         let seed = self.seed();
+        let store = self.prefabs.clone();
         let failed = std::cell::RefCell::new(None);
+        let carved;
         {
             let cell = std::cell::RefCell::new(&mut *self);
             let mut zone_at = |x: i32, z: i32| -> usize {
@@ -214,7 +216,7 @@ impl World {
             let filter = |zi: usize, ti: usize| {
                 only.is_none_or(|o| o.iter().any(|s| *s == format!("{}#{ti}", names[zi])))
             };
-            caves.carve(
+            carved = caves.carve(
                 seed,
                 cx,
                 cz,
@@ -223,9 +225,11 @@ impl World {
                 &mut zone_at,
                 &mut height,
                 &filter,
+                &store,
             );
         }
         *self.wg.caves.borrow_mut() = Some(caves);
+        carved?;
         if let Some(e) = failed.into_inner() {
             return Err(e);
         }
@@ -531,6 +535,58 @@ pub fn cli(args: &[String]) -> Result<()> {
                     println!("{l}");
                 }
                 w.forget();
+            }
+        }
+        Some("caveprefabs") => {
+            // caveprefabs ZONE#I X0 Z0 X1 Z1: the caves of one type whose
+            // entry points fall in the rectangle, with the prefabs their
+            // nodes place.
+            let (zone, ti) = rest
+                .get(1)
+                .and_then(|s| s.split_once('#'))
+                .ok_or_else(|| anyhow::anyhow!("caveprefabs ZONE#I X0 Z0 X1 Z1"))?;
+            let ti: usize = ti.parse()?;
+            let zi =
+                w.wg.zones
+                    .iter()
+                    .position(|z| z.name == zone)
+                    .ok_or_else(|| anyhow::anyhow!("no zone {zone}"))?;
+            let n: Vec<f64> = rest[2..6]
+                .iter()
+                .map(|s| s.parse())
+                .collect::<Result<_, _>>()?;
+            let caves =
+                w.wg.caves
+                    .borrow_mut()
+                    .take()
+                    .ok_or_else(|| anyhow::anyhow!("caves busy"))?;
+            let store = w.prefabs.clone();
+            let seed = w.seed();
+            let r = {
+                let cell = std::cell::RefCell::new(&mut w);
+                let mut zone_at = |x: i32, z: i32| {
+                    cell.borrow_mut()
+                        .column(x, z)
+                        .map_or(usize::MAX, |c| c.zone)
+                };
+                let mut height = |x: i32, z: i32| cell.borrow_mut().height(x, z).unwrap_or(0);
+                caves.prefabs_in(
+                    seed,
+                    zi,
+                    ti,
+                    (n[0], n[1]),
+                    (n[2], n[3]),
+                    &mut zone_at,
+                    &mut height,
+                    &store,
+                )
+            };
+            *w.wg.caves.borrow_mut() = Some(caves);
+            for ((x, z), list) in r? {
+                println!("cave {x} {z} prefabs {}", list.len());
+                for (path, turn, at) in list {
+                    println!("  {path} turn {turn} at {} {} {}", at[0], at[1], at[2]);
+                }
             }
         }
         Some("uniques") => {
