@@ -374,6 +374,18 @@ pub fn run_window(cfg: Config, event_loop: EventLoop<()>) -> Result<()> {
     menu.address = std::fs::read_to_string(data.join(SERVER_FILE))
         .map(|t| t.trim().to_owned())
         .unwrap_or_default();
+    menu.cursor = menu.address.len();
+    let failures = platform::startup_failures();
+    if failures > 0 {
+        log::warn!("the last {failures} start(s) were cut short before the first frame");
+        menu.notice = Some(if failures == 1 {
+            "The last start did not finish. If it keeps happening, restart the phone or reinstall the app.".into()
+        } else {
+            format!(
+                "The last {failures} starts did not finish. Restart the phone or reinstall the app."
+            )
+        });
+    }
     let mut app = App {
         cfg,
         data,
@@ -391,6 +403,8 @@ pub fn run_window(cfg: Config, event_loop: EventLoop<()>) -> Result<()> {
         last: Instant::now(),
         grabbed: false,
         error: None,
+        shown: false,
+        working: None,
     };
     event_loop.run_app(&mut app)?;
     match app.error {
@@ -420,6 +434,10 @@ struct App {
     last: Instant,
     grabbed: bool,
     error: Option<anyhow::Error>,
+    /// The first frame was drawn (`platform::first_frame` told).
+    shown: bool,
+    /// The line the background-service notification shows, while the app holds it.
+    working: Option<&'static str>,
 }
 
 impl App {
@@ -460,7 +478,13 @@ impl App {
                     self.menu.say("Could not copy the code.");
                 }
             },
+            Action::EditAddress => {
+                self.menu.editing = true;
+                self.menu.generation += 1;
+                platform::show_text(&self.menu.field());
+            }
             Action::Join(address) => {
+                self.stop_editing();
                 let mut cfg = self.cfg.clone();
                 cfg.server = with_port(&address);
                 match Session::start(&cfg, open_assets(&cfg, &self.data)) {
@@ -474,6 +498,57 @@ impl App {
                     }
                     Err(e) => self.menu.error = Some(format!("{e:#}")),
                 }
+            }
+        }
+    }
+
+    fn stop_editing(&mut self) {
+        if self.menu.editing {
+            self.menu.editing = false;
+            platform::hide_text();
+        }
+    }
+
+    /// What the phone needs to know each turn: the service that keeps the sign-in and the
+    /// download alive in the background, and what the keyboard's editor said.
+    fn sync_platform(&mut self) {
+        let want = match (
+            self.session.is_some(),
+            self.setup_rx.is_some(),
+            self.menu.screen,
+        ) {
+            (false, true, Screen::SignIn) => Some("Waiting for the sign-in"),
+            (false, true, Screen::Download) => Some("Downloading the game files"),
+            _ => None,
+        };
+        if want != self.working {
+            match want {
+                Some(line) => platform::keep_working("setup", line, true),
+                None => platform::keep_working("setup", "", false),
+            }
+            self.working = want;
+        }
+        if self.menu.editing && (self.session.is_some() || self.menu.screen != Screen::Server) {
+            self.stop_editing();
+        }
+        for e in platform::take_text_events() {
+            if !self.menu.editing {
+                continue;
+            }
+            match e {
+                platform::TextEvent::Edit { text, cursor, .. } => {
+                    if self.menu.set_address(&text, cursor) {
+                        // What the field kept is not what the editor holds: tell it.
+                        self.menu.generation += 1;
+                        platform::update_text(&self.menu.field());
+                    }
+                }
+                platform::TextEvent::Action => {
+                    if let Some(a) = self.menu.enter() {
+                        self.act(a);
+                    }
+                }
+                platform::TextEvent::Key(_) => {}
             }
         }
     }
@@ -493,7 +568,12 @@ impl App {
         self.last = now;
         let size = window.inner_size();
         let fsize = (size.width as f32, size.height as f32);
+        let mut insets = platform::safe_insets();
+        // The keyboard covers the bottom: the menus keep above it.
+        insets[3] = insets[3].max(platform::ime_height());
+        self.menu.insets = insets;
         if let Some(s) = self.session.as_mut() {
+            s.controls.insets = insets;
             s.pump();
         }
         if let Some(why) = self.session.as_ref().and_then(|s| s.closed.clone()) {
@@ -564,6 +644,10 @@ impl App {
             window.pre_present_notify();
             g.queue.present(frame);
             self.frames += 1;
+            if !self.shown {
+                self.shown = true;
+                platform::first_frame();
+            }
         }
         if self.fps_at.elapsed() >= Duration::from_secs(2) {
             if let Some(s) = &self.session {
@@ -725,6 +809,7 @@ impl ApplicationHandler for App {
                 self.menu.apply(e);
             }
         }
+        self.sync_platform();
         if let Some(w) = &self.window {
             w.request_redraw();
         }

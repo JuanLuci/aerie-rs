@@ -12,9 +12,14 @@ in `LICENSES/MIT-Horizon.txt`.
 
 | from (in the snapshot) | to (here) | what |
 |---|---|---|
-| `packaging/android/AndroidManifest.xml` | `android/AndroidManifest.xml` | NativeActivity app entry, the Vulkan and touchscreen features, landscape, the `configChanges` list; the project's launchers, services, providers and permissions were left out |
+| `packaging/android/AndroidManifest.xml` | `android/AndroidManifest.xml` | NativeActivity app entry, the Vulkan and touchscreen features, landscape, the `configChanges` list; the project's launchers, providers and most permissions were left out; its work service and its notification and foreground-service permissions are kept |
 | `packaging/android/res/values/themes.xml` | `android/res/values/themes.xml` | the black full-screen window theme (renamed) |
 | `packaging/android/build_apk.py` | `android/build-apk.py` | the build steps (cargo ndk, aapt2 compile and link, the library added to the APK, zipalign, apksigner with a debug key) and the 16 KB page linker flag; condensed and rewritten for a one-library app |
+| `packaging/android/java/.../StarlingActivity.java` | `android/java/io/github/juanluci/aerie/AerieActivity.java` | the NativeActivity subclass: library loaded by the activity's class loader so the natives resolve, immersive bars, window insets to the game (keyboard height, safe margins), open link, clipboard, the calls to the keyboard editor and the service; everything else of the original (launchers, pickers, mods, Keystore, update, gamepads, gyroscope) left out |
+| `packaging/android/java/.../TextMirror.java` | `android/java/io/github/juanluci/aerie/TextMirror.java` | the invisible `EditText` that mirrors the game's focused text field so the system keyboard (suggestions, swipe, clipboard) types into it; package and names changed, otherwise as is |
+| `packaging/android/java/.../WorkService.java` | `android/java/io/github/juanluci/aerie/WorkService.java` | the foreground service that keeps the process alive while the app waits for the sign-in or the download; texts changed, an Android 15 timeout handler added |
+| `packaging/android/java/.../StartupRecovery.java` | `android/java/io/github/juanluci/aerie/StartupRecovery.java` | the "start did not reach the first frame" marker file; rewritten as a counter without the original's performance-session file |
+| `crates/horizon-client/src/android.rs`, `android_lib.rs` | `src/android.rs`, `src/platform.rs` | the shape of the natives (keyboard height, insets, text edits, action, keys) and the JNI calls to the activity; rewritten for the `jni` 0.22 API and Aerie's own types |
 | `crates/horizon-client-render/src/gfx.rs` | `src/gfx.rs` | the rule that PowerVR Rogue GPUs use OpenGL ES before Vulkan on Android, and the idea of trying one backend after another until a device opens; rewritten for wgpu's current API |
 
 Everything else in `src/` is written for Aerie. In particular the touch controls (`src/input.rs`)
