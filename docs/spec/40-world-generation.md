@@ -192,6 +192,72 @@ a cell keeps the higher one. Block keys may carry a rotation
 (`|Yaw=90|Pitch=...|Roll=...`, quarter turns) or name a fluid
 (`fluid#NAME`, or `{"Block": ..., "Fluid": ...}`).
 
+## Water, tints and environments
+
+**Water** comes last, after caves and prefabs. For each column, each of
+its biome's water entries whose noise mask takes the column fills its
+rows from its lowest level (`Min`, 0 for the one-entry form) to its
+highest (`Max` or `Height`, along its noise), both rounded down. A row
+is filled only where the cell was last written at cover priority or
+below (filling, layers, covers) or by a submerged prefab. An entry with a
+`Block` first puts that block there (only at cover priority or below);
+then the entry's fluid (none for a block entry, which empties the cell)
+goes into the cell unless the block there is a full cube (drawn as a
+cube, with or without a model). Water entries do not set environments.
+
+**Fluid levels.** A fluid is put at its full level, the `MaxFluidLevel`
+of its definition (`Server/Item/Block/Fluids`, following `Parent`, 8 when
+nothing says): 1 for the source fluids (`Water_Source`, `Lava_Source`),
+8 for flowing ones. Prefab fluids keep the level the file lists. Levels
+keep 4 bits; a level of 0 empties the cell, and an empty cell has level 0.
+
+**Fillers.** A prefab cell may carry a filler: the offset from that cell
+to the cell holding the block it is part of, packed as x, z, y in 5 bits
+each (signed). Pasted with a quarter turn, the offset turns like a
+position. Other writes put no filler.
+
+**Bare sections.** A chunk is stored as ten sections of 32 rows. Until a
+block is put in a section, writing nothing there (air with a rotation or a
+filler, as some prefabs do) leaves the section bare: the rotation and
+filler are dropped. This makes the order of writes matter: a prefab's
+cells are pasted column by column, in the order of the columns' table
+(the one that also orders its spawners), each column upwards.
+
+**Environments.** Every cell has an environment. Before the blocks, each
+column takes its biome's `Environment`: the first entry (`Entries`, each
+with a `NoiseMask`) whose mask takes the column, else the default (the
+`Default` of an object, or the value itself); each is one name or
+`Names` with optional `Weights`, picked along its `Noise` when there are
+several (the value, at most 0.99999, times the total weight, minus each
+weight in turn until within 1e-5 of zero). Without one, the environment
+is `Unknown`. Then writes that land set the cell's environment when their
+source has one:
+
+- the filling, with the `Environment` of `Layers` (above the lowest row
+  any biome could leave open only; the rows below are filled without it);
+- static and dynamic layers, with the layer's `Environment`; a static
+  layer whose entry has no blocks sets its environment on every row from
+  its `Max` (at most 320) down to its `Min` (at least 0), whatever is
+  there;
+- cave filling and cave covers, with the node type's `Environment`, else
+  the cave type's;
+- prefabs: on every cell the paste reaches (whether or not the write
+  lands): a surface prefab with its prefab entry's `Environment`, a unique
+  prefab with its configuration's, a prefab-shaped cave node with the node
+  type's (else the cave type's), a prefab inside a cave with the cave
+  type's.
+
+Covers, the caves' hanging-cover fix and water set none. The seed path of
+a biome's environments is the biome's own (entries `-i`), each entry
+followed by one suffix.
+
+**Tints.** Each column gets a colour from its biome's `Tint`, read like
+environments but with `Colors` (hex, `#` or `0x`, 24 bits), red
+(`0xFF0000`) when there is none, and its own seed suffixes. The tint the
+chunk gets is, per channel, the integer average of these colours over the
+columns within a disc of radius 4 (x² + z² ≤ 16, 49 columns, reaching
+into the neighbouring chunks), with an opaque alpha: `0xFFRRGGBB`.
+
 ## Caves
 
 Each zone's `Cave/Caves.json` lists cave types (ore veins are cave types
@@ -231,8 +297,10 @@ height, the topmost block light does not pass through, when the type is
 `SurfaceLimited`, the default; then only blocks, not air, are replaced),
 every cell inside the shape takes the node's `Filling` (air by default;
 below the type's `FluidLevel` that fluid instead) where the type's
-`BlockMask` lets it (a name also covers the block's state variants; `!`
-keeps, `*` matches anything). Then the node's covers: one row under the
+`BlockMask` lets it (a name is that exact block: the state variants of a
+block, `*NAME_State_Definitions_...`, are other blocks to a mask; `!`
+keeps, `*` matches anything). The same holds for the block masks of
+prefabs, on both sides: what is there and what is put. Then the node's covers: one row under the
 lowest cell carved (floor) or over the highest (ceiling), when that was the
 end of the shape, with density, height, noise and parent rules. Finally a
 surface cover left hanging above or below the carved cells is replaced by
@@ -485,7 +553,19 @@ point is (16.5, −2147483648, 16.5).
 - `placement.rs`: the biomes' surface prefabs (patterns, candidates,
   pasting).
 - `uniques.rs`: unique prefabs, their placement and the spawn points.
-- `capture.rs`: reads the terrain of a probe capture, for comparisons.
+- `finish.rs`: water, tints, environment containers, fluid levels.
+- `capture.rs`: reads the terrain of a probe capture, for comparisons,
+  and the block properties the generator needs (from a capture or from
+  the block registry the server sends).
+
+The whole chunk: `World::generate(cx, cz, info)` returns a `Generated`
+with `cells` (block, rotation, filler, fluid and level of every cell, at
+index `(y * 32 + z) * 32 + x`, y 0..319; names through
+`blocks::block_name` and `blocks::fluid_name`), `env` (the environment of
+every cell, same index, names through `blocks::env_name`) and `tints`
+(per column, at `z * 32 + x`, `0xAARRGGBB`). `info` is a
+`capture::CapturedInfo`, made from the block registry with
+`CapturedInfo::from_registry`.
 
 The generator is not yet used for the world players see (spec 08's terrain
 stays until the block layers are done). It can be queried:
@@ -499,6 +579,7 @@ aerie-server worldgen --assets Assets.zip --seed SEED compare CAPTURE
 aerie-server worldgen --assets Assets.zip prefabs KEY...
 aerie-server worldgen --assets Assets.zip --seed SEED paste CX CZ 'KEY,TURN,X,Y,Z,FIT;...'
 aerie-server worldgen --assets Assets.zip --seed SEED surface CAPTURE CX,CZ... [TYPES]
+aerie-server worldgen --assets Assets.zip --seed SEED full CAPTURE CX,CZ...
 aerie-server worldgen --assets Assets.zip --seed SEED uniques
 aerie-server worldgen --assets Assets.zip --seed SEED caveprefabs ZONE#I X0 Z0 X1 Z1
 aerie-server worldgen --assets Assets.zip captured CAPTURE CX CZ
@@ -514,7 +595,9 @@ with the caves carved too (the capture gives block properties: what light
 passes through, what needs support); `surface` prints chunks after the
 caves (only the listed `zone#index` types, if given), the biomes'
 surface prefabs and the unique prefabs; `uniques` lists the unique
-prefabs and the spawn points; `caveprefabs` lists the caves of one type
+prefabs and the spawn points; `full` prints whole chunks as the world
+gets them, per column `x z tint=AARRGGBB:` then runs over every row as
+`Block[@rotation][^filler][+Fluid~level]/Environment`; `caveprefabs` lists the caves of one type
 whose entry points fall in a rectangle, with how many nodes they carve
 and the prefabs their nodes place; `captured` prints a captured chunk the
 same way; `compare` counts equal and different cells
@@ -529,10 +612,7 @@ In the order they will be done, each compared block for block:
    shapes (no asset uses either; a type with the first is skipped).
 2. Prefab placement: blocks placed by chance (no prefab uses them yet);
    the prefab-piece caves.
-3. Water and other fluids (after caves and prefabs: they fill what is
-   still open below each biome's water level).
-4. Tints and environments.
-5. Using it for the world (replacing the placeholder terrain), with the
+3. Using it for the world (replacing the placeholder terrain), with the
    chunk storage of #18.
 
 Known detail: inside a unique zone the official server reports, as border
@@ -654,3 +734,14 @@ server has a wooden block of a surface prefab that Aerie does not place
 With all 229 cave types: 90 more chunks at random within 16,000 blocks
 (30 per seed, three seeds), with block population, caves, cave prefabs,
 surface and unique prefabs: every cell equal.
+
+Water, fluid levels, fillers, tints and environments (`worldgen full`
+against the official generator's whole chunk, every cell: block,
+rotation, filler, fluid, fluid level, environment, and every column's
+tint): seeds −4084405, 12345 and 752969067, 100 chunks at random within
+16,000 blocks of the origin and 60 around the unique prefabs per seed
+(480 chunks): every cell and tint equal. They hold 229,000 columns with
+fluids (water, lava, tar, partial levels from prefabs), 12,900 with
+fillers and 16 to 60 environments per set. On the way: the block masks'
+exact names (see Caves), which also settled the two chunks of the
+surface prefab difference above, and the bare sections.
