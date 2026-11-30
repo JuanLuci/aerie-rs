@@ -137,6 +137,85 @@ pub fn table(ctx: &Ctx) -> Result<String> {
         {
             out += &format!("D {stat} {}\n", s.f64_or("Value", 0.0));
         }
+        // What a player loses when it dies (spec 39).
+        if let Some(death) = d.obj("Death") {
+            out += &format!(
+                "L {} {} {}\n",
+                death
+                    .str_at("ItemsLossMode")
+                    .unwrap_or_else(|| "None".into()),
+                death.f64_or("ItemsAmountLossPercentage", 10.0),
+                death.f64_or("ItemsDurabilityLossPercentage", 10.0),
+            );
+        }
+        // The camera shake a hit of a cause gives a player (spec 39).
+        if let Some(Value::Object(m)) = d.obj("CameraEffects").and_then(|c| c.obj("DamageEffects"))
+        {
+            let effects = ctx.store("Camera/CameraEffect").ok();
+            for (cause, effect) in m {
+                let Some(name) = effect.as_str() else {
+                    continue;
+                };
+                let Some(e) = effects.as_ref().and_then(|s| s.assets.get(name)) else {
+                    continue;
+                };
+                let Some(shake) = e.str_at("CameraShake") else {
+                    continue;
+                };
+                let i = ctx.index_or(super::camera_shake::PATH, &[], Some(&shake), i32::MIN)?;
+                if i == i32::MIN {
+                    continue;
+                }
+                let intensity = e.obj("Intensity");
+                let modifier = intensity.and_then(|x| x.obj("Modifier"));
+                let o = serde_json::json!({
+                    "Shake": i,
+                    "Mode": intensity.and_then(|x| x.str_at("AccumulationMode")),
+                    "Input": modifier.and_then(|x| x.get("Input")).cloned(),
+                    "Output": modifier.and_then(|x| x.get("Output")).cloned(),
+                });
+                out += &format!("K {cause} {o}\n");
+            }
+        }
     }
+    out += &damage_causes(ctx);
     Ok(out)
+}
+
+/// The damage causes (`Server/Entity/Damage`), one `C KEY JSON` line each:
+/// the cause's own flags (they do not pass down to children) and the death
+/// message key, which does (spec 39).
+fn damage_causes(ctx: &Ctx) -> String {
+    let Ok(store) = ctx.store("Entity/Damage") else {
+        return String::new();
+    };
+    let mut out = String::new();
+    for (k, own) in &store.own {
+        let mut o = serde_json::Map::new();
+        for f in [
+            "Inherits",
+            "DurabilityLoss",
+            "StaminaLoss",
+            "BypassResistances",
+            "DamageTextColor",
+            "AnimationId",
+            "DeathAnimationId",
+        ] {
+            if let Some(v) = own.get(f).filter(|v| !v.is_null()) {
+                o.insert(f.into(), v.clone());
+            }
+        }
+        let mut at = Some(k);
+        let mut depth = 0;
+        while let Some(key) = at {
+            if let Some(m) = store.own.get(key).and_then(|a| a.get("DeathMessageKey")) {
+                o.insert("DeathMessageKey".into(), m.clone());
+                break;
+            }
+            depth += 1;
+            at = store.parents.get(key).filter(|_| depth < 32);
+        }
+        out += &format!("C {k} {}\n", Value::Object(o));
+    }
+    out
 }

@@ -111,6 +111,8 @@ pub enum Active {
     Help,
     /// `/warp list`.
     Warps,
+    /// The death screen (spec 39).
+    Respawn,
 }
 
 /// What the client sent about a page.

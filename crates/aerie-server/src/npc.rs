@@ -406,6 +406,11 @@ pub struct Npc {
     pub frozen: bool,
     /// Its behaviour, when its role has one.
     pub ai: Option<Box<crate::npc_ai::Ai>>,
+    /// The last hit it took (attacker, cause, amount, tick), for its
+    /// behaviour's damage sensor (spec 39).
+    pub last_damage: Option<crate::damage::Hurt>,
+    /// Dead: seconds until its corpse is removed.
+    pub corpse: Option<f32>,
 }
 
 impl Npc {

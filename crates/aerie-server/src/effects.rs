@@ -257,6 +257,17 @@ impl Controller {
         }
     }
 
+    /// Removes every effect, each the way its own removal behaviour says
+    /// (a death, a respawn). True when one left.
+    pub fn clear(&mut self, book: &Book) -> bool {
+        let mut left = false;
+        for i in self.order() {
+            let how = book.get(i).map(|e| e.removal).unwrap_or_default();
+            left |= self.remove(i, how);
+        }
+        left
+    }
+
     /// Removes an effect the way `how` says. True when it left.
     pub fn remove(&mut self, index: i32, how: Removal) -> bool {
         let Some(i) = self.active.iter().position(|a| a.index == index) else {
