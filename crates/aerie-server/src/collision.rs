@@ -40,6 +40,8 @@ pub struct BlockFacts {
     pub unknown: bool,
     pub damage: i32,
     pub trigger: bool,
+    /// Its opacity is "transparent" (sight passes through it).
+    pub see_through: bool,
 }
 
 /// What collision needs to know of a fluid.

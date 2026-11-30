@@ -126,6 +126,8 @@ pub enum Filter {
     MovementState(String),
     /// The target is (`true`) or is not in a flock.
     Flock(bool),
+    /// Nothing opaque between the NPC's eyes and the target's.
+    LineOfSight,
     /// A filter type not supported yet: never passes.
     Unsupported(String),
 }
@@ -150,6 +152,7 @@ impl Filter {
             },
             "And" => Filter::And(list("Filters", unsupported)),
             "Or" => Filter::Or(list("Filters", unsupported)),
+            "LineOfSight" => Filter::LineOfSight,
             "MovementState" => Filter::MovementState(
                 v.get("State")
                     .and_then(|s| s.as_str())
@@ -171,11 +174,13 @@ impl Filter {
         }
     }
 
-    pub fn passes(&self, s: &Seen) -> bool {
+    /// Whether `s` passes; `los` tells whether the NPC sees it.
+    pub fn passes(&self, s: &Seen, los: &mut dyn FnMut(&Seen) -> bool) -> bool {
         match self {
-            Filter::Not(f) => !f.passes(s),
-            Filter::And(l) => l.iter().all(|f| f.passes(s)),
-            Filter::Or(l) => l.iter().any(|f| f.passes(s)),
+            Filter::Not(f) => !f.passes(s, los),
+            Filter::And(l) => l.iter().all(|f| f.passes(s, los)),
+            Filter::Or(l) => l.iter().any(|f| f.passes(s, los)),
+            Filter::LineOfSight => los(s),
             Filter::MovementState(state) => match state.as_str() {
                 "Crouching" => s.crouching,
                 _ => false,
@@ -184,6 +189,116 @@ impl Filter {
             Filter::Unsupported(_) => false,
         }
     }
+}
+
+/// Whether the segment `from` → `to` passes no opaque block's boxes (sight
+/// between eyes). Unknown blocks block sight.
+pub fn line_of_sight(w: &dyn crate::collision::World, from: [f64; 3], to: [f64; 3]) -> bool {
+    let d = [to[0] - from[0], to[1] - from[1], to[2] - from[2]];
+    // Every cell the segment passes through (voxel traversal).
+    let mut c = [
+        from[0].floor() as i32,
+        from[1].floor() as i32,
+        from[2].floor() as i32,
+    ];
+    let end = [
+        to[0].floor() as i32,
+        to[1].floor() as i32,
+        to[2].floor() as i32,
+    ];
+    let mut step = [0i32; 3];
+    let mut t_max = [f64::INFINITY; 3];
+    let mut t_delta = [f64::INFINITY; 3];
+    for i in 0..3 {
+        if d[i] > 0.0 {
+            step[i] = 1;
+            t_max[i] = ((c[i] + 1) as f64 - from[i]) / d[i];
+            t_delta[i] = 1.0 / d[i];
+        } else if d[i] < 0.0 {
+            step[i] = -1;
+            t_max[i] = (c[i] as f64 - from[i]) / d[i];
+            t_delta[i] = -1.0 / d[i];
+        }
+    }
+    loop {
+        if !blocks_sight(w, c, from, d) {
+            return false;
+        }
+        if c == end {
+            return true;
+        }
+        let i = if t_max[0] <= t_max[1] && t_max[0] <= t_max[2] {
+            0
+        } else if t_max[1] <= t_max[2] {
+            1
+        } else {
+            2
+        };
+        if t_max[i] > 1.0 {
+            return true;
+        }
+        c[i] += step[i];
+        t_max[i] += t_delta[i];
+    }
+}
+
+/// `false` when the cell's block stops the segment.
+fn blocks_sight(w: &dyn crate::collision::World, c: [i32; 3], from: [f64; 3], d: [f64; 3]) -> bool {
+    let Some(cell) = w.cell(c[0], c[1], c[2]) else {
+        return false;
+    };
+    if cell.id == 0 {
+        return true;
+    }
+    let facts = w.block(cell.id);
+    if facts.unknown {
+        return false;
+    }
+    if facts.see_through {
+        return true;
+    }
+    let o = if cell.filler != 0 {
+        let f = crate::collision::unpack_filler(cell.filler);
+        [c[0] - f[0], c[1] - f[1], c[2] - f[2]]
+    } else {
+        c
+    };
+    let boxes = w.boxes(cell.id, cell.rot);
+    let list: Vec<crate::collision::Aabb> = if boxes.details.is_empty() {
+        vec![boxes.overall]
+    } else {
+        boxes.details.clone()
+    };
+    for b in list {
+        if segment_hits(from, d, [o[0] as f64, o[1] as f64, o[2] as f64], b) {
+            return false;
+        }
+    }
+    true
+}
+
+/// The ray `p + t·d` (t ≥ 0) meets the box at `at` with t ≤ 1.
+fn segment_hits(p: [f64; 3], d: [f64; 3], at: [f64; 3], b: crate::collision::Aabb) -> bool {
+    let (mut lo, mut hi) = (0.0f64, f64::MAX);
+    for i in 0..3 {
+        let (min, max) = (at[i] + b[i], at[i] + b[i + 3]);
+        if d[i].abs() >= 1.0e-5 {
+            let (t1, t2) = ((min - p[i]) / d[i], (max - p[i]) / d[i]);
+            if t2 >= t1 {
+                lo = lo.max(t1);
+                hi = hi.min(t2);
+            } else {
+                lo = lo.max(t2);
+                hi = hi.min(t1);
+            }
+            if lo > hi {
+                return false;
+            }
+        } else if p[i] < min || p[i] > max {
+            return false;
+        }
+    }
+    lo >= 0.0 && lo <= 1.0
 }
 
 #[cfg(test)]

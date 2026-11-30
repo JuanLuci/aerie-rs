@@ -98,6 +98,10 @@ pub trait World {
     fn eye_height(&self) -> f64 {
         0.0
     }
+    /// Whether nothing opaque lies between two points.
+    fn line_of_sight(&self, _from: [f64; 3], _to: [f64; 3]) -> bool {
+        true
+    }
 }
 
 /// A named timer of an NPC.
@@ -198,6 +202,9 @@ pub struct States {
     pub flags: HashMap<String, bool>,
     /// Marked entities by target slot.
     pub marked: HashMap<String, u64>,
+    /// Line of sight results by entity, kept for about 0.1 s.
+    pub los: HashMap<u64, bool>,
+    pub los_ttl: f32,
     /// Instruction resets waiting for the next tick (names; empty = all).
     pending_reset: Vec<Vec<String>>,
 }
@@ -962,6 +969,7 @@ impl Brain {
             unsupported,
             cache: Cache::new(rng.next()),
         };
+        brain.states.los_ttl = 0.09 + rng.next() as f32 * 0.02;
         let mut need = Vec::new();
         for n in &brain.nodes {
             n.sensor.entity_ranges(&mut need);
@@ -1072,26 +1080,56 @@ struct Run<'a> {
     node: usize,
 }
 
+/// Whether the NPC sees `t` (cached for about 0.1 s, as the official
+/// position cache does).
+fn sees(r: &mut Run, t: &Seen) -> bool {
+    if let Some(&v) = r.states.los.get(&t.id) {
+        return v;
+    }
+    let me = r.world.position();
+    let v = if crate::sense::dist2(me, t.position) <= 1.0e-12 {
+        true
+    } else {
+        let from = [me[0], me[1] + r.world.eye_height(), me[2]];
+        r.world.line_of_sight(
+            from,
+            [t.position[0], t.position[1] + t.eye_height, t.position[2]],
+        )
+    };
+    r.states.los.insert(t.id, v);
+    v
+}
+
+/// Whether `t` passes `filters`.
+fn passes(filters: &[Filter], r: &mut Run, t: &Seen) -> bool {
+    filters
+        .iter()
+        .all(|f| f.passes(t, &mut |s: &Seen| sees(r, s)))
+}
+
 /// The nearest entity an entity sensor accepts (its locked target first).
 fn sense_entity(e: &EntitySensor, r: &mut Run) -> Option<u64> {
     let me = r.world.position();
     let own = r.world.role();
-    let accept = |t: &Seen| -> bool {
+    let accept = |r: &mut Run, t: &Seen| -> bool {
         (e.include_dead || !t.dead)
             && !(e.exclude_own && t.role.as_deref() == Some(own.as_str()))
-            && e.filters.iter().all(|f| f.passes(t))
+            && passes(&e.filters, r, t)
     };
     if e.ignored.as_deref() != Some(e.slot.as_str())
         && let Some(&id) = r.states.marked.get(e.slot.as_str())
     {
-        let ok = r.world.entity(id).filter(|t| {
-            let d2 = crate::sense::dist2(me, t.position);
-            (if t.player { e.players } else { e.npcs })
-                && d2 >= e.min * e.min
-                && d2 <= e.range * e.range
-                && accept(t)
-        });
-        if ok.is_some() {
+        let ok = match r.world.entity(id) {
+            Some(t) => {
+                let d2 = crate::sense::dist2(me, t.position);
+                (if t.player { e.players } else { e.npcs })
+                    && d2 >= e.min * e.min
+                    && d2 <= e.range * e.range
+                    && accept(r, &t)
+            }
+            None => false,
+        };
+        if ok {
             return Some(id);
         }
         if e.auto_unlock {
@@ -1106,13 +1144,14 @@ fn sense_entity(e: &EntitySensor, r: &mut Run) -> Option<u64> {
         .as_ref()
         .and_then(|s| r.states.marked.get(s.as_str()))
         .copied();
-    let mut find = |players: bool| {
-        r.cache.closest(players, e.min, e.range, |id| {
-            Some(id) != ignored && r.world.entity(id).is_some_and(|t| accept(&t))
+    let cache = r.cache;
+    let mut find = |r: &mut Run, players: bool| {
+        cache.closest(players, e.min, e.range, |id| {
+            Some(id) != ignored && r.world.entity(id).is_some_and(|t| accept(r, &t))
         })
     };
-    let player = if e.players { find(true) } else { None };
-    let npc = if e.npcs { find(false) } else { None };
+    let player = if e.players { find(r, true) } else { None };
+    let npc = if e.npcs { find(r, false) } else { None };
     let target = match (player, npc) {
         (Some(p), Some(n)) => {
             let d = |id: u64| {
@@ -1282,10 +1321,16 @@ impl Sensor {
                     return false;
                 };
                 let me = r.world.position();
-                let ok = r.world.entity(id).filter(|t| {
-                    (*range == f64::MAX || crate::sense::dist2(me, t.position) <= *range * *range)
-                        && filters.iter().all(|f| f.passes(t))
-                });
+                let ok = match r.world.entity(id) {
+                    Some(t)
+                        if (*range == f64::MAX
+                            || crate::sense::dist2(me, t.position) <= *range * *range)
+                            && passes(filters, r, &t) =>
+                    {
+                        Some(t)
+                    }
+                    _ => None,
+                };
                 match ok {
                     Some(t) if !t.dead => {
                         self.info.target = Some(id);
@@ -1839,6 +1884,11 @@ impl Brain {
             m.compute(cx, dt, body);
         }
         self.cache = cache;
+        self.states.los_ttl -= dt as f32;
+        if self.states.los_ttl <= 0.0 {
+            self.states.los_ttl = 0.09 + cx.rng.next() as f32 * 0.02;
+            self.states.los.clear();
+        }
         if let Some(n) = self.next_head
             && let Some(h) = &self.nodes[n].head
         {
@@ -2198,6 +2248,7 @@ mod tests {
             ]
         };
         struct One {
+            walls: Blocks,
             log: Log,
             npc: [f64; 3],
             eye: f64,
@@ -2222,6 +2273,9 @@ mod tests {
                     Vec::new()
                 }
             }
+            fn line_of_sight(&self, from: [f64; 3], to: [f64; 3]) -> bool {
+                crate::sense::line_of_sight(&self.walls, from, to)
+            }
             fn entity(&self, id: u64) -> Option<Seen> {
                 (id == 1).then(|| Seen {
                     id: 1,
@@ -2232,7 +2286,21 @@ mod tests {
                 })
             }
         }
+        let blocks: std::collections::HashSet<(i32, i32, i32)> = case
+            .get("blocks")
+            .and_then(Value::as_array)
+            .into_iter()
+            .flatten()
+            .map(|b| {
+                (
+                    b[0].as_i64().unwrap() as i32,
+                    b[1].as_i64().unwrap() as i32,
+                    b[2].as_i64().unwrap() as i32,
+                )
+            })
+            .collect();
         let mut w = One {
+            walls: Blocks(blocks.clone()),
             log: Log::default(),
             npc: v3(&case["npc"]),
             eye: case["npc_eye"].as_f64().unwrap(),
@@ -2256,20 +2324,7 @@ mod tests {
             .and_then(Value::as_f64)
             .unwrap_or(1.5) as f32;
         let dt = 1.0f32 / 30.0 + 1e-6;
-        let env = Blocks(
-            case.get("blocks")
-                .and_then(Value::as_array)
-                .into_iter()
-                .flatten()
-                .map(|b| {
-                    (
-                        b[0].as_i64().unwrap() as i32,
-                        b[1].as_i64().unwrap() as i32,
-                        b[2].as_i64().unwrap() as i32,
-                    )
-                })
-                .collect(),
-        );
+        let env = Blocks(blocks);
         let deg = (std::f64::consts::PI / 180.0) as f32 as f64;
         let params = match case.get("params") {
             Some(c) => {
