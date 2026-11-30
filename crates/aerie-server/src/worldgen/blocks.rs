@@ -621,7 +621,7 @@ impl Chunk {
             return false;
         }
         let i = at(x, y, z);
-        if prio < self.priority[i] & 31 {
+        if prio & 31 < self.priority[i] & 31 {
             return false;
         }
         self.priority[i] = prio;
@@ -635,7 +635,7 @@ impl Chunk {
             return false;
         }
         let i = at(x, y, z);
-        if prio < self.priority[i] & 31 {
+        if prio & 31 < self.priority[i] & 31 {
             return false;
         }
         self.priority[i] = prio;

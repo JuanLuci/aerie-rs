@@ -14,6 +14,7 @@ pub mod climate;
 pub mod java;
 pub mod load;
 pub mod noise;
+pub mod prefabs;
 pub mod simplex;
 pub mod zones;
 
@@ -28,6 +29,7 @@ pub use zones::{Column, Generator, Mix, Seeded};
 pub struct World {
     pub wg: Generator,
     pub seeded: Seeded,
+    pub prefabs: prefabs::Store,
     columns: HashMap<(i32, i32), Column>,
 }
 
@@ -43,9 +45,11 @@ impl World {
         let src = load::Source::open(assets)?;
         let wg = Generator::read(&src)?;
         let seeded = wg.seeded(seed as i32);
+        let prefabs = prefabs::Store::open(assets)?;
         Ok(World {
             wg,
             seeded,
+            prefabs,
             columns: HashMap::new(),
         })
     }
@@ -412,6 +416,47 @@ pub fn cli(args: &[String]) -> Result<()> {
             let info = capture::CapturedInfo::new(&cap);
             eprintln!("supported {}", w.supported_caves().join(","));
             let c = w.chunk_caves(n[0], n[1], &info, None)?;
+            for l in blocks::describe(&c) {
+                println!("{l}");
+            }
+        }
+        Some("prefabs") => {
+            // prefabs KEY...: the files each key names, in order.
+            for k in &rest[1..] {
+                println!("key {k}");
+                for p in w.prefabs.resolve(k) {
+                    println!("{p}");
+                }
+            }
+        }
+        Some("paste") => {
+            // paste CX CZ PATH,TURN,X,Y,Z,FIT;...: block population, then
+            // these prefabs (priority 7, no mask).
+            let n: Vec<i32> = rest[1..3]
+                .iter()
+                .map(|s| s.parse())
+                .collect::<Result<_, _>>()?;
+            let mut c = w.chunk_blocks(n[0], n[1])?;
+            for spec in rest[3].split(';') {
+                let f: Vec<&str> = spec.split(',').collect();
+                let path = w
+                    .prefabs
+                    .resolve(f[0])
+                    .into_iter()
+                    .next()
+                    .ok_or_else(|| anyhow::anyhow!("no prefab {}", f[0]))?;
+                let p = w.prefabs.get(&path)?;
+                let how = prefabs::Paste {
+                    at: [f[2].parse()?, f[3].parse()?, f[4].parse()?],
+                    turn: prefabs::Turn::parse(f[1])?,
+                    priority: 7,
+                    fit: f[5] == "true",
+                    mask: None,
+                };
+                let wcell = std::cell::RefCell::new(&mut w);
+                let mut h = |x: i32, z: i32| wcell.borrow_mut().height(x, z).unwrap_or(0);
+                prefabs::paste(&p, &how, n[0], n[1], &mut c, &mut h);
+            }
             for l in blocks::describe(&c) {
                 println!("{l}");
             }
