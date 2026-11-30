@@ -8,11 +8,13 @@ use std::sync::Arc;
 use anyhow::{Result, anyhow, bail};
 use bytemuck::{Pod, Zeroable};
 use glam::{Mat4, Vec3, Vec4};
-use wgpu::util::DeviceExt;
 use winit::event_loop::OwnedDisplayHandle;
 use winit::window::Window;
 
+use crate::dynres::{DynamicResolution, Pace};
+use crate::gputime::GpuTimer;
 use crate::mesh::{Mesh, Vertex};
+use crate::upload::Uploads;
 
 pub const DEPTH_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Depth32Float;
 const SKY: [f64; 3] = [0.45, 0.65, 0.95];
@@ -76,9 +78,17 @@ fn limits_for(adapter: &wgpu::Adapter) -> wgpu::Limits {
 }
 
 fn open_device(adapter: &wgpu::Adapter) -> Result<(wgpu::Device, wgpu::Queue)> {
+    log::info!(
+        "GPU timestamps: {}",
+        if GpuTimer::features(adapter).is_empty() {
+            "not offered"
+        } else {
+            "offered"
+        }
+    );
     pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
         label: Some("aerie"),
-        required_features: wgpu::Features::empty(),
+        required_features: GpuTimer::features(adapter),
         required_limits: limits_for(adapter),
         ..Default::default()
     }))
@@ -288,6 +298,57 @@ pub struct Renderer {
     pub fog: (f32, f32),
     /// Sections drawn in the last frame.
     pub drawn: usize,
+    format: wgpu::TextureFormat,
+    /// Uploads of meshes and the atlas go through one reused staging belt, recorded into
+    /// `upload_enc` and submitted at the start of the next frame.
+    uploads: Uploads,
+    upload_enc: Option<wgpu::CommandEncoder>,
+    timer: Option<GpuTimer>,
+    timer_tried: bool,
+    /// The scale of the world's resolution when it is below 100%: the world is drawn into a
+    /// smaller target, then stretched onto the frame.
+    dynres: DynamicResolution,
+    /// `(floor percent, target fps)` when dynamic resolution is on.
+    dynres_on: Option<(u32, u32)>,
+    /// `AERIE_RENDER_SCALE`: a fixed scale in percent, for looking at the stretched frame.
+    fixed_scale: Option<u32>,
+    scale: u32,
+    scaled: Option<Scaled>,
+    blit: Blit,
+    ui_flat: wgpu::RenderPipeline,
+    last_frame: Option<std::time::Instant>,
+    /// The GPU time of the world pass, from the newest timestamps that came back.
+    pub gpu_ms: Option<f32>,
+    stats_at: std::time::Instant,
+}
+
+/// The smaller target the world is drawn into while the scale is under 100%.
+struct Scaled {
+    size: (u32, u32),
+    color: wgpu::TextureView,
+    bind: wgpu::BindGroup,
+}
+
+/// Stretches the scaled world onto the frame.
+struct Blit {
+    pipeline: wgpu::RenderPipeline,
+    layout: wgpu::BindGroupLayout,
+    sampler: wgpu::Sampler,
+}
+
+/// What `AERIE_DYNRES` asks for: `off`, or `FLOOR[:FPS]` (the lowest scale in percent, and the
+/// frame rate to hold). Without it, phones get 50 percent and 60 fps, desktops nothing.
+fn dynres_setting() -> Option<(u32, u32)> {
+    match std::env::var("AERIE_DYNRES") {
+        Ok(v) if v.eq_ignore_ascii_case("off") => None,
+        Ok(v) => {
+            let mut it = v.split(':');
+            let floor = it.next()?.trim().parse::<u32>().ok()?.clamp(25, 100);
+            let fps = it.next().and_then(|f| f.trim().parse().ok()).unwrap_or(60);
+            Some((floor, fps))
+        }
+        Err(_) => cfg!(target_os = "android").then_some((50, 60)),
+    }
 }
 
 /// Room for the touch controls and a screenful of text.
@@ -408,15 +469,49 @@ impl Renderer {
             multiview_mask: None,
             cache: None,
         });
+        // The same controls drawn over a frame that has no depth (after the world was stretched).
+        let ui_flat = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            label: Some("controls, no depth"),
+            layout: Some(&pl),
+            vertex: wgpu::VertexState {
+                module: &module,
+                entry_point: Some("ui_vs"),
+                compilation_options: Default::default(),
+                buffers: &[Some(wgpu::VertexBufferLayout {
+                    array_stride: std::mem::size_of::<UiVertex>() as u64,
+                    step_mode: wgpu::VertexStepMode::Vertex,
+                    attributes: &ui_attrs,
+                })],
+            },
+            primitive: Default::default(),
+            depth_stencil: None,
+            multisample: Default::default(),
+            fragment: Some(wgpu::FragmentState {
+                module: &module,
+                entry_point: Some("ui_fs"),
+                compilation_options: Default::default(),
+                targets: &[Some(wgpu::ColorTargetState {
+                    format,
+                    blend: Some(wgpu::BlendState::ALPHA_BLENDING),
+                    write_mask: wgpu::ColorWrites::ALL,
+                })],
+            }),
+            multiview_mask: None,
+            cache: None,
+        });
+        let blit = Blit::new(device, format);
         let globals = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("globals"),
             size: std::mem::size_of::<Globals>() as u64,
             usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
             mapped_at_creation: false,
         });
+        // Nearest within a level, linear between levels: a texel never mixes with the next
+        // tile's, whichever level the distance picks.
         let sampler = device.create_sampler(&wgpu::SamplerDescriptor {
             mag_filter: wgpu::FilterMode::Nearest,
             min_filter: wgpu::FilterMode::Nearest,
+            mipmap_filter: wgpu::MipmapFilterMode::Linear,
             ..Default::default()
         });
         let ui_buf = device.create_buffer(&wgpu::BufferDescriptor {
@@ -439,6 +534,24 @@ impl Renderer {
             ui_buf,
             fog: (200.0, 300.0),
             drawn: 0,
+            format,
+            uploads: Uploads::new(device),
+            upload_enc: None,
+            timer: None,
+            timer_tried: false,
+            dynres: DynamicResolution::new(),
+            dynres_on: dynres_setting(),
+            fixed_scale: std::env::var("AERIE_RENDER_SCALE")
+                .ok()
+                .and_then(|v| v.parse::<u32>().ok())
+                .map(|v| v.clamp(10, 100)),
+            scale: 100,
+            scaled: None,
+            blit,
+            ui_flat,
+            last_frame: None,
+            gpu_ms: None,
+            stats_at: std::time::Instant::now(),
         }
     }
 
@@ -446,29 +559,39 @@ impl Renderer {
     pub fn set_atlas(
         &mut self,
         device: &wgpu::Device,
-        queue: &wgpu::Queue,
+        _queue: &wgpu::Queue,
         px: &[u8],
         dims: (u32, u32),
     ) {
-        let tex = device.create_texture_with_data(
-            queue,
-            &wgpu::TextureDescriptor {
-                label: Some("atlas"),
-                size: wgpu::Extent3d {
-                    width: dims.0,
-                    height: dims.1,
-                    depth_or_array_layers: 1,
-                },
-                mip_level_count: 1,
-                sample_count: 1,
-                dimension: wgpu::TextureDimension::D2,
-                format: wgpu::TextureFormat::Rgba8UnormSrgb,
-                usage: wgpu::TextureUsages::TEXTURE_BINDING,
-                view_formats: &[],
+        // Whole tiles get mip levels (the 1x1 stand-in does not).
+        let levels = if dims.0 % crate::blocks::TILE == 0 && dims.1 % crate::blocks::TILE == 0 {
+            crate::mips::atlas_levels(px, dims)
+        } else {
+            vec![px.to_vec()]
+        };
+        let tex = device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("atlas"),
+            size: wgpu::Extent3d {
+                width: dims.0,
+                height: dims.1,
+                depth_or_array_layers: 1,
             },
-            wgpu::util::TextureDataOrder::LayerMajor,
-            px,
-        );
+            mip_level_count: levels.len() as u32,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: wgpu::TextureFormat::Rgba8UnormSrgb,
+            usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+            view_formats: &[],
+        });
+        let enc = self
+            .upload_enc
+            .get_or_insert_with(|| device.create_command_encoder(&Default::default()));
+        for (level, data) in levels.iter().enumerate() {
+            let (w, h) = ((dims.0 >> level).max(1), (dims.1 >> level).max(1));
+            let mut dest = tex.as_image_copy();
+            dest.mip_level = level as u32;
+            self.uploads.texture(enc, dest, w, h, data);
+        }
         let view = tex.create_view(&Default::default());
         self.bind = Some(device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("globals"),
@@ -497,16 +620,25 @@ impl Renderer {
             self.meshes.remove(&key);
             return;
         };
-        let vb = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
-            label: None,
-            contents: bytemuck::cast_slice(&m.vertices),
-            usage: wgpu::BufferUsages::VERTEX,
-        });
-        let ib = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
-            label: None,
-            contents: bytemuck::cast_slice(&m.indices),
-            usage: wgpu::BufferUsages::INDEX,
-        });
+        let buffer = |bytes: &[u8], usage| {
+            device.create_buffer(&wgpu::BufferDescriptor {
+                label: None,
+                size: bytes.len() as u64,
+                usage: usage | wgpu::BufferUsages::COPY_DST,
+                mapped_at_creation: false,
+            })
+        };
+        let (vbytes, ibytes) = (
+            bytemuck::cast_slice::<_, u8>(&m.vertices),
+            bytemuck::cast_slice::<_, u8>(&m.indices),
+        );
+        let vb = buffer(vbytes, wgpu::BufferUsages::VERTEX);
+        let ib = buffer(ibytes, wgpu::BufferUsages::INDEX);
+        let enc = self
+            .upload_enc
+            .get_or_insert_with(|| device.create_command_encoder(&Default::default()));
+        self.uploads.buffer(enc, &vb, 0, vbytes);
+        self.uploads.buffer(enc, &ib, 0, ibytes);
         let center = Vec3::new(
             key.0 as f32 * 32.0 + 16.0,
             key.1 as f32 * 32.0 + 16.0,
@@ -540,12 +672,74 @@ impl Renderer {
         pitch: f32,
         ui: &[UiVertex],
     ) {
-        if self.depth.as_ref().is_none_or(|d| d.1 != size) {
+        let began = std::time::Instant::now();
+        let frame_ms = self
+            .last_frame
+            .replace(began)
+            .map_or(16.0, |t| (began - t).as_secs_f32() * 1000.0)
+            .min(250.0);
+        if !self.timer_tried {
+            self.timer_tried = true;
+            self.timer = GpuTimer::new(device, queue);
+        }
+        // Dynamic resolution: the world is drawn at `scale` percent and stretched.
+        self.scale = self
+            .fixed_scale
+            .or(self.dynres_on.map(|(floor, _)| self.dynres.scale(floor)))
+            .unwrap_or(100);
+        let wsize = if self.scale < 100 {
+            (
+                (size.0 * self.scale / 100).max(1),
+                (size.1 * self.scale / 100).max(1),
+            )
+        } else {
+            size
+        };
+        if self.scale < 100 && self.scaled.as_ref().is_none_or(|s| s.size != wsize) {
+            let t = device.create_texture(&wgpu::TextureDescriptor {
+                label: Some("scaled world"),
+                size: wgpu::Extent3d {
+                    width: wsize.0,
+                    height: wsize.1,
+                    depth_or_array_layers: 1,
+                },
+                mip_level_count: 1,
+                sample_count: 1,
+                dimension: wgpu::TextureDimension::D2,
+                format: self.format,
+                usage: wgpu::TextureUsages::RENDER_ATTACHMENT
+                    | wgpu::TextureUsages::TEXTURE_BINDING,
+                view_formats: &[],
+            });
+            let color = t.create_view(&Default::default());
+            let bind = device.create_bind_group(&wgpu::BindGroupDescriptor {
+                label: Some("scaled world"),
+                layout: &self.blit.layout,
+                entries: &[
+                    wgpu::BindGroupEntry {
+                        binding: 0,
+                        resource: wgpu::BindingResource::TextureView(&color),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 1,
+                        resource: wgpu::BindingResource::Sampler(&self.blit.sampler),
+                    },
+                ],
+            });
+            self.scaled = Some(Scaled {
+                size: wsize,
+                color,
+                bind,
+            });
+        } else if self.scale >= 100 {
+            self.scaled = None;
+        }
+        if self.depth.as_ref().is_none_or(|d| d.1 != wsize) {
             let t = device.create_texture(&wgpu::TextureDescriptor {
                 label: Some("depth"),
                 size: wgpu::Extent3d {
-                    width: size.0,
-                    height: size.1,
+                    width: wsize.0,
+                    height: wsize.1,
                     depth_or_array_layers: 1,
                 },
                 mip_level_count: 1,
@@ -555,7 +749,7 @@ impl Renderer {
                 usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
                 view_formats: &[],
             });
-            self.depth = Some((t.create_view(&Default::default()), size));
+            self.depth = Some((t.create_view(&Default::default()), wsize));
         }
         let dir = look_dir(yaw, pitch);
         let view = Mat4::look_to_rh(eye, dir, Vec3::Y);
@@ -591,13 +785,22 @@ impl Renderer {
             self.atlas_tex = None;
         }
         let planes = frustum(&vp);
+        // Meshes and the atlas that came since the last frame, before anything draws them.
+        if let Some(up) = self.upload_enc.take() {
+            self.uploads.finish(&up);
+            queue.submit([up.finish()]);
+        }
         let mut enc = device.create_command_encoder(&Default::default());
+        if let Some(t) = self.timer.as_mut() {
+            t.begin();
+        }
+        let scaled = self.scaled.as_ref().filter(|_| self.scale < 100);
         {
             let depth = &self.depth.as_ref().unwrap().0;
             let mut pass = enc.begin_render_pass(&wgpu::RenderPassDescriptor {
                 label: Some("world"),
                 color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                    view: target,
+                    view: scaled.map_or(target, |s| &s.color),
                     depth_slice: None,
                     resolve_target: None,
                     ops: wgpu::Operations {
@@ -618,7 +821,7 @@ impl Renderer {
                     }),
                     stencil_ops: None,
                 }),
-                timestamp_writes: None,
+                timestamp_writes: self.timer.as_ref().and_then(|t| t.pass_writes()),
                 occlusion_query_set: None,
                 multiview_mask: None,
             });
@@ -639,14 +842,137 @@ impl Renderer {
                     self.drawn += 1;
                 }
             }
-            // The controls and the menus, with or without terrain under them.
-            if !ui.is_empty() {
+            // The controls and the menus, with or without terrain under them (at full
+            // resolution: over the stretched world, below).
+            if !ui.is_empty() && scaled.is_none() {
                 pass.set_pipeline(&self.ui_pipeline);
                 pass.set_vertex_buffer(0, self.ui_buf.slice(..));
                 pass.draw(0..ui.len() as u32, 0..1);
             }
         }
+        if let Some(t) = self.timer.as_mut() {
+            t.resolve(&mut enc);
+        }
+        if let Some(s) = scaled {
+            let mut pass = enc.begin_render_pass(&wgpu::RenderPassDescriptor {
+                label: Some("stretch"),
+                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                    view: target,
+                    depth_slice: None,
+                    resolve_target: None,
+                    ops: wgpu::Operations {
+                        load: wgpu::LoadOp::Clear(wgpu::Color::BLACK),
+                        store: wgpu::StoreOp::Store,
+                    },
+                })],
+                depth_stencil_attachment: None,
+                timestamp_writes: None,
+                occlusion_query_set: None,
+                multiview_mask: None,
+            });
+            pass.set_pipeline(&self.blit.pipeline);
+            pass.set_bind_group(0, &s.bind, &[]);
+            pass.draw(0..3, 0..1);
+            if !ui.is_empty() {
+                pass.set_pipeline(&self.ui_flat);
+                if let Some(bind) = &self.bind {
+                    pass.set_bind_group(0, bind, &[]);
+                }
+                pass.set_vertex_buffer(0, self.ui_buf.slice(..));
+                pass.draw(0..ui.len() as u32, 0..1);
+            }
+        }
         queue.submit([enc.finish()]);
+        let mut gpu = None;
+        if let Some(t) = self.timer.as_mut() {
+            t.submitted();
+            let mut times = Vec::new();
+            t.collect(device, &mut times);
+            gpu = times.last().copied();
+            self.gpu_ms = gpu.or(self.gpu_ms);
+        }
+        if let Some((floor, fps)) = self.dynres_on {
+            if let Some(next) = self.dynres.observe(gpu, frame_ms, floor, fps, Pace::Quick) {
+                log::info!(
+                    "dynamic resolution: {} -> {next}% (gpu {:.1} ms)",
+                    self.scale,
+                    gpu.unwrap_or(0.0)
+                );
+            }
+        }
+        if self.stats_at.elapsed() >= std::time::Duration::from_secs(5) {
+            self.stats_at = std::time::Instant::now();
+            match self.gpu_ms {
+                Some(ms) => log::info!("gpu {ms:.1} ms for the world pass, scale {}%", self.scale),
+                None => log::info!("no GPU timestamps on this device, scale {}%", self.scale),
+            }
+        }
+    }
+}
+
+impl Blit {
+    fn new(device: &wgpu::Device, format: wgpu::TextureFormat) -> Self {
+        let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("blit"),
+            source: wgpu::ShaderSource::Wgsl(include_str!("blit.wgsl").into()),
+        });
+        let layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("blit"),
+            entries: &[
+                wgpu::BindGroupLayoutEntry {
+                    binding: 0,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Texture {
+                        sample_type: wgpu::TextureSampleType::Float { filterable: true },
+                        view_dimension: wgpu::TextureViewDimension::D2,
+                        multisampled: false,
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 1,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
+                    count: None,
+                },
+            ],
+        });
+        let pl = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: None,
+            bind_group_layouts: &[Some(&layout)],
+            immediate_size: 0,
+        });
+        let pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            label: Some("blit"),
+            layout: Some(&pl),
+            vertex: wgpu::VertexState {
+                module: &module,
+                entry_point: Some("vs"),
+                compilation_options: Default::default(),
+                buffers: &[],
+            },
+            primitive: Default::default(),
+            depth_stencil: None,
+            multisample: Default::default(),
+            fragment: Some(wgpu::FragmentState {
+                module: &module,
+                entry_point: Some("fs"),
+                compilation_options: Default::default(),
+                targets: &[Some(format.into())],
+            }),
+            multiview_mask: None,
+            cache: None,
+        });
+        let sampler = device.create_sampler(&wgpu::SamplerDescriptor {
+            mag_filter: wgpu::FilterMode::Linear,
+            min_filter: wgpu::FilterMode::Linear,
+            ..Default::default()
+        });
+        Self {
+            pipeline,
+            layout,
+            sampler,
+        }
     }
 }
 

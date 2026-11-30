@@ -6,7 +6,9 @@ use std::sync::Arc;
 
 use bytemuck::{Pod, Zeroable};
 
-use crate::blocks::{BlockInfo, Blocks, FACES, Kind};
+#[cfg(test)]
+use crate::blocks::Blocks;
+use crate::blocks::{BlockInfo, FACES, Kind};
 use crate::world::{SIZE, VOLUME, World, index};
 
 #[repr(C)]

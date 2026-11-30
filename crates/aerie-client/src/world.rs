@@ -88,6 +88,7 @@ pub fn split(v: i32) -> (i32, i32) {
 
 impl World {
     /// The block id at a world position, `None` where nothing is loaded.
+    #[cfg(test)]
     pub fn block(&self, x: i32, y: i32, z: i32) -> Option<u16> {
         let ((sx, lx), (sy, ly), (sz, lz)) = (split(x), split(y), split(z));
         let s = self.sections.get(&(sx, sy, sz))?;
