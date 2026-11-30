@@ -98,7 +98,7 @@ this order:
    players within the sound's range except the attacker, and except a
    player hit that has a sound of its own; that one gets its sound as a
    local player sound (with the world sound as its world part).
-3. The hurt animation (above).
+3. The hurt animation (above), sent at once, a creature's too.
 4. With a cause that wears things, one of the target player's armor pieces
    that is not broken, at random, loses its `DurabilityLossOnHit`. The
    armor section goes out to the player at the start of the next tick
@@ -106,7 +106,8 @@ this order:
    see it the tick after, as for any armor change, though only the
    durability changed.
 5. The attacker player's held weapon loses its `DurabilityLossOnHit` (only
-   a weapon), once per hit with a cause that wears things.
+   a weapon), once per hit with a cause that wears things; the hotbar goes
+   out to the player at the start of the next tick.
 6. A target player gets a `DamageInfo`: where the attacker stands, the
    amount, the cause (its id and own text colour).
 7. An attacking player gets a reticle event (`OnHit`, or `OnKill` when the
@@ -117,7 +118,25 @@ this order:
    yaw (degrees, from the hit location; 0 without one).
 8. The target player's camera shake: the step's camera effect, else its
    cause's.
-9. Death, when health ran out.
+9. Death, when health ran out. A creature's death animation plays once
+   the tick's chains ran (after the attacker's chain states), and its
+   effects end then, each its own way (a red flash put on by the killing
+   hit is listed, then taken away the same tick, then gone the next).
+
+Before its effects, the step's first hit counts among the hits of the
+select step it was forked from (each entity the swing reached): from the
+second entity on, its amount (resistances taken) is multiplied by
+`max(1 − SequentialModifierStep × earlier hits, SequentialModifierMinimum)`.
+A first hit that takes more than nothing gives the attacker its
+`EntityStatsOnHit`: each stat's amount times the multiplier for the number
+of entities hit so far (`MultipliersPerEntitiesHit`, then
+`MultiplierPerExtraEntityHit` past the list), predicted by the attacker's
+client (a sword's hit: +1 signature energy). The damage number goes ahead
+of the target's stat changes in its entity update.
+
+A player's own select step (spec 18) names what it hit: the server forks
+the hit on each entity the client names, at the hit location the client
+gives, and works out the knockback from where the client saw the two.
 
 The knockback is applied at the end of the tick's systems: a player gets a
 `ChangeVelocity` (add or set, the step's velocity configuration). Without
@@ -259,10 +278,9 @@ player who still carries a broken item is told
 
 ## Not done yet
 
-- Wielding (blocking) and its stamina, sequential hit modifiers and stats
-  on hit (`EntityStatsOnHit`), angled and targeted damage (their own
-  calculators, effects and branches), elemental conversion and damage
-  attributes.
+- Wielding (blocking) and its stamina, angled and targeted damage (their
+  own calculators, effects and branches), elemental conversion and damage
+  attributes; the forks of the blocks a player's swing sweeps.
 - Knockback on creatures (their motion takes no velocity instructions
   yet); armor of creatures wears, invisibly, on the official server, not
   here.
@@ -317,10 +335,27 @@ tick with the armor stat modifier put again, the equipment the tick after.
 Differing only where the creatures differ: the hit locations come from the
 selector sweep, and the official wolf moves between bites.
 
-Not compared: player hits (the probe has no step that hits an entity), so
-the combat text, reticle events, weapon wear and the attacker-side armor
-rules; creatures hit by creatures; knockback types other than
+Player hits (the probe's `attack` step, docs/probe.md): a frozen pig
+(`/npc spawn Pig --frozen`, the probe 1.5 blocks +z of it), one bare-handed
+attack then `Weapon_Sword_Iron` attacks until it dies, a second probe
+watching from 4 blocks away, on both servers. Same for the attacker, per
+hit and in the same ticks: the pig's hurt animation, the reticle event
+(hit, then kill on the fifth hit), the attacker's chain states, one entity
+update with the damage number (`1` bare-handed, `10` with the sword, no
+colour, the angle from where the hit landed), the pig's health change and
+(sword) `Red_Flash`, the attacker's +1 signature energy (sword); the sword
+worn 0.13 a hit (250 → 249.48), sent at the start of the next tick; on the
+kill the death animation after the chain states and the flash taken away
+in the same update. The watcher gets the impact particles (`Impact_Unarmed`;
+`Impact_Sword_Basic_New` at scale 0.7) and sounds at the hit location,
+turned towards the attacker, the hurt and death animations, the steps'
+plays. Left: the reticle events' tag indexes (each server numbers tags its
+own way, its item reticles alike), the pig's random model scale, and when
+the watcher hears of the attacker's steps (the client's packets reach the
+two servers at different ticks).
+
+Not compared: creatures hit by creatures; knockback types other than
 `Directional`, camera effects named by a step, player sounds, model
-particles (no creature attack of the tests has them).
+particles; a player hitting a player (players may not fight).
 The test at y 120 first went through blocks on the official world, where
 breathing (not done in Aerie) took oxygen: the script falls from y 200.

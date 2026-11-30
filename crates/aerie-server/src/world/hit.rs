@@ -261,13 +261,16 @@ impl Hub {
         }
     }
 
-    /// Armor that hits wore last tick goes out to its players now, and
-    /// is shown again to those who see them the tick after.
+    /// Armor and weapons that hits wore last tick go out to their players
+    /// now; the armor is shown again to those who see them the tick after.
     pub(super) fn worn_armor_step(&self, g: &mut Inner) {
         for e in g.players.values_mut() {
             if std::mem::take(&mut e.armor_worn) {
                 e.inv_dirty.insert(crate::inventory::ARMOR);
                 e.equipment_outdated = true;
+            }
+            if std::mem::take(&mut e.weapon_worn) {
+                e.inv_dirty.insert(crate::inventory::HOTBAR);
             }
         }
     }

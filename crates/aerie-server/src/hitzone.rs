@@ -48,6 +48,8 @@ pub struct Body {
     pub dead: bool,
     /// It has stats a hit can change.
     pub attackable: bool,
+    /// Where its body turns: yaw, pitch, roll.
+    pub rotation: [f32; 3],
 }
 
 impl Body {

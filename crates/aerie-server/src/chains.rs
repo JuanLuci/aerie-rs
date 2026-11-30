@@ -288,7 +288,13 @@ struct SelectRun {
     sweep: crate::hitzone::Sweep,
     entities: std::collections::HashSet<i32>,
     blocks: std::collections::HashSet<[i32; 3]>,
+    /// The hits its forks dealt so far, shared with them.
+    hits: Hits,
 }
+
+/// How many entities the forks of one select step hit so far (later hits
+/// deal less, and give their attacker less).
+pub type Hits = Arc<std::sync::atomic::AtomicU32>;
 
 /// Keeps `n` of the list (when longer), each with the same chance.
 fn sample<T>(list: &mut Vec<T>, n: i32) {
@@ -584,6 +590,24 @@ impl Book {
         let mut use_latest = false;
         use p::Interaction as I;
         let ty_damage = matches!(x, I::DamageEntityInteraction(_));
+        // What each hit gives the attacker: [stat, amount, multipliers by
+        // entities hit, multiplier past those].
+        let stats_on_hit: Vec<serde_json::Value> = match x {
+            I::DamageEntityInteraction(s) => s
+                .entity_stats_on_hit
+                .iter()
+                .flatten()
+                .map(|h| {
+                    serde_json::json!([
+                        h.entity_stat_index,
+                        h.amount,
+                        h.multipliers_per_entities_hit,
+                        h.multiplier_per_extra_entity_hit
+                    ])
+                })
+                .collect(),
+            _ => Vec::new(),
+        };
         let kind = match x {
             I::SerialInteraction(s) => Kind::Serial(s.serial_interactions.clone()),
             I::ParallelInteraction(s) => Kind::Parallel(s.next.clone()),
@@ -890,6 +914,7 @@ impl Book {
                     "Calculator": extra.get("DamageCalculator"),
                     "Effects": extra.get("DamageEffects"),
                     "RunTime": run_time,
+                    "StatsOnHit": stats_on_hit,
                 })
             }),
             remote,
@@ -1112,6 +1137,11 @@ pub struct Ctx {
     /// selector's own, more precise).
     pub hit_location: Option<[f64; 3]>,
     pub hit_detail: Option<String>,
+    /// Where a client saw the attacker and the target when its selector
+    /// hit (a hit's knockback is worked out from these).
+    pub seen: Option<([f64; 3], [f64; 3])>,
+    /// The hits of the select step this chain was forked from.
+    pub hits: Option<Hits>,
     /// An inventory move that waits for the chain's slot change.
     pub moved: Option<Move>,
     /// A creature's role: its interaction variables replace the item's.
@@ -1229,6 +1259,12 @@ pub trait Host {
     /// The world as a select step run by the server sees it, for an
     /// entity without a client.
     fn scene(&self) -> Option<&dyn crate::hitzone::Scene> {
+        None
+    }
+    /// An entity as a hit sees it, by network id (a client's selector
+    /// names the entities it hit).
+    fn body(&self, id: i32) -> Option<crate::hitzone::Body> {
+        let _ = id;
         None
     }
     /// Tells the players around about a step.
@@ -1371,6 +1407,8 @@ pub struct Chain {
     completed: bool,
     /// The client runs this chain too.
     requires_client: bool,
+    /// A chain the manager runs as a client would (`act_as_client`).
+    acting: bool,
     /// The manager's clock when the chain was made (0 until stamped).
     created: i64,
 }
@@ -1457,6 +1495,7 @@ impl Chain {
             predicted: false,
             completed: false,
             requires_client: true,
+            acting: false,
         }
     }
 
@@ -1687,6 +1726,10 @@ pub struct Manager {
     last_server: i32,
     /// Chains the server starts, run at the next tick.
     starting: Vec<Chain>,
+    /// The manager plays a client's part (the probe): its local chains
+    /// take the choices a client makes itself (the first of a chaining
+    /// step's branches).
+    pub act_as_client: bool,
 }
 
 impl Default for Manager {
@@ -1704,6 +1747,7 @@ impl Default for Manager {
             out: Vec::new(),
             last_server: 0,
             starting: Vec::new(),
+            act_as_client: false,
         }
     }
 }
@@ -1754,6 +1798,7 @@ impl Manager {
     pub fn start_local(&mut self, ty: IT, ctx: Ctx, root: i32, data: p::InteractionChainData) {
         let mut chain = Chain::new(ty, ctx, data, root);
         chain.requires_client = false;
+        chain.acting = self.act_as_client;
         self.starting.push(chain);
     }
 
@@ -2593,7 +2638,8 @@ impl Manager {
             }
         }
         chain.update_server_state(book);
-        if chain.requires_client {
+        // A client's runner tells its states as a client does.
+        if chain.requires_client || self.act_as_client {
             self.send_sync(chain, base, std::mem::take(states));
         }
         Ok(())
@@ -2754,10 +2800,12 @@ impl Manager {
         }
         let (fork_id, key) = chain.next_fork_id(e);
         let mut f = Chain::new(ty, ctx, data, root);
-        // A creature's forks run without a client too.
-        if !chain.requires_client && chain.ctx.role.is_some() {
+        // A creature's forks run without a client too, and so do those of
+        // a chain run as a client.
+        if !chain.requires_client && (chain.ctx.role.is_some() || chain.acting) {
             f.requires_client = false;
         }
+        f.acting = chain.acting;
         f.fork_id = Some(fork_id);
         f.base_fork = Some(key);
         f.id = chain.id;
@@ -3013,7 +3061,19 @@ impl Manager {
                 }
             }
             Kind::Charging { next, forks, .. } => {
-                let Some(c) = client else { return };
+                let Some(c) = client else {
+                    // A client's click: let go at once, the charge as far
+                    // as it got.
+                    if self.act_as_client {
+                        chain.entries[e].server.lock().unwrap().charge_value = time;
+                        set(chain, St::FINISHED);
+                        let reached = next.iter().rposition(|k| time >= k.0);
+                        if let Some(l) = reached.and_then(|n| labels.get(n)) {
+                            chain.counter = *l as usize;
+                        }
+                    }
+                    return;
+                };
                 if c.state == St::FAILED && !labels.is_empty() {
                     set(chain, St::FAILED);
                     if let Some(l) = labels.get(next.len()) {
@@ -3291,7 +3351,17 @@ impl Manager {
                 tail(chain);
             }
             Kind::Chaining { next, flags, .. } => {
-                let Some(c) = client else { return };
+                let Some(c) = client else {
+                    // A client's first swing: the first branch.
+                    if self.act_as_client && !next.is_empty() {
+                        chain.entries[e].server.lock().unwrap().chaining_index = 0;
+                        set(chain, St::FINISHED);
+                        if let Some(l) = labels.first() {
+                            chain.counter = *l as usize;
+                        }
+                    }
+                    return;
+                };
                 if c.flag_index != -1 {
                     if c.flag_index >= 0 && (c.flag_index as usize) < flags.len() {
                         set(chain, St::FINISHED);
@@ -3319,14 +3389,25 @@ impl Manager {
                 fail_on,
                 hit_entity,
                 hit_block,
-                ..
+                own,
             } => {
-                // The entities and blocks a selector hits fork chains of
-                // their own (combat): not made yet, nothing is hit.
+                // The entities the client's selector hit (as it tells them)
+                // fork chains of their own; blocks: not yet.
+                if first {
+                    chain.entries[e].select = Some(Box::default());
+                }
+                if *hit_entity && let Some(c) = &client {
+                    self.client_hits(host, chain, e, own, c);
+                }
                 let labelled = !labels.is_empty();
                 let fails = |on: p::FailOnType| *fail_on == on || *fail_on == p::FailOnType::EITHER;
+                let none_hit = chain.entries[e]
+                    .select
+                    .as_ref()
+                    .is_none_or(|r| r.entities.is_empty());
                 if *hit_entity
                     && labelled
+                    && none_hit
                     && state(chain) == St::FINISHED
                     && fails(p::FailOnType::ENTITY)
                 {
@@ -3347,6 +3428,73 @@ impl Manager {
                 tail(chain);
             }
             Kind::Other { .. } => self.follow(book, host, chain, e, x, labels, first, time, client),
+        }
+    }
+
+    /// A client's select step: each entity the client says it hit, the
+    /// first time it names it, forks a chain aimed at it (the step's hit
+    /// root, or the last of its rules that matches; none when the target
+    /// cannot be hurt), at the hit location it gives, with where it saw
+    /// both entities.
+    fn client_hits(
+        &mut self,
+        host: &mut dyn Host,
+        chain: &mut Chain,
+        e: usize,
+        own: &OwnSelect,
+        c: &p::InteractionSyncData,
+    ) {
+        let Some(list) = &c.hit_entities else {
+            return;
+        };
+        let me = host.network_id();
+        let mut run = chain.entries[e].select.take().unwrap_or_default();
+        let mut found = Vec::new();
+        for h in list {
+            let Some(b) = host.body(h.network_id) else {
+                continue;
+            };
+            if b.id == me || !run.entities.insert(b.id) {
+                continue;
+            }
+            let mut root = own.entity_root;
+            if root != NONE && b.untouchable(me) {
+                root = NONE;
+            }
+            for (next, matchers) in &own.rules {
+                let all = matchers.iter().all(|(t, invert)| {
+                    let m = match *t {
+                        p::EntityMatcherType::VULNERABLE_MATCHER => !b.invulnerable,
+                        p::EntityMatcherType::PLAYER => b.player,
+                        _ => false,
+                    };
+                    m != *invert
+                });
+                if all {
+                    root = *next;
+                }
+            }
+            if root != NONE {
+                found.push((b.id, h, root));
+            }
+        }
+        chain.entries[e].select = Some(run);
+        sample(&mut found, own.max_targets);
+        let pos = |p: &Option<p::Position>| p.as_ref().map(|p| [p.x, p.y, p.z]);
+        for (id, h, root) in found {
+            let mut ctx = chain.ctx.clone();
+            ctx.target_entity = Some(id);
+            ctx.hit_location = h.hit_location.map(|v| v.map(f64::from));
+            ctx.target_block = None;
+            ctx.target_raw = None;
+            ctx.seen = pos(&c.attacker_pos).zip(pos(&h.position));
+            ctx.hits = chain.entries[e].select.as_ref().map(|r| r.hits.clone());
+            let fresh = p::InteractionChainData {
+                entity_id: -1,
+                target_slot: NONE,
+                ..Default::default()
+            };
+            Self::fork(chain, e, chain.ty, ctx, root, false, Some(fresh));
         }
     }
 
@@ -3431,8 +3579,48 @@ impl Manager {
             target_slot: NONE,
             ..Default::default()
         };
+        // What a client tells of its hits: the entities, where each was
+        // hit and stood, and where the attacker stood.
+        if !on_entities.is_empty() {
+            let pose = scene.pose();
+            let mut s = chain.entries[e].server.lock().unwrap();
+            s.attacker_pos = Some(p::Position {
+                x: pose.at[0],
+                y: pose.at[1],
+                z: pose.at[2],
+            });
+            s.attacker_rot = Some(p::Direction {
+                yaw: pose.yaw,
+                pitch: pose.pitch,
+                roll: 0.0,
+            });
+            let list = s.hit_entities.get_or_insert_with(Vec::new);
+            for (id, at, _) in &on_entities {
+                let b = scene
+                    .bodies_near(*at, 8.0)
+                    .into_iter()
+                    .find(|b| b.id == *id)
+                    .unwrap_or_default();
+                list.push(p::SelectedHitEntity {
+                    network_id: *id,
+                    hit_location: Some(at.map(|v| v as f32)),
+                    position: Some(p::Position {
+                        x: b.at[0],
+                        y: b.at[1],
+                        z: b.at[2],
+                    }),
+                    body_rotation: Some(p::Direction {
+                        yaw: b.rotation[0],
+                        pitch: b.rotation[1],
+                        roll: b.rotation[2],
+                    }),
+                });
+            }
+        }
+        let hits = chain.entries[e].select.as_ref().map(|r| r.hits.clone());
         for (id, at, root) in on_entities {
             let mut ctx = chain.ctx.clone();
+            ctx.hits = hits.clone();
             ctx.target_entity = Some(id);
             ctx.hit_location = Some(at);
             ctx.target_block = None;
@@ -3793,6 +3981,9 @@ mod tests {
         fn network_id(&self) -> i32 {
             1
         }
+        fn body(&self, id: i32) -> Option<Body> {
+            self.bodies.iter().find(|b| b.id == id).cloned()
+        }
     }
 
     fn inter(kind: Kind, run_time: f32) -> Option<Inter> {
@@ -3974,6 +4165,83 @@ mod tests {
             "{:?}",
             host.hits
         );
+    }
+
+    /// The bite run as a client runs it (the probe), its states sent to a
+    /// server: the server forks a hit on each entity the client says it
+    /// hit, where it says it hit it.
+    #[test]
+    fn a_client_s_hits_fork_on_the_server_where_it_says() {
+        let mut book = bite_book(p::FailOnType::NEITHER);
+        book.unarmed = vec![(IT::PRIMARY, 0)];
+        let bodies = vec![
+            player(2, [0.5, 64.0, -0.7]),
+            player(3, [0.8, 64.0, -1.2]),
+            player(4, [0.5, 64.0, -3.5]),
+        ];
+        let mut client = Creature {
+            bodies: bodies.clone(),
+            hits: Vec::new(),
+            tick: 0,
+        };
+        let mut server = Creature {
+            bodies,
+            hits: Vec::new(),
+            tick: 0,
+        };
+        let mut c = Manager {
+            act_as_client: true,
+            ..Default::default()
+        };
+        let data = p::InteractionChainData {
+            entity_id: -1,
+            target_slot: NONE,
+            ..Default::default()
+        };
+        c.start_local(IT::PRIMARY, Ctx::default(), 0, data);
+        let mut s = Manager::default();
+        let mut first = true;
+        fn ids(u: &mut p::SyncInteractionChain) {
+            u.chain_id = 1;
+            for f in u.new_forks.iter_mut().flatten() {
+                ids(f);
+            }
+        }
+        for t in 0..40 {
+            client.tick = t;
+            server.tick = t;
+            c.tick(&book, &mut client, 1.0 / 30.0);
+            if let Some(mut pk) = c.take_packet() {
+                for u in &mut pk.updates {
+                    ids(u);
+                    if u.forked_id.is_none() {
+                        u.initial = first;
+                        u.override_root_interaction = NONE;
+                        first = false;
+                    }
+                }
+                s.receive(pk.updates, &mut server);
+            }
+            s.tick(&book, &mut server, 1.0 / 30.0);
+        }
+        let mut want: Vec<_> = client.hits.iter().map(|h| (h.1, h.2)).collect();
+        let mut got: Vec<_> = server
+            .hits
+            .iter()
+            .map(|h| (h.1, h.2.map(|v| v.map(|x| x as f32))))
+            .collect();
+        want.sort_by_key(|h| h.0);
+        got.sort_by_key(|h| h.0);
+        let want: Vec<_> = want
+            .into_iter()
+            .map(|h| (h.0, h.1.map(|v| v.map(|x| x as f32))))
+            .collect();
+        assert_eq!(
+            got.iter().map(|h| h.0).collect::<Vec<_>>(),
+            vec![Some(2), Some(3)]
+        );
+        assert_eq!(got, want);
+        assert!(!s.has_chains() && !c.has_chains());
     }
 
     #[test]
