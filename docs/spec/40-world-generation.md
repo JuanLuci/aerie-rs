@@ -1,0 +1,341 @@
+# 40 — World generation
+
+The official server generates new chunks from data in the assets. Aerie
+must generate the same world for the same seed: the same blocks in every
+chunk, then the same tints, environments and spawn point. This spec
+describes the generator in our own words, in the order it is rebuilt
+(issue #30): numbers and noises first, then terrain height, then each layer
+on top, each one compared block for block with the official server before
+the next starts.
+
+## Which generator
+
+A world's `config.json` names its generator. The default world has
+`"WorldGen": {"Type": "Hytale", "Name": "Default"}`: the zone-and-biome
+generator whose data is the folder `Server/World/Default/` of `Assets.zip`
+(about 12,000 JSON files). The other folders there (`Flat`, `Void`,
+instance worlds) are other worlds; the node-graph generator of
+`Server/HytaleGenerator/` is a separate system that the default world does
+not use.
+
+The world seed is a 64-bit number in `config.json`; the generator only uses
+its low 32 bits.
+
+What drives the default world:
+
+| file | what it holds |
+|---|---|
+| `World.json` | which climate mask to use (`Mask.json`) and where prefabs come from |
+| `Mask.json`, `Mask/` | the climate map: continent, temperature and intensity noises, the climate types and their colours, unique zones (the spawn) |
+| `Zones.json` | mask colour → zone (several zones per colour are spread by a grid) |
+| `Zones/<zone>/Zone.json` | the zone's biome grid, unique prefabs |
+| `Zones/<zone>/Tile.*.json` | tile biomes: weight, height noise and threshold curve, layers, covers, prefabs, tint, environment, water |
+| `Zones/<zone>/Custom.*.json` | custom biomes (rivers, mountains): the same plus the noise mask that places them over tile biomes |
+| `Zones/<zone>/Cave/` | the zone's caves |
+| `Zones/Noise`, `Zones/Layers`, `Zones/Masks`, `PrefabPatterns`, `Ores/` | shared definitions the others reference |
+
+Files reference each other with `{"File": "A.B.C"}` (the file `A/B/C.json`
+of the world folder); such an object stands for the whole file. Files may
+hold `//` comments.
+
+## Numbers
+
+Everything is 32-bit wrapping integer arithmetic and 64-bit floating point,
+in a fixed order of operations: a different order changes the last bit and,
+sooner or later, a block.
+
+- **Seeds of noises.** Every noise gets its seed offset from the path of
+  definitions that led to it: each level of loading appends a fixed salt
+  (and names: zone, biome, array index) to a text, and the offset is the
+  text's polynomial hash (base 31, as strings hash on the official server)
+  times 114512143. A definition's own `Seed` value replaces everything after
+  the path's start. Aerie never needs the texts themselves, only their hash
+  and length (a hash of `a + b` follows from both), so the salts are stored
+  that way. Coordinate distortions move the path's start (`.X-Noise#0`
+  and so on) before the rest.
+- **Hashes.** A 64-bit mixing function (the splitmix finaliser) of one to
+  four numbers; "random" values take its low 32 bits over 2³² − 1.
+- **Random generator.** The classic 48-bit linear congruential generator,
+  seeded from a hash (spawn search, block population).
+- **Trigonometry.** Rotations use the 4096-entry sine table also used for
+  player movement; gradient angles use a 100001-entry arctangent table.
+
+## Noise
+
+A noise *function* maps a seed offset and a position (2D or 3D) to about
+−1..1; a *property* turns it into 0..1 and combines.
+
+Functions:
+
+- **Simplex**: simplex noise on a skewed grid with gradients picked by a
+  small integer hash of each corner (the FastNoise scheme), ×50 in 2D,
+  ×32 in 3D.
+- **Old simplex**: the public-domain OpenSimplex algorithm, with the same
+  corner hash picking among its 8 (2D) or 24 (3D) gradients.
+- **Cell**: one point per grid cell (square, or hexagonal), offset inside
+  the cell by one of 256 fixed vectors chosen by the cell's hash, scaled by
+  the jitter; the nearest point gives a random value, the distance, or a
+  noise looked up at the point. Points may be skipped (checkerboard or grid
+  pattern), dropped by density, or their distance stretched per cell.
+- **Distance**: the two nearest points combined (difference, sum, ratio...),
+  or the distance to the border between the nearest cell and its
+  neighbours.
+- **Point**: −1 within an inner radius of a position, 1 beyond an outer
+  one, a ramp on squared distance between.
+- **Grid**: lines along a unit grid; **Constant**.
+
+The 256 cell vectors (2D and 3D) are not in the assets. `tools/gen.py`
+(or `tools/worldgen_tables.py` alone) finds them in your own copy of the
+server and writes `gen/worldgen.tsv`; the server is built with them. Without
+them the generator says so and is not used.
+
+Properties: octaves (fractal sums: standard, billow, ridged, "old school"
+doubling frequencies averaged by weight, minimum, maximum), sum with
+factors, minimum and maximum (with early exits near 0 and 1), product,
+scale, offset, normalise to a range, invert, formulas (squared, square
+root, ridged...), a power curve, rotation by pitch and yaw, distortion of
+the position by other noises, blends along an alpha noise, and the
+gradient (magnitude or angle) of a noise. Keys that modify a definition
+(`Formula`, `Curve`, `Scale`, `Normalize`, `Offset`, `Pitch`/`Yaw`,
+`Gradient`) apply in that order on top of it.
+
+## Climate and zones
+
+At a column, the position is first distorted by the mask's randomizer.
+Then:
+
+1. Unique zones: their centres are found once per seed by walking rings
+   (from a minimum to a maximum distance, 100 blocks apart, starting at a
+   random angle) around their origin (the parent's centre, else (0, 0)),
+   scoring continent, temperature, intensity and fade against the zone's
+   rule; the first ring with a score of 0.75 or more ends the search. A
+   column within a unique zone's radius takes its colour.
+2. Otherwise the continent noise decides the ground kind (land, shore,
+   shallow ocean, ocean, island and its shore) from four thresholds, and
+   temperature and intensity index a 512 × 512 chart. In the chart each
+   climate type owns the pixels nearest its points (distance squared over
+   the point's modifier); children split their parent's region. Each pixel
+   also has a fade: its distance to the region's edge (8-neighbour steps,
+   diagonals √2), over the fade radius, capped at 1. The pixel's type and
+   the ground kind give the colour; the fade times the fade distance is the
+   column's distance to the zone border.
+3. The colour names one zone, or several: then a grid of jittered points
+   (scaled and distorted) picks one by the nearest point's hash, and the
+   distance to that point is the border distance.
+
+Zones get ids in the order of their folder names (only those the mapping
+or unique zones name); biomes get ids across zones in that order, tile
+biomes before custom ones, each sorted by file name. Names starting with
+`!` are disabled.
+
+## Biomes and height
+
+In a zone, a grid of jittered points (scaled, distorted) assigns each cell
+a tile biome, by weight, from the nearest point's hash. Then the custom
+biomes, highest `Priority` first, are tried: one replaces the tile biome
+where its parent list allows it and its noise mask is within its threshold
+(a threshold narrowed near the zone border when the biome fades there).
+(`SizeModifier` has no effect in this version.)
+
+Each biome has a height noise (`HeightmapNoise`) and a threshold curve
+(`TerrainHeightThreshold`): values at given heights, linear in between in
+single precision, for 320 rows; a curve can also blend several curves
+along a noise (`Keys`, `Thresholds`). Near the zone border the height noise
+may fade to a fixed value (`Fade`).
+
+The height of a column averages over the biomes within 5 columns
+(distance squared at most 25): for each biome met, its count and a running
+value of its height noise (the update is `v − v/n + x/n` with `n` the count
+so far, so the second column replaces the first). The column's noise is the
+count-weighted mean; its threshold at a row is the count-weighted mean of
+the biomes' curves (each curve with the noise value of the first column
+where that biome was met). The ground is the highest row whose threshold is
+above the noise, or exactly 1.
+
+## Block columns
+
+Within a chunk (32 x 32 columns, rows 0..319), each column is built from
+its own biome and the averaging above:
+
+1. **Filling.** From the highest row any biome around could reach
+   (largest top of their curves) down to the lowest row any could leave
+   open, a row is solid where the averaged threshold is above the averaged
+   noise (or full). Solid rows get the biome's `Layers.Default` block. The
+   top of each run of solid rows is a *surface* (an overhang gives two);
+   when the lowest row checked is open, the row below it counts as a
+   surface too. Everything below is filled.
+2. **Static layers** (`Layers.Static`, in order): a layer applies where its
+   noise mask passes, with the first entry whose own mask passes. From the
+   entry's `Max` row (a range picked along `MaxNoise`) downwards, its blocks
+   repaint solid cells, each block repeated its count (`Repeat`, along
+   `RepeatNoise`); the last block continues down to `Min`. Reaching `Min`
+   inside the list ends all static layers of the column.
+3. **Dynamic layers** (`Layers.Dynamic`), for each surface: starting at the
+   surface (moved by the layer's `Offset`), the active entry's blocks are
+   painted downwards, each its count of times; meeting an open cell at or
+   below the surface stops all dynamic layers for that surface. A positive
+   offset raises the surface.
+4. **Covers**, one row above each surface: for each cover in order, its
+   parent blocks (the block and fluid below), then a random draw against
+   its `Density` and its noise mask, then its `HeightThreshold` curve (a
+   value between 0 and 1 is compared with another random draw), then a
+   weighted random pick among its `Type` blocks (no draw when there is one),
+   placed at its `Offset`. Covers marked `OnWater` are tried first, on top
+   of each water level of the biome. One random sequence serves the whole
+   chunk, seeded from a hash of the world seed and the chunk position, and
+   columns go x by x, z by z, so every draw must happen exactly as on the
+   official server.
+
+A range without its noise takes its middle (a missing noise reads 0.5).
+Writes carry a priority (filling, layers, covers; later stages use more):
+a cell keeps the higher one. Block keys may carry a rotation
+(`|Yaw=90|Pitch=...|Roll=...`, quarter turns) or name a fluid
+(`fluid#NAME`, or `{"Block": ..., "Fluid": ...}`).
+
+## Caves
+
+Each zone's `Cave/Caves.json` lists cave types (ore veins are cave types
+too, from `Ores/`). Per chunk, every zone's types are visited in order
+(zones in id order, types in file order); for each, the entry points of its
+grid (`EntryPoints`, every cell's point, without the grid's distortion)
+within `MaximumSize` blocks of the chunk (or the grid spacing when absent)
+are tried: the point's column must be in that zone, pass the type's noise
+mask, and pass its `HeightThreshold` at the ground height (a curve value
+against a hash of the cell).
+
+A cave grows once per entry point, with a random generator seeded from a
+hash of the world seed and the entry cell (x, ground height, z): the start
+row (the ground, or `FixedEntryHeight`), then depth, yaw and pitch, then
+the entry node. Each node's children are tried in order (shuffled when the
+node limits its child count), each `Repeat` times with its `Chance`: pick a
+node type, check its height rule at the start, turn (`YawAdd`/`YawSet`,
+`PitchAdd`/`PitchSet`), make the shape, check the rule at its end, then
+grow its own children with one less depth (or `ChildrenLimit`). Shapes:
+
+- an empty line (moves the next node, carves nothing);
+- a pipe or a cylinder: a segment of a length along the direction, with a
+  radius at each end and in the middle (a child inherits its parent's end
+  radius unless told not to); pipes have round ends, cylinders flat ones;
+- an ellipsoid of three radii.
+
+The radius is scaled at each height by the type's `HeightRadiusFactor`.
+A range that is a single value takes no random draw; a picked list with one
+entry neither.
+
+Carving a chunk goes node by node (by node `Priority`, then growth order),
+each with a random generator seeded from the world seed and the node. In
+each column the node covers, from its bottom to its top (to the column's
+height, the topmost block light does not pass through, when the type is
+`SurfaceLimited`, the default; then only blocks, not air, are replaced),
+every cell inside the shape takes the node's `Filling` (air by default;
+below the type's `FluidLevel` that fluid instead) where the type's
+`BlockMask` lets it (a name also covers the block's state variants; `!`
+keeps, `*` matches anything). Then the node's covers: one row under the
+lowest cell carved (floor) or over the highest (ceiling), when that was the
+end of the shape, with density, height, noise and parent rules. Finally a
+surface cover left hanging above or below the carved cells is replaced by
+the filling.
+
+Cave writes have their own priorities: fillings replace everything but
+cave prefabs, cave covers replace cave fillings.
+
+## In Aerie
+
+`crates/aerie-server/src/worldgen/`:
+
+- `java.rs`: integer and floating point helpers, hashes, the random
+  generator, the arctangent table; `simplex.rs`: both gradient noises.
+- `load.rs`: the assets' world folder, lenient JSON, `File` references,
+  seed paths.
+- `noise.rs`: functions, properties, cells, distortions.
+- `climate.rs`: the chart, its fade, ground kinds, unique zone search.
+- `zones.rs`: zones, biomes, custom biomes, height curves, the averaging
+  and the height.
+- `blocks.rs`: block and fluid names, layers, covers, water levels and the
+  population of a chunk's columns.
+- `caves.rs`: cave types and nodes, growing caves, carving them.
+- `capture.rs`: reads the terrain of a probe capture, for comparisons.
+
+The generator is not yet used for the world players see (spec 08's terrain
+stays until the block layers are done). It can be queried:
+
+```text
+aerie-server worldgen --assets Assets.zip --seed SEED cols X0 Z0 X1 Z1 [STEP]
+aerie-server worldgen --assets Assets.zip --seed SEED heights CAPTURE
+aerie-server worldgen --assets Assets.zip --seed SEED blocks CX CZ
+aerie-server worldgen --assets Assets.zip --seed SEED caves CAPTURE CX CZ
+aerie-server worldgen --assets Assets.zip --seed SEED compare CAPTURE
+aerie-server worldgen --assets Assets.zip captured CAPTURE CX CZ
+aerie-server worldgen noise < lines      # noise KIND SEED X Y [Z] per line
+```
+
+`cols` prints `x z zone biome noise border height` per column (the two
+numbers as the bits of the floating point value); `heights` prints, for
+every column of a capture's chunks, the height and the official blocks at
+and above it. `blocks` prints a chunk after block population, one line per
+column as runs `from-to=Block[@rotation][+Fluid]`; `caves` prints it
+with the caves carved too (the capture gives block properties: what light
+passes through, what needs support); `captured` prints a captured chunk the
+same way; `compare` counts equal and different cells
+over every complete chunk of a capture and lists the most frequent
+differences.
+
+## Not done yet
+
+In the order they will be done, each compared block for block:
+
+1. The rest of the caves: those built from prefab pieces (most of the
+   shallow, deep and volcanic caves, dungeons, mineshafts), distorted
+   shapes, biome masks and entries in another zone's folder (these types are
+   skipped for now, about 94 of 229), and the prefabs caves place
+   (stalactites, crystals, ores in some caves).
+2. Prefabs (trees, rocks, ruins) and unique prefabs (the spawn); spawn
+   point.
+3. Water and other fluids (after caves and prefabs: they fill what is
+   still open below each biome's water level).
+4. Tints and environments.
+5. Using it for the world (replacing the placeholder terrain), with the
+   chunk storage of #18.
+
+Known detail: inside a unique zone the official server reports, as border
+distance, whatever it measured last on that thread; it only matters for a
+biome that fades at its border, and the spawn's biomes do not.
+
+## Checked against the official server
+
+Seeds −4084405 (the low half of 1795292245323) and 12345, against the
+values the official generator gives for the same columns:
+
+- 1200 noise values (simplex and old simplex, 2D and 3D, random seeds and
+  positions): all equal to the bit.
+- Unique zone centres: equal to those the official server logs.
+- 76,212 columns (every column of 256 × 256 around the spawn, plus grids of
+  16,000 and 12,000 blocks across with steps 211 and 173, covering all 26
+  zones): zone, biome, height noise (bits) and height equal in all of them;
+  border distance equal outside unique zones (see above).
+- A probe capture of the official server around a fresh world's spawn
+  (seed 1796049298795, 45 chunks): `heights` shows the official ground
+  block (soil or rock) at the computed height and no ground block above it
+  in 45,055 of 46,080 columns. In the other 1,025 a prefab (tree trunks,
+  boulders, the spawn's quartzite ruins) stands on or replaces the ground,
+  or the column is open (caves and prefabs are not done yet).
+
+Block population (seeds −4084405 and 12345): 126 chunks (6 chosen, 120
+at random positions within 8,000 blocks of the origin, all zones), built
+by the official generator's block population alone: every cell equal,
+block, rotation and fluid (186 different blocks, water and lava among the
+fluids).
+
+The capture above, after block population: 13,902,243 of 14,745,600 cells
+(94.3%) equal. The official server's full generation of two of its chunks
+equals the capture, so the rest is what caves and prefabs add: open cave
+cells, ores, cave floors and stalactites, trees and the spawn's ruins.
+
+Caves (same seeds): the 135 cave types Aerie builds (every ore vein, the
+mountain, plateau, surface and caldera caves) over the 126 chunks above,
+against the official generator's block population followed by those same
+cave types (cave prefabs left out on both sides): every cell equal. The
+caves changed 63,290 of the 122,880 columns of the random chunks. On the
+capture, with these caves: 14,010,437 cells (95.0%) equal; the ores are
+all in place, and what is left is the prefab caves, cave prefabs and the
+surface prefabs.

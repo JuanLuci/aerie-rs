@@ -76,6 +76,8 @@ pub struct Book {
     memory: HashMap<String, f32>,
     /// The attack tags' indexes.
     pub combat_tags: crate::chains::CombatTags,
+    /// The player's hit box from its feet up (min, max y).
+    pub player_box_y: [f64; 2],
     /// NPC groups: their roles (and `$player`, `$self`).
     groups: HashMap<String, std::collections::HashSet<String>>,
     /// Attitude groups: role (or `$player`, `$self`) → attitude.
@@ -119,6 +121,15 @@ impl Book {
             let mut p = l.splitn(3, ' ');
             match (p.next(), p.next(), p.next()) {
                 (Some("X"), Some("use"), Some(i)) => b.use_npc = i.trim().parse().ok(),
+                (Some("X"), Some("playerbox"), Some(rest)) => {
+                    let v: Vec<f64> = rest
+                        .split(' ')
+                        .filter_map(|x| x.trim().parse().ok())
+                        .collect();
+                    if let [lo, hi] = v[..] {
+                        b.player_box_y = [lo, hi];
+                    }
+                }
                 (Some("X"), Some("tag"), Some(rest)) => {
                     if let Some((name, i)) = rest.split_once(' ')
                         && let Ok(i) = i.trim().parse()

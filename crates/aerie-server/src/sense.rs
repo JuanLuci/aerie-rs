@@ -28,6 +28,8 @@ pub struct Seen {
     pub off_hand: Option<String>,
     /// The attacks it is running (its interaction chains).
     pub combat: Vec<crate::chains::CombatData>,
+    /// Its hit box's height range above its feet (min, max y).
+    pub box_y: [f64; 2],
 }
 
 /// How often the cache is refreshed (seconds).

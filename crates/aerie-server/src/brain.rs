@@ -75,6 +75,15 @@ pub trait World {
     fn executing_attack(&self) -> bool {
         false
     }
+    /// Whether it is backing away from (or strafing around) a target.
+    fn backing_away(&self) -> bool {
+        false
+    }
+    /// The path finder's navigation state, throttled time and the
+    /// target's squared move since the last path.
+    fn nav(&self) -> (u8, f64, f64) {
+        (crate::walk::nav::INIT, 0.0, 0.0)
+    }
     /// Starts an attack: the named root interaction (else the held
     /// weapon's of the type), charging for `charge_for` seconds, then no
     /// new attack for `pause` seconds.
@@ -155,6 +164,10 @@ pub trait World {
     /// The yaw the NPC's head faces.
     fn head_yaw(&self) -> f32 {
         self.rotation().1
+    }
+    /// The pitch the NPC's head faces.
+    fn head_pitch(&self) -> f32 {
+        0.0
     }
     /// Whether nothing opaque lies between two points.
     fn line_of_sight(&self, _from: [f64; 3], _to: [f64; 3]) -> bool {
@@ -264,6 +277,8 @@ pub struct States {
     pub damage: DamageData,
     /// Who it remembers, when its role has a combat balance asset.
     pub memory: Option<TargetMemory>,
+    /// Aiming data by instruction (those with an Aim head motion).
+    pub aims: HashMap<usize, Aiming>,
     /// NPC groups whose damage is ignored unless a sensor asks for it.
     pub disable_damage_groups: Vec<String>,
     /// Stored positions by slot. A slot never stored reads as the origin,
@@ -403,6 +418,43 @@ impl TargetMemory {
     }
 }
 
+/// What an Aim head motion tells the attacks of its instruction: the
+/// orientation to aim at, whether it is a solution (towards a target),
+/// the target, and the charge distance and hit angle an attack asked for.
+#[derive(Clone, Debug, Default)]
+pub struct Aiming {
+    pub yaw: f32,
+    pub pitch: f32,
+    pub have_orientation: bool,
+    pub have_solution: bool,
+    pub target: Option<u64>,
+    pub charge_distance: f64,
+    pub hit_angle: f64,
+    pub have_attacked: bool,
+}
+
+impl Aiming {
+    fn oriented(&self) -> bool {
+        self.have_orientation || self.have_solution
+    }
+
+    fn clear_solution(&mut self) {
+        self.have_orientation = false;
+        self.have_solution = false;
+        self.target = None;
+    }
+
+    /// Whether a melee attack facing `yaw` is within `hit_angle` of the
+    /// aim.
+    fn on_target(&self, yaw: f32, hit_angle: f64) -> bool {
+        if !self.oriented() {
+            return false;
+        }
+        let d = crate::trig::turn_angle(yaw, self.yaw) as f64;
+        -hit_angle <= d && d <= hit_angle
+    }
+}
+
 /// All damage, and the direct part (no damage over time).
 #[derive(Clone, Debug, Default)]
 pub struct DamageData {
@@ -495,6 +547,16 @@ enum SensorKind {
     },
     /// Whether the NPC remembers any hostile.
     HasHostileMemory,
+    /// Whether it is backing away from a target.
+    BackingAway,
+    /// The path finder's state: one of these (any when empty), throttled
+    /// for at least this long, the target moved at least this far
+    /// (squared).
+    Nav {
+        states: Vec<u8>,
+        throttle: f64,
+        delta2: f64,
+    },
     /// Damage taken since the last tick: combat (from an attacker, marked
     /// in a slot) or by cause.
     Damage {
@@ -594,6 +656,14 @@ enum ActionKind {
         charge_for: f64,
         pause: [f64; 2],
         friendly: bool,
+        aiming_time: [f64; 2],
+        skip_aiming: bool,
+        /// Half the melee cone, radians.
+        cone: f64,
+        charge_distance: f64,
+        line_of_sight: bool,
+        ready: bool,
+        aiming_left: f64,
     },
     /// One of weighted actions, picked among those that can run and kept
     /// until it finishes.
@@ -657,6 +727,12 @@ pub type Body = crate::motions::Motion;
 pub enum Head {
     /// Look at the sensed target's eyes.
     Watch {
+        relative_turn_speed: f64,
+    },
+    /// Aim at the sensed target (within its hit box's height), telling
+    /// the instruction's attacks where it aims. Spread, hit probability
+    /// and deflection only matter for ranged (ballistic) attacks.
+    Aim {
         relative_turn_speed: f64,
     },
     Unsupported(String),
@@ -982,6 +1058,25 @@ impl Builder<'_> {
                 SensorKind::SelfSensor { flock }
             }
             "HasHostileTargetMemory" => SensorKind::HasHostileMemory,
+            "IsBackingAway" => SensorKind::BackingAway,
+            "Nav" => SensorKind::Nav {
+                states: v
+                    .get("NavStates")
+                    .and_then(Value::as_array)
+                    .into_iter()
+                    .flatten()
+                    .filter_map(|s| s.as_str().and_then(crate::walk::nav::parse))
+                    .collect(),
+                throttle: v
+                    .get("ThrottleDuration")
+                    .and_then(Value::as_f64)
+                    .unwrap_or(0.0),
+                delta2: v
+                    .get("TargetDelta")
+                    .and_then(Value::as_f64)
+                    .unwrap_or(0.0)
+                    .powi(2),
+            },
             "Damage" => SensorKind::Damage {
                 combat: b(v, "Combat", true),
                 friendly: b(v, "Friendly", false),
@@ -1222,6 +1317,21 @@ impl Builder<'_> {
                 charge_for: v.get("ChargeFor").and_then(Value::as_f64).unwrap_or(0.0),
                 pause: range(v.get("AttackPauseRange"), [0.0, 0.0]),
                 friendly: b(v, "DamageFriendlies", false),
+                aiming_time: range(v.get("AimingTimeRange"), [0.0, 0.0]),
+                skip_aiming: b(v, "SkipAiming", false),
+                cone: v
+                    .get("MeleeConeAngle")
+                    .and_then(Value::as_f64)
+                    .unwrap_or(30.0)
+                    / 2.0
+                    * (std::f64::consts::PI / 180.0) as f32 as f64,
+                charge_distance: v
+                    .get("ChargeDistance")
+                    .and_then(Value::as_f64)
+                    .unwrap_or(0.0),
+                line_of_sight: b(v, "LineOfSight", false),
+                ready: false,
+                aiming_left: 0.0,
             },
             "SetMarkedTarget" => ActionKind::SetMarkedTarget(
                 v.get("TargetSlot")
@@ -1295,6 +1405,12 @@ impl Builder<'_> {
         let ty = v.get("Type").and_then(Value::as_str).unwrap_or("");
         Some(match ty {
             "Watch" => Head::Watch {
+                relative_turn_speed: v
+                    .get("RelativeTurnSpeed")
+                    .and_then(Value::as_f64)
+                    .unwrap_or(1.0),
+            },
+            "Aim" => Head::Aim {
                 relative_turn_speed: v
                     .get("RelativeTurnSpeed")
                     .and_then(Value::as_f64)
@@ -1499,6 +1615,13 @@ impl Brain {
             .and_then(Value::as_str)
             .filter(|_| has_evaluator(role.get("Instructions").unwrap_or(&Value::Null)))
             .map(str::to_owned);
+        // Instructions with an Aim head motion hold aiming data from the
+        // start, for their attacks.
+        for (i, node) in brain.nodes.iter().enumerate() {
+            if matches!(node.head, Some(Head::Aim { .. })) {
+                brain.states.aims.insert(i, Aiming::default());
+            }
+        }
         brain.states.disable_damage_groups = role
             .get("DisableDamageGroups")
             .and_then(Value::as_array)
@@ -2196,6 +2319,17 @@ impl Sensor {
             SensorKind::Flag { name, value } => {
                 r.states.flags.get(name).copied().unwrap_or(false) == *value
             }
+            SensorKind::BackingAway => base && r.world.backing_away(),
+            SensorKind::Nav {
+                states,
+                throttle,
+                delta2,
+            } => {
+                let (state, t, d2) = r.world.nav();
+                base && (*throttle == 0.0 || t >= *throttle)
+                    && (*delta2 == 0.0 || d2 >= *delta2)
+                    && (states.is_empty() || states.contains(&state))
+            }
             SensorKind::HasHostileMemory => {
                 base && r
                     .states
@@ -2488,10 +2622,69 @@ impl Action {
                 charge_for,
                 pause,
                 friendly,
+                aiming_time,
+                skip_aiming,
+                cone,
+                charge_distance,
+                line_of_sight,
+                ready,
+                aiming_left,
             } => {
-                let p = pause[0] + r.rng.next() * (pause[1] - pause[0]);
-                r.world
-                    .attack(attack.as_deref(), ty, *charge_for, p, *friendly);
+                let node = r.node;
+                if !*ready {
+                    *ready = true;
+                    *aiming_left = if aiming_time[1] > 0.0 {
+                        aiming_time[0] + r.rng.next() * (aiming_time[1] - aiming_time[0])
+                    } else {
+                        0.0
+                    };
+                    // With an Aim head motion: aim first (close combat).
+                    if !*skip_aiming && let Some(aim) = r.states.aims.get_mut(&node) {
+                        if *charge_distance > 0.0 {
+                            aim.charge_distance = *charge_distance;
+                            aim.hit_angle = *cone;
+                        }
+                        aim.have_solution = false;
+                        aim.have_orientation = false;
+                        return false;
+                    }
+                }
+                let charging = r
+                    .states
+                    .aims
+                    .get(&node)
+                    .is_some_and(|a| a.charge_distance > 0.0);
+                let yaw = if charging {
+                    r.world.rotation().1
+                } else {
+                    r.world.head_yaw()
+                };
+                let has_time = if *aiming_left > 0.0 {
+                    *aiming_left -= r.dt;
+                    true
+                } else {
+                    false
+                };
+                if has_time
+                    && let Some(aim) = r.states.aims.get_mut(&node)
+                    && !aim.on_target(yaw, *cone)
+                {
+                    aim.clear_solution();
+                    return false;
+                }
+                let target = r.states.aims.get(&node).and_then(|a| a.target);
+                let seen = target.and_then(|t| r.world.entity(t));
+                if !*line_of_sight || seen.as_ref().is_some_and(|s| sees(r, s)) {
+                    let p = pause[0] + r.rng.next() * (pause[1] - pause[0]);
+                    r.world
+                        .attack(attack.as_deref(), ty, *charge_for, p, *friendly);
+                    if let Some(aim) = r.states.aims.get_mut(&node) {
+                        aim.have_attacked = true;
+                    }
+                    *ready = false;
+                } else if let Some(aim) = r.states.aims.get_mut(&node) {
+                    aim.clear_solution();
+                }
             }
             ActionKind::AddToHostileMemory => {
                 if let (Some(m), Some(t)) = (
@@ -2984,6 +3177,11 @@ impl Brain {
             a.tick_delays(dt);
         }
         self.states = states;
+        // Before the motions the navigation state is "at goal": only a
+        // path-finding motion that runs this tick says otherwise.
+        cx.walk.nav = crate::walk::nav::AT_GOAL;
+        cx.walk.nav_throttle = 0.0;
+        cx.walk.nav_delta2 = 0.0;
         // The body motion: a new one is activated (the old one deactivated
         // and its instruction's actions told the motion ended), then it
         // steers.
@@ -3055,6 +3253,56 @@ impl Brain {
                                 x, z,
                             )));
                             head.set_pitch(crate::trig::pitch_from(x, y, z));
+                            head.relative_turn_speed = *relative_turn_speed;
+                            head.has_relative_turn_speed = true;
+                        }
+                        None => head.clear(),
+                    }
+                }
+                Head::Aim {
+                    relative_turn_speed,
+                } => {
+                    let info = &self.nodes[n].sensor.info;
+                    let aim = self.states.aims.entry(n).or_default();
+                    match info.position {
+                        Some(p) => {
+                            let me = world.position();
+                            let start = [me[0], me[1] + world.eye_height(), me[2]];
+                            let mut t = p;
+                            // At its own height within the target's box.
+                            if let Some(s) = info.target.and_then(|id| world.entity(id)) {
+                                let (lo, hi) = (t[1] + s.box_y[0], t[1] + s.box_y[1]);
+                                t[1] = if lo > start[1] {
+                                    lo
+                                } else if hi < start[1] {
+                                    hi
+                                } else {
+                                    start[1]
+                                };
+                            }
+                            let (x, y, z) = (t[0] - start[0], t[1] - start[1], t[2] - start[2]);
+                            let xz = x * x + z * z;
+                            let d2 = xz + y * y;
+                            if d2 >= 1.0e-4 {
+                                aim.yaw =
+                                    crate::trig::normalize_turn(crate::trig::heading_from(x, z));
+                                aim.pitch = crate::trig::pitch_from(x, y, z);
+                                aim.have_solution = true;
+                                aim.target = info.target;
+                            } else {
+                                aim.have_solution = false;
+                                aim.yaw = if xz >= 1.0e-4 {
+                                    crate::trig::normalize_turn(crate::trig::heading_from(x, z))
+                                } else {
+                                    world.head_yaw()
+                                };
+                                aim.pitch = world.head_pitch();
+                                aim.have_orientation = true;
+                                aim.target = None;
+                            }
+                            head.clear_translation();
+                            head.set_yaw(aim.yaw);
+                            head.set_pitch(aim.pitch);
                             head.relative_turn_speed = *relative_turn_speed;
                             head.has_relative_turn_speed = true;
                         }
@@ -3894,10 +4142,34 @@ mod tests {
             eye: f64,
             player: [f64; 3],
             player_eye: f64,
+            nav: (u8, f64, f64),
+            /// Ticks the harness pretends an attack chain runs.
+            attacking: u32,
+            /// Head pitch and yaw (from the walk).
+            head: (f32, f32),
         }
         impl World for One {
             fn play_animation(&mut self, slot: &str, a: Option<&str>) {
                 self.log.play_animation(slot, a);
+            }
+            fn nav(&self) -> (u8, f64, f64) {
+                self.nav
+            }
+            fn attack(&mut self, a: Option<&str>, _t: &str, _c: f64, pause: f64, _f: bool) {
+                self.log
+                    .0
+                    .push(format!("attack {} pause {pause:.3}", a.unwrap_or("-")));
+                // A bite chain (16 ticks) while the pause runs.
+                self.attacking = 17u32.max((pause * 30.0).round() as u32);
+            }
+            fn executing_attack(&self) -> bool {
+                self.attacking > 0
+            }
+            fn head_yaw(&self) -> f32 {
+                self.head.1
+            }
+            fn head_pitch(&self) -> f32 {
+                self.head.0
             }
             fn position(&self) -> [f64; 3] {
                 self.npc
@@ -3922,6 +4194,8 @@ mod tests {
                     position: self.player,
                     player: true,
                     eye_height: self.player_eye,
+                    // The player model's hit box height.
+                    box_y: [0.0, 1.85],
                     ..Seen::default()
                 })
             }
@@ -3946,6 +4220,9 @@ mod tests {
             eye: case["npc_eye"].as_f64().unwrap(),
             player: v3(&case["player"]),
             player_eye: case["player_eye"].as_f64().unwrap(),
+            nav: (crate::walk::nav::INIT, 0.0, 0.0),
+            attacking: 0,
+            head: (0.0, 0.0),
         };
         let mut rng = Fixed(case["phase"].as_f64().unwrap_or(0.0));
         let mut brain = Brain::build(&role, &mut rng);
@@ -4027,6 +4304,9 @@ mod tests {
             }
             walk.steer(&env, &mut body, &mut head, dt as f64);
             w.npc = walk.position;
+            w.nav = (walk.nav, walk.nav_throttle, walk.nav_delta2);
+            w.head = (walk.head[0], walk.head[1]);
+            w.attacking = w.attacking.saturating_sub(1);
             lock -= dt;
             for a in w.log.0.drain(..) {
                 println!("{tick} anim {a}");
