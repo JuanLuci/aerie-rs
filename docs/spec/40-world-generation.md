@@ -192,6 +192,53 @@ a cell keeps the higher one. Block keys may carry a rotation
 (`|Yaw=90|Pitch=...|Roll=...`, quarter turns) or name a fluid
 (`fluid#NAME`, or `{"Block": ..., "Fluid": ...}`).
 
+## Caves
+
+Each zone's `Cave/Caves.json` lists cave types (ore veins are cave types
+too, from `Ores/`). Per chunk, every zone's types are visited in order
+(zones in id order, types in file order); for each, the entry points of its
+grid (`EntryPoints`, every cell's point, without the grid's distortion)
+within `MaximumSize` blocks of the chunk (or the grid spacing when absent)
+are tried: the point's column must be in that zone, pass the type's noise
+mask, and pass its `HeightThreshold` at the ground height (a curve value
+against a hash of the cell).
+
+A cave grows once per entry point, with a random generator seeded from a
+hash of the world seed and the entry cell (x, ground height, z): the start
+row (the ground, or `FixedEntryHeight`), then depth, yaw and pitch, then
+the entry node. Each node's children are tried in order (shuffled when the
+node limits its child count), each `Repeat` times with its `Chance`: pick a
+node type, check its height rule at the start, turn (`YawAdd`/`YawSet`,
+`PitchAdd`/`PitchSet`), make the shape, check the rule at its end, then
+grow its own children with one less depth (or `ChildrenLimit`). Shapes:
+
+- an empty line (moves the next node, carves nothing);
+- a pipe or a cylinder: a segment of a length along the direction, with a
+  radius at each end and in the middle (a child inherits its parent's end
+  radius unless told not to); pipes have round ends, cylinders flat ones;
+- an ellipsoid of three radii.
+
+The radius is scaled at each height by the type's `HeightRadiusFactor`.
+A range that is a single value takes no random draw; a picked list with one
+entry neither.
+
+Carving a chunk goes node by node (by node `Priority`, then growth order),
+each with a random generator seeded from the world seed and the node. In
+each column the node covers, from its bottom to its top (to the column's
+height, the topmost block light does not pass through, when the type is
+`SurfaceLimited`, the default; then only blocks, not air, are replaced),
+every cell inside the shape takes the node's `Filling` (air by default;
+below the type's `FluidLevel` that fluid instead) where the type's
+`BlockMask` lets it (a name also covers the block's state variants; `!`
+keeps, `*` matches anything). Then the node's covers: one row under the
+lowest cell carved (floor) or over the highest (ceiling), when that was the
+end of the shape, with density, height, noise and parent rules. Finally a
+surface cover left hanging above or below the carved cells is replaced by
+the filling.
+
+Cave writes have their own priorities: fillings replace everything but
+cave prefabs, cave covers replace cave fillings.
+
 ## In Aerie
 
 `crates/aerie-server/src/worldgen/`:
@@ -206,6 +253,7 @@ a cell keeps the higher one. Block keys may carry a rotation
   and the height.
 - `blocks.rs`: block and fluid names, layers, covers, water levels and the
   population of a chunk's columns.
+- `caves.rs`: cave types and nodes, growing caves, carving them.
 - `capture.rs`: reads the terrain of a probe capture, for comparisons.
 
 The generator is not yet used for the world players see (spec 08's terrain
@@ -215,6 +263,7 @@ stays until the block layers are done). It can be queried:
 aerie-server worldgen --assets Assets.zip --seed SEED cols X0 Z0 X1 Z1 [STEP]
 aerie-server worldgen --assets Assets.zip --seed SEED heights CAPTURE
 aerie-server worldgen --assets Assets.zip --seed SEED blocks CX CZ
+aerie-server worldgen --assets Assets.zip --seed SEED caves CAPTURE CX CZ
 aerie-server worldgen --assets Assets.zip --seed SEED compare CAPTURE
 aerie-server worldgen --assets Assets.zip captured CAPTURE CX CZ
 aerie-server worldgen noise < lines      # noise KIND SEED X Y [Z] per line
@@ -224,8 +273,10 @@ aerie-server worldgen noise < lines      # noise KIND SEED X Y [Z] per line
 numbers as the bits of the floating point value); `heights` prints, for
 every column of a capture's chunks, the height and the official blocks at
 and above it. `blocks` prints a chunk after block population, one line per
-column as runs `from-to=Block[@rotation][+Fluid]`; `captured` prints a
-captured chunk the same way; `compare` counts equal and different cells
+column as runs `from-to=Block[@rotation][+Fluid]`; `caves` prints it
+with the caves carved too (the capture gives block properties: what light
+passes through, what needs support); `captured` prints a captured chunk the
+same way; `compare` counts equal and different cells
 over every complete chunk of a capture and lists the most frequent
 differences.
 
@@ -233,7 +284,11 @@ differences.
 
 In the order they will be done, each compared block for block:
 
-1. Caves (they carve the filling, place ores and their own covers).
+1. The rest of the caves: those built from prefab pieces (most of the
+   shallow, deep and volcanic caves, dungeons, mineshafts), distorted
+   shapes, biome masks and entries in another zone's folder (these types are
+   skipped for now, about 94 of 229), and the prefabs caves place
+   (stalactites, crystals, ores in some caves).
 2. Prefabs (trees, rocks, ruins) and unique prefabs (the spawn); spawn
    point.
 3. Water and other fluids (after caves and prefabs: they fill what is
@@ -275,3 +330,12 @@ The capture above, after block population: 13,902,243 of 14,745,600 cells
 (94.3%) equal. The official server's full generation of two of its chunks
 equals the capture, so the rest is what caves and prefabs add: open cave
 cells, ores, cave floors and stalactites, trees and the spawn's ruins.
+
+Caves (same seeds): the 135 cave types Aerie builds (every ore vein, the
+mountain, plateau, surface and caldera caves) over the 126 chunks above,
+against the official generator's block population followed by those same
+cave types (cave prefabs left out on both sides): every cell equal. The
+caves changed 63,290 of the 122,880 columns of the random chunks. On the
+capture, with these caves: 14,010,437 cells (95.0%) equal; the ores are
+all in place, and what is left is the prefab caves, cave prefabs and the
+surface prefabs.

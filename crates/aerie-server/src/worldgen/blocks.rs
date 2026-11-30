@@ -137,7 +137,7 @@ fn parse_cell(v: &Value) -> Result<Cell> {
 }
 
 /// A list of blocks: one value or an array of them.
-fn parse_cells(v: &Value) -> Result<Vec<Cell>> {
+pub fn parse_cells(v: &Value) -> Result<Vec<Cell>> {
     match v {
         Value::Null => Ok(vec![]),
         Value::Array(a) => a.iter().map(parse_cell).collect(),
@@ -154,7 +154,7 @@ pub enum Mask {
 }
 
 impl Mask {
-    fn read(seed: SeedPath, n: Option<&Node>) -> Result<Mask> {
+    pub fn read(seed: SeedPath, n: Option<&Node>) -> Result<Mask> {
         let Some(n) = n else {
             return Ok(Mask::Always);
         };
@@ -641,6 +641,75 @@ impl Chunk {
         self.priority[i] = prio;
         self.cells[i].fluid = fluid;
         true
+    }
+}
+
+impl Chunk {
+    pub fn prio(&self, x: usize, y: i32, z: usize) -> u8 {
+        self.priority[at(x, y, z)] & 31
+    }
+
+    /// The cave writing rule: cave fill does not replace what a cave
+    /// prefab put (8), cave covers may replace cave fill.
+    fn cave_rule(&mut self, x: usize, y: i32, z: usize, prio: u8) -> Option<usize> {
+        if !(0..HEIGHT as i32).contains(&y) {
+            return None;
+        }
+        let i = at(x, y, z);
+        let old = self.priority[i] & 31;
+        let current = if old == 8 && prio == 6 {
+            6
+        } else if old == 6 && prio == 5 {
+            5
+        } else {
+            old
+        };
+        if prio < current {
+            return None;
+        }
+        self.priority[i] = if old == 8 && prio == 6 { 8 } else { prio };
+        Some(i)
+    }
+
+    pub fn set_block_cave(&mut self, x: usize, y: i32, z: usize, prio: u8, c: Cell) -> bool {
+        let Some(i) = self.cave_rule(x, y, z, prio) else {
+            return false;
+        };
+        self.cells[i].block = c.block;
+        self.cells[i].rotation = c.rotation;
+        true
+    }
+
+    pub fn set_fluid_cave(&mut self, x: usize, y: i32, z: usize, prio: u8, fluid: u16) -> bool {
+        let Some(i) = self.cave_rule(x, y, z, prio) else {
+            return false;
+        };
+        self.cells[i].fluid = fluid;
+        true
+    }
+
+    /// Writes a cell whatever was there.
+    pub fn override_cell(&mut self, x: usize, y: i32, z: usize, prio: u8, c: Cell) {
+        if !(0..HEIGHT as i32).contains(&y) {
+            return;
+        }
+        let i = at(x, y, z);
+        self.priority[i] = prio;
+        self.cells[i] = c;
+    }
+
+    /// The topmost row holding a block light does not pass through (0 if
+    /// none).
+    pub fn height(&self, x: usize, z: usize, info: &dyn super::caves::BlockInfo) -> i32 {
+        let mut y = HEIGHT as i32 - 1;
+        while y > 0 {
+            let b = self.cells[at(x, y, z)].block;
+            if b != 0 && !info.transparent(b) {
+                break;
+            }
+            y -= 1;
+        }
+        y
     }
 }
 

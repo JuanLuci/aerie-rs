@@ -744,6 +744,52 @@ impl Grid {
         }
     }
 
+    /// The points of the cells in `cells` (x0, y0, x1, y1) that the rules
+    /// keep; a hexagonal grid keeps only those inside `bounds`.
+    pub fn collect(
+        &self,
+        seed: i32,
+        cells: (i32, i32, i32, i32),
+        bounds: (f64, f64, f64, f64),
+        pts: &Points,
+        f: &mut impl FnMut(f64, f64),
+    ) {
+        let (x0, y0, x1, y1) = cells;
+        match self {
+            Grid::Hex => {
+                let (x0, y0, x1, y1) = (x0 - 1, y0 - 1, x1 + 1, y1 + 1);
+                let height = y1 - y0;
+                let width = x1 - x0 + (height >> 1);
+                for dy in 0..=height {
+                    let cy = y0 + dy;
+                    let start = x0 - (dy >> 1);
+                    for dx in 0..=width {
+                        let cx = start + dx;
+                        let (h, p) = self.point2(seed, cx, cy, pts);
+                        if p[0] >= bounds.0
+                            && p[0] <= bounds.2
+                            && p[1] >= bounds.1
+                            && p[1] <= bounds.3
+                            && pts.keeps(h, cx, cy)
+                        {
+                            f(p[0] / hex_scale(), p[1] / hex_scale());
+                        }
+                    }
+                }
+            }
+            _ => {
+                for cy in y0..=y1 {
+                    for cx in x0..=x1 {
+                        let (h, p) = self.point2(seed, cx, cy, pts);
+                        if pts.keeps(h, cx, cy) {
+                            f(p[0], p[1]);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
     fn visit3(
         &self,
         seed: i32,

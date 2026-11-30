@@ -195,6 +195,15 @@ impl Lcg {
         (self.seed as u64 >> (48 - bits)) as i32
     }
 
+    pub fn next_float(&mut self) -> f32 {
+        self.next(24) as f32 / (1 << 24) as f32
+    }
+
+    /// A full 32-bit value.
+    pub fn next_i32(&mut self) -> i32 {
+        self.next(32)
+    }
+
     pub fn next_double(&mut self) -> f64 {
         let hi = (self.next(26) as i64) << 27;
         let lo = self.next(27) as i64;

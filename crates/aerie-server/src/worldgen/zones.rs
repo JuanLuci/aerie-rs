@@ -87,6 +87,50 @@ impl PointGen {
         })
     }
 
+    /// The spacing of the points (1 over the scale).
+    pub fn interval(&self) -> f64 {
+        1.0 / self.scale.unwrap_or(1.0)
+    }
+
+    #[cfg(test)]
+    pub fn empty() -> PointGen {
+        PointGen {
+            off: 0,
+            grid: Grid::Square,
+            points: Points::plain(super::noise::Metric::Euclidean),
+            scale: None,
+            warp: None,
+            offset: None,
+            rotate: None,
+        }
+    }
+
+    /// The points of every cell over a rectangle (cells cut by its edge
+    /// included on a square grid), in cell order, as `f(x, y)`. Distortion
+    /// and rotation do not apply here.
+    pub fn collect(
+        &self,
+        seed: i32,
+        min: (f64, f64),
+        max: (f64, f64),
+        mut f: impl FnMut(f64, f64),
+    ) {
+        let s = self.scale.unwrap_or(1.0);
+        let (min_x, min_y) = (self.grid.scale(min.0 * s), self.grid.scale(min.1 * s));
+        let (max_x, max_y) = (self.grid.scale(max.0 * s), self.grid.scale(max.1 * s));
+        let (x0, y0) = self.grid.cell2(min_x, min_y);
+        let (x1, y1) = self.grid.cell2(max_x, max_y);
+        let seed = seed.wrapping_add(self.off);
+        let mut out = |x: f64, y: f64| f(x / s, y / s);
+        self.grid.collect(
+            seed,
+            (x0, y0, x1, y1),
+            (min_x, min_y, max_x, max_y),
+            &self.points,
+            &mut out,
+        );
+    }
+
     /// The nearest point to (x, y) (distance as the generator reports it:
     /// squared unless scaled).
     pub fn nearest2(&self, seed: i32, x: f64, y: f64) -> Found {
@@ -490,6 +534,8 @@ impl Zone {
 
 /// The world's generator: climate, zones and biomes.
 pub struct Generator {
+    /// The cave types of every zone, with the caves grown so far.
+    pub caves: std::cell::RefCell<Option<super::caves::Caves>>,
     pub climate: Climate,
     pub zones: Vec<Zone>,
     /// Zones by mask colour.
@@ -584,11 +630,21 @@ impl Generator {
                 .ok_or_else(|| anyhow!("zone {} not found", u.zone))?;
             colors.insert(u.color, vec![z]);
         }
+        let mut names = super::caves::Names::default();
+        let mut caves = Vec::new();
+        for z in &zones {
+            let s = zones_seed.append_str(&format!(".Zone-{}", z.name));
+            caves.push(
+                super::caves::read_zone(src, s, &z.name, &mut names)
+                    .with_context(|| format!("caves of {}", z.name))?,
+            );
+        }
         let grid = PointGen::read(
             root.append(SALT_ZONE_GRID),
             &zones_json.req("GridGenerator")?,
         )?;
         Ok(Generator {
+            caves: std::cell::RefCell::new(Some(super::caves::Caves::new(caves))),
             climate,
             zones,
             colors,
