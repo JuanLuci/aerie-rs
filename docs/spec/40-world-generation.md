@@ -152,6 +152,46 @@ the biomes' curves (each curve with the noise value of the first column
 where that biome was met). The ground is the highest row whose threshold is
 above the noise, or exactly 1.
 
+## Block columns
+
+Within a chunk (32 x 32 columns, rows 0..319), each column is built from
+its own biome and the averaging above:
+
+1. **Filling.** From the highest row any biome around could reach
+   (largest top of their curves) down to the lowest row any could leave
+   open, a row is solid where the averaged threshold is above the averaged
+   noise (or full). Solid rows get the biome's `Layers.Default` block. The
+   top of each run of solid rows is a *surface* (an overhang gives two);
+   when the lowest row checked is open, the row below it counts as a
+   surface too. Everything below is filled.
+2. **Static layers** (`Layers.Static`, in order): a layer applies where its
+   noise mask passes, with the first entry whose own mask passes. From the
+   entry's `Max` row (a range picked along `MaxNoise`) downwards, its blocks
+   repaint solid cells, each block repeated its count (`Repeat`, along
+   `RepeatNoise`); the last block continues down to `Min`. Reaching `Min`
+   inside the list ends all static layers of the column.
+3. **Dynamic layers** (`Layers.Dynamic`), for each surface: starting at the
+   surface (moved by the layer's `Offset`), the active entry's blocks are
+   painted downwards, each its count of times; meeting an open cell at or
+   below the surface stops all dynamic layers for that surface. A positive
+   offset raises the surface.
+4. **Covers**, one row above each surface: for each cover in order, its
+   parent blocks (the block and fluid below), then a random draw against
+   its `Density` and its noise mask, then its `HeightThreshold` curve (a
+   value between 0 and 1 is compared with another random draw), then a
+   weighted random pick among its `Type` blocks (no draw when there is one),
+   placed at its `Offset`. Covers marked `OnWater` are tried first, on top
+   of each water level of the biome. One random sequence serves the whole
+   chunk, seeded from a hash of the world seed and the chunk position, and
+   columns go x by x, z by z, so every draw must happen exactly as on the
+   official server.
+
+A range without its noise takes its middle (a missing noise reads 0.5).
+Writes carry a priority (filling, layers, covers; later stages use more):
+a cell keeps the higher one. Block keys may carry a rotation
+(`|Yaw=90|Pitch=...|Roll=...`, quarter turns) or name a fluid
+(`fluid#NAME`, or `{"Block": ..., "Fluid": ...}`).
+
 ## In Aerie
 
 `crates/aerie-server/src/worldgen/`:
@@ -164,6 +204,8 @@ above the noise, or exactly 1.
 - `climate.rs`: the chart, its fade, ground kinds, unique zone search.
 - `zones.rs`: zones, biomes, custom biomes, height curves, the averaging
   and the height.
+- `blocks.rs`: block and fluid names, layers, covers, water levels and the
+  population of a chunk's columns.
 - `capture.rs`: reads the terrain of a probe capture, for comparisons.
 
 The generator is not yet used for the world players see (spec 08's terrain
@@ -172,27 +214,32 @@ stays until the block layers are done). It can be queried:
 ```text
 aerie-server worldgen --assets Assets.zip --seed SEED cols X0 Z0 X1 Z1 [STEP]
 aerie-server worldgen --assets Assets.zip --seed SEED heights CAPTURE
+aerie-server worldgen --assets Assets.zip --seed SEED blocks CX CZ
+aerie-server worldgen --assets Assets.zip --seed SEED compare CAPTURE
+aerie-server worldgen --assets Assets.zip captured CAPTURE CX CZ
 aerie-server worldgen noise < lines      # noise KIND SEED X Y [Z] per line
 ```
 
 `cols` prints `x z zone biome noise border height` per column (the two
 numbers as the bits of the floating point value); `heights` prints, for
 every column of a capture's chunks, the height and the official blocks at
-and above it.
+and above it. `blocks` prints a chunk after block population, one line per
+column as runs `from-to=Block[@rotation][+Fluid]`; `captured` prints a
+captured chunk the same way; `compare` counts equal and different cells
+over every complete chunk of a capture and lists the most frequent
+differences.
 
 ## Not done yet
 
 In the order they will be done, each compared block for block:
 
-1. Block columns: the filling up to the height (and in the gaps of
-   overhangs), static and dynamic layers, then covers (plants, rubble) with
-   the per-chunk random sequence.
-2. Water and other fluids.
-3. Caves.
-4. Prefabs (trees, rocks, ruins) and unique prefabs (the spawn); spawn
+1. Caves (they carve the filling, place ores and their own covers).
+2. Prefabs (trees, rocks, ruins) and unique prefabs (the spawn); spawn
    point.
-5. Tints and environments.
-6. Using it for the world (replacing the placeholder terrain), with the
+3. Water and other fluids (after caves and prefabs: they fill what is
+   still open below each biome's water level).
+4. Tints and environments.
+5. Using it for the world (replacing the placeholder terrain), with the
    chunk storage of #18.
 
 Known detail: inside a unique zone the official server reports, as border
@@ -217,3 +264,14 @@ values the official generator gives for the same columns:
   in 45,055 of 46,080 columns. In the other 1,025 a prefab (tree trunks,
   boulders, the spawn's quartzite ruins) stands on or replaces the ground,
   or the column is open (caves and prefabs are not done yet).
+
+Block population (seeds −4084405 and 12345): 126 chunks (6 chosen, 120
+at random positions within 8,000 blocks of the origin, all zones), built
+by the official generator's block population alone: every cell equal,
+block, rotation and fluid (186 different blocks, water and lava among the
+fluids).
+
+The capture above, after block population: 13,902,243 of 14,745,600 cells
+(94.3%) equal. The official server's full generation of two of its chunks
+equals the capture, so the rest is what caves and prefabs add: open cave
+cells, ores, cave floors and stalactites, trees and the spawn's ruins.

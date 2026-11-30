@@ -147,7 +147,7 @@ pub enum Curve {
 }
 
 impl Curve {
-    fn read(seed: SeedPath, n: &Node) -> Result<Curve> {
+    pub fn read(seed: SeedPath, n: &Node) -> Result<Curve> {
         let n = Node::new(n.src, &n.v)?;
         let seed = seed.append(SALT_THRESHOLD);
         if n.has("Thresholds") {
@@ -363,6 +363,7 @@ pub struct Biome {
     pub heightmap: Prop,
     pub fade: Fade,
     pub weight: f64,
+    pub blocks: super::blocks::BiomeBlocks,
     /// Squared distance within which neighbours count when averaging.
     pub radius: i32,
 }
@@ -425,6 +426,7 @@ impl Biome {
             heightmap,
             fade,
             weight: n.f64_or("Weight", 1.0)?,
+            blocks: super::blocks::BiomeBlocks::read(seed, n).context("blocks")?,
             radius: 5,
         })
     }
@@ -832,6 +834,14 @@ impl Mix {
             count += e.count;
         }
         n / count as f64
+    }
+
+    pub fn lowest(&self, wg: &Generator) -> i32 {
+        let mut l = HEIGHT as i32;
+        for e in &self.entries {
+            l = l.min(wg.zones[e.zone].biomes[e.biome].curve.lowest_non_one());
+        }
+        l
     }
 
     pub fn highest(&self, wg: &Generator) -> i32 {

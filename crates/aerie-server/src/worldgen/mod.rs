@@ -1,11 +1,13 @@
 //! The official world generator, rebuilt from the generation data in the
 //! player's assets (spec 40). So far: the random numbers and noises, the
-//! climate and zone map, biomes and the terrain height of every column.
+//! climate and zone map, biomes, the terrain height of every column, and
+//! block population (filling, layers, covers).
 
-// Solid (3D) noise and a few helpers are only used by the block layers,
-// the next step of spec 40.
+// Solid (3D) noise and a few helpers are only used by caves and ores,
+// the next steps of spec 40.
 #![allow(dead_code)]
 
+pub mod blocks;
 pub mod capture;
 pub mod climate;
 pub mod java;
@@ -88,6 +90,49 @@ impl World {
 
     pub fn biome_name(&self, c: &Column) -> &str {
         &self.wg.biome(c).name
+    }
+
+    /// The blocks of chunk (cx, cz) after block population (filling,
+    /// layers, covers).
+    pub fn chunk_blocks(&mut self, cx: i32, cz: i32) -> Result<blocks::Chunk> {
+        let mut mixes = Vec::with_capacity(32 * 32);
+        let mut cols = Vec::with_capacity(32 * 32);
+        for lx in 0..32 {
+            for lz in 0..32 {
+                let (x, z) = (cx * 32 + lx, cz * 32 + lz);
+                mixes.push(self.mix(x, z)?);
+                cols.push(self.column(x, z)?);
+            }
+        }
+        let wg = &self.gen_ref();
+        let seed = self.seeded.seed;
+        let mut out = blocks::Chunk::new();
+        blocks::populate(
+            seed,
+            cx,
+            cz,
+            &mut out,
+            |lx, lz| {
+                let i = lx * 32 + lz;
+                let m = &mixes[i];
+                blocks::ColumnPlan {
+                    blocks: &wg.biome(&cols[i]).blocks,
+                    x: cx * 32 + lx as i32,
+                    z: cz * 32 + lz as i32,
+                    noise: m.noise(),
+                    lowest: m.lowest(wg),
+                    highest: m.highest(wg),
+                }
+            },
+            |lx, lz, y| {
+                mixes[lx * 32 + lz].threshold(wg, seed, cx * 32 + lx as i32, cz * 32 + lz as i32, y)
+            },
+        );
+        Ok(out)
+    }
+
+    fn gen_ref(&self) -> &Generator {
+        &self.wg
     }
 
     /// Forgets remembered columns (they take memory).
@@ -175,6 +220,105 @@ pub fn cli(args: &[String]) -> Result<()> {
                     w.forget();
                 }
                 x += step;
+            }
+        }
+        Some("blocks") => {
+            let n: Vec<i32> = rest[1..]
+                .iter()
+                .map(|s| s.parse())
+                .collect::<Result<_, _>>()?;
+            if n.len() < 2 {
+                bail!("blocks CX CZ");
+            }
+            let c = w.chunk_blocks(n[0], n[1])?;
+            for l in blocks::describe(&c) {
+                println!("{l}");
+            }
+        }
+        Some("layers") => {
+            let n: Vec<i32> = rest[1..]
+                .iter()
+                .map(|s| s.parse())
+                .collect::<Result<_, _>>()?;
+            let (x, z) = (n[0], n[1]);
+            let c = w.column(x, z)?;
+            let s = w.seed();
+            for l in blocks::debug_layers(&w.wg.biome(&c).blocks, s, x, z) {
+                println!("{l}");
+            }
+        }
+        Some("compare") => {
+            // Blocks of every complete chunk of a capture against ours:
+            // totals, then the most frequent differences (ours -> theirs).
+            let dir = rest
+                .get(1)
+                .ok_or_else(|| anyhow::anyhow!("compare CAPTURE"))?;
+            let cap = capture::Captured::read(Path::new(dir))?;
+            let (mut same, mut differ) = (0u64, 0u64);
+            let mut pairs: HashMap<(String, String), u64> = HashMap::new();
+            let chunks = cap.columns();
+            for &(cx, cz) in &chunks {
+                let c = w.chunk_blocks(cx, cz)?;
+                for lx in 0..32 {
+                    for lz in 0..32 {
+                        for y in 0..zones::HEIGHT as i32 {
+                            let ours = blocks::block_name(c.get(lx, y, lz).block);
+                            let theirs = cap.name(
+                                cap.block(cx * 32 + lx as i32, y, cz * 32 + lz as i32)
+                                    .unwrap_or(0),
+                            );
+                            let theirs = if theirs.is_empty() { "Empty" } else { theirs };
+                            if ours == theirs {
+                                same += 1;
+                            } else {
+                                differ += 1;
+                                *pairs.entry((ours, theirs.to_string())).or_default() += 1;
+                            }
+                        }
+                    }
+                }
+                w.forget();
+            }
+            println!(
+                "{} chunks, {same} cells equal, {differ} differ",
+                chunks.len()
+            );
+            let mut v: Vec<_> = pairs.into_iter().collect();
+            v.sort_by(|a, b| b.1.cmp(&a.1));
+            for ((a, b), n) in v.iter().take(40) {
+                println!("{n:>8} {a} -> {b}");
+            }
+        }
+        Some("captured") => {
+            // A captured chunk in the same form as `blocks`.
+            let dir = rest
+                .get(1)
+                .ok_or_else(|| anyhow::anyhow!("captured CAPTURE CX CZ"))?;
+            let n: Vec<i32> = rest[2..]
+                .iter()
+                .map(|s| s.parse())
+                .collect::<Result<_, _>>()?;
+            let cap = capture::Captured::read(Path::new(dir))?;
+            let mut c = blocks::Chunk::new();
+            for lx in 0..32 {
+                for lz in 0..32 {
+                    for y in 0..zones::HEIGHT as i32 {
+                        let id = cap
+                            .block(n[0] * 32 + lx as i32, y, n[1] * 32 + lz as i32)
+                            .unwrap_or(0);
+                        let name = cap.name(id);
+                        if id != 0 && !name.is_empty() && name != "Empty" {
+                            let cell = blocks::Cell {
+                                block: blocks::block_id(name),
+                                ..Default::default()
+                            };
+                            c.set_block(lx, y, lz, 0, cell);
+                        }
+                    }
+                }
+            }
+            for l in blocks::describe(&c) {
+                println!("{l}");
             }
         }
         Some("heights") => {
