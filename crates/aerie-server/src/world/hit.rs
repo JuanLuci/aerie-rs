@@ -75,7 +75,7 @@ impl Hub {
         let a = damage::resisted(
             book,
             &d.cause,
-            d.amount,
+            d.amount * d.guarded,
             &pieces,
             penalties,
             self.gather.broken_weapon_penalty,
@@ -327,7 +327,7 @@ impl Hub {
             let angle = d.hit.as_deref().and_then(|h| {
                 let at = h.at?;
                 let a = crate::trig::atan2((h.from[0] - at[0]) as f32, (h.from[2] - at[2]) as f32);
-                Some(wrap_angle(a - h.yaw).to_degrees())
+                Some(damage::wrap_angle(a - h.yaw).to_degrees())
             });
             let color = book
                 .text_color(&d.cause)
@@ -416,6 +416,7 @@ impl Hub {
         };
         if let Some(e) = g.players.get_mut(&id) {
             let who = StatWho {
+                wielding: self.wielding_of(e),
                 creative: e.creative,
                 sprinting: e.sprinting,
                 gliding: e.gliding,
@@ -532,26 +533,13 @@ impl Hub {
 /// A creature as effect conditions ask about it.
 fn npc_who(c: &crate::npc::Npc) -> StatWho {
     StatWho {
+        wielding: None,
         creative: false,
         sprinting: false,
         gliding: false,
         alive: c.corpse.is_none(),
         since_damage: None,
     }
-}
-
-/// An angle brought within (-π, π] (in single precision, as the official
-/// maths does).
-fn wrap_angle(a: f32) -> f32 {
-    let tau = std::f64::consts::TAU as f32;
-    let pi = std::f64::consts::PI as f32;
-    let mut a = a % tau;
-    if a <= -pi {
-        a += tau;
-    } else if a > pi {
-        a -= tau;
-    }
-    a
 }
 
 /// A hit's knockback on its way: from the step's knockback, the attacker

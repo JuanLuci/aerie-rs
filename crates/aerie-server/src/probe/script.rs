@@ -63,6 +63,9 @@ pub enum Step {
     Attack {
         players: bool,
     },
+    /// The secondary interaction of what the probe holds (a guard), held
+    /// for some seconds.
+    Block(f32),
     Act(i32, i32),
     Move {
         from: (i32, i32),
@@ -177,6 +180,7 @@ pub fn parse_line(text: &str) -> Result<Option<Step>> {
                 Some(x) => bail!("attack [creature|player], not `{x}`"),
             },
         },
+        "block" => Step::Block(nums(&w, 1, "block SECS")?[0]),
         "act" => {
             if w.len() < 2 {
                 bail!("act SECTION KIND");
@@ -502,6 +506,7 @@ impl Run {
                     self.send(packet(id::INTERACTION_CHAINS, &m)?)?;
                 }
                 Step::Attack { players } => self.attack(*players).await?,
+                Step::Block(secs) => self.block(*secs).await?,
                 Step::Act(section, kind) => self.send(packet(
                     id::INVENTORY_ACTION,
                     &proto::InventoryAction {
@@ -612,6 +617,23 @@ impl Run {
         )?)?;
         probe
             .attack(&book, chain_id, |m| {
+                self.send(packet(id::INTERACTION_CHAINS, &m)?)
+            })
+            .await
+    }
+
+    /// Holds the secondary interaction of what it holds (a guard) for
+    /// `secs` seconds, sending the states a client sends.
+    async fn block(&self, secs: f32) -> Result<()> {
+        use super::client;
+        let (book, mut probe, chain_id) = {
+            let mut s = self.state.lock().unwrap();
+            let chain_id = s.next_chain;
+            s.next_chain += 1;
+            (client::book(&s)?, client::Probe::new(&mut s)?, chain_id)
+        };
+        probe
+            .hold_secondary(&book, secs, chain_id, |m| {
                 self.send(packet(id::INTERACTION_CHAINS, &m)?)
             })
             .await
@@ -860,6 +882,7 @@ mod tests {
              slot 2\n\
              use 1 79 -3 up\n\
              attack\n\
+             block 2.5\n\
              act window1 sort\n\
              act -2 take_all\n\
              move hotbar 0 5 1 3\n\
@@ -881,20 +904,21 @@ mod tests {
              sleep 0.5\n",
         )
         .unwrap();
-        assert_eq!(s.len(), 26);
+        assert_eq!(s.len(), 27);
         assert!(matches!(s[5].step, Step::Use([1, 79, -3], 1)));
         assert!(matches!(s[6].step, Step::Attack { players: false }));
-        assert!(matches!(s[8].step, Step::Act(-2, 0)));
+        assert!(matches!(s[7].step, Step::Block(t) if t == 2.5));
+        assert!(matches!(s[9].step, Step::Act(-2, 0)));
         assert!(matches!(
-            s[9].step,
+            s[10].step,
             Step::Move {
                 from: (-1, 0),
                 quantity: 5,
                 to: (1, 3)
             }
         ));
-        assert!(matches!(s[14].step, Step::Wait(Wait::Window, t) if t == 3.0));
-        assert!(matches!(&s[15].step, Step::Wait(Wait::Chat(Some(t)), _) if t == "Hello"));
+        assert!(matches!(s[15].step, Step::Wait(Wait::Window, t) if t == 3.0));
+        assert!(matches!(&s[16].step, Step::Wait(Wait::Chat(Some(t)), _) if t == "Hello"));
         assert!(parse("jump").is_err());
         assert!(parse("goto 1 2").is_err());
     }

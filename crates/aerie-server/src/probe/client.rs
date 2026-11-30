@@ -15,6 +15,7 @@ use crate::chains::{self, Ctx, Host, Move, PlaceRequest, Pos};
 use crate::hitzone::{Aabb, Body, Cell, Pose, Scene};
 
 const PRIMARY: i32 = 0;
+const SECONDARY: i32 = 1;
 /// The eye height of the default player model, when the probe's own model
 /// was not seen.
 const EYE: f32 = 1.6;
@@ -154,15 +155,41 @@ impl Probe {
         &mut self,
         book: &chains::Book,
         chain_id: i32,
+        send: impl FnMut(proto::SyncInteractionChains) -> Result<()>,
+    ) -> Result<()> {
+        self.run(book, PRIMARY, 0.0, chain_id, send).await
+    }
+
+    /// The secondary interaction of what the probe holds (a guard), the
+    /// button held `secs` seconds, then let go.
+    pub async fn hold_secondary(
+        &mut self,
+        book: &chains::Book,
+        secs: f32,
+        chain_id: i32,
+        send: impl FnMut(proto::SyncInteractionChains) -> Result<()>,
+    ) -> Result<()> {
+        self.run(book, SECONDARY, secs, chain_id, send).await
+    }
+
+    /// A chain of an interaction type run as a client runs it, the button
+    /// held `hold` seconds.
+    async fn run(
+        &mut self,
+        book: &chains::Book,
+        ty: i32,
+        hold: f32,
+        chain_id: i32,
         mut send: impl FnMut(proto::SyncInteractionChains) -> Result<()>,
     ) -> Result<()> {
-        let ty = proto::InteractionType(PRIMARY);
+        let ty = proto::InteractionType(ty);
         let root = book
             .held_root(self.held.as_deref(), ty)
             .or_else(|| book.held_root(None, ty))
-            .context("attack: nothing to attack with")?;
+            .context("nothing to run for that interaction type")?;
         let mut m = chains::Manager::default();
         m.act_as_client = true;
+        m.holding = hold > 0.0;
         let ctx = Ctx {
             section: -1,
             slot: self.slot,
@@ -178,7 +205,11 @@ impl Probe {
         m.start_local(ty, ctx, root, data);
         let dt = 1.0 / 30.0;
         let mut first = true;
-        for _ in 0..300 {
+        let ticks = ((hold + 10.0) / dt) as u32;
+        for t in 0..ticks {
+            if t as f32 * dt >= hold {
+                m.holding = false;
+            }
             m.tick(book, self, dt);
             if let Some(mut p) = m.take_packet() {
                 // The runner numbers its chain its own way.

@@ -296,7 +296,7 @@ impl crate::chains::Host for NpcHost<'_> {
 
     /// A creature's damage step hits its chain's target, the creature
     /// being the attacker.
-    fn damage_entity(&mut self, damage: &serde_json::Value, ctx: &Ctx) -> bool {
+    fn damage_entity(&mut self, damage: &serde_json::Value, ctx: &Ctx) -> usize {
         self.hub.melee(self.g, self.nid, damage, ctx, self.out)
     }
 

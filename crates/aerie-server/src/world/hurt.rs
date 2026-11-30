@@ -12,6 +12,12 @@ use crate::messages::Msg;
 const KILL_FEED_MESSAGE: u32 = 213;
 pub(super) const CAMERA_SHAKE_EFFECT: u32 = 281;
 
+/// How a damage step ended (the branch its chain takes): the target could
+/// not be hit, it was hit, the hit was blocked.
+pub(super) const MISSED: usize = 0;
+pub(super) const LANDED: usize = 1;
+pub(super) const BLOCKED: usize = 2;
+
 /// Packets made while the world is locked, sent once it is not.
 type Sends = Vec<(i32, Packet)>;
 
@@ -365,9 +371,17 @@ impl Hub {
             e.stats
                 .set(&self.stat_types, h, 0.0, crate::stats::Predictable::None);
         }
-        if e.effects.clear(&self.effects) {
+        // Its effects end once the tick's chains ran (an effect the
+        // killing hit put on is listed, then taken away), at once outside
+        // a tick.
+        if g.in_tick {
+            g.dead_players.push(pid);
+        } else if e.effects.clear(&self.effects) {
             e.mods_dirty = true;
         }
+        let Some(e) = g.players.get_mut(&pid) else {
+            return;
+        };
         let show_data = !e.creative;
         let lost = if show_data {
             self.death_losses(e)
@@ -597,6 +611,14 @@ impl Hub {
         }
         // Knockbacks of the tick's hits.
         self.pushes_step(g, dt, &mut sends);
+        // Players that died this tick: their effects end.
+        for pid in std::mem::take(&mut g.dead_players) {
+            if let Some(e) = g.players.get_mut(&pid)
+                && e.effects.clear(&self.effects)
+            {
+                e.mods_dirty = true;
+            }
+        }
         // Creatures that died this tick: their effects end (each its own
         // way), their death animation plays.
         for (nid, ids) in std::mem::take(&mut g.npc_deaths) {
@@ -750,8 +772,10 @@ impl Hub {
     /// hit carries the step's effects (particles, sound, camera effect);
     /// the target takes the step's knockback unless the hit was refused
     /// outright; each hit that lands with a cause that wears things wears
-    /// a player's held weapon. False when the target cannot be hit at all:
-    /// none, the attacker itself, gone, dead, or invulnerable.
+    /// a player's held weapon; a player's guard reduces it (and its
+    /// knockback) and may block it. The branch the step takes: `MISSED`
+    /// when the target cannot be hit at all (none, the attacker itself,
+    /// gone, dead, invulnerable), `BLOCKED`, else `LANDED`.
     pub(super) fn melee(
         &self,
         g: &mut Inner,
@@ -759,9 +783,9 @@ impl Hub {
         v: &serde_json::Value,
         ctx: &crate::chains::Ctx,
         out: &mut super::Outgoing,
-    ) -> bool {
+    ) -> usize {
         let Some(target) = ctx.target_entity.filter(|t| *t != pid) else {
-            return false;
+            return MISSED;
         };
         let untouchable = match (g.players.get(&target), g.npcs.get(&target)) {
             (Some(e), _) => e.life.dead.is_some() || e.creative,
@@ -769,17 +793,17 @@ impl Hub {
             (None, None) => true,
         };
         if untouchable {
-            return false;
+            return MISSED;
         }
         if self.spares(g, target, pid, ctx.friendly) {
-            return true;
+            return LANDED;
         }
         let calc = &v["Calculator"];
         let Some(base) = calc
             .get("BaseDamage")
             .and_then(serde_json::Value::as_object)
         else {
-            return true;
+            return LANDED;
         };
         let per_second = calc.get("Type").and_then(serde_json::Value::as_str) == Some("Dps");
         let run_time = v["RunTime"].as_f64().unwrap_or(0.0) as f32;
@@ -852,6 +876,25 @@ impl Hub {
             _ => None,
         };
         let target_armor = self.worn(g, target);
+        // A player holding a guard (a wielding step) against an entity
+        // that stands somewhere.
+        let guard = g
+            .players
+            .get(&target)
+            .and_then(|e| e.chains.wielding(&self.chains))
+            .cloned()
+            .zip(self.standing(g, pid))
+            .zip(g.players.get(&target).and_then(|e| {
+                let p = e.position.as_ref()?;
+                Some(([p.x, p.y, p.z], e.body.as_ref().map_or(0.0, |b| b.yaw)))
+            }));
+        let blocked_fx = guard.as_ref().and_then(|((g, _), _)| {
+            g.get("BlockedEffects")
+                .filter(|b| b.is_object())
+                .map(damage::HitEffects::parse)
+        });
+        let mut blocked_any = false;
+        let mut landed_any = false;
         let mut sends = Sends::new();
         let mut wears = 0;
         let mut first = true;
@@ -866,6 +909,7 @@ impl Hub {
             if broken_weapon && cause == "Physical" {
                 a *= (1.0 - self.gather.broken_weapon_penalty) as f32;
             }
+            let initial = a;
             a = (a + add) * factor.max(0.0);
             let mut d = Damage::new(Source::Entity(pid), cause, a);
             let is_first = std::mem::take(&mut first);
@@ -875,6 +919,27 @@ impl Hub {
                 }
                 d.hit = Some(Box::new(h));
             }
+            let guarded = guard
+                .as_ref()
+                .map(|((g, (from, _)), (at, yaw))| damage::guard(g, cause, *from, *at, *yaw));
+            let blocked = guarded.as_ref().is_some_and(|b| b.blocked);
+            if let Some(b) = &guarded {
+                d.guarded = b.damage;
+            }
+            // A blocked hit shows the guard's effects where it sets them.
+            if blocked
+                && let Some(bfx) = &blocked_fx
+                && let Some(h) = d.hit.as_mut()
+            {
+                let fx = damage::HitEffects::blocked(h.effects.as_deref(), bfx);
+                h.effects = Some(std::sync::Arc::new(fx));
+            }
+            let drain = d
+                .hit
+                .as_ref()
+                .and_then(|h| h.effects.as_ref())
+                .and_then(|f| f.stamina_drain)
+                .unwrap_or(1.0);
             // The step's first hit counts among the select step's hits:
             // after the first entity, each deals less.
             use std::sync::atomic::Ordering::SeqCst;
@@ -891,6 +956,20 @@ impl Hub {
             }
             if self.hurt(g, target, d, &mut sends).is_none() {
                 continue;
+            }
+            landed_any = true;
+            if blocked {
+                blocked_any = true;
+                // Blocking costs stamina.
+                if let Some(((gd, _), _)) = &guard {
+                    self.guard_stamina(g, target, gd, initial, drain);
+                }
+            }
+            if let Some(b) = &guarded
+                && b.knockback != 1.0
+                && let Some(p) = push.as_mut()
+            {
+                p.velocity = p.velocity.map(|x| x * b.knockback);
             }
             if counts {
                 if let Some(h) = &ctx.hits {
@@ -938,7 +1017,44 @@ impl Hub {
             }
         }
         out.to.extend(sends);
-        true
+        if blocked_any {
+            BLOCKED
+        } else if landed_any {
+            LANDED
+        } else {
+            // Every hit refused outright (protection, players may not
+            // fight): the step still goes on.
+            LANDED
+        }
+    }
+
+    /// The stamina a blocked hit takes from the player guarding.
+    fn guard_stamina(
+        &self,
+        g: &mut Inner,
+        pid: i32,
+        guard: &serde_json::Value,
+        initial: f32,
+        drain: f32,
+    ) {
+        let (Some(h), Some(st)) = (
+            self.stat_types.index("Health"),
+            self.stat_types.index("Stamina"),
+        ) else {
+            return;
+        };
+        let Some(e) = g.players.get_mut(&pid) else {
+            return;
+        };
+        let max = e.stats.max(h).unwrap_or(100.0);
+        if let Some(cost) = damage::guard_stamina(guard, initial, max) {
+            e.stats.add(
+                &self.stat_types,
+                st,
+                -(cost * drain),
+                crate::stats::Predictable::None,
+            );
+        }
     }
 
     /// What the step's hit gives its attacker (`StatsOnHit`): each stat's
@@ -1192,7 +1308,7 @@ mod tests {
             "Effects": {"Knockback": {"Force": 1}, "WorldParticles": [{"SystemId": "Spark"}]},
         });
         let mut out = super::super::Outgoing::default();
-        assert!(hub.melee(&mut g, wolf, &step, &ctx, &mut out));
+        assert_eq!(hub.melee(&mut g, wolf, &step, &ctx, &mut out), LANDED);
         assert_eq!(g.players.get(&a).unwrap().stats.get(1), Some(90.0));
         // Its particles, then where the hit came from.
         let got: Vec<u32> = out

@@ -469,6 +469,29 @@ impl StatMap {
         after
     }
 
+    /// To the lower (`max` false) or higher of its value and `value`, told
+    /// as such (the `Min` and `Max` operations carry `value`).
+    pub fn bound(&mut self, types: &Types, i: usize, value: f32, max: bool, p: Predictable) -> f32 {
+        let Some(v) = self.values.get_mut(i) else {
+            return 0.0;
+        };
+        let before = v.value;
+        let after = v.set(if max {
+            before.max(value)
+        } else {
+            before.min(value)
+        });
+        if p != Predictable::None || after != before {
+            let op = if max {
+                proto::EntityStatOp::MAX
+            } else {
+                proto::EntityStatOp::MIN
+            };
+            self.change(types, i, op, value, p);
+        }
+        after
+    }
+
     /// To the type's reset value (its maximum or its initial value).
     pub fn reset(&mut self, types: &Types, i: usize) -> f32 {
         let Some(v) = self.values.get_mut(i) else {
