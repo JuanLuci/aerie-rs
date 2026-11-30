@@ -39,17 +39,34 @@ in `LICENSES/MIT-Horizon.txt`.
 | `crates/horizon-client/src/diagnostics/exit_reports.rs` | `src/diag/exits.rs` | the `getHistoricalProcessExitReasons` call sequence, the per-exit fields, the trace stream read and the reason names; rewritten for the `jni` 0.22 API with text output in place of JSON |
 | `crates/horizon-client/src/diagnostics.rs` | `src/diag/mod.rs` | the idea of a session record with a phase and a clean-exit mark, read at the next start; rewritten as plain text files and a history of how earlier runs ended (the ZIP export, the heartbeat thread and the redaction by regex were not used) |
 | `crates/horizon-client-render/src/system_stats.rs` | `src/diag/stats.rs` | the `/proc` field reader and memory note, the thermal zone sorting and the fastest-core finder; the sampler thread, the platform probes and the device tiers were left out |
+| `crates/horizon-client-render/src/touch.rs` | `src/touch/mod.rs` | the touch layer: a role per finger decided when it lands (move, look, button, ignore) and kept until it lifts, presses latched until the next poll, the drag slop and hold delay that tell taps, holds and drags apart, the dynamic joystick strip, the D-pad's quantised directions; the game's actions (attack, use, shield, offhand, hotbar, chat, item rules) were left out, a double tap on the world was added, and the snapshot's controller state became Aerie's own `TouchInput` |
+| `crates/horizon-client-render/src/touch/layout.rs` | `src/touch/layout.rs` | controls placed in fractions of the surface with square sizes, per-scheme layout rows, visibility overrides, left-handed mirroring, the JSON settings with tolerant load, atomic save and `sanitize`; Aerie's own controls, defaults and layout unit (capped in dp so tablets keep a phone's size) |
+| `crates/horizon-client-render/src/touch/aim.rs` | `src/touch/aim.rs` | the drag-to-turn mapping (equal turn for equal physical drags on both axes, per-axis sensitivity); in radians |
+| `crates/horizon-client-render/src/touch/draw.rs` | `src/touch/draw.rs` | how the joystick, knob and D-pad cells are laid out from the input; drawn through Aerie's UI toolkit instead of that project's HUD batch |
+| `crates/horizon-client-render/src/touch/tests/{mod,gestures}.rs` | `src/touch/tests.rs` and the tests in each file | the gesture tests, rewritten for Aerie's controls |
+| `crates/horizon-client/src/bedrock_touch.rs`, `tools/bedrock_touch_manifest.py` | `src/touch/bedrock.rs`, `assets/bedrock-buttons.json`, `tools/bedrock_buttons_manifest.py` | the scheme only, no code and not the manifest: Bedrock's touch buttons fetched on the device from a pinned revision of Mojang's public bedrock-samples repository, each file checked by its git blob SHA-1, the repository's licence kept beside them |
 
 Rule: nothing is taken from another game's own code. The snapshot is a client for another game, and much of it is that game's code ported to Rust (its renderer, light engine, models, mesher, protocol and the like); none of that is used here, even where it would fit. Only device and infrastructure code is reused (packaging, the Android process, drivers and GPU workarounds, hints to the system), and each such file is listed above.
 
 Not taken from the snapshot's files of that project that follow another game's code: the layouts of its crash reports and log files (`crash.rs` and `logging.rs` follow that game's own formats). Only the generic parts above were used.
 
-Everything else in `src/` is written for Aerie. In particular the touch controls (`src/input.rs`)
-and the perf counter are new: the snapshot's versions are tied to that project's controller
-state and settings, and were not used.
+The snapshot's touch files are themselves adapted from Starling (`starling-client/starling`,
+`android` branch at `150a414b09a1`, by Vasysik and the Starling contributors), under the same MIT
+licence and copyright line. Everything else in `src/` is written for Aerie (for instance the perf
+counter: the snapshot's is tied to that project's own state).
 
 None of the snapshot's patched third-party crates (`third_party/`) is used: the client builds on
 the crates.io releases of `winit`, `wgpu` and `android-activity`.
+
+## Bedrock touch buttons and the game's icons (not in this repository)
+
+Nothing of Mojang's is in this repository or in the APK. `assets/bedrock-buttons.json` holds only
+file names, paths and hashes. When the player agrees (the popup links Mojang's EULA,
+https://www.minecraft.net/en-us/eula), the client downloads those files from Mojang's public
+`Mojang/bedrock-samples` repository into the app's private folder, with that repository's
+`LICENSE.md` beside them; they stay under Mojang's terms. Otherwise the buttons use icons read at
+run time from the player's own copy of the game's `Assets.zip`; none is copied into the project.
+The snapshot's own button art is not used.
 
 ## Fonts (SIL Open Font License 1.1)
 

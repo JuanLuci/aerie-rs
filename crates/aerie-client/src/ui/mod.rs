@@ -183,6 +183,11 @@ impl<H> Ui<H> {
         font::wrap(style.face, style.size * self.scale, s, max_w * self.scale)
     }
 
+    /// Pixels per dp.
+    pub fn scale(&self) -> f32 {
+        self.scale
+    }
+
     /// The screen in dp.
     pub fn size_dp(&self) -> (f32, f32) {
         (self.size.0 / self.scale, self.size.1 / self.scale)
@@ -293,6 +298,22 @@ impl<H> Ui<H> {
         self.quad((x + w, y), (x + w - r, y + r), a, b, color);
         self.quad((x, y + h), (x + r, y + h - r), a, b, color);
         self.quad((x + w, y + h), (x + w - r, y + h - r), a, b, color);
+    }
+
+    /// A picture from another texture the UI pass samples (the touch
+    /// controls' sheet, `touch::art`): `a` and `b` are its texture
+    /// coordinates as that module gives them, tinted by `color`.
+    pub fn image(&mut self, r: Rect, a: [f32; 2], b: [f32; 2], color: Color) {
+        let (x, y, w, h) = (
+            r.x * self.scale,
+            r.y * self.scale,
+            r.w * self.scale,
+            r.h * self.scale,
+        );
+        if self.dry || w <= 0.0 || h <= 0.0 || color[3] <= 0.0 {
+            return;
+        }
+        self.quad((x, y), (x + w, y + h), a, b, color);
     }
 
     /// A filled rectangle with rounded corners (`radius` dp).

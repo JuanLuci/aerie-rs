@@ -53,6 +53,9 @@ fn fs_main(i: VOut) -> @location(0) vec4<f32> {
 // and corner coverage for the rest); the colour is multiplied by coverage.
 @group(1) @binding(0) var ui_tex: texture_2d<f32>;
 @group(1) @binding(1) var ui_samp: sampler;
+// The touch controls' pictures (RGBA): a vertex samples them when its u is
+// 2 or more (touch/art.rs, SHEET_U), tinted by its colour.
+@group(1) @binding(2) var icon_tex: texture_2d<f32>;
 
 struct UOut {
     @builtin(position) clip: vec4<f32>,
@@ -76,5 +79,9 @@ fn ui_vs(
 @fragment
 fn ui_fs(i: UOut) -> @location(0) vec4<f32> {
     let cov = textureSample(ui_tex, ui_samp, i.uv).r;
+    let pic = textureSample(icon_tex, ui_samp, i.uv - vec2<f32>(2.0, 0.0));
+    if (i.uv.x >= 2.0) {
+        return pic * i.color;
+    }
     return vec4<f32>(i.color.rgb, i.color.a * cov);
 }
