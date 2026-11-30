@@ -38,6 +38,7 @@ mod light;
 mod login;
 mod messages;
 mod meta;
+mod motions;
 mod movement;
 mod npc;
 mod npc_path;

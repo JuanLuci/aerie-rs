@@ -1,0 +1,639 @@
+//! NPC body motions (spec 41): what an instruction steers the body with.
+//! `Nothing` stands still, `Sequence` runs motions one after the other
+//! (looped by default), `Timer` runs a motion for a random time, and
+//! `Wander`/`WanderInCircle` walk to random reachable spots: up to 32
+//! directions around the current heading are probed with the walking
+//! controller, the first one that reaches the wanted distance is taken (or
+//! the best partial one), then the NPC turns to it and walks there.
+
+use serde_json::Value;
+
+use crate::brain::Rng;
+use crate::trig;
+use crate::walk::{self, Kind, ProbeMove, Steering, Walk};
+
+/// What a motion sees: the controller, the world and the NPC.
+pub struct Cx<'a> {
+    pub walk: &'a mut Walk,
+    pub env: &'a dyn walk::Env,
+    /// Where the NPC is leashed to.
+    pub leash: [f64; 3],
+    /// The NPC's horizontal speed multiplier (effects).
+    pub speed_mult: f32,
+    pub rng: &'a mut dyn Rng,
+}
+
+#[derive(Clone, Debug)]
+pub enum Motion {
+    Nothing,
+    Sequence(Sequence),
+    Timer(Timer),
+    Wander(Wander),
+    Unsupported(String),
+}
+
+#[derive(Clone, Debug)]
+pub struct Sequence {
+    looped: bool,
+    restart_on_activate: bool,
+    steps: Vec<Motion>,
+    finished: bool,
+    index: usize,
+    active: Option<usize>,
+}
+
+#[derive(Clone, Debug)]
+pub struct Timer {
+    range: [f64; 2],
+    active_time: f64,
+    ttl: f64,
+    motion: Box<Motion>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum State {
+    Searching,
+    Turning,
+    Walking,
+    Stopped,
+}
+
+const DIRECTIONS: usize = 32;
+const SEGMENT: f32 = (std::f64::consts::PI / 16.0) as f32;
+
+#[derive(Clone, Debug)]
+pub struct Wander {
+    min_walk_time: f64,
+    max_walk_time: f64,
+    relax_heading_change: bool,
+    relative_speed: f64,
+    stop_distance: f64,
+    tests_per_tick: i32,
+    constraints: u8,
+    pre_ordered: [u8; DIRECTIONS],
+    inside_cone: usize,
+    /// `Some((radius, flock, sphere))` for WanderInCircle.
+    circle: Option<(f64, bool, bool)>,
+    state: State,
+    angle_offset: f32,
+    probe_dy: f64,
+    walk_time: f64,
+    walk_heading: f32,
+    walk_distance: f64,
+    direction_index: usize,
+    desired_walk_distance: f64,
+    escape: bool,
+    /// The NPC cannot breathe where it is (probes may wade and hold breath).
+    escaping_now: bool,
+    walk_distances: [f64; DIRECTIONS],
+    walk_directions: [u8; DIRECTIONS],
+    target: [f64; 3],
+    probe_position: [f64; 3],
+    probe_direction: [f64; 3],
+    seek: crate::npc_path::Pursue,
+    seek_select: [f64; 3],
+}
+
+fn f(v: &Value, k: &str, d: f64) -> f64 {
+    v.get(k).and_then(Value::as_f64).unwrap_or(d)
+}
+
+fn range(v: Option<&Value>, d: [f64; 2]) -> [f64; 2] {
+    match v {
+        Some(Value::Array(a)) if a.len() == 2 => [a[0].as_f64().unwrap_or(d[0]), a[1].as_f64().unwrap_or(d[1])],
+        Some(x) if x.is_number() => [x.as_f64().unwrap_or(d[0]); 2],
+        _ => d,
+    }
+}
+
+fn rand_range(r: &mut dyn Rng, a: f64, b: f64) -> f64 {
+    a + r.next() * (b - a)
+}
+
+/// Builds a motion; unknown types are named in `unsupported`.
+pub fn build(v: &Value, unsupported: &mut Vec<String>) -> Motion {
+    let ty = v.get("Type").and_then(Value::as_str).unwrap_or("");
+    match ty {
+        "Nothing" => Motion::Nothing,
+        "Sequence" => Motion::Sequence(Sequence {
+            looped: v.get("Looped").and_then(Value::as_bool).unwrap_or(true),
+            restart_on_activate: v.get("RestartOnActivate").and_then(Value::as_bool).unwrap_or(false),
+            steps: v
+                .get("Motions")
+                .and_then(Value::as_array)
+                .into_iter()
+                .flatten()
+                .map(|m| build(m, unsupported))
+                .collect(),
+            finished: false,
+            index: 0,
+            active: None,
+        }),
+        "Timer" => Motion::Timer(Timer {
+            range: range(v.get("Time"), [1.0, 1.0]),
+            active_time: 0.0,
+            ttl: 0.0,
+            motion: Box::new(v.get("Motion").map_or(Motion::Nothing, |m| build(m, unsupported))),
+        }),
+        "Wander" | "WanderInCircle" => Motion::Wander(Wander::new(v, ty == "WanderInCircle")),
+        other => {
+            let s = format!("body motion {other}");
+            if !unsupported.contains(&s) {
+                unsupported.push(s.clone());
+            }
+            Motion::Unsupported(s)
+        }
+    }
+}
+
+impl Motion {
+    pub fn activate(&mut self, cx: &mut Cx) {
+        match self {
+            Motion::Sequence(s) => {
+                if s.restart_on_activate {
+                    s.deactivate(cx);
+                    s.index = 0;
+                    s.finished = false;
+                }
+                if !s.finished {
+                    s.do_activate(cx);
+                }
+            }
+            Motion::Timer(t) => {
+                t.active_time = 0.0;
+                t.ttl = rand_range(cx.rng, t.range[0], t.range[1]);
+                t.motion.activate(cx);
+            }
+            Motion::Wander(w) => w.restart(cx),
+            _ => {}
+        }
+    }
+
+    pub fn deactivate(&mut self, cx: &mut Cx) {
+        match self {
+            Motion::Sequence(s) => s.deactivate(cx),
+            Motion::Timer(t) => t.motion.deactivate(cx),
+            _ => {}
+        }
+    }
+
+    /// Steers the body; `false` when the motion is done.
+    pub fn compute(&mut self, cx: &mut Cx, dt: f64, out: &mut Steering) -> bool {
+        match self {
+            Motion::Nothing => {
+                out.clear();
+                true
+            }
+            Motion::Sequence(s) => s.compute(cx, dt, out),
+            Motion::Timer(t) => {
+                if t.active_time >= t.ttl {
+                    return false;
+                }
+                t.active_time += dt;
+                if !t.motion.compute(cx, dt, out) {
+                    t.active_time = t.ttl;
+                    return false;
+                }
+                true
+            }
+            Motion::Wander(w) => w.compute(cx, dt, out),
+            Motion::Unsupported(_) => {
+                out.clear();
+                false
+            }
+        }
+    }
+}
+
+impl Sequence {
+    fn do_activate(&mut self, cx: &mut Cx) {
+        self.active = Some(self.index);
+        self.steps[self.index].activate(cx);
+    }
+
+    fn deactivate(&mut self, cx: &mut Cx) {
+        if let Some(i) = self.active.take() {
+            self.steps[i].deactivate(cx);
+        }
+    }
+
+    fn next(&mut self, cx: &mut Cx, i: usize) {
+        if let Some(a) = self.active {
+            self.steps[a].deactivate(cx);
+        }
+        self.index = i;
+        self.do_activate(cx);
+    }
+
+    fn compute(&mut self, cx: &mut Cx, dt: f64, out: &mut Steering) -> bool {
+        if self.finished || self.steps.is_empty() {
+            out.clear();
+            return false;
+        }
+        if self.active.is_none() {
+            self.do_activate(cx);
+        }
+        let first = self.active;
+        loop {
+            let a = self.active.unwrap_or(0);
+            if self.steps[a].compute(cx, dt, out) {
+                return true;
+            }
+            if self.index + 1 < self.steps.len() {
+                self.next(cx, self.index + 1);
+            } else if self.looped {
+                self.next(cx, 0);
+            } else {
+                break;
+            }
+            if self.active == first {
+                break;
+            }
+        }
+        self.deactivate(cx);
+        self.finished = true;
+        false
+    }
+}
+
+impl Wander {
+    fn new(v: &Value, circle: bool) -> Self {
+        let deg = (std::f64::consts::PI / 180.0) as f32;
+        let min_h = deg * f(v, "MinHeadingChange", 0.0) as f32;
+        let max_h = deg * f(v, "MaxHeadingChange", 90.0) as f32;
+        let min_dir = (min_h / SEGMENT).floor() as i32;
+        let max_dir = (max_h / SEGMENT).ceil() as i32;
+        let mut pre = [0u8; DIRECTIONS];
+        let mut count = 0usize;
+        let mut add = |d: i32, count: &mut usize| {
+            pre[*count] = d as u8;
+            *count += 1;
+            if d != 0 && d != 16 {
+                pre[*count] = (32 - d) as u8;
+                *count += 1;
+            }
+        };
+        for d in min_dir..=max_dir {
+            add(d, &mut count);
+        }
+        let inside = count;
+        for d in 0..min_dir {
+            add(d, &mut count);
+        }
+        for d in max_dir + 1..=16 {
+            add(d, &mut count);
+        }
+        // Legacy constraint mode (no RelaxedConstraints given): relaxed
+        // move constraints → wade; not avoiding block damage → damage.
+        let mut constraints = 0;
+        if v.get("RelaxedConstraints").is_none() {
+            if v.get("RelaxedMoveConstraints").and_then(Value::as_bool).unwrap_or(false) {
+                constraints |= walk::WADE;
+            }
+            if !v.get("AvoidBlockDamage").and_then(Value::as_bool).unwrap_or(true) {
+                constraints |= walk::DAMAGE;
+            }
+        } else {
+            for c in v["RelaxedConstraints"].as_array().into_iter().flatten().filter_map(Value::as_str) {
+                constraints |= match c {
+                    "Damage" | "DAMAGE" => walk::DAMAGE,
+                    "Wade" | "WADE" => walk::WADE,
+                    "Breathe" | "BREATHE" => walk::BREATHE,
+                    "Drop" | "DROP" => walk::DROP,
+                    "Fence" | "FENCE" => walk::FENCE,
+                    _ => 0,
+                };
+            }
+        }
+        Wander {
+            min_walk_time: f(v, "MinWalkTime", 2.0),
+            max_walk_time: f(v, "MaxWalkTime", 4.0),
+            relax_heading_change: v.get("RelaxHeadingChange").and_then(Value::as_bool).unwrap_or(true),
+            relative_speed: f(v, "RelativeSpeed", 0.5),
+            stop_distance: f(v, "StopDistance", 0.5),
+            tests_per_tick: f(v, "TestsPerTick", 1.0) as i32,
+            constraints,
+            pre_ordered: pre,
+            inside_cone: inside,
+            circle: circle.then(|| {
+                (
+                    f(v, "Radius", 10.0),
+                    v.get("Flock").and_then(Value::as_bool).unwrap_or(false),
+                    v.get("UseSphere").and_then(Value::as_bool).unwrap_or(false),
+                )
+            }),
+            state: State::Stopped,
+            angle_offset: 0.0,
+            probe_dy: 0.0,
+            walk_time: 0.0,
+            walk_heading: 0.0,
+            walk_distance: 0.0,
+            direction_index: 0,
+            desired_walk_distance: 0.0,
+            escape: false,
+            escaping_now: false,
+            walk_distances: [0.0; DIRECTIONS],
+            walk_directions: [0; DIRECTIONS],
+            target: [0.0; 3],
+            probe_position: [0.0; 3],
+            probe_direction: [0.0; 3],
+            seek: crate::npc_path::Pursue::default(),
+            seek_select: [1.0, 0.0, 1.0],
+        }
+    }
+
+    fn restart(&mut self, cx: &mut Cx) {
+        self.state = State::Searching;
+        self.escape = false;
+        self.walk_time = rand_range(cx.rng, self.min_walk_time, self.max_walk_time) / cx.speed_mult as f64;
+        self.desired_walk_distance = self.relative_speed * cx.walk.maximum_speed() * self.walk_time;
+        self.direction_index = 0;
+        self.angle_offset = if self.relax_heading_change { cx.rng.next() as f32 * SEGMENT } else { 0.0 };
+        // Walking controllers are 2D: no height range; the draw is still
+        // made.
+        self.probe_dy = rand_range(cx.rng, -0.0, 0.0);
+        self.walk_directions = self.pre_ordered;
+        shuffle(&mut self.walk_directions, 0, self.inside_cone, cx.rng);
+        if self.inside_cone < 31 {
+            shuffle(&mut self.walk_directions, self.inside_cone, DIRECTIONS, cx.rng);
+        }
+        self.walk_distances = [0.0; DIRECTIONS];
+    }
+
+    fn to_angle(&self, cx: &Cx, direction: u8) -> f32 {
+        trig::normalize_angle(cx.walk.yaw + direction as f32 * SEGMENT + self.angle_offset)
+    }
+
+    fn target_for(&mut self, cx: &Cx, heading: f32, distance: f64) {
+        self.probe_position = cx.walk.position;
+        self.probe_direction = [
+            trig::heading_x(heading) as f64 * distance,
+            self.probe_dy * distance / self.desired_walk_distance,
+            trig::heading_z(heading) as f64 * distance,
+        ];
+        self.target = add(self.probe_position, self.probe_direction);
+    }
+
+    /// How far a move from `from` to `to` may go and stay in the circle.
+    fn constrain(&self, cx: &Cx, from: [f64; 3], to: [f64; 3], dist: f64) -> f64 {
+        let Some((radius, _flock, sphere)) = self.circle else {
+            return dist;
+        };
+        let reference = cx.leash;
+        let r2 = radius * radius;
+        if sphere {
+            let d2 = |a: [f64; 3], b: [f64; 3]| (a[0] - b[0]).powi(2) + (a[2] - b[2]).powi(2);
+            let end = d2(to, reference);
+            if end <= r2 {
+                return dist;
+            }
+            let start = d2(from, reference);
+            if start >= r2 {
+                return if end <= start { dist } else { 0.0 };
+            }
+            return line_sphere_lerp(reference, radius, from, to) * dist;
+        }
+        // Distances on the plane across the world's up axis.
+        let proj = |a: [f64; 3], b: [f64; 3]| (b[0] - a[0]).powi(2) + (b[2] - a[2]).powi(2);
+        let end = proj(to, reference);
+        if end <= r2 {
+            return dist;
+        }
+        let start = proj(from, reference);
+        if start >= r2 {
+            return if end <= start { dist } else { 0.0 };
+        }
+        // The official ray-circle picks its plane by "up has no x": with
+        // up = (0, 1, 0) that is the y/z plane, not x/z (kept as is).
+        let t = ray_circle(from[1] - reference[1], from[2] - reference[2], to[1] - from[1], to[2] - from[2], radius);
+        dist * t.max(0.0)
+    }
+
+    fn probe_direction(&mut self, cx: &mut Cx, index: usize) -> bool {
+        let dir = self.walk_directions[index];
+        let heading = self.to_angle(cx, dir);
+        self.target_for(cx, heading, self.desired_walk_distance);
+        let constrained = self.constrain(cx, self.probe_position, self.target, self.desired_walk_distance);
+        if constrained < 1.0e-5 {
+            return false;
+        }
+        if constrained < self.desired_walk_distance {
+            self.probe_direction = mul(self.probe_direction, constrained / self.desired_walk_distance);
+        }
+        let mut cons = self.constraints;
+        if self.escaping_now {
+            cons |= walk::BREATHE | walk::WADE;
+        }
+        let mut pm = ProbeMove::new(self.probe_position, self.probe_direction, cons);
+        let moved = cx.walk.probe(cx.env, &mut pm);
+        if moved < 1.0e-5 {
+            return false;
+        }
+        self.walk_distances[index] = moved;
+        if moved < self.desired_walk_distance {
+            return false;
+        }
+        if moved < constrained {
+            self.probe_direction = mul(self.probe_direction, moved / constrained);
+        }
+        self.walk_distance = moved;
+        self.walk_heading = heading;
+        self.target = add(self.probe_position, self.probe_direction);
+        true
+    }
+
+    fn best_direction(&mut self, cx: &mut Cx) -> bool {
+        let mut index = None;
+        let mut distance = 0.0;
+        let (mut count, mut avg) = (0.0, 0.0);
+        for i in 0..self.direction_index {
+            if self.walk_distances[i] > 0.0 {
+                count += 1.0;
+                avg += self.walk_distances[i];
+            }
+        }
+        if count > 0.0 {
+            avg /= count;
+            for i in 0..self.direction_index {
+                let d = self.walk_distances[i];
+                if d > distance {
+                    distance = d;
+                    index = Some(i);
+                    if d >= avg {
+                        let r = cx.rng.next();
+                        if r <= 0.5 {
+                            distance *= r * -1.4 + 1.0;
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+        let Some(i) = index else {
+            return false;
+        };
+        self.walk_heading = self.to_angle(cx, self.walk_directions[i]);
+        self.walk_distance = distance;
+        let (h, d) = (self.walk_heading, self.walk_distance);
+        self.target_for(cx, h, d);
+        true
+    }
+
+    fn compute(&mut self, cx: &mut Cx, dt: f64, out: &mut Steering) -> bool {
+        out.clear();
+        if cx.speed_mult == 0.0 {
+            self.state = State::Stopped;
+            return true;
+        }
+        if self.state == State::Stopped {
+            self.restart(cx);
+        }
+        let escape = !cx.env.could_breathe_cached();
+        self.escaping_now = escape;
+        if self.state == State::Searching && self.direction_index == 0 {
+            self.escape = escape;
+        } else if self.escape && !escape {
+            self.restart(cx);
+        }
+        let in_progress = matches!(cx.walk.kind, Kind::Ascending | Kind::Descending | Kind::Dropping);
+        if in_progress {
+            if self.state == State::Walking {
+                self.walk_time -= dt;
+                cx.walk.relaxed = self.constraints;
+            }
+            return true;
+        }
+        if !cx.walk.can_steer() {
+            return true;
+        }
+        if cx.walk.obstructed && self.state == State::Walking {
+            self.restart(cx);
+        }
+        if self.state == State::Searching {
+            let mut tests = 0;
+            loop {
+                if self.direction_index == DIRECTIONS
+                    || !self.relax_heading_change && self.direction_index == self.inside_cone
+                {
+                    if self.best_direction(cx) {
+                        break;
+                    }
+                    self.restart(cx);
+                } else {
+                    let i = self.direction_index;
+                    if self.probe_direction(cx, i) {
+                        break;
+                    }
+                    self.direction_index += 1;
+                }
+                tests += 1;
+                if tests >= self.tests_per_tick {
+                    return true;
+                }
+            }
+            let stop = self.stop_distance.max(0.0).min(self.walk_distance);
+            let slow = (2.0 * stop).min(self.walk_distance);
+            self.seek.set_distances(slow, stop);
+            self.seek.target = self.target;
+            self.state = State::Turning;
+        }
+        if self.state == State::Turning {
+            let turn = trig::turn_angle(self.walk_heading, cx.walk.yaw);
+            if (turn.abs() as f64) >= 0.05235988f32 as f64 {
+                out.set_yaw(self.walk_heading);
+                return true;
+            }
+            self.state = State::Walking;
+        }
+        if self.state == State::Walking {
+            self.walk_time -= dt;
+            if !self.seek.compute(cx.walk.position, self.seek_select, out) || self.walk_time <= 0.0 {
+                self.restart(cx);
+            }
+            cx.walk.relaxed = self.constraints;
+            for c in &mut out.translation {
+                *c *= self.relative_speed;
+            }
+        }
+        true
+    }
+}
+
+fn add(a: [f64; 3], b: [f64; 3]) -> [f64; 3] {
+    [a[0] + b[0], a[1] + b[1], a[2] + b[2]]
+}
+
+fn mul(a: [f64; 3], s: f64) -> [f64; 3] {
+    [a[0] * s, a[1] * s, a[2] * s]
+}
+
+/// Fisher–Yates over `[from, to)` as the official helper does it.
+fn shuffle(a: &mut [u8; DIRECTIONS], from: usize, to: usize, rng: &mut dyn Rng) {
+    if to <= from + 1 {
+        return;
+    }
+    let mut i = to - 1;
+    while i > from {
+        let n = i + 1 - from;
+        let index = ((rng.next() * n as f64) as usize).min(n - 1) + from;
+        a.swap(index, i);
+        i -= 1;
+    }
+}
+
+fn ray_circle(sx: f64, sy: f64, dx: f64, dy: f64, r: f64) -> f64 {
+    let a = dx * dx + dy * dy;
+    let b = 2.0 * (sx * dx + sy * dy);
+    let c = sx * sx + sy * sy - r * r;
+    let mut k = b * b - 4.0 * a * c;
+    if k < 0.0 {
+        return -1.0;
+    }
+    k = k.sqrt();
+    let a2 = a * 2.0;
+    let r1 = (-b - k) / a2;
+    let r2 = (-b + k) / a2;
+    if r1 < 0.0 {
+        if r2 < 0.0 { -1.0 } else { r2 }
+    } else if r2 < 0.0 {
+        r1
+    } else {
+        r1.min(r2)
+    }
+}
+
+fn line_sphere_lerp(center: [f64; 3], radius: f64, p: [f64; 3], q: [f64; 3]) -> f64 {
+    let sel = [1.0, 0.0, 1.0];
+    let t1 = [(q[0] - p[0]) * sel[0], (q[1] - p[1]) * sel[1], (q[2] - p[2]) * sel[2]];
+    let t2 = [(p[0] - center[0]) * sel[0], (p[1] - center[1]) * sel[1], (p[2] - center[2]) * sel[2]];
+    let dot = |a: [f64; 3], b: [f64; 3]| a[0] * b[0] + a[1] * b[1] + a[2] * b[2];
+    let a = dot(t1, t1);
+    let b = 2.0 * dot(t1, t2);
+    let c = dot(t2, t2) - radius * radius;
+    let k = b * b - 4.0 * a * c;
+    if a == 0.0 {
+        return if c == 0.0 { 0.0 } else { 1.0 };
+    }
+    if k < 0.0 {
+        return 1.0;
+    }
+    if k == 0.0 {
+        let d = -b / (2.0 * a);
+        return if (0.0..=1.0).contains(&d) { d } else { 1.0 };
+    }
+    let k = k.sqrt() / (2.0 * a);
+    let d = -b / (2.0 * a);
+    let (mut d1, mut d2) = (d - k, d + k);
+    if d2 < d1 {
+        std::mem::swap(&mut d1, &mut d2);
+    }
+    if d1 > 1.0 {
+        1.0
+    } else if d1 >= 0.0 {
+        d1
+    } else if (0.0..=1.0).contains(&d2) {
+        d2
+    } else {
+        1.0
+    }
+}

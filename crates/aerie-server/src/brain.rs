@@ -161,11 +161,7 @@ pub struct Actions {
 }
 
 /// A body motion (what the instruction steers the body with).
-#[derive(Clone, Debug)]
-pub enum Body {
-    Nothing,
-    Unsupported(String),
-}
+pub type Body = crate::motions::Motion;
 
 #[derive(Clone, Debug)]
 pub enum Head {
@@ -326,11 +322,7 @@ impl Builder<'_> {
 
     fn body(&mut self, v: Option<&Value>) -> Option<Body> {
         let v = v.filter(|v| v.is_object())?;
-        let ty = v.get("Type").and_then(Value::as_str).unwrap_or("");
-        Some(match ty {
-            "Nothing" => Body::Nothing,
-            other => Body::Unsupported(self.note("body motion", other)),
-        })
+        Some(crate::motions::build(v, self.unsupported))
     }
 
     fn head(&mut self, v: Option<&Value>) -> Option<Head> {
@@ -910,7 +902,8 @@ impl Brain {
     /// after a state change, run the transition actions or the tree, pick
     /// the motions, wait out delays. Body and head steering are filled by
     /// the motions (not yet: only `Nothing`, which clears them).
-    pub fn tick(&mut self, dt: f64, world: &mut dyn World, rng: &mut dyn Rng, body: &mut Steering, _head: &mut Steering) {
+    pub fn tick(&mut self, dt: f64, world: &mut dyn World, cx: &mut crate::motions::Cx, body: &mut Steering, _head: &mut Steering) {
+        let rng: &mut dyn Rng = &mut *cx.rng;
         if self.states.need_clear_once {
             self.states.need_clear_once = false;
             self.clear_once(rng);
@@ -944,11 +937,8 @@ impl Brain {
                 self.next_body = None;
             }
         }
-        self.last_body = self.next_body;
+        let (next_body, last_body) = (self.next_body, self.last_body);
         self.last_head = self.next_head;
-        if let Some(Body::Nothing) = self.body_motion() {
-            body.clear();
-        }
         // Delays tick after the behaviour.
         delaying.retain(|(n, i)| {
             let busy = |a: &mut Action| -> bool {
@@ -969,6 +959,31 @@ impl Brain {
         });
         self.delaying = delaying;
         self.states = states;
+        // The body motion: a new one is activated (the old one deactivated
+        // and its instruction's actions told the motion ended), then it
+        // steers.
+        if next_body != last_body {
+            if let Some(o) = last_body {
+                if let Some(m) = self.nodes[o].body.as_mut() {
+                    m.deactivate(cx);
+                }
+                let acts = &mut self.nodes[o].actions;
+                if !acts.blocking {
+                    acts.clear_once(&mut *cx.rng);
+                }
+            }
+            if let Some(n) = next_body
+                && let Some(m) = self.nodes[n].body.as_mut()
+            {
+                m.activate(cx);
+            }
+        }
+        self.last_body = next_body;
+        if let Some(n) = next_body
+            && let Some(m) = self.nodes[n].body.as_mut()
+        {
+            m.compute(cx, dt, body);
+        }
     }
 
     /// Whether any action is waiting out a delay.
@@ -981,6 +996,44 @@ impl Brain {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    use crate::collision::{BlockFacts, Boxes, Cell, FluidFacts};
+    use crate::motions::Cx;
+    use crate::walk::{Env, Params, Walk};
+
+    const PIG: [f64; 6] = [-0.4, 0.0, -0.4, 0.4, 0.8, 0.4];
+
+    /// Stone below y 64, all loaded.
+    struct Flat;
+    impl crate::collision::World for Flat {
+        fn cell(&self, _: i32, y: i32, _: i32) -> Option<Cell> {
+            Some(Cell { id: (y < 64) as i32, ..Cell::default() })
+        }
+        fn column_loaded(&self, _: i32, _: i32) -> bool {
+            true
+        }
+        fn block(&self, id: i32) -> BlockFacts {
+            BlockFacts { solid: id == 1, empty: id == 0, ..BlockFacts::default() }
+        }
+        fn fluid(&self, _: i32) -> FluidFacts {
+            FluidFacts { max_level: 8, ..FluidFacts::default() }
+        }
+        fn boxes(&self, _: i32, _: i32) -> Boxes {
+            Boxes::unit()
+        }
+    }
+    impl Env for Flat {}
+
+    /// A simple repeatable sequence of numbers in [0, 1).
+    struct Seq(u64);
+    impl Rng for Seq {
+        fn next(&mut self) -> f64 {
+            self.0 ^= self.0 << 13;
+            self.0 ^= self.0 >> 7;
+            self.0 ^= self.0 << 17;
+            (self.0 >> 11) as f64 / (1u64 << 53) as f64
+        }
+    }
 
     struct Fixed(f64);
     impl Rng for Fixed {
@@ -1023,19 +1076,64 @@ mod tests {
         let mut log = Log::default();
         let (mut body, mut head) = (Steering::default(), Steering::default());
         let dt = 1.0 / 30.0;
+        let env = Flat;
+        let mut walk = Walk::new(Params::default(), PIG, 0.5, [0.5, 64.0, 0.5], 0.0);
         let mut ticks = 0;
+        let mut step = |brain: &mut Brain, log: &mut Log, walk: &mut Walk| {
+            let mut cx = Cx { walk, env: &env, leash: [0.5, 64.0, 0.5], speed_mult: 1.0, rng: &mut rng };
+            brain.tick(dt, log, &mut cx, &mut body, &mut head);
+        };
         while brain.states.main == "Idle" {
-            brain.tick(dt, &mut log, &mut rng, &mut body, &mut head);
+            step(&mut brain, &mut log, &mut walk);
             ticks += 1;
             assert!(ticks < 100);
         }
         // 1 s of delay, then the state action the tick after.
         assert!((30..=33).contains(&ticks), "{ticks}");
         assert!(log.0.is_empty());
-        brain.tick(dt, &mut log, &mut rng, &mut body, &mut head);
+        step(&mut brain, &mut log, &mut walk);
         assert_eq!(log.0, vec!["Status:Laydown"]);
-        brain.tick(dt, &mut log, &mut rng, &mut body, &mut head);
+        step(&mut brain, &mut log, &mut walk);
         assert!(matches!(brain.body_motion(), Some(Body::Nothing)));
+    }
+
+    /// A pig on flat ground: wander in a circle for a while, rest, repeat.
+    #[test]
+    fn wanders_in_its_circle() {
+        let role = json!({
+            "StartState": "Idle",
+            "Instructions": [{"BodyMotion": {"Type": "Sequence", "Looped": true, "Motions": [
+                {"Type": "Timer", "Time": [1, 5], "Motion": {"Type": "WanderInCircle", "Radius": 7.0, "MaxHeadingChange": 60, "RelativeSpeed": 0.18}},
+                {"Type": "Timer", "Time": [3, 8], "Motion": {"Type": "Nothing"}}]}}]
+        });
+        let mut rng = Seq(12345);
+        let mut brain = Brain::build(&role, &mut rng);
+        assert!(brain.unsupported.is_empty(), "{:?}", brain.unsupported);
+        let env = Flat;
+        let p = Params { max_horizontal_speed: 4.0, acceleration: 100.0, gravity: 15.0, max_vertical_speed: 15.0, ..Params::default() };
+        let mut walk = Walk::new(p, PIG, 0.5, [0.5, 64.0, 0.5], 0.0);
+        walk.read_ground(&env);
+        let mut log = Log::default();
+        let mut far = 0.0f64;
+        let mut moved = 0;
+        for _ in 0..30 * 60 {
+            let (mut body, mut head) = (Steering::default(), Steering::default());
+            let before = walk.position;
+            {
+                let mut cx = Cx { walk: &mut walk, env: &env, leash: [0.5, 64.0, 0.5], speed_mult: 1.0, rng: &mut rng };
+                brain.tick(1.0 / 30.0, &mut log, &mut cx, &mut body, &mut head);
+            }
+            walk.steer(&env, &mut body, &mut head, 1.0 / 30.0);
+            if walk.position != before {
+                moved += 1;
+            }
+            let d = ((walk.position[0] - 0.5).powi(2) + (walk.position[2] - 0.5).powi(2)).sqrt();
+            far = far.max(d);
+            assert_eq!(walk.position[1], 64.0);
+        }
+        // It walks some of the time and stays near its leash point.
+        assert!(moved > 30 * 5, "{moved}");
+        assert!(far > 1.0 && far < 7.0 + 1.0, "{far}");
     }
 
     /// Lists what a role tree uses that the brain does not support yet: set
