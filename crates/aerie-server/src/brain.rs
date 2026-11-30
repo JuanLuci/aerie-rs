@@ -105,6 +105,16 @@ pub trait World {
     fn near(&self, _radius: f64, _players: bool) -> Vec<Seen> {
         Vec::new()
     }
+    /// Dropped items within `radius` (as entities: `main_hand` is the item).
+    fn near_items(&self, _radius: f64) -> Vec<Seen> {
+        Vec::new()
+    }
+    /// A dropped item by id, if it is still there.
+    fn item(&self, _id: u64) -> Option<Seen> {
+        None
+    }
+    /// Takes a dropped item away (picked up and destroyed).
+    fn take_item(&mut self, _id: u64) {}
     /// An entity by id, if it still exists.
     fn entity(&self, _id: u64) -> Option<Seen> {
         None
@@ -337,6 +347,13 @@ enum SensorKind {
     },
     /// The NPC's flock leader (its position and entity).
     FlockLeader,
+    /// The nearest dropped item in range the filters accept.
+    DroppedItem {
+        range: f64,
+        items: Vec<String>,
+        view: f32,
+        los: bool,
+    },
     /// A queued beacon message's target within range (marked in a slot).
     Beacon {
         message: String,
@@ -408,6 +425,14 @@ enum ActionKind {
     /// Clears a target slot.
     ReleaseTarget(String),
     JoinFlock,
+    /// Takes the sensed dropped item (or, hoovering, the nearest matching
+    /// one) within range, then waits its delay.
+    PickUp {
+        range: f64,
+        items: Vec<String>,
+        hoover: bool,
+        delay: Delay,
+    },
     FlockBeacon {
         message: String,
         slot: Option<String>,
@@ -671,6 +696,28 @@ impl Builder<'_> {
                 },
             },
             "FlockLeader" => SensorKind::FlockLeader,
+            "DroppedItem" => {
+                if v.get("Attitudes")
+                    .and_then(Value::as_array)
+                    .is_some_and(|a| !a.is_empty())
+                {
+                    self.note("filter", "item attitudes");
+                }
+                SensorKind::DroppedItem {
+                    range: v.get("Range").and_then(Value::as_f64).unwrap_or(1.0),
+                    items: v
+                        .get("Items")
+                        .and_then(Value::as_array)
+                        .into_iter()
+                        .flatten()
+                        .filter_map(|x| x.as_str().map(str::to_owned))
+                        .collect(),
+                    view: (v.get("ViewSector").and_then(Value::as_f64).unwrap_or(0.0)
+                        * std::f64::consts::PI
+                        / 180.0) as f32,
+                    los: b(v, "LineOfSight", false),
+                }
+            }
             "Beacon" => SensorKind::Beacon {
                 message: v
                     .get("Message")
@@ -876,6 +923,31 @@ impl Builder<'_> {
                 b(v, "Atomic", false),
             )),
             "JoinFlock" => ActionKind::JoinFlock,
+            "PickUpItem" => {
+                let storage = v
+                    .get("StorageTarget")
+                    .and_then(Value::as_str)
+                    .unwrap_or("Hotbar");
+                if storage != "Destroy" {
+                    self.note("pick-up storage", storage);
+                }
+                ActionKind::PickUp {
+                    range: v.get("Range").and_then(Value::as_f64).unwrap_or(1.0),
+                    items: v
+                        .get("Items")
+                        .and_then(Value::as_array)
+                        .into_iter()
+                        .flatten()
+                        .filter_map(|x| x.as_str().map(str::to_owned))
+                        .collect(),
+                    hoover: b(v, "Hoover", false),
+                    delay: Delay {
+                        range: range(v.get("Delay"), [0.0, 0.0]),
+                        left: 0.0,
+                        delaying: false,
+                    },
+                }
+            }
             "FlockBeacon" => ActionKind::FlockBeacon {
                 message: v
                     .get("Message")
@@ -1129,6 +1201,14 @@ impl Brain {
         }
         for m in names {
             brain.states.beacons.insert(m, (None, 0.0, false));
+        }
+        for n in &brain.nodes {
+            brain.cache.item_radius = brain.cache.item_radius.max(n.sensor.item_range());
+            for a in &n.actions.list {
+                if let ActionKind::PickUp { range, .. } = &a.kind {
+                    brain.cache.item_radius = brain.cache.item_radius.max(*range);
+                }
+            }
         }
         brain.states.attitude_clear = 0.1;
         brain.states.attitude_group = role
@@ -1472,6 +1552,18 @@ fn sense_entity(e: &EntitySensor, r: &mut Run) -> Option<u64> {
 
 impl Sensor {
     /// The search ranges the entity sensors in this sensor need.
+    /// How far this sensor lists dropped items.
+    fn item_range(&self) -> f64 {
+        match &self.kind {
+            SensorKind::DroppedItem { range, .. } => *range,
+            SensorKind::Not(s) => s.item_range(),
+            SensorKind::And(l) | SensorKind::Or(l) => {
+                l.iter().map(Sensor::item_range).fold(0.0, f64::max)
+            }
+            _ => 0.0,
+        }
+    }
+
     /// The beacon messages this sensor listens to.
     fn beacon_names(&self, out: &mut Vec<String>) {
         match &self.kind {
@@ -1688,6 +1780,53 @@ impl Sensor {
                 self.info.position = Some(t.position);
                 true
             }
+            SensorKind::DroppedItem {
+                range,
+                items,
+                view,
+                los,
+            } => {
+                self.info.target = None;
+                self.info.position = None;
+                if !base {
+                    return false;
+                }
+                let me = r.world.position();
+                let heading = r.world.head_yaw();
+                let cache = r.cache;
+                for &id in &cache.items {
+                    let Some(it) = r.world.item(id) else {
+                        continue;
+                    };
+                    let d2 = crate::sense::dist2(it.position, me);
+                    if d2 >= *range * *range {
+                        break;
+                    }
+                    if *view > 0.0
+                        && !crate::sense::in_view_sector(
+                            me[0],
+                            me[2],
+                            heading,
+                            *view,
+                            it.position[0],
+                            it.position[2],
+                        )
+                    {
+                        continue;
+                    }
+                    if *los && !sees(r, &it) {
+                        continue;
+                    }
+                    let name = it.main_hand.as_deref().unwrap_or("");
+                    if !items.is_empty() && !items.iter().any(|p| crate::sense::glob(p, name)) {
+                        continue;
+                    }
+                    self.info.target = Some(id);
+                    self.info.position = Some(it.position);
+                    return true;
+                }
+                false
+            }
             SensorKind::FlockLeader => {
                 let l = if base { r.world.flock_leader() } else { None };
                 self.info.target = l.as_ref().map(|s| s.id);
@@ -1731,6 +1870,26 @@ impl Action {
             }
             ActionKind::Sequence(l) => base && l.can_execute(r),
             ActionKind::JoinFlock => base && r.info.as_ref().is_some_and(|i| i.position.is_some()),
+            ActionKind::PickUp {
+                range,
+                hoover,
+                delay,
+                ..
+            } => {
+                if !base || delay.delaying {
+                    return false;
+                }
+                if *hoover {
+                    !r.cache.items.is_empty()
+                } else {
+                    let me = r.world.position();
+                    r.info
+                        .as_ref()
+                        .and_then(|i| i.target)
+                        .and_then(|t| r.world.item(t))
+                        .is_some_and(|it| crate::sense::dist2(it.position, me) <= *range * *range)
+                }
+            }
             ActionKind::Unsupported(_) => false,
             _ => base,
         }
@@ -1852,6 +2011,34 @@ impl Action {
                 r.world
                     .flock_beacon(message, target, *age, *to_self, *leader_only);
             }
+            ActionKind::PickUp {
+                range,
+                items,
+                hoover,
+                delay,
+            } => {
+                let id = if *hoover {
+                    let me = r.world.position();
+                    let cache = r.cache;
+                    cache.items.iter().copied().find(|&id| {
+                        r.world.item(id).is_some_and(|it| {
+                            crate::sense::dist2(it.position, me) < *range * *range
+                                && (items.is_empty()
+                                    || items.iter().any(|p| {
+                                        crate::sense::glob(p, it.main_hand.as_deref().unwrap_or(""))
+                                    }))
+                        })
+                    })
+                } else {
+                    r.info.as_ref().and_then(|i| i.target)
+                };
+                delay.prepare(r.rng);
+                delay.delaying = delay.left > 0.0;
+                match id {
+                    Some(id) => r.world.take_item(id),
+                    None => return false,
+                }
+            }
             ActionKind::JoinFlock => {
                 if let Some(t) = r.info.as_ref().and_then(|i| i.target) {
                     r.world.join_flock(t);
@@ -1878,6 +2065,14 @@ impl Action {
                 }
             }
             ActionKind::Sequence(l) => l.list.iter_mut().for_each(|a| a.tick_delays(dt)),
+            ActionKind::PickUp { delay, .. } => {
+                if delay.delaying {
+                    delay.left -= dt;
+                    if delay.left <= 0.0 {
+                        delay.delaying = false;
+                    }
+                }
+            }
             _ => {}
         }
     }
@@ -2329,8 +2524,12 @@ impl Brain {
     /// still locked after spawning).
     pub fn sense(&mut self, dt: f32, world: &dyn World) {
         let at = world.position();
-        self.cache
-            .tick(dt, at, &|radius, players| world.near(radius, players));
+        self.cache.tick(
+            dt,
+            at,
+            &|radius, players| world.near(radius, players),
+            &|radius| world.near_items(radius),
+        );
     }
 
     /// Queues a beacon message for the NPC (kept only when its role listens
