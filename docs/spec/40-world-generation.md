@@ -239,6 +239,30 @@ the filling.
 Cave writes have their own priorities: fillings replace everything but
 cave prefabs, cave covers replace cave fillings.
 
+## Prefabs
+
+Prefabs are block structures in `Server/Prefabs/**.prefab.json`
+(`World.json` names the assets as the prefab store). A file holds an anchor
+and a list of blocks (position, name, optional rotation, filler, support
+and components) and of fluids (position, name, level); positions are
+taken relative to the anchor. Block names are first migrated: starting
+from the file's `blockIdVersion`, each block migration table of the assets
+(`Server/Item/Block/Migrations/N.json`) with that number and the following
+ones renames what it lists. A cell with only a fluid pastes air too.
+
+A dotted key names one file, or with `.*` every file under a folder, in
+the official listing order: within a folder, the reverse of the order its
+entries first appear in `Assets.zip`, subfolders walked depth first. The
+order matters because weighted lists of prefabs are built from it.
+
+Pasting at an anchor position with a quarter turn ((x, z) becomes (z, −x)
+for 90°, (−x, −z) for 180°, (−z, x) for 270°; each block's yaw turns with
+it) writes every cell of the prefab that falls in the chunk and within
+rows 0..319, with the paste's priority, unless the block mask refuses it.
+When the prefab follows the ground, the anchor row is the ground height
+there and each column moves by the ground height under it minus that at
+the anchor.
+
 ## In Aerie
 
 `crates/aerie-server/src/worldgen/`:
@@ -254,6 +278,8 @@ cave prefabs, cave covers replace cave fillings.
 - `blocks.rs`: block and fluid names, layers, covers, water levels and the
   population of a chunk's columns.
 - `caves.rs`: cave types and nodes, growing caves, carving them.
+- `prefabs.rs`: the prefab store (key resolution, files, block
+  migrations), quarter turns and pasting.
 - `capture.rs`: reads the terrain of a probe capture, for comparisons.
 
 The generator is not yet used for the world players see (spec 08's terrain
@@ -265,6 +291,8 @@ aerie-server worldgen --assets Assets.zip --seed SEED heights CAPTURE
 aerie-server worldgen --assets Assets.zip --seed SEED blocks CX CZ
 aerie-server worldgen --assets Assets.zip --seed SEED caves CAPTURE CX CZ
 aerie-server worldgen --assets Assets.zip --seed SEED compare CAPTURE
+aerie-server worldgen --assets Assets.zip prefabs KEY...
+aerie-server worldgen --assets Assets.zip --seed SEED paste CX CZ 'KEY,TURN,X,Y,Z,FIT;...'
 aerie-server worldgen --assets Assets.zip captured CAPTURE CX CZ
 aerie-server worldgen noise < lines      # noise KIND SEED X Y [Z] per line
 ```
@@ -289,7 +317,11 @@ In the order they will be done, each compared block for block:
    shapes, biome masks and entries in another zone's folder (these types are
    skipped for now, about 94 of 229), and the prefabs caves place
    (stalactites, crystals, ores in some caves).
-2. Prefabs (trees, rocks, ruins) and unique prefabs (the spawn); spawn
+2. Prefab placement: prefabs that spawn other prefabs and blocks placed
+   by chance; the surface prefabs of the biomes (patterns, heights, base
+   checks, priorities between categories), the unique prefabs (the spawn),
+   and the prefab-piece caves.
+   Prefabs (trees, rocks, ruins) and unique prefabs (the spawn); spawn
    point.
 3. Water and other fluids (after caves and prefabs: they fill what is
    still open below each biome's water level).
@@ -339,3 +371,10 @@ caves changed 63,290 of the 122,880 columns of the random chunks. On the
 capture, with these caves: 14,010,437 cells (95.0%) equal; the ores are
 all in place, and what is left is the prefab caves, cave prefabs and the
 surface prefabs.
+
+Prefabs: the files named by seven keys (2,601 files, single files and
+whole folders, nested ones included) come in the official order. 120
+pastes (30 chunks of seed −4084405 after block population, 4 prefabs each
+picked at random among 378 that spawn no other prefab, random positions
+around and across the chunk edges, all four turns, following the ground or
+not) give every cell equal to the official paste.
