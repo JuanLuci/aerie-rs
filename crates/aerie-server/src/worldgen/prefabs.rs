@@ -334,6 +334,16 @@ impl Prefab {
                 entity_only.push(unpack(k));
             }
         }
+        // Cells are pasted column by column in the builder's order, each
+        // column upwards (it matters for sections left bare).
+        let rank: HashMap<i32, usize> = built
+            .order()
+            .into_iter()
+            .enumerate()
+            .map(|(i, k)| (k, i))
+            .collect();
+        let mut cells = cells;
+        cells.sort_by_key(|c| (rank[&pack(c.0, c.2)], c.1));
         let mut children = Vec::new();
         if !spawners.is_empty() {
             for k in built.order() {
