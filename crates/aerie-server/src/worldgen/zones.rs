@@ -107,7 +107,7 @@ impl PointGen {
 
     /// The points of every cell over a rectangle (cells cut by its edge
     /// included on a square grid), in cell order, as `f(x, y)`. Distortion
-    /// and rotation do not apply here.
+    /// and rotation do not apply here; an offset moves the points found.
     pub fn collect(
         &self,
         seed: i32,
@@ -121,7 +121,15 @@ impl PointGen {
         let (x0, y0) = self.grid.cell2(min_x, min_y);
         let (x1, y1) = self.grid.cell2(max_x, max_y);
         let seed = seed.wrapping_add(self.off);
-        let mut out = |x: f64, y: f64| f(x / s, y / s);
+        // An offset moves the points found (its third value is unused).
+        let (ox, oy) = self.offset.map_or((0.0, 0.0), |o| (o[0], o[1]));
+        let mut out = |x: f64, y: f64| {
+            if self.offset.is_some() {
+                f(x / s + ox, y / s + oy)
+            } else {
+                f(x / s, y / s)
+            }
+        };
         self.grid.collect(
             seed,
             (x0, y0, x1, y1),
@@ -408,6 +416,8 @@ pub struct Biome {
     pub fade: Fade,
     pub weight: f64,
     pub blocks: super::blocks::BiomeBlocks,
+    /// The prefabs placed on its surface (an empty list still counts).
+    pub prefabs: Option<super::placement::Container>,
     /// Squared distance within which neighbours count when averaging.
     pub radius: i32,
 }
@@ -471,6 +481,7 @@ impl Biome {
             fade,
             weight: n.f64_or("Weight", 1.0)?,
             blocks: super::blocks::BiomeBlocks::read(seed, n).context("blocks")?,
+            prefabs: super::placement::Container::read(seed, n).context("prefabs")?,
             radius: 5,
         })
     }
@@ -481,13 +492,16 @@ pub struct Zone {
     pub name: String,
     /// Tile biomes then custom biomes (by priority, highest first).
     pub biomes: Vec<Biome>,
-    tiles: usize,
+    pub tiles: usize,
+    /// The largest `MaxSize` of its biomes' prefab patterns.
+    pub extents: i32,
     weights_sum: f64,
     grid: PointGen,
 }
 
 impl Zone {
-    fn tile_at(&self, seed: i32, x: i32, z: i32) -> usize {
+    /// The tile biome (index into `biomes`) at a column.
+    pub fn tile_at(&self, seed: i32, x: i32, z: i32) -> usize {
         if self.tiles == 1 {
             return 0;
         }
@@ -540,6 +554,8 @@ pub struct Generator {
     pub zones: Vec<Zone>,
     /// Zones by mask colour.
     colors: HashMap<i32, Vec<usize>>,
+    /// The largest `extents` of the zones.
+    pub extents: i32,
     grid: PointGen,
 }
 
@@ -643,7 +659,9 @@ impl Generator {
             root.append(SALT_ZONE_GRID),
             &zones_json.req("GridGenerator")?,
         )?;
+        let extents = zones.iter().map(|z| z.extents).max().unwrap_or(0);
         Ok(Generator {
+            extents,
             caves: std::cell::RefCell::new(Some(super::caves::Caves::new(caves))),
             climate,
             zones,
@@ -800,11 +818,18 @@ fn read_zone(
         seed.append(SALT_BIOME_GRID),
         &gen_json.req("GridGenerator")?,
     )?;
+    let extents = biomes
+        .iter()
+        .filter_map(|b| b.prefabs.as_ref())
+        .map(|c| c.max_size)
+        .max()
+        .unwrap_or(0);
     Ok(Zone {
         id,
         name: name.to_string(),
         biomes,
         tiles,
+        extents,
         weights_sum,
         grid,
     })

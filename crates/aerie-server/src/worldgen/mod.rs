@@ -14,6 +14,7 @@ pub mod climate;
 pub mod java;
 pub mod load;
 pub mod noise;
+pub mod placement;
 pub mod prefabs;
 pub mod simplex;
 pub mod zones;
@@ -58,35 +59,44 @@ impl World {
         self.seeded.seed
     }
 
+    /// The generator with this world's remembered columns.
+    pub fn lookup(&mut self) -> Lookup<'_> {
+        Lookup {
+            wg: &self.wg,
+            seeded: &self.seeded,
+            columns: &mut self.columns,
+        }
+    }
+
     /// Zone, biome and height noise of a column (remembered).
     pub fn column(&mut self, x: i32, z: i32) -> Result<Column> {
-        if let Some(c) = self.columns.get(&(x, z)) {
-            return Ok(*c);
-        }
-        let c = self.wg.column(&self.seeded, x, z)?;
-        self.columns.insert((x, z), c);
-        Ok(c)
+        self.lookup().column(x, z)
     }
 
     /// The biomes around a column, for its height.
     pub fn mix(&mut self, x: i32, z: i32) -> Result<Mix> {
-        let centre = self.column(x, z)?;
-        let r = self.wg.biome(&centre).radius;
-        for ix in -r..=r {
-            for iz in -r..=r {
-                self.column(x + ix, z + iz)?;
-            }
-        }
-        let cols = &self.columns;
-        Ok(Mix::around(&self.wg, &centre, |ix, iz| {
-            cols[&(x + ix, z + iz)]
-        }))
+        self.lookup().mix(x, z)
     }
 
     /// The terrain height of a column: its topmost solid row.
     pub fn height(&mut self, x: i32, z: i32) -> Result<i32> {
-        let m = self.mix(x, z)?;
-        Ok(m.height(&self.wg, self.seeded.seed, x, z))
+        self.lookup().height(x, z)
+    }
+
+    /// The chunk after block population, caves and the biomes' surface
+    /// prefabs (`only`: just these cave types, as `zone#index`).
+    pub fn chunk_surface(
+        &mut self,
+        cx: i32,
+        cz: i32,
+        info: &dyn caves::BlockInfo,
+        only: Option<&[String]>,
+    ) -> Result<blocks::Chunk> {
+        let mut out = self.chunk_caves(cx, cz, info, only)?;
+        let store = self.prefabs.clone();
+        self.lookup()
+            .surface_prefabs(&store, cx, cz, &mut out, &[])?;
+        Ok(out)
     }
 
     pub fn zone_name(&self, c: &Column) -> &str {
@@ -217,6 +227,47 @@ impl World {
     /// Forgets remembered columns (they take memory).
     pub fn forget(&mut self) {
         self.columns.clear();
+    }
+}
+
+/// The generator and the columns worked out so far, for lookups that
+/// borrow the generator's definitions while remembering columns.
+pub struct Lookup<'a> {
+    pub wg: &'a Generator,
+    pub seeded: &'a Seeded,
+    columns: &'a mut HashMap<(i32, i32), Column>,
+}
+
+impl Lookup<'_> {
+    /// Zone, biome and height noise of a column (remembered).
+    pub fn column(&mut self, x: i32, z: i32) -> Result<Column> {
+        if let Some(c) = self.columns.get(&(x, z)) {
+            return Ok(*c);
+        }
+        let c = self.wg.column(self.seeded, x, z)?;
+        self.columns.insert((x, z), c);
+        Ok(c)
+    }
+
+    /// The biomes around a column, for its height.
+    pub fn mix(&mut self, x: i32, z: i32) -> Result<Mix> {
+        let centre = self.column(x, z)?;
+        let r = self.wg.biome(&centre).radius;
+        for ix in -r..=r {
+            for iz in -r..=r {
+                self.column(x + ix, z + iz)?;
+            }
+        }
+        let cols = &self.columns;
+        Ok(Mix::around(self.wg, &centre, |ix, iz| {
+            cols[&(x + ix, z + iz)]
+        }))
+    }
+
+    /// The terrain height of a column: its topmost solid row.
+    pub fn height(&mut self, x: i32, z: i32) -> Result<i32> {
+        let m = self.mix(x, z)?;
+        Ok(m.height(self.wg, self.seeded.seed, x, z))
     }
 }
 
@@ -420,6 +471,36 @@ pub fn cli(args: &[String]) -> Result<()> {
                 println!("{l}");
             }
         }
+        Some("surface") => {
+            // surface CAPTURE CX,CZ... [zone#i,...]: per chunk, block
+            // population, the caves (only those listed, if given), then the
+            // biomes' surface prefabs; the capture gives block properties.
+            let dir = rest
+                .get(1)
+                .ok_or_else(|| anyhow::anyhow!("surface CAPTURE CX,CZ... [TYPES]"))?;
+            let cap = capture::Captured::read(Path::new(dir))?;
+            let info = capture::CapturedInfo::new(&cap);
+            let mut only: Option<Vec<String>> = None;
+            let mut chunks = Vec::new();
+            for a in &rest[2..] {
+                if a.contains('#') {
+                    only = Some(a.split(',').map(String::from).collect());
+                } else {
+                    let (x, z) = a
+                        .split_once(',')
+                        .ok_or_else(|| anyhow::anyhow!("chunk as CX,CZ"))?;
+                    chunks.push((x.parse::<i32>()?, z.parse::<i32>()?));
+                }
+            }
+            for (cx, cz) in chunks {
+                let c = w.chunk_surface(cx, cz, &info, only.as_deref())?;
+                println!("chunk {cx} {cz}");
+                for l in blocks::describe(&c) {
+                    println!("{l}");
+                }
+                w.forget();
+            }
+        }
         Some("prefabs") => {
             // prefabs KEY...: the files each key names, in order.
             for k in &rest[1..] {
@@ -454,6 +535,7 @@ pub fn cli(args: &[String]) -> Result<()> {
                     fit: f[5] == "true",
                     mask: None,
                     seed: 12345,
+                    spawn: None,
                 };
                 let wcell = std::cell::RefCell::new(&mut w);
                 let mut h = |x: i32, z: i32| wcell.borrow_mut().height(x, z).unwrap_or(0);
