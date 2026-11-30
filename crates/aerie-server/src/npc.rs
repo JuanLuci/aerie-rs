@@ -74,6 +74,8 @@ pub struct Book {
     brains: HashMap<String, Value>,
     /// Target memory seconds by combat balance asset.
     memory: HashMap<String, f32>,
+    /// The attack tags' indexes.
+    pub combat_tags: crate::chains::CombatTags,
     /// NPC groups: their roles (and `$player`, `$self`).
     groups: HashMap<String, std::collections::HashSet<String>>,
     /// Attitude groups: role (or `$player`, `$self`) → attitude.
@@ -117,6 +119,19 @@ impl Book {
             let mut p = l.splitn(3, ' ');
             match (p.next(), p.next(), p.next()) {
                 (Some("X"), Some("use"), Some(i)) => b.use_npc = i.trim().parse().ok(),
+                (Some("X"), Some("tag"), Some(rest)) => {
+                    if let Some((name, i)) = rest.split_once(' ')
+                        && let Ok(i) = i.trim().parse()
+                    {
+                        match name {
+                            "Attack" => b.combat_tags.attack = Some(i),
+                            "Attack=Melee" => b.combat_tags.melee = Some(i),
+                            "Attack=Ranged" => b.combat_tags.ranged = Some(i),
+                            "Attack=Block" => b.combat_tags.block = Some(i),
+                            _ => {}
+                        }
+                    }
+                }
                 (Some("G"), Some(key), Some(j)) => {
                     if let Ok(v) = serde_json::from_str::<Vec<String>>(j) {
                         b.groups.insert(key.to_owned(), v.into_iter().collect());

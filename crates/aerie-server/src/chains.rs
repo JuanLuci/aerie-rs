@@ -1277,6 +1277,8 @@ pub struct Chain {
     completed: bool,
     /// The client runs this chain too.
     requires_client: bool,
+    /// The manager's clock when the chain was made (0 until stamped).
+    created: i64,
 }
 
 /// One chain's states of a tick, as they go to the client.
@@ -1338,6 +1340,7 @@ impl Chain {
             new_forks: Vec::new(),
             initial_root: root,
             root,
+            created: 0,
             counter: 0,
             call_stack: Vec::new(),
             op_index: 0,
@@ -1552,6 +1555,28 @@ fn find<'a, 'b>(
 }
 
 /// One entity's chains.
+/// The tag indexes of the attack tags (the official combat support's).
+#[derive(Clone, Copy, Debug, Default)]
+pub struct CombatTags {
+    pub attack: Option<i32>,
+    pub melee: Option<i32>,
+    pub ranged: Option<i32>,
+    pub block: Option<i32>,
+}
+
+/// One running attack as creatures see it.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct CombatData {
+    /// The chain's first root interaction.
+    pub attack: String,
+    /// Seconds since the chain was made.
+    pub elapsed: f32,
+    pub charging: bool,
+    pub melee: bool,
+    pub ranged: bool,
+    pub block: bool,
+}
+
 pub struct Manager {
     chains: Vec<Chain>,
     queue: VecDeque<p::SyncInteractionChain>,
@@ -1647,6 +1672,64 @@ impl Manager {
     }
 
     pub fn tick(&mut self, book: &Book, host: &mut dyn Host, dt: f32) {
+        self.tick_inner(book, host, dt);
+        // Chains and forks made this tick get the tick's time.
+        fn stamp(c: &mut Chain, now: i64) {
+            if c.created == 0 {
+                c.created = now;
+            }
+            for (_, f) in &mut c.forks {
+                stamp(f, now);
+            }
+        }
+        let now = self.now;
+        for c in &mut self.chains {
+            stamp(c, now);
+        }
+    }
+
+    /// What NPCs see of the attacks running (the official combat view):
+    /// every running chain and fork whose current operation is an
+    /// interaction and whose first root is tagged as an attack.
+    pub fn combat_view(&self, book: &Book, tags: &CombatTags) -> Vec<CombatData> {
+        fn walk(c: &Chain, book: &Book, tags: &CombatTags, now: i64, out: &mut Vec<CombatData>) {
+            let inter = book
+                .root(c.root)
+                .and_then(|r| r.ops.get(c.counter))
+                .and_then(|op| match op {
+                    Op::Run { inter, .. } => book.inter_at(*inter),
+                    Op::Jump(_) => None,
+                });
+            if let (Some(i), Some(first)) = (inter, book.root(c.initial_root))
+                && tags.attack.is_some_and(|t| first.tags.contains(&t))
+            {
+                let has = |t: Option<i32>| t.is_some_and(|t| first.tags.contains(&t));
+                out.push(CombatData {
+                    attack: first.id.clone(),
+                    elapsed: if c.created == 0 {
+                        0.0
+                    } else {
+                        (now - c.created) as f32 / 1.0e9
+                    },
+                    // Wielding is a kind of charging there.
+                    charging: i.ty == "Charging" || i.ty == "Wielding",
+                    melee: has(tags.melee),
+                    ranged: has(tags.ranged),
+                    block: has(tags.block),
+                });
+            }
+            for (_, f) in &c.forks {
+                walk(f, book, tags, now, out);
+            }
+        }
+        let mut out = Vec::new();
+        for c in &self.chains {
+            walk(c, book, tags, self.now, &mut out);
+        }
+        out
+    }
+
+    fn tick_inner(&mut self, book: &Book, host: &mut dyn Host, dt: f32) {
         self.now += TICK_NANOS;
         if self.shifts_dirty {
             let mut clear = true;

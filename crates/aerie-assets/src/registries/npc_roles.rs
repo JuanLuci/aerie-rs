@@ -626,6 +626,12 @@ pub fn build(ctx: &Ctx) -> Result<(String, Vec<u8>)> {
     }
     out += &attitude_lines(ctx, &roles.own);
     out += &memory_lines(ctx);
+    // The attack tags creatures read running chains by.
+    for t in ["Attack", "Attack=Melee", "Attack=Ranged", "Attack=Block"] {
+        if let Some(i) = ctx.tag_known(t) {
+            out += &format!("X tag {t} {i}\n");
+        }
+    }
     let mut used: BTreeSet<String> = BTreeSet::new();
     for key in roles.own.keys() {
         let Some((j, model)) = read(&roles.own, key, &ui) else {

@@ -26,6 +26,8 @@ pub struct Seen {
     /// Item ids in its main and off hand.
     pub main_hand: Option<String>,
     pub off_hand: Option<String>,
+    /// The attacks it is running (its interaction chains).
+    pub combat: Vec<crate::chains::CombatData>,
 }
 
 /// How often the cache is refreshed (seconds).
@@ -286,6 +288,14 @@ pub enum Filter {
         items: Vec<String>,
         hand: u8,
     },
+    /// The target is running an attack of this kind: Sequence (that
+    /// attack), Charging (either within the elapsed range), Attacking,
+    /// Melee, Ranged, Blocking, Any; None passes when it runs none.
+    Combat {
+        mode: String,
+        sequence: String,
+        elapsed: [f64; 2],
+    },
     /// A filter type not supported yet: never passes.
     Unsupported(String),
 }
@@ -337,6 +347,25 @@ impl Filter {
                 (v.get("ViewSector").and_then(|x| x.as_f64()).unwrap_or(0.0) * std::f64::consts::PI
                     / 180.0) as f32,
             ),
+            "Combat" => Filter::Combat {
+                mode: v
+                    .get("Mode")
+                    .and_then(|m| m.as_str())
+                    .unwrap_or("Attacking")
+                    .to_owned(),
+                sequence: v
+                    .get("Sequence")
+                    .and_then(|m| m.as_str())
+                    .unwrap_or("")
+                    .to_owned(),
+                elapsed: match v.get("TimeElapsedRange").and_then(|r| r.as_array()) {
+                    Some(r) if r.len() == 2 => [
+                        r[0].as_f64().unwrap_or(0.0),
+                        r[1].as_f64().unwrap_or(f32::MAX as f64),
+                    ],
+                    _ => [0.0, f32::MAX as f64],
+                },
+            },
             "ItemInHand" => Filter::ItemInHand {
                 items: v
                     .get("Items")
@@ -392,7 +421,7 @@ impl Filter {
             Filter::NpcGroup { .. } => 200,
             Filter::ViewSector(_) | Filter::ItemInHand { .. } => 300,
             Filter::Attitude(_) | Filter::MovementState(_) => 0,
-            Filter::Flock(_) => 100,
+            Filter::Flock(_) | Filter::Combat { .. } => 100,
             Filter::Unsupported(_) => 0,
         }
     }
@@ -410,6 +439,23 @@ impl Filter {
                     && (exclude.is_empty() || !exclude.iter().any(|g| cx.in_group(s, g)))
             }
             Filter::ViewSector(cone) => *cone == 0.0 || cx.in_view(s, *cone),
+            Filter::Combat {
+                mode,
+                sequence,
+                elapsed,
+            } => {
+                let within = |t: f32| t as f64 >= elapsed[0] && t as f64 <= elapsed[1];
+                s.combat.iter().any(|d| match mode.as_str() {
+                    "Sequence" => d.attack == *sequence && within(d.elapsed),
+                    "Charging" => d.charging && within(d.elapsed),
+                    "Attacking" => d.melee || d.ranged,
+                    "Melee" => d.melee,
+                    "Ranged" => d.ranged,
+                    "Blocking" => d.block,
+                    "Any" => true,
+                    _ => false,
+                }) || mode == "None"
+            }
             Filter::ItemInHand { items, hand } => {
                 let m = |i: &Option<String>| {
                     i.as_ref()
@@ -544,6 +590,53 @@ fn segment_hits(p: [f64; 3], d: [f64; 3], at: [f64; 3], b: crate::collision::Aab
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The Combat filter reads the target's running attacks.
+    #[test]
+    fn combat_filter() {
+        struct C;
+        impl FilterCx for C {
+            fn sees(&mut self, _s: &Seen) -> bool {
+                true
+            }
+            fn attitude(&mut self, _s: &Seen) -> Attitude {
+                Attitude::Neutral
+            }
+            fn in_group(&mut self, _s: &Seen, _g: &str) -> bool {
+                false
+            }
+            fn in_view(&mut self, _s: &Seen, _c: f32) -> bool {
+                true
+            }
+        }
+        let f = |j: serde_json::Value| Filter::build(&j, &mut Vec::new());
+        let mut t = Seen::default();
+        let attacking = f(serde_json::json!({"Type": "Combat"}));
+        let none = f(serde_json::json!({"Type": "Combat", "Mode": "None"}));
+        assert!(!attacking.passes(&t, &mut C));
+        assert!(none.passes(&t, &mut C));
+        t.combat.push(crate::chains::CombatData {
+            attack: "Root_Sword_Swing".into(),
+            elapsed: 0.3,
+            charging: true,
+            melee: true,
+            ..Default::default()
+        });
+        assert!(attacking.passes(&t, &mut C));
+        // As on the official server, None passes whatever runs.
+        assert!(none.passes(&t, &mut C));
+        let seq = |lo: f64, hi: f64| {
+            f(serde_json::json!({"Type": "Combat", "Mode": "Sequence",
+                "Sequence": "Root_Sword_Swing", "TimeElapsedRange": [lo, hi]}))
+        };
+        assert!(seq(0.2, 0.5).passes(&t, &mut C));
+        assert!(!seq(0.4, 0.5).passes(&t, &mut C));
+        let ranged = f(serde_json::json!({"Type": "Combat", "Mode": "Ranged"}));
+        assert!(!ranged.passes(&t, &mut C));
+        let charging = f(serde_json::json!({"Type": "Combat", "Mode": "Charging",
+            "TimeElapsedRange": [0.0, 1.0]}));
+        assert!(charging.passes(&t, &mut C));
+    }
 
     fn seen(id: u64, x: f64) -> Seen {
         Seen {
