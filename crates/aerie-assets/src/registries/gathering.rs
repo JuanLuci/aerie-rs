@@ -21,7 +21,9 @@
 //! `I item weapon builder tool hitSound incorrectSound maxDurability
 //! lossOnHit`, `L item loss sets types` (comma lists),
 //! `U gather power quality hitSound`, `E kind particle sound`,
-//! `X tool penalty`, `W config breaking gathering placement bypassTag` (what
+//! `X tool|armor|weapon penalty`, `A item lossOnHit json` (an armor piece:
+//! the durability a hit takes from it, and its `KnockbackResistances` and
+//! `KnockbackEnhancements` by damage cause), `W config breaking gathering placement bypassTag` (what
 //! a gameplay configuration lets players do to the world); a block's `Gathering.Tools` as `G block tool state
 //! item list`; and the break tools an item's interactions reach (spec 12:
 //! the `BreakBlock` interactions under each interaction type, with the
@@ -186,6 +188,13 @@ pub fn table(ctx: &Ctx) -> Result<String> {
         let tool = a.obj("Tool");
         let weapon = a.obj("Weapon").is_some();
         let builder = a.obj("BuilderTool").is_some();
+        if let Some(armor) = a.obj("Armor") {
+            let o = serde_json::json!({
+                "R": armor.get("KnockbackResistances").filter(|v| v.is_object()),
+                "E": armor.get("KnockbackEnhancements").filter(|v| v.is_object()),
+            });
+            out += &format!("A {k} {} {o}\n", a.f64_or("DurabilityLossOnHit", 0.0));
+        }
         if tool.is_none() && !weapon && !builder {
             continue;
         }
@@ -314,6 +323,7 @@ pub fn table(ctx: &Ctx) -> Result<String> {
         {
             out += &format!("X tool {}\n", p.f64_or("Tool", 0.0));
             out += &format!("X armor {}\n", p.f64_or("Armor", 0.0));
+            out += &format!("X weapon {}\n", p.f64_or("Weapon", 0.0));
         }
         if let Some(g) = d.obj("Gathering") {
             for (name, key) in [

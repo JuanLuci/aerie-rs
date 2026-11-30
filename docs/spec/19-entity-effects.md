@@ -82,17 +82,19 @@ viewer that starts seeing the entity gets all its active effects.
 
 `effects.rs` (the book: the registry packet plus one line per effect for
 removal rule, invulnerability, stat modifiers and conditions; a controller
-per player). The world ticks every player's effects, then the chains, then
-collects the effect updates. The tick loop sleeps until shortly before a
+per player and per creature). The world ticks every player's and
+creature's effects, then the chains, then collects the effect updates (a
+creature's go out with its stat changes, in one entity update). Effect
+steps naming the `Target` act on the chain's target entity, a player or a
+creature (spec 39, the red flash of a hit); `Owner` acts on the entity
+running the chain. The tick loop sleeps until shortly before a
 tick is due and spins the rest, like the official one.
 
 ## Not done yet
 
-Damage over time (needs damage); model changes; invulnerability is kept
-but nothing reads it yet; effects on other targets than the entity
-running the chain (owner, target); effects are not sent to a viewer that
-starts seeing the entity (they are saved with the player: spec 35);
-creatures.
+Damage over time (needs damage); model changes; effects are not sent to
+a viewer that starts seeing a player (they are saved with the player:
+spec 35).
 
 ## Checked against the official server
 

@@ -78,6 +78,11 @@ pub struct Book {
     pub death: DeathRules,
     /// The camera shake a player gets from a hit, by cause.
     shakes: HashMap<String, Shake>,
+    /// The camera effects with a shake, by name (a damage step may name
+    /// one instead of its cause's).
+    effect_shakes: HashMap<String, Shake>,
+    /// Tag indexes by name (the reticle events a hit sends its attacker).
+    tags: HashMap<String, i32>,
 }
 
 /// A camera shake (its index in the registry) and how a hit's share of
@@ -91,6 +96,33 @@ pub struct Shake {
 }
 
 impl Shake {
+    /// From its line's JSON: `{Shake, Mode, Input, Output}`.
+    fn parse(json: &str) -> Shake {
+        let v: Value = serde_json::from_str(json).unwrap_or(Value::Null);
+        let list = |k: &str| -> Vec<f32> {
+            v.get(k)
+                .and_then(Value::as_array)
+                .map(|a| {
+                    a.iter()
+                        .filter_map(Value::as_f64)
+                        .map(|x| x as f32)
+                        .collect()
+                })
+                .unwrap_or_default()
+        };
+        let mode = match v.get("Mode").and_then(Value::as_str) {
+            Some("Sum") => proto::AccumulationMode::SUM,
+            Some("Average") => proto::AccumulationMode::AVERAGE,
+            _ => proto::AccumulationMode::SET,
+        };
+        Shake {
+            index: v.get("Shake").and_then(Value::as_i64).unwrap_or(0) as i32,
+            mode,
+            input: list("Input"),
+            output: list("Output"),
+        }
+    }
+
     /// The intensity for a hit that took `share` (0 to 1) of the health:
     /// mapped through the effect's points, piece by piece.
     pub fn intensity(&self, share: f32) -> f32 {
@@ -142,35 +174,19 @@ impl Book {
                     },
                 );
             } else if let Some(rest) = l.strip_prefix("K ") {
-                let Some((cause, json)) = rest.split_once(' ') else {
-                    continue;
-                };
-                let v: Value = serde_json::from_str(json).unwrap_or(Value::Null);
-                let list = |k: &str| -> Vec<f32> {
-                    v.get(k)
-                        .and_then(Value::as_array)
-                        .map(|a| {
-                            a.iter()
-                                .filter_map(Value::as_f64)
-                                .map(|x| x as f32)
-                                .collect()
-                        })
-                        .unwrap_or_default()
-                };
-                let mode = match v.get("Mode").and_then(Value::as_str) {
-                    Some("Sum") => proto::AccumulationMode::SUM,
-                    Some("Average") => proto::AccumulationMode::AVERAGE,
-                    _ => proto::AccumulationMode::SET,
-                };
-                b.shakes.insert(
-                    cause.to_owned(),
-                    Shake {
-                        index: v.get("Shake").and_then(Value::as_i64).unwrap_or(0) as i32,
-                        mode,
-                        input: list("Input"),
-                        output: list("Output"),
-                    },
-                );
+                if let Some((cause, json)) = rest.split_once(' ') {
+                    b.shakes.insert(cause.to_owned(), Shake::parse(json));
+                }
+            } else if let Some(rest) = l.strip_prefix("E ") {
+                if let Some((name, json)) = rest.split_once(' ') {
+                    b.effect_shakes.insert(name.to_owned(), Shake::parse(json));
+                }
+            } else if let Some(rest) = l.strip_prefix("T ") {
+                if let Some((name, i)) = rest.split_once(' ')
+                    && let Ok(i) = i.trim().parse()
+                {
+                    b.tags.insert(name.to_owned(), i);
+                }
             } else if let Some(rest) = l.strip_prefix("L ") {
                 let w: Vec<&str> = rest.split_whitespace().collect();
                 if let [mode, amount, durability] = w[..] {
@@ -202,6 +218,44 @@ impl Book {
     pub fn shake(&self, cause: &str) -> Option<&Shake> {
         self.shakes.get(cause)
     }
+
+    /// The shake of a camera effect named by a damage step.
+    pub fn effect_shake(&self, name: &str) -> Option<&Shake> {
+        self.effect_shakes.get(name)
+    }
+
+    pub fn tag(&self, name: &str) -> Option<i32> {
+        self.tags.get(name).copied()
+    }
+
+    /// Whether `cause` is `ancestor` or one of its children.
+    pub fn is_or_inherits(&self, cause: &str, ancestor: &str) -> bool {
+        let mut at = Some(cause.to_owned());
+        for _ in 0..32 {
+            let Some(c) = at else {
+                return false;
+            };
+            if c == ancestor {
+                return true;
+            }
+            at = self.causes.get(&c).and_then(|x| x.inherits.clone());
+        }
+        false
+    }
+
+    /// The colour a cause's damage numbers take: its own, else the
+    /// nearest of its parents' (at most 8 deep).
+    pub fn text_color(&self, key: &str) -> Option<String> {
+        let mut at = self.causes.get(key);
+        for _ in 0..8 {
+            let c = at?;
+            if let Some(t) = &c.text_color {
+                return Some(t.clone());
+            }
+            at = c.inherits.as_ref().and_then(|p| self.causes.get(p));
+        }
+        None
+    }
 }
 
 /// Who or what dealt a hit.
@@ -221,6 +275,22 @@ pub struct Damage {
     pub source: Source,
     pub cause: String,
     pub amount: f32,
+    /// A melee hit's side of it: where it came from and landed, what it
+    /// shows.
+    pub hit: Option<Box<Hit>>,
+}
+
+/// Where a melee hit came from and where it landed, and what it shows
+/// (spec 39, "Hit effects"): only the first of a step's hits carries the
+/// step's effects.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Hit {
+    /// The attacker's position and head yaw.
+    pub from: [f64; 3],
+    pub yaw: f32,
+    /// The point the step's selector hit, when known.
+    pub at: Option<[f64; 3]>,
+    pub effects: Option<std::sync::Arc<HitEffects>>,
 }
 
 impl Damage {
@@ -229,6 +299,7 @@ impl Damage {
             source,
             cause: cause.to_owned(),
             amount,
+            hit: None,
         }
     }
 
@@ -249,6 +320,364 @@ impl Damage {
             },
         }
     }
+}
+
+/// The scale a knockback's horizontal part takes when it has no velocity
+/// configuration of its own (what clients expect of the old knockback).
+pub const KNOCKBACK_SCALE: f64 = 25.0;
+
+/// The radius around a hit within which players see its particles, unless
+/// the step says otherwise.
+pub const HIT_VIEW_DISTANCE: f64 = 75.0;
+
+/// What a damage step's hit shows and does besides the health it takes:
+/// its `DamageEffects` (spec 39, "Hit effects").
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct HitEffects {
+    pub world_particles: Vec<proto::WorldParticle>,
+    pub model_particles: Vec<proto::ModelParticle>,
+    /// Heard around the hit, by name.
+    pub world_sound: Option<String>,
+    /// Heard by the player that was hit instead of the world sound.
+    pub player_sound: Option<String>,
+    /// How far from the hit players see its particles.
+    pub view_distance: f64,
+    pub knockback: Option<Knockback>,
+    /// A camera effect the player that was hit gets instead of its
+    /// cause's.
+    pub camera_effect: Option<String>,
+}
+
+impl HitEffects {
+    /// From a damage step's `DamageEffects` (inheritance resolved).
+    pub fn parse(v: &Value) -> HitEffects {
+        use aerie_assets::values::{Get, direction, vec3};
+        let world_particles = v
+            .get("WorldParticles")
+            .and_then(Value::as_array)
+            .into_iter()
+            .flatten()
+            .map(|w| proto::WorldParticle {
+                system_id: w.str_at("SystemId"),
+                scale: w.f32_or("Scale", 1.0),
+                color: w.color("Color"),
+                position_offset: w.obj("PositionOffset").map(vec3),
+                rotation_offset: w.obj("RotationOffset").map(direction),
+            })
+            .collect();
+        let model_particles = v
+            .get("ModelParticles")
+            .and_then(Value::as_array)
+            .into_iter()
+            .flatten()
+            .map(aerie_assets::registries::model_particles::one)
+            .collect();
+        HitEffects {
+            world_particles,
+            model_particles,
+            world_sound: v.str_at("WorldSoundEventId"),
+            player_sound: v.str_at("PlayerSoundEventId"),
+            view_distance: v.f64_or("ViewDistance", HIT_VIEW_DISTANCE),
+            knockback: v.get("Knockback").and_then(Knockback::parse),
+            camera_effect: v.str_at("CameraEffect"),
+        }
+    }
+}
+
+/// How a knockback's direction is found.
+#[derive(Clone, Debug, PartialEq)]
+pub enum Push {
+    /// From the target towards the attacker (its look when they stand in
+    /// the same place), plus an offset turned by the attacker's yaw; a
+    /// fixed upward speed.
+    Directional {
+        relative_x: f64,
+        relative_z: f64,
+        velocity_y: f64,
+    },
+    /// Away from a point near the attacker (offset by whole blocks, turned
+    /// by its yaw), the direction turned by `rotate_y` degrees; a fixed
+    /// upward speed.
+    Point {
+        velocity_y: f64,
+        rotate_y: i32,
+        offset_x: i32,
+        offset_z: i32,
+    },
+    /// A fixed direction (unit length) turned by the attacker's yaw.
+    Force { direction: [f64; 3] },
+}
+
+/// A damage step's knockback.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Knockback {
+    pub force: f64,
+    /// Seconds it keeps being applied; 0: once.
+    pub duration: f32,
+    pub set: bool,
+    pub config: Option<proto::VelocityConfig>,
+    pub push: Push,
+}
+
+/// Turns `v` about the vertical axis by `yaw` radians (the game's sense:
+/// a yaw of 0 looks towards -z).
+pub fn turn_y(v: [f64; 3], yaw: f64) -> [f64; 3] {
+    let s = yaw.sin();
+    let c = crate::hitzone::cos_from_sin(s, yaw);
+    [v[0] * c + v[2] * s, v[1], -v[0] * s + v[2] * c]
+}
+
+/// `v` scaled to unit length (by its inverse length, as the official
+/// vector maths does).
+fn normalized(v: [f64; 3]) -> [f64; 3] {
+    let inv = 1.0 / (v[0] * v[0] + v[1] * v[1] + v[2] * v[2]).sqrt();
+    v.map(|x| x * inv)
+}
+
+impl Knockback {
+    /// From a step's `Knockback`: its `Type` (`Directional` unless set),
+    /// with the fields of that type as written (they do not inherit).
+    pub fn parse(v: &Value) -> Option<Knockback> {
+        use aerie_assets::values::Get;
+        let push = match v.str_at("Type").as_deref() {
+            None | Some("Directional") => Push::Directional {
+                relative_x: v.f64_or("RelativeX", 0.0),
+                relative_z: v.f64_or("RelativeZ", 0.0),
+                velocity_y: v.f64_or("VelocityY", 0.0),
+            },
+            Some("Point") => Push::Point {
+                velocity_y: v.f64_or("VelocityY", 0.0),
+                rotate_y: v.i32_or("RotateY", 0),
+                offset_x: v.i32_or("OffsetX", 0),
+                offset_z: v.i32_or("OffsetZ", 0),
+            },
+            Some("Force") => {
+                let d = v.obj("Direction").map_or([0.0, 1.0, 0.0], |d| {
+                    [d.f64_or("X", 0.0), d.f64_or("Y", 0.0), d.f64_or("Z", 0.0)]
+                });
+                Push::Force {
+                    direction: normalized(d),
+                }
+            }
+            Some(_) => return None,
+        };
+        let config = v.obj("VelocityConfig").map(|c| proto::VelocityConfig {
+            ground_resistance: c.f32_or("GroundResistance", 0.82),
+            ground_resistance_max: c.f32_or("GroundResistanceMax", 0.0),
+            air_resistance: c.f32_or("AirResistance", 0.96),
+            air_resistance_max: c.f32_or("AirResistanceMax", 0.0),
+            threshold: c.f32_or("Threshold", 1.0),
+            style: c
+                .str_at("Style")
+                .and_then(|n| proto::VelocityThresholdStyle::from_name(&n))
+                .or_else(|| proto::VelocityThresholdStyle::from_name("Linear"))
+                .unwrap_or_default(),
+        });
+        Some(Knockback {
+            force: v.f64_or("Force", 0.0),
+            duration: v.f32_or("Duration", 0.0).max(0.0),
+            set: v.str_at("VelocityType").as_deref() == Some("Set"),
+            config,
+            push,
+        })
+    }
+
+    /// The velocity it gives a target at `target` hit by an attacker at
+    /// `from` whose head turns `yaw`.
+    pub fn vector(&self, from: [f64; 3], yaw: f32, target: [f64; 3]) -> [f64; 3] {
+        let yaw = yaw as f64;
+        let ahead = || turn_y([0.0, 0.0, -1.0], yaw);
+        let l2 = |v: [f64; 3]| v[0] * v[0] + v[1] * v[1] + v[2] * v[2];
+        match &self.push {
+            Push::Directional {
+                relative_x,
+                relative_z,
+                velocity_y,
+            } => {
+                let to = [
+                    from[0] - target[0],
+                    from[1] - target[1],
+                    from[2] - target[2],
+                ];
+                let mut d = if l2(to) <= 1.0e-8 {
+                    ahead()
+                } else {
+                    normalized(to)
+                };
+                if *relative_x != 0.0 || *relative_z != 0.0 {
+                    let r = turn_y([*relative_x, 0.0, *relative_z], yaw);
+                    d = [d[0] + r[0], d[1], d[2] + r[2]];
+                }
+                [d[0] * self.force, *velocity_y, d[2] * self.force]
+            }
+            Push::Point {
+                velocity_y,
+                rotate_y,
+                offset_x,
+                offset_z,
+            } => {
+                let mut at = from;
+                if *offset_x != 0 || *offset_z != 0 {
+                    let o = turn_y([*offset_x as f64, 0.0, *offset_z as f64], yaw);
+                    at = [from[0] + o[0], from[1] + o[1], from[2] + o[2]];
+                }
+                let away = [target[0] - at[0], target[1] - at[1], target[2] - at[2]];
+                let mut d = if l2(away) > 1.0e-8 {
+                    away.map(|x| x / l2(away).sqrt())
+                } else {
+                    ahead()
+                };
+                if *rotate_y != 0 {
+                    d = turn_y(d, (*rotate_y as f64).to_radians());
+                }
+                [d[0] * self.force, *velocity_y, d[2] * self.force]
+            }
+            Push::Force { direction } => turn_y(*direction, yaw).map(|x| x * self.force),
+        }
+    }
+}
+
+/// A knockback a target has taken: the velocity it is given (each tick
+/// until `timer` passes `duration`), and how.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Pushed {
+    pub velocity: [f64; 3],
+    pub set: bool,
+    pub config: Option<proto::VelocityConfig>,
+    pub duration: f32,
+    pub timer: f32,
+}
+
+/// An armor piece as damage sees it: its resistances and enhancements,
+/// and whether it is broken.
+pub struct Piece<'a> {
+    pub armor: &'a proto::ItemArmor,
+    pub broken: bool,
+}
+
+/// A hit's amount after the resistances of the entity it lands on (spec
+/// 39): its armor's and its effects', summed per cause. A piece adds its
+/// flat and share resistances and its base resistance to each cause it
+/// names; a broken piece (when penalties apply) loses `broken_penalty` of
+/// what its cause has gathered so far. The hit's cause takes its entry,
+/// then the entries of its parents in turn, as long as they have one.
+pub fn resisted<'a>(
+    book: &Book,
+    cause: &str,
+    amount: f32,
+    pieces: &[Piece],
+    penalties: bool,
+    broken_penalty: f64,
+    effects: impl Iterator<Item = &'a crate::effects::Resistance>,
+) -> f32 {
+    #[derive(Default)]
+    struct Mods {
+        flat: f32,
+        share: f32,
+        parent: Option<String>,
+    }
+    let mut map: HashMap<String, Mods> = HashMap::new();
+    for p in pieces {
+        for (c, list) in p.armor.damage_resistance.iter().flatten() {
+            let m = map.entry(c.clone()).or_default();
+            for r in list {
+                if r.calculation_type == proto::ResistanceCalculationType::FLAT {
+                    m.flat += r.amount;
+                } else {
+                    m.share += r.amount;
+                }
+            }
+            m.flat += p.armor.base_damage_resistance as f32;
+            if let Some(parent) = book.causes.get(c).and_then(|x| x.inherits.clone()) {
+                m.parent = Some(parent);
+            }
+            if penalties && p.broken {
+                let keep = (1.0 - broken_penalty) as f32;
+                m.flat *= keep;
+                m.share *= keep;
+            }
+        }
+    }
+    for r in effects {
+        let m = map.entry(r.cause.clone()).or_default();
+        match r.flat {
+            Some(true) => m.flat += r.amount,
+            Some(false) => m.share += r.amount,
+            None => {}
+        }
+    }
+    if book.cause(cause).bypass_resistances {
+        return amount;
+    }
+    let Some(mut m) = map.get(cause) else {
+        return amount;
+    };
+    let take = |a: f32, m: &Mods| (a - m.flat).max(0.0) * (1.0 - m.share).max(0.0);
+    let mut a = take(amount, m);
+    for _ in 0..32 {
+        let Some(next) = m.parent.as_ref().and_then(|p| map.get(p)) else {
+            break;
+        };
+        m = next;
+        a = take(a, m);
+    }
+    a
+}
+
+/// A hit's amount after the attacker's effects that change the damage it
+/// deals (those naming its cause or a parent of it).
+pub fn dealt<'a>(
+    book: &Book,
+    cause: &str,
+    amount: f32,
+    effects: impl Iterator<Item = &'a crate::effects::Resistance>,
+) -> f32 {
+    let (mut flat, mut share) = (0.0f32, 0.0f32);
+    for r in effects.filter(|r| book.is_or_inherits(cause, &r.cause)) {
+        if r.flat == Some(true) {
+            flat += r.amount;
+        } else {
+            share += r.amount;
+        }
+    }
+    if flat != 0.0 || share != 0.0 {
+        ((amount + flat) * (1.0 + share)).max(0.0)
+    } else {
+        amount
+    }
+}
+
+/// What the attacker's armor adds to its hit's damage: (added, factor),
+/// from each piece's enhancements of the step's causes and of its damage
+/// class.
+pub fn enhancement(pieces: &[&proto::ItemArmor], causes: &[&str], class: &str) -> (f32, f32) {
+    let (mut add, mut factor) = (0.0f32, 1.0f32);
+    let mut take = |list: &[proto::Modifier]| {
+        for m in list {
+            if m.calculation_type == proto::CalculationType::ADDITIVE {
+                add += m.amount;
+            } else {
+                factor += m.amount;
+            }
+        }
+    };
+    for p in pieces {
+        for c in causes {
+            if let Some((_, l)) = p.damage_enhancement.iter().flatten().find(|(k, _)| k == c) {
+                take(l);
+            }
+        }
+        let class = class.to_lowercase();
+        if let Some((_, l)) = p
+            .damage_class_enhancement
+            .iter()
+            .flatten()
+            .find(|(k, _)| *k == class)
+        {
+            take(l);
+        }
+    }
+    (add, factor)
 }
 
 /// What a hit did to a creature, for its behaviour to sense (the brain's
@@ -580,6 +1009,185 @@ pub fn merged_for_screen(lost: &[(String, i32, i32)]) -> Vec<(String, i32)> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn close(a: [f64; 3], b: [f64; 3]) -> bool {
+        a.iter().zip(b).all(|(x, y)| (x - y).abs() < 1e-9)
+    }
+
+    #[test]
+    fn a_step_s_effects_are_read() {
+        let v: Value = serde_json::from_str(
+            r#"{"Knockback": {"Force": 2, "RelativeZ": -1, "VelocityY": 3, "VelocityType": "Set"},
+                "WorldSoundEventId": "Hit", "PlayerSoundEventId": "Ouch",
+                "WorldParticles": [{"SystemId": "Spark", "PositionOffset": {"Y": 1}}]}"#,
+        )
+        .unwrap();
+        let fx = HitEffects::parse(&v);
+        assert_eq!(fx.view_distance, HIT_VIEW_DISTANCE);
+        assert_eq!(fx.world_sound.as_deref(), Some("Hit"));
+        assert_eq!(fx.player_sound.as_deref(), Some("Ouch"));
+        assert_eq!(fx.world_particles[0].system_id.as_deref(), Some("Spark"));
+        assert_eq!(fx.world_particles[0].position_offset, Some([0.0, 1.0, 0.0]));
+        let k = fx.knockback.unwrap();
+        assert!(k.set && k.config.is_none() && k.duration == 0.0);
+        assert_eq!(
+            k.push,
+            Push::Directional {
+                relative_x: 0.0,
+                relative_z: -1.0,
+                velocity_y: 3.0
+            }
+        );
+        // Without a type it is a push along the line between the two
+        // (that does not inherit the parent's fields), adding by default.
+        let k = Knockback::parse(&serde_json::json!({"Force": 1})).unwrap();
+        assert!(!k.set);
+        assert!(close(
+            k.vector([0.0, 0.0, 0.0], 0.0, [0.0, 0.0, 2.0]),
+            [0.0, 0.0, -1.0]
+        ));
+    }
+
+    #[test]
+    fn knockback_directions() {
+        let k = |v: Value| Knockback::parse(&v).unwrap();
+        // Along the line from the target to the attacker, plus the
+        // offset turned by the attacker's yaw.
+        let d = k(serde_json::json!({"Force": 2, "RelativeZ": -1, "VelocityY": 3}));
+        assert!(close(
+            d.vector([0.0, 0.0, 0.0], 0.0, [0.0, 0.0, 2.0]),
+            [0.0, 3.0, -4.0]
+        ));
+        // Standing in the same place: along the attacker's look.
+        let yaw = std::f64::consts::FRAC_PI_2 as f32;
+        let v = d.vector([1.0, 0.0, 1.0], yaw, [1.0, 0.0, 1.0]);
+        assert!((v[0] + 4.0).abs() < 1e-6 && v[2].abs() < 1e-6, "{v:?}");
+        // Away from the attacker, turned.
+        let p = k(serde_json::json!({"Type": "Point", "Force": 1, "RotateY": 90}));
+        let v = p.vector([0.0, 0.0, 0.0], 0.0, [0.0, 0.0, 2.0]);
+        assert!((v[0] - 1.0).abs() < 1e-6 && v[2].abs() < 1e-6, "{v:?}");
+        // A fixed direction, of unit length, turned by the yaw.
+        let f = k(serde_json::json!({"Type": "Force", "Force": 5, "Direction": {"Z": -2}}));
+        let v = f.vector([0.0, 0.0, 0.0], yaw, [9.0, 9.0, 9.0]);
+        assert!(
+            (v[0] + 5.0).abs() < 1e-6 && v[1] == 0.0 && v[2].abs() < 1e-6,
+            "{v:?}"
+        );
+        assert!(Knockback::parse(&serde_json::json!({"Type": "Nope"})).is_none());
+    }
+
+    #[test]
+    fn resistances_and_enhancements() {
+        let book = Book::parse(
+            "C Physical {\"DurabilityLoss\":true}\n\
+             C Slash {\"Inherits\":\"Physical\",\"DamageTextColor\":\"#ff0000\"}\n\
+             C Cut {\"Inherits\":\"Slash\"}\n\
+             C Command {\"BypassResistances\":true}\n\
+             T OnHit 7\n",
+        );
+        assert_eq!(book.tag("OnHit"), Some(7));
+        assert_eq!(book.text_color("Cut").as_deref(), Some("#ff0000"));
+        assert_eq!(book.text_color("Physical"), None);
+        assert!(book.is_or_inherits("Cut", "Physical") && !book.is_or_inherits("Physical", "Cut"));
+        let percent = |a: f32| proto::ResistanceModifier {
+            calculation_type: proto::ResistanceCalculationType::PERCENT,
+            amount: a,
+        };
+        let armor = proto::ItemArmor {
+            base_damage_resistance: 1.0,
+            damage_resistance: Some(vec![
+                ("Physical".into(), vec![percent(0.5)]),
+                ("Slash".into(), vec![percent(0.1)]),
+            ]),
+            ..Default::default()
+        };
+        let piece = |broken| Piece {
+            armor: &armor,
+            broken,
+        };
+        let none = std::iter::empty();
+        // (21 - 1) * 0.9, then its parent's: (18 - 1) * 0.5.
+        let a = resisted(&book, "Slash", 21.0, &[piece(false)], true, 0.75, none);
+        assert!((a - 8.5).abs() < 1e-5, "{a}");
+        // No entry of its own: untouched; bypassing: untouched.
+        assert_eq!(
+            resisted(
+                &book,
+                "Cut",
+                21.0,
+                &[piece(false)],
+                true,
+                0.75,
+                std::iter::empty()
+            ),
+            21.0
+        );
+        assert_eq!(
+            resisted(
+                &book,
+                "Command",
+                21.0,
+                &[piece(false)],
+                true,
+                0.75,
+                std::iter::empty()
+            ),
+            21.0
+        );
+        // A broken piece keeps a quarter of what it gives.
+        let a = resisted(
+            &book,
+            "Physical",
+            21.0,
+            &[piece(true)],
+            true,
+            0.75,
+            std::iter::empty(),
+        );
+        assert!((a - (21.0 - 0.25) * (1.0 - 0.125)).abs() < 1e-5, "{a}");
+        // Effects add to the armor's.
+        let weak = crate::effects::Resistance {
+            cause: "Physical".into(),
+            flat: Some(false),
+            amount: -1.0,
+        };
+        let a = resisted(
+            &book,
+            "Physical",
+            10.0,
+            &[],
+            true,
+            0.75,
+            [&weak].into_iter(),
+        );
+        assert_eq!(a, 20.0);
+        let a = dealt(&book, "Cut", 10.0, [&weak].into_iter());
+        assert_eq!(a, 0.0);
+        let enhanced = proto::ItemArmor {
+            damage_enhancement: Some(vec![(
+                "Physical".into(),
+                vec![proto::Modifier {
+                    calculation_type: proto::CalculationType::ADDITIVE,
+                    amount: 2.0,
+                    ..Default::default()
+                }],
+            )]),
+            damage_class_enhancement: Some(vec![(
+                "light".into(),
+                vec![proto::Modifier {
+                    calculation_type: proto::CalculationType::MULTIPLICATIVE,
+                    amount: 0.5,
+                    ..Default::default()
+                }],
+            )]),
+            ..Default::default()
+        };
+        assert_eq!(
+            enhancement(&[&enhanced], &["Physical"], "Light"),
+            (2.0, 1.5)
+        );
+        assert_eq!(enhancement(&[&enhanced], &["Fire"], "Charged"), (0.0, 1.0));
+    }
 
     #[test]
     fn rounding_is_half_up() {
