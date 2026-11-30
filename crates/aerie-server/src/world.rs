@@ -549,6 +549,8 @@ struct Inner {
     next_flock: u32,
     /// Animations the creatures played this tick, for those who see them.
     npc_anims: Vec<proto::PlayAnimation>,
+    /// Creatures' landings this tick (id, damage), for the damage stage.
+    npc_falls: Vec<(i32, i32)>,
     /// What players' deaths dropped, waiting for the world to be unlocked.
     death_drops: Vec<(Vec<Stack>, [f64; 3])>,
 }

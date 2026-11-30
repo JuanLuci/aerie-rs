@@ -287,15 +287,18 @@ impl Hub {
                 if !c.frozen && c.corpse.is_none() {
                     self.npc_think(g, ground, id, &mut c, &mut ai, dt, updates);
                 }
+                // Damage is sensed once: the official damage data is
+                // cleared after the steering of every tick.
+                ai.brain.clear_damage();
                 c.ai = Some(ai);
             }
             g.npcs.insert(id, c);
         }
     }
 
-    /// One creature's tick: its senses refresh (also while it is still
-    /// new), then — once its spawn lock is over — its brain runs, its body
-    /// and head steer, and what changed goes to those who see it.
+    /// One creature's tick: its senses refresh, its brain runs (once its
+    /// spawn lock is over), its body and head steer (also while new), and
+    /// what changed goes to those who see it.
     #[allow(clippy::too_many_arguments)]
     fn npc_think(
         &self,
@@ -335,16 +338,16 @@ impl Hub {
             taken: Vec::new(),
         };
         ai.brain.sense(dt, &seer);
-        if c.new_for > 0.0 {
-            return;
-        }
+        // While still new only the behaviour waits: the body still moves
+        // (it falls), as the official steering runs regardless.
+        let locked = c.new_for > 0.0;
         let before = (c.position, c.body.clone(), c.look.clone(), ai.states);
         let (mut body, mut head) = (
             crate::walk::Steering::default(),
             crate::walk::Steering::default(),
         );
         ai.walk.position = c.position;
-        {
+        if !locked {
             let mut cx = crate::motions::Cx {
                 walk: &mut ai.walk,
                 env: &live,
@@ -364,7 +367,33 @@ impl Hub {
             (to[1] - from[1]) / dt as f64,
             (to[2] - from[2]) / dt as f64,
         ];
+        // The fall, as the official living entity counts it when it moves:
+        // down while it was not on the ground, not in a fluid, climbing or
+        // flying.
+        let was = ai.states;
+        if was.in_fluid || was.climbing || was.flying || was.on_ground {
+            ai.fall = 0.0;
+        } else if from[1] > to[1] {
+            ai.fall += from[1] - to[1];
+        }
         ai.walk.update_states(&live, &mut ai.states, &body, vel);
+        // A landing hurts from the speed of its last move (its velocity is
+        // the tick's move over the tick).
+        let mut landed = None;
+        if ai.states.on_ground && ai.fall > 0.0 {
+            if !ai.states.in_fluid {
+                let max = self
+                    .stat_types
+                    .index("Health")
+                    .and_then(|h| c.stats.max(h))
+                    .unwrap_or(100.0);
+                let d = crate::damage::fall_damage(vel[1].abs(), max, false);
+                if d > 0 {
+                    landed = Some(d);
+                }
+            }
+            ai.fall = 0.0;
+        }
         let played = std::mem::take(&mut seer.played);
         let joins = std::mem::take(&mut seer.joins);
         let beacons = std::mem::take(&mut seer.beacons);
@@ -387,6 +416,9 @@ impl Hub {
             } else if let Some(a) = g.npcs.get_mut(&to).and_then(|c| c.ai.as_mut()) {
                 a.brain.receive(&m, target, age);
             }
+        }
+        if let Some(d) = landed {
+            g.npc_falls.push((id, d));
         }
         for (slot, anim) in played {
             if ai.play(&slot, anim.as_deref()) {
