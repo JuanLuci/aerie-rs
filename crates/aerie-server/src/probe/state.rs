@@ -267,9 +267,27 @@ pub enum Event {
     Inventory,
 }
 
+/// Another entity as the probe last saw it.
+#[derive(Clone, Debug, Default)]
+pub struct Seen {
+    pub at: [f64; 3],
+    pub body: [f32; 3],
+    /// Its model's hit box (min x, y, z, max x, y, z).
+    pub hitbox: Option<[f64; 6]>,
+    pub player: bool,
+}
+
 #[derive(Default)]
 pub struct State {
     pub reg: Registries,
+    /// The interaction registries as the server sent them (block types,
+    /// items, interactions, roots, unarmed): the probe runs chains from
+    /// them as a client does.
+    pub raw: HashMap<u32, Vec<u8>>,
+    /// The other entities in view, by network id.
+    pub entities: BTreeMap<i32, Seen>,
+    /// The eye height of the probe's own model.
+    pub eye: Option<f32>,
     pub world: World,
     pub client_id: Option<i32>,
     pub joined: bool,
@@ -323,6 +341,29 @@ fn dir(d: &proto::Direction) -> [f32; 3] {
     [d.yaw, d.pitch, d.roll]
 }
 
+impl Seen {
+    fn component(&mut self, c: &proto::ComponentUpdate) {
+        match c {
+            proto::ComponentUpdate::TransformUpdate(t) => {
+                if let Some(p) = &t.transform.position {
+                    self.at = [p.x, p.y, p.z];
+                }
+                if let Some(d) = &t.transform.body_orientation {
+                    self.body = [d.yaw, d.pitch, d.roll];
+                }
+            }
+            proto::ComponentUpdate::ModelUpdate(m) => {
+                if let Some(h) = m.model.as_ref().and_then(|m| m.hitbox.as_ref()) {
+                    self.hitbox =
+                        Some([h.min_x, h.min_y, h.min_z, h.max_x, h.max_y, h.max_z].map(f64::from));
+                }
+            }
+            proto::ComponentUpdate::PlayerSkinUpdate(_) => self.player = true,
+            _ => {}
+        }
+    }
+}
+
 impl State {
     pub fn new() -> Self {
         State {
@@ -352,6 +393,9 @@ impl State {
 
     fn observe_inner(&mut self, f: &Frame) -> anyhow::Result<()> {
         let p = &f.payload;
+        if matches!(f.id, 40 | 54 | 66 | 67 | 68) {
+            self.raw.entry(f.id).or_insert_with(|| p.clone());
+        }
         match f.id {
             id::ITEMS => {
                 let (m, _) = proto::UpdateItems::decode(p, 0)?;
@@ -460,8 +504,15 @@ impl State {
             }
             id::ENTITY_UPDATES => {
                 let (u, _) = proto::EntityUpdates::decode(p, 0)?;
+                for id in u.removed.iter().flatten() {
+                    self.entities.remove(id);
+                }
                 for e in u.updates.into_iter().flatten() {
                     if Some(e.network_id) != self.client_id {
+                        let seen = self.entities.entry(e.network_id).or_default();
+                        for c in e.updates.iter().flatten() {
+                            seen.component(c);
+                        }
                         continue;
                     }
                     for c in e.updates.into_iter().flatten() {
@@ -549,6 +600,11 @@ impl State {
 
     fn component(&mut self, c: proto::ComponentUpdate) {
         match c {
+            proto::ComponentUpdate::ModelUpdate(m) => {
+                if let Some(m) = &m.model {
+                    self.eye = Some(m.eye_height);
+                }
+            }
             proto::ComponentUpdate::TransformUpdate(t) => self.transform(&t.transform),
             proto::ComponentUpdate::EntityStatsUpdate(s) => {
                 for (stat, ops) in s.entity_stat_updates {

@@ -55,6 +55,11 @@ pub enum Step {
     Look(f32, f32),
     Slot(i32),
     Use([i32; 3], i32),
+    /// The primary attack of what the probe holds, aimed at the nearest
+    /// creature (or player).
+    Attack {
+        players: bool,
+    },
     Act(i32, i32),
     Move {
         from: (i32, i32),
@@ -158,6 +163,13 @@ pub fn parse_line(text: &str) -> Result<Option<Step>> {
             };
             Step::Use([v[0], v[1], v[2]], face)
         }
+        "attack" => Step::Attack {
+            players: match w.first().copied() {
+                None | Some("creature") => false,
+                Some("player") => true,
+                Some(x) => bail!("attack [creature|player], not `{x}`"),
+            },
+        },
         "act" => {
             if w.len() < 2 {
                 bail!("act SECTION KIND");
@@ -454,6 +466,7 @@ impl Run {
                     let m = use_chain(&mut self.state.lock().unwrap(), *pos, *face)?;
                     self.send(packet(id::INTERACTION_CHAINS, &m)?)?;
                 }
+                Step::Attack { players } => self.attack(*players).await?,
                 Step::Act(section, kind) => self.send(packet(
                     id::INVENTORY_ACTION,
                     &proto::InventoryAction {
@@ -526,6 +539,47 @@ impl Run {
             }
         }
         Ok(checks)
+    }
+
+    /// Turns to the nearest creature (or player) and runs the primary
+    /// attack of what it holds, sending the states a client sends.
+    async fn attack(&self, players: bool) -> Result<()> {
+        use super::client;
+        let (book, mut probe, chain_id, look) = {
+            let mut s = self.state.lock().unwrap();
+            let (id, e) =
+                client::nearest(&s, players).context("attack: nothing to attack in view")?;
+            let (yaw, pitch) = client::aim(&s, &e).context("attack: position not known")?;
+            s.look = Some([yaw, pitch, 0.0]);
+            s.body = Some([yaw, 0.0, 0.0]);
+            let chain_id = s.next_chain;
+            s.next_chain += 1;
+            info!("attack: entity {id} at {:?}", e.at);
+            (
+                client::book(&s)?,
+                client::Probe::new(&mut s)?,
+                chain_id,
+                (yaw, pitch),
+            )
+        };
+        let d = proto::Direction {
+            yaw: look.0,
+            pitch: look.1,
+            roll: 0.0,
+        };
+        self.send(packet(
+            id::CLIENT_MOVEMENT,
+            &proto::ClientMovement {
+                look_orientation: Some(d.clone()),
+                body_orientation: Some(proto::Direction { pitch: 0.0, ..d }),
+                ..Default::default()
+            },
+        )?)?;
+        probe
+            .attack(&book, chain_id, |m| {
+                self.send(packet(id::INTERACTION_CHAINS, &m)?)
+            })
+            .await
     }
 
     /// Sends a recording's interaction chains again: from each chain's
@@ -770,6 +824,7 @@ mod tests {
              look 0 -1.2  # down\n\
              slot 2\n\
              use 1 79 -3 up\n\
+             attack\n\
              act window1 sort\n\
              act -2 take_all\n\
              move hotbar 0 5 1 3\n\
@@ -791,19 +846,20 @@ mod tests {
              sleep 0.5\n",
         )
         .unwrap();
-        assert_eq!(s.len(), 25);
+        assert_eq!(s.len(), 26);
         assert!(matches!(s[5].step, Step::Use([1, 79, -3], 1)));
-        assert!(matches!(s[7].step, Step::Act(-2, 0)));
+        assert!(matches!(s[6].step, Step::Attack { players: false }));
+        assert!(matches!(s[8].step, Step::Act(-2, 0)));
         assert!(matches!(
-            s[8].step,
+            s[9].step,
             Step::Move {
                 from: (-1, 0),
                 quantity: 5,
                 to: (1, 3)
             }
         ));
-        assert!(matches!(s[13].step, Step::Wait(Wait::Window, t) if t == 3.0));
-        assert!(matches!(&s[14].step, Step::Wait(Wait::Chat(Some(t)), _) if t == "Hello"));
+        assert!(matches!(s[14].step, Step::Wait(Wait::Window, t) if t == 3.0));
+        assert!(matches!(&s[15].step, Step::Wait(Wait::Chat(Some(t)), _) if t == "Hello"));
         assert!(parse("jump").is_err());
         assert!(parse("goto 1 2").is_err());
     }
