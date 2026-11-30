@@ -189,6 +189,8 @@ impl Hub {
             frozen: spawn.frozen || spawn.head_rotation.is_some(),
             ai,
             role,
+            last_damage: None,
+            corpse: None,
         };
         tracing::info!(
             "{} created with id {} at position {:.2}/{:.2}/{:.2}",
@@ -275,7 +277,8 @@ impl Hub {
                 continue;
             };
             if let Some(mut ai) = c.ai.take() {
-                if !c.frozen {
+                // A dead creature no longer thinks (spec 39).
+                if !c.frozen && c.corpse.is_none() {
                     self.npc_think(g, ground, id, &mut c, &mut ai, dt, updates);
                 }
                 c.ai = Some(ai);

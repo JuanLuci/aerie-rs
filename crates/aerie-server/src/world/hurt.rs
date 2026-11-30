@@ -1,0 +1,945 @@
+//! Damage, death and respawn in the world (spec 39): `/damage`, `/kill`,
+//! `/player respawn`, falls, hits on creatures, and what clients are told.
+//! A child of `world` so it can reach the hub's state; the rules that need
+//! no world are `crate::damage`.
+
+use aerie_protocol::proto;
+
+use super::{Hub, Inner, Packet, packet};
+use crate::damage::{self, Damage, Death, LossMode, Source};
+use crate::messages::Msg;
+
+const KILL_FEED_MESSAGE: u32 = 213;
+const CAMERA_SHAKE_EFFECT: u32 = 281;
+
+/// Packets made while the world is locked, sent once it is not.
+type Sends = Vec<(i32, Packet)>;
+
+impl Hub {
+    fn send_all(&self, sends: Sends) {
+        for (to, p) in sends {
+            self.send(to, p);
+        }
+    }
+
+    /// The player called `name` (any case).
+    fn player_named(&self, g: &Inner, name: &str) -> Option<i32> {
+        g.players
+            .iter()
+            .find(|(_, e)| e.name.eq_ignore_ascii_case(name))
+            .map(|(i, _)| *i)
+    }
+
+    /// `/damage [PLAYER] [--amount=N] [--silent]`: a hit by command.
+    pub(super) fn damage_command(&self, id: i32, args: &[&str]) {
+        let mut amount = 1.0f64;
+        let mut silent = false;
+        let mut who = None;
+        for a in args {
+            if let Some(v) = a.strip_prefix("--amount=") {
+                amount = v.parse().unwrap_or(1.0);
+            } else if *a == "--silent" || a.starts_with("--silent=") {
+                silent = !a.ends_with("=false");
+            } else if !a.starts_with("--") {
+                who = Some(*a);
+            }
+        }
+        let mut sends = Sends::new();
+        let (sender, target) = {
+            let mut g = self.inner.lock().unwrap();
+            let sender = g
+                .players
+                .get(&id)
+                .map(|e| e.name.clone())
+                .unwrap_or_default();
+            let target = match who {
+                None => Some(id),
+                Some(n) => self.player_named(&g, n),
+            };
+            let Some(t) = target else {
+                drop(g);
+                self.tell_msg(id, Msg::key("server.commands.errors.playerNotInWorld"));
+                return;
+            };
+            let d = Damage::new(
+                Source::Command {
+                    sender: sender.clone(),
+                    command: "damage".into(),
+                },
+                "Command",
+                amount as f32,
+            );
+            self.hurt(&mut g, t, d, &mut sends);
+            let name = g
+                .players
+                .get(&t)
+                .map(|e| e.name.clone())
+                .unwrap_or_default();
+            (sender, (t, name))
+        };
+        let _ = sender;
+        self.send_all(sends);
+        self.death_drops();
+        if !silent {
+            let m = if who.is_none() {
+                Msg::key("server.commands.damage.dealt.self")
+                    .text("damage", &damage::one_decimal(amount))
+            } else {
+                Msg::key("server.commands.damage.dealt")
+                    .text("damage", &damage::one_decimal(amount))
+                    .text("victim", &target.1)
+            };
+            self.tell_msg(id, m);
+        }
+    }
+
+    /// `/kill [PLAYER]`: a death by command, without a hit.
+    pub(super) fn kill_command(&self, id: i32, args: &[&str]) {
+        let who = args.iter().find(|a| !a.starts_with("--")).copied();
+        let mut sends = Sends::new();
+        let target_name = {
+            let mut g = self.inner.lock().unwrap();
+            let sender = g
+                .players
+                .get(&id)
+                .map(|e| e.name.clone())
+                .unwrap_or_default();
+            let target = match who {
+                None => Some(id),
+                Some(n) => self.player_named(&g, n),
+            };
+            let Some(t) = target else {
+                drop(g);
+                self.tell_msg(id, Msg::key("server.commands.errors.playerNotInWorld"));
+                return;
+            };
+            let d = Damage::new(
+                Source::Command {
+                    sender,
+                    command: "kill".into(),
+                },
+                "Command",
+                damage::KILL,
+            );
+            if g.players.get(&t).is_some_and(|e| e.life.dead.is_none()) {
+                self.player_dies(&mut g, t, d, &mut sends);
+            }
+            g.players
+                .get(&t)
+                .map(|e| e.name.clone())
+                .unwrap_or_default()
+        };
+        self.send_all(sends);
+        self.death_drops();
+        let m = if who.is_none() {
+            Msg::key("server.commands.kill.success.self")
+        } else {
+            Msg::key("server.commands.kill.success.other").text("username", &target_name)
+        };
+        self.tell_msg(id, m);
+    }
+
+    /// `/player respawn [PLAYER]`: a dead player comes back (a living one
+    /// is left as it is; the command succeeds either way).
+    pub(super) fn respawn_command(&self, id: i32, args: &[&str]) {
+        let who = args.iter().find(|a| !a.starts_with("--")).copied();
+        let target = {
+            let g = self.inner.lock().unwrap();
+            match who {
+                None => Some(id),
+                Some(n) => self.player_named(&g, n),
+            }
+        };
+        let Some(t) = target else {
+            self.tell_msg(id, Msg::key("server.commands.errors.playerNotInWorld"));
+            return;
+        };
+        let name = self
+            .inner
+            .lock()
+            .unwrap()
+            .players
+            .get(&t)
+            .map(|e| e.name.clone())
+            .unwrap_or_default();
+        let m = if who.is_none() {
+            Msg::key("server.commands.player.respawn.success.self")
+        } else {
+            Msg::key("server.commands.player.respawn.success.other").text("username", &name)
+        };
+        self.tell_msg(id, m);
+        self.respawn(t);
+    }
+
+    /// The death screen's button.
+    pub(super) fn respawn_page_event(&self, id: i32, data: &str) {
+        if !damage::is_confirm(data) {
+            return;
+        }
+        let dead = self
+            .inner
+            .lock()
+            .unwrap()
+            .players
+            .get(&id)
+            .is_some_and(|e| e.life.dead.is_some());
+        if !dead {
+            return;
+        }
+        let mut p = crate::pages::Page::default();
+        p.show("#RespawnButton.Disabled", true);
+        self.update_page(id, &p.finish(damage::RESPAWN_PAGE, false));
+        self.respawn(id);
+    }
+
+    /// A dead player comes back at the world's spawn: its death screen
+    /// closes, its stats are reset, its effects cleared, and it is safe
+    /// from harm for a moment.
+    fn respawn(&self, id: i32) {
+        let dead = self
+            .inner
+            .lock()
+            .unwrap()
+            .players
+            .get(&id)
+            .is_some_and(|e| e.life.dead.is_some());
+        if !dead {
+            return;
+        }
+        crate::teleport::Host::move_to(
+            self,
+            id,
+            &crate::teleport::Move::facing(crate::teleport::SPAWN, crate::teleport::SPAWN_HEAD),
+        );
+        self.close_page(id);
+        let broken = {
+            let mut g = self.inner.lock().unwrap();
+            let Some(e) = g.players.get_mut(&id) else {
+                return;
+            };
+            if let Some(d) = e.life.dead.take() {
+                tracing::info!("{} respawns after a death by {}", e.name, d.cause);
+            }
+            e.life.protected_for = damage::SPAWN_PROTECTION;
+            if let Some(p) = &e.position {
+                e.life.fall.placed(p.y);
+            }
+            for i in 0..self.stat_types.types.len() {
+                e.stats.reset(&self.stat_types, i);
+            }
+            if e.effects.clear(&self.effects) {
+                e.mods_dirty = true;
+            }
+            let mut broken = false;
+            for sec in [
+                crate::inventory::ARMOR,
+                crate::inventory::HOTBAR,
+                crate::inventory::UTILITY,
+                crate::inventory::STORAGE,
+                crate::inventory::BACKPACK,
+            ] {
+                for slot in 0..e.inv.capacity(sec) as i32 {
+                    broken |= e.inv.get(sec, slot).is_some_and(|s| s.broken());
+                }
+            }
+            broken
+        };
+        self.send(id, voice_config());
+        if broken {
+            self.tell_msg(
+                id,
+                Msg::key("server.general.repair.itemBrokenOnRespawn").color("#ff5555"),
+            );
+        }
+    }
+
+    /// A hit on a player or a creature; the health it took, `None` when
+    /// something stopped it.
+    pub(super) fn hurt(
+        &self,
+        g: &mut Inner,
+        target: i32,
+        d: Damage,
+        sends: &mut Sends,
+    ) -> Option<f32> {
+        if g.players.contains_key(&target) {
+            self.hurt_player(g, target, d, sends)
+        } else if g.npcs.contains_key(&target) {
+            self.hurt_npc(g, target, d)
+        } else {
+            None
+        }
+    }
+
+    fn hurt_player(&self, g: &mut Inner, pid: i32, d: Damage, sends: &mut Sends) -> Option<f32> {
+        let attacker_is_player =
+            matches!(d.source, Source::Entity(a) if g.players.contains_key(&a));
+        let h = self.stat_types.index("Health")?;
+        let book = &self.stat_types.damage;
+        let e = g.players.get_mut(&pid)?;
+        // What keeps a player from harm: being dead, creative (or an
+        // effect) making it invulnerable, a fresh spawn; another player's
+        // hit while players may not fight each other.
+        if e.life.dead.is_some()
+            || e.creative
+            || e.effects.invulnerable
+            || e.life.protected_for > 0.0
+            || attacker_is_player
+        {
+            return None;
+        }
+        let amount = damage::rounded(d.amount);
+        let after = e.stats.add(
+            &self.stat_types,
+            h,
+            -amount,
+            crate::stats::Predictable::None,
+        );
+        e.life.since_damage = Some(0.0);
+        let min = e.stats.min(h).unwrap_or(0.0);
+        let cause = book.cause(&d.cause);
+        if amount > 0.0 {
+            let ids = damage::animation_ids(&cause.animation, "Hurt", &e.movement);
+            self.animate(g, pid, &ids, sends);
+        }
+        // A camera shake for the share of its health the hit took.
+        if let Some(s) = book.shake(&d.cause)
+            && let Some(e) = g.players.get(&pid)
+        {
+            let range = e.stats.max(h).unwrap_or(0.0) - min;
+            if range > 0.0 {
+                let share = (amount / range).clamp(0.0, 1.0);
+                if let Ok(p) = packet(
+                    CAMERA_SHAKE_EFFECT,
+                    &proto::CameraShakeEffect {
+                        camera_shake_id: s.index,
+                        intensity: s.intensity(share),
+                        mode: s.mode,
+                    },
+                ) {
+                    sends.push((pid, p));
+                }
+            }
+        }
+        if after <= min {
+            self.player_dies(g, pid, d, sends);
+        }
+        Some(amount)
+    }
+
+    /// Plays the first of `ids` the entity's model has, in its status slot,
+    /// for everyone who sees it (itself included).
+    fn animate(&self, g: &Inner, entity: i32, ids: &[String], sends: &mut Sends) {
+        let model = if let Some(e) = g.players.get(&entity) {
+            e.view.as_ref().and_then(|v| {
+                v.updates.iter().flatten().find_map(|c| match c {
+                    proto::ComponentUpdate::ModelUpdate(m) => m.model.clone(),
+                    _ => None,
+                })
+            })
+        } else {
+            g.npcs.get(&entity).map(|c| c.model.clone())
+        };
+        let Some(anim) = damage::first_bound(model.as_ref(), ids) else {
+            return;
+        };
+        let a = proto::PlayAnimation {
+            entity_id: entity,
+            item_animations_id: None,
+            animation_id: Some(anim),
+            slot: proto::AnimationSlot(1),
+        };
+        if let Ok(p) = packet(super::id::PLAY_ANIMATION, &a) {
+            for (&v, e) in &g.players {
+                if e.tracked.contains(&entity) || v == entity {
+                    sends.push((v, p.clone()));
+                }
+            }
+        }
+    }
+
+    /// A player dies: its health goes to nothing, its effects end, what it
+    /// carries is worn and partly dropped, everyone sees it fall and reads
+    /// it in the kill feed, and it gets the death screen.
+    pub(super) fn player_dies(&self, g: &mut Inner, pid: i32, d: Damage, sends: &mut Sends) {
+        let book = &self.stat_types.damage;
+        let Some(e) = g.players.get_mut(&pid) else {
+            return;
+        };
+        if e.life.dead.is_some() {
+            return;
+        }
+        if let Some(h) = self.stat_types.index("Health") {
+            e.stats
+                .set(&self.stat_types, h, 0.0, crate::stats::Predictable::None);
+        }
+        if e.effects.clear(&self.effects) {
+            e.mods_dirty = true;
+        }
+        let show_data = !e.creative;
+        let lost = if show_data {
+            self.death_losses(e)
+        } else {
+            Vec::new()
+        };
+        let at = e.position.as_ref().map(|p| [p.x, p.y + 1.0, p.z]);
+        let states = e.movement.clone();
+        let name = e.name.clone();
+        let cause = book.cause(&d.cause);
+        let message = d.death_message(book, |id| self.display_name(g, id));
+        if let Some(e) = g.players.get_mut(&pid) {
+            e.life.dead = Some(Death {
+                cause: d.cause.clone(),
+            });
+        }
+        // A player's kill of a player is told to the killer.
+        if matches!(d.cause.as_str(), "Physical" | "Projectile")
+            && let Source::Entity(a) = d.source
+            && g.players.contains_key(&a)
+            && let Ok(p) = Msg::key("server.general.killedEntity")
+                .text("entityName", &name)
+                .packet()
+        {
+            sends.push((a, p));
+        }
+        let ids = damage::animation_ids(&cause.death_animation, "Death", &states);
+        self.animate(g, pid, &ids, sends);
+        // The kill feed: the killer (a player or a creature) and the dead.
+        let killer = match d.source {
+            Source::Entity(a) => self.display_name(g, a),
+            _ => None,
+        };
+        if let Ok(p) = packet(
+            KILL_FEED_MESSAGE,
+            &proto::KillFeedMessage {
+                killer: killer.map(Msg::into_inner),
+                decedent: Some(Msg::raw(&name).into_inner()),
+                icon: None,
+            },
+        ) {
+            for (&v, e) in &g.players {
+                if e.in_world {
+                    sends.push((v, p.clone()));
+                }
+            }
+        }
+        let rules = &book.death;
+        let screen: Vec<(String, i32, i32)> = lost
+            .iter()
+            .map(|s| (s.item.clone(), s.n, self.book.max_stack(&s.item)))
+            .collect();
+        let page = damage::respawn_page(
+            message,
+            show_data,
+            rules,
+            &damage::merged_for_screen(&screen),
+        );
+        if let Some(e) = g.players.get_mut(&pid) {
+            e.pages.open(crate::pages::Active::Respawn);
+        }
+        if let Ok(p) = packet(super::id::CUSTOM_PAGE, &page) {
+            sends.push((pid, p));
+        }
+        sends.push((pid, voice_config()));
+        if let Some(at) = at
+            && !lost.is_empty()
+        {
+            g.death_drops.push((lost, at));
+        }
+    }
+
+    /// What a death takes from a player's inventory (the gameplay
+    /// configuration's rules): durability from every piece that has it,
+    /// then, in the `Configured` mode, part of each stack that drops on
+    /// death (`All` drops everything). Returns the stacks dropped.
+    fn death_losses(&self, e: &mut super::Entry) -> Vec<crate::inventory::Stack> {
+        use crate::inventory::{ARMOR, BACKPACK, HOTBAR, STORAGE, UTILITY};
+        let rules = &self.stat_types.damage.death;
+        let mut dropped = Vec::new();
+        let sections = [ARMOR, HOTBAR, UTILITY, STORAGE, BACKPACK];
+        if rules.durability_percent > 0.0 {
+            let ratio = rules.durability_percent / 100.0;
+            for sec in sections {
+                for slot in 0..e.inv.capacity(sec) as i32 {
+                    let Some(s) = e.inv.get(sec, slot) else {
+                        continue;
+                    };
+                    if s.max <= 0.0
+                        || s.broken()
+                        || self.lifetimes.keeps_durability.contains(&s.item)
+                    {
+                        continue;
+                    }
+                    let worn = s.worn(-(s.max * ratio));
+                    if worn != s {
+                        e.inv.set(sec, slot, Some(worn));
+                        e.inv_dirty.insert(sec);
+                        if sec == ARMOR {
+                            e.mods_dirty = true;
+                        }
+                    }
+                }
+            }
+        }
+        match rules.mode {
+            LossMode::None => {}
+            LossMode::All => {
+                for sec in sections {
+                    for slot in 0..e.inv.capacity(sec) as i32 {
+                        if let Some(s) = e.inv.get(sec, slot) {
+                            e.inv.set(sec, slot, None);
+                            e.inv_dirty.insert(sec);
+                            dropped.push(s);
+                        }
+                    }
+                }
+            }
+            LossMode::Configured if rules.amount_percent > 0.0 => {
+                for sec in sections {
+                    for slot in 0..e.inv.capacity(sec) as i32 {
+                        let Some(s) = e.inv.get(sec, slot) else {
+                            continue;
+                        };
+                        if !self.lifetimes.drops_on_death.contains(&s.item) {
+                            continue;
+                        }
+                        let n = damage::lose_part(s.n, rules.amount_percent);
+                        dropped.push(s.with_n(n));
+                        let left = s.n - n;
+                        e.inv.set(sec, slot, (left > 0).then(|| s.with_n(left)));
+                        e.inv_dirty.insert(sec);
+                    }
+                }
+            }
+            LossMode::Configured => {}
+        }
+        dropped
+    }
+
+    /// The name an entity shows: a player's own name, a creature's role.
+    fn display_name(&self, g: &Inner, id: i32) -> Option<Msg> {
+        if let Some(e) = g.players.get(&id) {
+            return Some(Msg::raw(&e.name));
+        }
+        g.npcs.get(&id).map(|c| Msg::raw(&c.role.key))
+    }
+
+    /// A hit on a creature: its health, the hurt animation, what its
+    /// behaviour can sense, and its death when nothing is left.
+    fn hurt_npc(&self, g: &mut Inner, nid: i32, d: Damage) -> Option<f32> {
+        let h = self.stat_types.index("Health")?;
+        let book = &self.stat_types.damage;
+        let tick = g.tick;
+        let c = g.npcs.get_mut(&nid)?;
+        if c.corpse.is_some() || c.role.invulnerable {
+            return None;
+        }
+        let amount = damage::rounded(d.amount);
+        let after = c.stats.add(
+            &self.stat_types,
+            h,
+            -amount,
+            crate::stats::Predictable::None,
+        );
+        c.last_damage = Some(damage::Hurt {
+            attacker: match d.source {
+                Source::Entity(a) => Some(a),
+                _ => None,
+            },
+            cause: d.cause.clone(),
+            amount,
+            tick,
+        });
+        let min = c.stats.min(h).unwrap_or(0.0);
+        let cause = book.cause(&d.cause);
+        let states = proto::MovementStates::default();
+        let dies = after <= min;
+        let model = c.model.clone();
+        if amount > 0.0
+            && let Some(a) = damage::first_bound(
+                Some(&model),
+                &damage::animation_ids(&cause.animation, "Hurt", &states),
+            )
+        {
+            g.npc_anims.push(proto::PlayAnimation {
+                entity_id: nid,
+                item_animations_id: None,
+                animation_id: Some(a),
+                slot: proto::AnimationSlot(1),
+            });
+        }
+        if dies {
+            if let Some(c) = g.npcs.get_mut(&nid) {
+                c.stats
+                    .set(&self.stat_types, h, 0.0, crate::stats::Predictable::None);
+                c.corpse = Some(damage::CORPSE_TIME);
+            }
+            if let Some(a) = damage::first_bound(
+                Some(&model),
+                &damage::animation_ids(&cause.death_animation, "Death", &states),
+            ) {
+                g.npc_anims.push(proto::PlayAnimation {
+                    entity_id: nid,
+                    item_animations_id: None,
+                    animation_id: Some(a),
+                    slot: proto::AnimationSlot(1),
+                });
+            }
+        }
+        Some(amount)
+    }
+
+    /// One tick of damage (in the tick's damage stage): players' falls,
+    /// their spawn protection running out, how long ago they were hurt;
+    /// creatures' stat changes go to those who see them, and corpses are
+    /// removed once their time is up.
+    pub(super) fn hurt_step(&self, g: &mut Inner, dt: f32, out: &mut super::Outgoing) {
+        let mut sends = Sends::new();
+        let h = self.stat_types.index("Health");
+        let ids: Vec<i32> = g.players.keys().copied().collect();
+        for pid in ids {
+            let Some(e) = g.players.get_mut(&pid) else {
+                continue;
+            };
+            e.life.protected_for = (e.life.protected_for - dt).max(0.0);
+            if let Some(s) = e.life.since_damage.as_mut() {
+                *s += dt;
+            }
+            let max = h.and_then(|h| e.stats.max(h)).unwrap_or(100.0);
+            let falls = e.life.fall.tick(max, true);
+            for amount in falls {
+                let d = Damage::new(Source::None, "Fall", amount as f32);
+                self.hurt(g, pid, d, &mut sends);
+            }
+        }
+        // Corpses.
+        let mut gone = Vec::new();
+        for (nid, c) in g.npcs.iter_mut() {
+            if let Some(t) = c.corpse.as_mut() {
+                *t -= dt;
+                if *t <= 0.0 {
+                    gone.push((*nid, c.position));
+                }
+            }
+        }
+        for (nid, at) in gone {
+            // Out of the world: whoever saw it is told at the tick's
+            // entity updates.
+            g.npcs.remove(&nid);
+            if let Ok(p) = packet(
+                super::id::SPAWN_PARTICLE_SYSTEM,
+                &proto::SpawnParticleSystem {
+                    particle_system_id: Some(damage::CORPSE_PARTICLES.into()),
+                    position: Some(proto::Position {
+                        x: at[0],
+                        y: at[1],
+                        z: at[2],
+                    }),
+                    rotation: None,
+                    scale: 1.0,
+                    color: None,
+                    max_duration: 0.0,
+                },
+            ) {
+                for (&v, e) in &g.players {
+                    if let Some(q) = &e.position
+                        && super::dist2([q.x, q.y, q.z], at) <= 75.0 * 75.0
+                    {
+                        sends.push((v, p.clone()));
+                    }
+                }
+            }
+        }
+        out.to.extend(sends);
+    }
+
+    /// Drops what deaths took from players (after the world is unlocked).
+    pub(super) fn death_drops(&self) {
+        let drops = std::mem::take(&mut self.inner.lock().unwrap().death_drops);
+        for (stacks, at) in drops {
+            self.drop_items(stacks, at);
+        }
+    }
+
+    /// A damage entity step of a player's chain hits its target entity
+    /// (spec 39): one hit per cause of the step's calculator (its base
+    /// damage, times the run time for a per-second one, give or take its
+    /// random part), from the player; a hit that lands wears the held tool
+    /// when its cause wears things.
+    pub(super) fn melee(
+        &self,
+        g: &mut Inner,
+        pid: i32,
+        v: &serde_json::Value,
+        ctx: &crate::chains::Ctx,
+        out: &mut super::Outgoing,
+    ) {
+        let Some(target) = ctx.target_entity.filter(|t| *t != pid) else {
+            return;
+        };
+        let calc = &v["Calculator"];
+        let Some(base) = calc
+            .get("BaseDamage")
+            .and_then(serde_json::Value::as_object)
+        else {
+            return;
+        };
+        let per_second = calc.get("Type").and_then(serde_json::Value::as_str) == Some("Dps");
+        let run_time = v["RunTime"].as_f64().unwrap_or(0.0) as f32;
+        let r = calc
+            .get("RandomPercentageModifier")
+            .and_then(serde_json::Value::as_f64)
+            .unwrap_or(0.0) as f32;
+        let random = if r != 0.0 {
+            -r + rand::random::<f32>() * 2.0 * r
+        } else {
+            0.0
+        };
+        let mut sends = Sends::new();
+        let mut wear = false;
+        for (cause, amount) in base {
+            let Some(mut a) = amount.as_f64().map(|x| x as f32) else {
+                continue;
+            };
+            if per_second {
+                a *= run_time;
+            }
+            a += a * random;
+            let d = Damage::new(Source::Entity(pid), cause, a);
+            if self.hurt(g, target, d, &mut sends).is_some()
+                && self.stat_types.damage.cause(cause).durability_loss
+            {
+                wear = true;
+            }
+        }
+        if wear
+            && let Some(e) = g.players.get_mut(&pid)
+            && !e.creative
+            && let Some(st) = e.inv.get(crate::inventory::HOTBAR, e.hotbar_slot)
+            && !st.unbreakable()
+        {
+            let worn = st.worn(-1.0);
+            let slot = e.hotbar_slot;
+            e.inv
+                .set(crate::inventory::HOTBAR, slot, Some(worn.clone()));
+            e.inv_dirty.insert(crate::inventory::HOTBAR);
+            if worn.broken() && !st.broken() {
+                self.tell_broken(pid, &st, out);
+            }
+        }
+        out.to.extend(sends);
+    }
+
+    /// The stat changes of creatures, for those who see them (shared
+    /// stats only).
+    pub(super) fn npc_stat_updates(&self, g: &mut Inner, updates: &mut Vec<proto::EntityUpdate>) {
+        for (nid, c) in g.npcs.iter_mut() {
+            let (_, others) = c.stats.take_updates();
+            if let Some(u) = others {
+                updates.push(proto::EntityUpdate {
+                    network_id: *nid,
+                    removed: None,
+                    updates: Some(vec![proto::ComponentUpdate::EntityStatsUpdate(Box::new(u))]),
+                });
+            }
+        }
+    }
+}
+
+/// The voice settings a player is sent again when it dies or comes back.
+fn voice_config() -> Packet {
+    packet(
+        crate::join::settings_id::VOICE_CONFIG,
+        &proto::VoiceConfig {
+            voice_enabled: true,
+            codec: proto::VoiceCodec::OPUS,
+            sample_rate: 48000,
+            channels: 1,
+            max_hearing_distance: 32.0,
+            reference_distance: 4.0,
+            supports_voice_stream: true,
+            max_packets_per_second: 60,
+        },
+    )
+    .expect("voice config encodes")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::world::id;
+
+    const TABLE: &str = concat!(
+        "S 0 Unknown 0 0 0 0 0 0\n",
+        "S 1 Health 100 0 100 1 1 0\n",
+        "C Command {\"BypassResistances\":true,\"DeathMessageKey\":\"server.general.deathCause.command\"}\n",
+        "C Fall {\"Inherits\":\"Environment\",\"DeathMessageKey\":\"server.general.deathCause.fall\"}\n",
+        "C Physical {\"DurabilityLoss\":true,\"StaminaLoss\":true}\n",
+        "L Configured 50 10\n",
+    );
+
+    fn hub() -> (Hub, i32, tokio::sync::mpsc::UnboundedReceiver<Packet>) {
+        let hub = Hub::default().with_stats(crate::stats::Types::parse(TABLE));
+        let (a, rx) = hub.join("Ana", uuid::Uuid::from_u128(1));
+        hub.set_creative(a, false);
+        let view = proto::EntityUpdate {
+            network_id: a,
+            removed: None,
+            updates: Some(Vec::new()),
+        };
+        hub.enter_world(a, view).unwrap();
+        hub.inner
+            .lock()
+            .unwrap()
+            .players
+            .get_mut(&a)
+            .unwrap()
+            .life
+            .protected_for = 0.0;
+        (hub, a, rx)
+    }
+
+    fn health(hub: &Hub, id: i32) -> f32 {
+        let g = hub.inner.lock().unwrap();
+        g.players.get(&id).unwrap().stats.get(1).unwrap()
+    }
+
+    fn ids(rx: &mut tokio::sync::mpsc::UnboundedReceiver<Packet>) -> Vec<u32> {
+        let mut v = Vec::new();
+        while let Ok((i, _)) = rx.try_recv() {
+            v.push(i);
+        }
+        v
+    }
+
+    #[test]
+    fn a_command_hit_a_kill_and_a_respawn() {
+        let (hub, a, mut rx) = hub();
+        ids(&mut rx);
+        hub.damage_command(a, &["--amount=7.4"]);
+        assert_eq!(health(&hub, a), 93.0);
+        hub.kill_command(a, &[]);
+        assert_eq!(health(&hub, a), 0.0);
+        let got = ids(&mut rx);
+        for want in [KILL_FEED_MESSAGE, id::CUSTOM_PAGE, id::SERVER_MESSAGE] {
+            assert!(got.contains(&want), "{want} in {got:?}");
+        }
+        // The dead take no more hits.
+        hub.damage_command(a, &["--amount=3"]);
+        assert_eq!(health(&hub, a), 0.0);
+        hub.respawn_command(a, &[]);
+        assert_eq!(health(&hub, a), 100.0);
+        assert!(ids(&mut rx).contains(&id::SET_PAGE));
+        // Freshly respawned: protected for a moment.
+        hub.damage_command(a, &["--amount=3"]);
+        assert_eq!(health(&hub, a), 100.0);
+    }
+
+    #[test]
+    fn creative_players_take_no_damage() {
+        let (hub, a, _rx) = hub();
+        hub.set_creative(a, true);
+        hub.damage_command(a, &["--amount=50"]);
+        assert_eq!(health(&hub, a), 100.0);
+    }
+
+    #[test]
+    fn a_hit_on_a_creature_is_recorded_and_kills_it() {
+        let (hub, a, _rx) = hub();
+        let types = crate::stats::Types::parse(TABLE);
+        let sets = ["Hurt", "Death"]
+            .iter()
+            .map(|k| (k.to_string(), proto::AnimationSet::default()))
+            .collect();
+        let npc = crate::npc::Npc {
+            role: crate::npc::Role {
+                key: "Pig".into(),
+                ..Default::default()
+            },
+            uuid: uuid::Uuid::from_u128(9),
+            position: [0.0, 70.0, 0.0],
+            body: proto::Direction::default(),
+            look: proto::Direction::default(),
+            model: proto::Model {
+                animation_sets: Some(sets),
+                ..Default::default()
+            },
+            stats: crate::stats::StatMap::new(&types),
+            equipment: (Vec::new(), "Empty".into(), "Empty".into()),
+            use_root: None,
+            death_root: None,
+            new_for: 0.0,
+            resend_equipment: false,
+            age: 0,
+            frozen: true,
+            ai: None,
+            last_damage: None,
+            corpse: None,
+        };
+        let pig = 5000;
+        let mut g = hub.inner.lock().unwrap();
+        g.npcs.insert(pig, npc);
+        let mut sends = Sends::new();
+        let d = Damage::new(Source::Entity(a), "Physical", 30.0);
+        assert_eq!(hub.hurt(&mut g, pig, d, &mut sends), Some(30.0));
+        let c = g.npcs.get(&pig).unwrap();
+        assert_eq!(c.stats.get(1), Some(70.0));
+        let h = c.last_damage.clone().unwrap();
+        assert_eq!(
+            (h.attacker, h.cause.as_str(), h.amount),
+            (Some(a), "Physical", 30.0)
+        );
+        assert_eq!(
+            g.npc_anims.last().unwrap().animation_id.as_deref(),
+            Some("Hurt")
+        );
+        let d = Damage::new(Source::Entity(a), "Physical", 80.0);
+        hub.hurt(&mut g, pig, d, &mut sends);
+        assert_eq!(g.npcs.get(&pig).unwrap().corpse, Some(damage::CORPSE_TIME));
+        assert_eq!(
+            g.npc_anims.last().unwrap().animation_id.as_deref(),
+            Some("Death")
+        );
+        // A corpse takes no more hits and goes once its time is up.
+        let d = Damage::new(Source::Entity(a), "Physical", 1.0);
+        assert_eq!(hub.hurt(&mut g, pig, d, &mut sends), None);
+        let mut out = super::super::Outgoing::default();
+        hub.hurt_step(&mut g, 2.0, &mut out);
+        assert!(!g.npcs.contains_key(&pig));
+    }
+
+    #[test]
+    fn a_fall_hurts_on_landing() {
+        let (hub, a, _rx) = hub();
+        let send = |m: proto::ClientMovement| {
+            hub.movement(a, &packet(id::CLIENT_MOVEMENT, &m).unwrap().1)
+                .unwrap();
+        };
+        let at = |y| proto::Position { x: 0.0, y, z: 0.0 };
+        send(proto::ClientMovement {
+            absolute_position: Some(at(100.0)),
+            ..Default::default()
+        });
+        send(proto::ClientMovement {
+            movement_states: Some(proto::MovementStates::default()),
+            velocity: Some(proto::Vector3d {
+                x: 0.0,
+                y: -25.0,
+                z: 0.0,
+            }),
+            absolute_position: Some(at(90.0)),
+            ..Default::default()
+        });
+        hub.tick();
+        assert_eq!(health(&hub, a), 100.0);
+        send(proto::ClientMovement {
+            movement_states: Some(proto::MovementStates {
+                on_ground: true,
+                ..Default::default()
+            }),
+            ..Default::default()
+        });
+        hub.tick();
+        assert_eq!(health(&hub, a), 85.0);
+    }
+}

@@ -291,6 +291,8 @@ pub struct Inter {
     pub next: i32,
     pub failed: i32,
     pub use_latest: bool,
+    /// A damage entity step's damage calculator and effects (spec 39).
+    pub damage: Option<serde_json::Value>,
     /// Whether a chain with this interaction needs the client: always,
     /// never, or when the next or failed interaction does.
     remote: Option<bool>,
@@ -536,6 +538,7 @@ impl Book {
         );
         let mut use_latest = false;
         use p::Interaction as I;
+        let ty_damage = matches!(x, I::DamageEntityInteraction(_));
         let kind = match x {
             I::SerialInteraction(s) => Kind::Serial(s.serial_interactions.clone()),
             I::ParallelInteraction(s) => Kind::Parallel(s.next.clone()),
@@ -807,6 +810,13 @@ impl Book {
             next,
             failed,
             use_latest,
+            damage: (ty_damage).then(|| {
+                serde_json::json!({
+                    "Calculator": extra.get("DamageCalculator"),
+                    "Effects": extra.get("DamageEffects"),
+                    "RunTime": run_time,
+                })
+            }),
             remote,
         }
     }
@@ -1097,6 +1107,11 @@ pub trait Host {
     ) -> bool;
     /// A door is used: it opens or closes; false when it is blocked.
     fn door(&mut self, pos: Pos, horizontal: bool) -> bool;
+    /// A damage entity step starts (spec 39): the hit on the chain's
+    /// target entity, from the step's calculator and effects.
+    fn damage_entity(&mut self, damage: &serde_json::Value, ctx: &Ctx) {
+        let _ = (damage, ctx);
+    }
     /// A type the server does not run itself starts a step; false when
     /// the step fails (a recipe already known).
     fn other(&mut self, ty: &str, ctx: &Ctx) -> bool {
@@ -3216,6 +3231,9 @@ impl Manager {
                 chain.counter = *l as usize;
             }
             return;
+        }
+        if first && let Some(d) = &x.damage {
+            host.damage_entity(d, &chain.ctx);
         }
         if first && !host.other(&x.ty, &chain.ctx) {
             chain.entries[e].server.lock().unwrap().state = St::FAILED;

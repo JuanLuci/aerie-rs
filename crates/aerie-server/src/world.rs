@@ -16,6 +16,7 @@ use crate::messages::Msg;
 
 mod admin;
 mod diagram;
+mod hurt;
 mod npcs;
 mod tier;
 mod time;
@@ -194,6 +195,8 @@ struct Entry {
     /// The entities its client has been sent and not yet told to remove
     /// (spec 33): its own, other players, items, falling blocks.
     tracked: std::collections::BTreeSet<i32>,
+    /// Its death, fall and spawn protection (spec 39).
+    life: crate::damage::Life,
 }
 
 /// A block placement a client reports in an interaction chain (spec 15).
@@ -426,9 +429,17 @@ struct StatWho {
     creative: bool,
     sprinting: bool,
     gliding: bool,
+    alive: bool,
+    since_damage: Option<f32>,
 }
 
 impl crate::stats::Who for StatWho {
+    fn alive(&self) -> bool {
+        self.alive
+    }
+    fn since_damage(&self) -> Option<f32> {
+        self.since_damage
+    }
     fn creative(&self) -> bool {
         self.creative
     }
@@ -538,6 +549,8 @@ struct Inner {
     next_flock: u32,
     /// Animations the creatures played this tick, for those who see them.
     npc_anims: Vec<proto::PlayAnimation>,
+    /// What players' deaths dropped, waiting for the world to be unlocked.
+    death_drops: Vec<(Vec<Stack>, [f64; 3])>,
 }
 
 impl Hub {
@@ -1523,6 +1536,8 @@ impl Hub {
                 creative: e.creative,
                 sprinting: e.sprinting,
                 gliding: e.gliding,
+                alive: e.life.dead.is_none(),
+                since_damage: e.life.since_damage,
             };
             self.recalculate_modifiers(e);
             // Creative players are invulnerable.
@@ -2041,6 +2056,7 @@ impl Hub {
                             self.max_view_radius(),
                         ),
                     tracked: Default::default(),
+                    life: Default::default(),
                     inv_dirty: Default::default(),
                 },
             );
@@ -5039,6 +5055,8 @@ impl Hub {
             }
         }
         let held = e.acks.waiting();
+        // What a fall needs, in the order the server takes it (spec 39).
+        let y_before = e.position.as_ref().map(|p| p.y);
         // Absolute, or a delta in 1/10000 of a block.
         if held {
         } else if let Some(p) = m.absolute_position {
@@ -5050,6 +5068,10 @@ impl Hub {
             p.y += d.y as f64 / 10000.0;
             p.z += d.z as f64 / 10000.0;
         }
+        let y_after = e.position.as_ref().map(|p| p.y);
+        let vy = m.velocity.as_ref().map(|v| v.y);
+        let moved = (!held && y_after != y_before).then_some(y_after).flatten();
+        e.life.fall.report(m.movement_states.as_ref(), vy, moved);
         if m.body_orientation.is_some() && !held {
             e.body = m.body_orientation.clone();
         }
@@ -5084,6 +5106,11 @@ impl Hub {
         let Some(e) = g.players.get_mut(&id) else {
             return Ok(());
         };
+        // Safe from harm for a moment after spawning (spec 39).
+        e.life.protected_for = crate::damage::SPAWN_PROTECTION;
+        if let Some(p) = &e.position {
+            e.life.fall.placed(p.y);
+        }
         // Its own client sees it once more as the entity tracker shows it
         // (spec 17): model, name plate, hitbox collision, equipment, UI
         // components, every stat, effects.
@@ -5098,6 +5125,8 @@ impl Hub {
                 creative: e.creative,
                 sprinting: e.sprinting,
                 gliding: e.gliding,
+                alive: e.life.dead.is_none(),
+                since_damage: e.life.since_damage,
             };
             self.recalculate_modifiers(e);
             e.stats
@@ -5717,6 +5746,7 @@ impl Hub {
                 return Ok(());
             };
             e.teleport_id = e.teleport_id.wrapping_add(1);
+            e.life.fall.placed(to.y);
             e.position = Some(to.clone());
             e.teleport_id
         };
@@ -5747,8 +5777,10 @@ impl Hub {
                 let mut g = self.inner.lock().unwrap();
                 g.players.get_mut(&id).and_then(|e| e.pages.event(ev))
             };
-            if let Some((crate::pages::Active::Warps, data)) = hit {
-                self.tp.page_event(self, id, &data);
+            match hit {
+                Some((crate::pages::Active::Warps, data)) => self.tp.page_event(self, id, &data),
+                Some((crate::pages::Active::Respawn, data)) => self.respawn_page_event(id, &data),
+                _ => {}
             }
         }
     }
@@ -5883,6 +5915,9 @@ impl Hub {
         match (name, args.as_slice()) {
             ("kick" | "maxplayers" | "stop" | "op", _) => self.admin(id, name, &args),
             ("npc", _) => self.npc_command(id, &args),
+            ("damage", _) => self.damage_command(id, &args),
+            ("kill", _) => self.kill_command(id, &args),
+            ("player", ["respawn", rest @ ..]) => self.respawn_command(id, rest),
             ("perf", _) => {
                 let on = self.toggle_perf(id);
                 self.tell(
@@ -6289,6 +6324,7 @@ impl crate::teleport::Host for Hub {
         };
         e.teleport_id = e.teleport_id.wrapping_add(1);
         e.acks.queue(e.teleport_id, to.pos);
+        e.life.fall.placed(position.y);
         e.position = Some(position.clone());
         e.body = Some(dir(to.body));
         e.look = Some(dir(to.head));
@@ -7635,6 +7671,10 @@ impl crate::chains::Host for ChainHost<'_> {
             .use_door(self.g, self.ground, self.out, self.pid, pos, horizontal)
     }
 
+    fn damage_entity(&mut self, damage: &serde_json::Value, ctx: &crate::chains::Ctx) {
+        self.hub.melee(self.g, self.pid, damage, ctx, self.out);
+    }
+
     fn other(&mut self, ty: &str, ctx: &crate::chains::Ctx) -> bool {
         if ty == "LearnRecipe" {
             return self.learn_recipe(ctx);
@@ -7815,6 +7855,8 @@ impl crate::chains::Host for ChainHost<'_> {
             creative: e.creative,
             sprinting: e.sprinting,
             gliding: e.gliding,
+            alive: e.life.dead.is_none(),
+            since_damage: e.life.since_damage,
         };
         let ok = book
             .get(effect)
@@ -8367,6 +8409,7 @@ impl Hub {
             // updates go out after.
             hub.effects_step(g, dt);
             hub.chains_step(g, ground, dt, out);
+            hub.hurt_step(g, dt, out);
             hub.effects_updates(g);
             let todo = std::mem::take(&mut g.ticking);
             for (sec, index) in todo {
@@ -8393,6 +8436,7 @@ impl Hub {
                 hub.save_states(g);
             }
         });
+        self.death_drops();
     }
 
     /// Every player's effects run one tick (spec 19): their stat changes,
@@ -8416,6 +8460,8 @@ impl Hub {
             creative: e.creative,
             sprinting: e.sprinting,
             gliding: e.gliding,
+            alive: e.life.dead.is_none(),
+            since_damage: e.life.since_damage,
         };
         let Entry { effects, stats, .. } = e;
         let mut changes = Vec::new();
@@ -9152,6 +9198,7 @@ impl Hub {
             g.flights.insert(fid, f);
         }
         self.npcs_step(g, ground, dt, &mut updates);
+        self.npc_stat_updates(g, &mut updates);
         // What clients see of the falling blocks.
         let falling_moved = std::mem::take(&mut g.falling_moved);
         for (nid, f) in g.falling.iter_mut() {

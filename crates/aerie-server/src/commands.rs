@@ -1079,11 +1079,13 @@ fn tree() -> &'static Vec<Node> {
             .sub(
                 Node::new("respawn", "server.commands.player.respawn.desc")
                     .grp(BUILDER)
+                    .done()
                     .variant(
                         Node::new("", "")
                             .perm("hytale.command.player.respawn.other")
                             .grp(WORLD_EDITOR)
-                            .req("player", Ty::Player, ""),
+                            .req("player", Ty::Player, "")
+                            .done(),
                     ),
             )
             .sub(
@@ -1539,6 +1541,41 @@ fn tree() -> &'static Vec<Node> {
             .done();
         // The server-management commands (spec 25). None is put into a
         // group, so only a player holding `*` (the admin group) may use them.
+        // Damage and death (spec 39).
+        let damage_opts = |n: Node| {
+            n.opt(
+                "amount",
+                Ty::Double,
+                "server.commands.damage.arg.amount.desc",
+            )
+            .flag("silent", "server.commands.damage.arg.silent.desc")
+        };
+        let damage = damage_opts(Node::new("damage", "server.commands.damage.desc"))
+            .aliases(&["hurt"])
+            .perm("hytale.command.damage.self")
+            .grp(BUILDER)
+            .done()
+            .variant(
+                damage_opts(Node::new("", "server.commands.damage.other.desc").req(
+                    "player",
+                    Ty::Player,
+                    "server.commands.argtype.player.desc",
+                ))
+                .perm("hytale.command.damage.other")
+                .grp(WORLD_EDITOR)
+                .done(),
+            );
+        let kill = Node::new("kill", "server.commands.kill.desc")
+            .perm("hytale.command.kill.self")
+            .grp(BUILDER)
+            .done()
+            .variant(
+                Node::new("", "server.commands.kill.other.desc")
+                    .req("player", Ty::Player, "server.commands.argtype.player.desc")
+                    .perm("hytale.command.kill.other")
+                    .grp(WORLD_EDITOR)
+                    .done(),
+            );
         let kick = Node::new("kick", "server.commands.kick.desc")
             .perm("hytale.system.command.kick")
             .req("player", Ty::Connected, "server.commands.kick.desc")
@@ -1649,8 +1686,8 @@ fn tree() -> &'static Vec<Node> {
                 .done(),
         );
         let mut all = vec![
-            block, gamemode, give, help, kick, maxplayers, op, player, recipe, spawn, stop, time,
-            tp, warp, who_cmd, world_cmd,
+            block, damage, gamemode, give, help, kick, kill, maxplayers, op, player, recipe, spawn,
+            stop, time, tp, warp, who_cmd, world_cmd,
         ];
         for n in &mut all {
             finalize(n, None);

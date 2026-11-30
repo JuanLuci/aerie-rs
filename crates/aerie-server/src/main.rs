@@ -26,6 +26,7 @@ mod common;
 mod config;
 mod connected;
 mod crafting;
+mod damage;
 mod effects;
 mod falling;
 mod fetch;

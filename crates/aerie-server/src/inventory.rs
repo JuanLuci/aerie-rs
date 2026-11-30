@@ -424,7 +424,7 @@ impl Inventory {
         }
     }
 
-    fn capacity(&self, sec: i32) -> usize {
+    pub fn capacity(&self, sec: i32) -> usize {
         self.sections
             .iter()
             .find(|(i, _)| *i == sec)
