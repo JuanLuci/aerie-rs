@@ -42,6 +42,41 @@ pub struct Effect {
     pub modifiers: Vec<(i32, bool, f32)>,
     /// The entity must meet these for the effect to apply and to stay.
     pub conditions: Vec<Cond>,
+    /// What a knockback on the entity is multiplied by while it is active
+    /// (none: 1).
+    pub knockback: Option<f64>,
+    /// What it does to the damage the entity takes and deals, by cause
+    /// (spec 39).
+    pub resist: Vec<Resistance>,
+    pub outgoing: Vec<Resistance>,
+}
+
+/// A change to the damage of a cause: subtracted (`flat`) or a share
+/// (`percent`); an unnamed kind counts for neither.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Resistance {
+    pub cause: String,
+    pub flat: Option<bool>,
+    pub amount: f32,
+}
+
+/// `{cause: [{Amount, CalculationType}]}`.
+fn resistances(v: Option<&serde_json::Value>) -> Vec<Resistance> {
+    let mut out = Vec::new();
+    for (cause, list) in v.and_then(|x| x.as_object()).into_iter().flatten() {
+        for m in list.as_array().into_iter().flatten() {
+            out.push(Resistance {
+                cause: cause.clone(),
+                flat: match m.get("CalculationType").and_then(|x| x.as_str()) {
+                    Some("Flat") => Some(true),
+                    Some("Percent") => Some(false),
+                    _ => None,
+                },
+                amount: m.get("Amount").and_then(|x| x.as_f64()).unwrap_or(0.0) as f32,
+            });
+        }
+    }
+    out
 }
 
 #[derive(Default)]
@@ -52,7 +87,8 @@ pub struct Book {
 impl Book {
     /// From the effects registry packet and the server table (one line
     /// per effect: `index<TAB>{RemovalBehavior, Invulnerable,
-    /// RawStatModifiers: [[stat, multiplicative, amount]], ApplyConditions}`).
+    /// RawStatModifiers: [[stat, multiplicative, amount]], ApplyConditions,
+    /// KnockbackMultiplier}`).
     pub fn build(registry: &[u8], table: &str) -> anyhow::Result<Book> {
         let (m, _) = p::UpdateEntityEffects::decode(registry, 0)?;
         let mut book = Book::default();
@@ -108,6 +144,11 @@ impl Book {
                 }
             }
             e.conditions = crate::stats::conds(v.get("ApplyConditions"));
+            if let Some(m) = v.get("KnockbackMultiplier").and_then(|x| x.as_f64()) {
+                e.knockback = Some(m);
+            }
+            e.resist = resistances(v.get("DamageResistance"));
+            e.outgoing = resistances(v.get("OutgoingDamage"));
         }
         Ok(book)
     }
@@ -168,7 +209,7 @@ impl Active {
 }
 
 /// The effects active on one entity.
-#[derive(Default)]
+#[derive(Clone, Debug, Default)]
 pub struct Controller {
     active: Vec<Active>,
     changes: Vec<p::EntityEffectUpdate>,
@@ -358,6 +399,29 @@ impl Controller {
             .filter_map(|a| book.get(a.index))
             .flat_map(|e| e.modifiers.iter().copied())
             .collect()
+    }
+
+    /// The damage changes of its active effects: taken (`outgoing` false)
+    /// or dealt.
+    pub fn resistances<'a>(
+        &'a self,
+        book: &'a Book,
+        outgoing: bool,
+    ) -> impl Iterator<Item = &'a Resistance> {
+        self.active
+            .iter()
+            .filter_map(|a| book.get(a.index))
+            .flat_map(move |e| if outgoing { &e.outgoing } else { &e.resist })
+    }
+
+    /// What a knockback on the entity is multiplied by: the product of its
+    /// active effects' multipliers.
+    pub fn knockback(&self, book: &Book) -> f64 {
+        self.active
+            .iter()
+            .filter_map(|a| book.get(a.index))
+            .map(|e| e.knockback.unwrap_or(1.0))
+            .product()
     }
 
     /// The changes since the last call, for the entity's viewers.

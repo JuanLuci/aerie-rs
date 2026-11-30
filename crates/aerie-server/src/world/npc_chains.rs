@@ -304,13 +304,20 @@ impl crate::chains::Host for NpcHost<'_> {
     ) {
     }
 
-    fn apply_effect(&mut self, _effect: i32, _duration: Option<f32>) {}
-
-    fn has_effect(&self, _effect: i32) -> bool {
-        false
+    fn apply_effect(&mut self, on: Option<i32>, effect: i32, duration: Option<f32>) {
+        self.hub
+            .effect_on(self.g, on.unwrap_or(self.nid), effect, duration);
     }
 
-    fn clear_effect(&mut self, _effect: i32) {}
+    fn has_effect(&self, on: Option<i32>, effect: i32) -> bool {
+        self.hub
+            .has_effect_on(self.g, on.unwrap_or(self.nid), effect)
+    }
+
+    fn clear_effect(&mut self, on: Option<i32>, effect: i32) {
+        self.hub
+            .clear_effect_on(self.g, on.unwrap_or(self.nid), effect);
+    }
 
     fn stat(&self, index: i32) -> Option<(f32, f32, f32)> {
         let c = self.npc()?;

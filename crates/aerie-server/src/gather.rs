@@ -229,6 +229,22 @@ pub struct Table {
     pub broken_armor_penalty: f64,
     /// What every gameplay configuration lets players do to the world.
     worlds: HashMap<String, WorldRules>,
+    /// Armor pieces: the durability a hit takes from one (spec 39).
+    armor_wear: HashMap<String, f64>,
+    /// Armor pieces' knockback resistances and enhancements by damage
+    /// cause (spec 39).
+    armor_knockback: HashMap<String, ArmorKnockback>,
+    /// The gameplay config's broken weapon penalty (what a broken piece's
+    /// resistances lose, as the official rule has it).
+    pub broken_weapon_penalty: f64,
+}
+
+/// What an armor piece does to knockbacks: taken (`resist`) by its
+/// wearer, given (`enhance`) by its wearer's hits, by damage cause.
+#[derive(Clone, Debug, Default)]
+pub struct ArmorKnockback {
+    pub resist: HashMap<String, f64>,
+    pub enhance: HashMap<String, f64>,
 }
 
 /// A gameplay configuration's building rules (spec 12, 15).
@@ -412,6 +428,28 @@ impl Table {
                 }
                 ["X", "tool", v] => t.broken_tool_penalty = v.parse().unwrap_or(0.0),
                 ["X", "armor", v] => t.broken_armor_penalty = v.parse().unwrap_or(0.0),
+                ["X", "weapon", v] => t.broken_weapon_penalty = v.parse().unwrap_or(0.0),
+                ["A", key, loss, json] => {
+                    t.armor_wear
+                        .insert(key.to_owned(), loss.parse().unwrap_or(0.0));
+                    let v: serde_json::Value =
+                        serde_json::from_str(json).unwrap_or(serde_json::Value::Null);
+                    let map = |k: &str| -> HashMap<String, f64> {
+                        v.get(k)
+                            .and_then(|m| m.as_object())
+                            .into_iter()
+                            .flatten()
+                            .filter_map(|(c, x)| Some((c.clone(), x.as_f64()?)))
+                            .collect()
+                    };
+                    let k = ArmorKnockback {
+                        resist: map("R"),
+                        enhance: map("E"),
+                    };
+                    if !k.resist.is_empty() || !k.enhance.is_empty() {
+                        t.armor_knockback.insert(key.to_owned(), k);
+                    }
+                }
                 ["E", kind, particle, sound] => {
                     let e = Effect {
                         particle: opt(particle),
@@ -539,6 +577,26 @@ impl Table {
 }
 
 impl Table {
+    /// Durability a hit takes from an item worn as armor (spec 39);
+    /// `None`: it is no armor.
+    pub fn armor_wear(&self, item: &str) -> Option<f64> {
+        self.armor_wear.get(item).copied()
+    }
+
+    /// What an armor piece does to knockbacks, if anything.
+    pub fn armor_knockback(&self, item: &str) -> Option<&ArmorKnockback> {
+        self.armor_knockback.get(item)
+    }
+
+    /// Durability a hit takes from the weapon that dealt it (spec 39);
+    /// `None`: it is no weapon.
+    pub fn weapon_wear(&self, item: &str) -> Option<f64> {
+        self.items
+            .get(item)
+            .filter(|i| i.weapon)
+            .map(|i| i.loss_on_hit)
+    }
+
     /// Durability a damaging hit on `key` (block id `id`) takes from
     /// `held` (the official rule): none on soft blocks, blocks without
     /// gathering or for items that are no tool; else the first

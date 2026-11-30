@@ -320,7 +320,7 @@ const IDENTITY: Mat = Mat([
 
 /// The cosine for a sine already known, as the matrix library forms it:
 /// from the sine, with the sign of the angle's quadrant.
-fn cos_from_sin(sin: f64, angle: f64) -> f64 {
+pub(crate) fn cos_from_sin(sin: f64, angle: f64) -> f64 {
     use std::f64::consts::{FRAC_PI_2, PI};
     let two_pi = PI + PI;
     let cos = (1.0 - sin * sin).sqrt();

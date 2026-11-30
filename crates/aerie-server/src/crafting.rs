@@ -368,6 +368,8 @@ pub struct ItemStats {
     pub utility: Option<Vec<(i32, Vec<crate::stats::Modifier>)>>,
     pub utility_clear: Vec<i32>,
     pub utility_compatible: bool,
+    /// An armor piece's damage resistances and enhancements (spec 39).
+    pub armor_damage: Option<Box<proto::ItemArmor>>,
 }
 
 fn stat_mods(
@@ -546,6 +548,7 @@ impl Book {
                                             .utility
                                             .as_ref()
                                             .is_some_and(|u| u.compatible),
+                                        armor_damage: it.armor.clone().map(Box::new),
                                     },
                                     use_distance: it
                                         .interaction_config

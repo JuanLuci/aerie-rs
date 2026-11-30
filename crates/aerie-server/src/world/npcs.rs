@@ -201,6 +201,7 @@ impl Hub {
             role,
             last_damage: None,
             corpse: None,
+            effects: Default::default(),
         };
         tracing::info!(
             "{} created with id {} at position {:.2}/{:.2}/{:.2}",
