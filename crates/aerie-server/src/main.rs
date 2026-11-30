@@ -555,6 +555,37 @@ async fn main() -> Result<()> {
                 }
             })?;
     }
+    // The game's world generator makes the terrain (spec 40), unless
+    // `--flat` or `--stand-in-terrain` (Aerie's own hills).
+    if !settings.flat && !args.iter().any(|a| a == "--stand-in-terrain") {
+        let zip = arg(&args, "--assets")
+            .map(PathBuf::from)
+            .or_else(aerie_assets::pack::Pack::default_path);
+        match zip {
+            Some(zip) => {
+                let started = std::time::Instant::now();
+                // `--worldgen-threads N` (2 by default): each keeps its own
+                // copy of the generator (about 500 MB).
+                let threads = arg(&args, "--worldgen-threads")
+                    .and_then(|n| n.parse().ok())
+                    .unwrap_or(2);
+                match crate::terrain::Real::start(
+                    zip,
+                    settings.seed,
+                    settings.hub.generator_blocks(),
+                    threads,
+                ) {
+                    Ok(()) => info!(
+                        "world generator ready in {:?} (seed {})",
+                        started.elapsed(),
+                        settings.seed as i32
+                    ),
+                    Err(e) => warn!("world generator not started, stand-in terrain: {e:#}"),
+                }
+            }
+            None => warn!("no Assets.zip: stand-in terrain"),
+        }
+    }
     if !settings.flat {
         if let Some(palette) = crate::terrain::Palette::new(|k| settings.hub.block_id(k)) {
             let generator = crate::terrain::Generator {

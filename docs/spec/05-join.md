@@ -152,6 +152,21 @@ starts. Making the terrain for a join then takes about 5 ms instead of
 1.0 s (a `fast` build), and the terrain is out about 0.4 s after the
 player's packets instead of 1.4 s, with the same bytes.
 
+The terrain comes from the game's world generator (spec 40) when the
+server starts with `Assets.zip` (not `--flat`, not `--stand-in-terrain`):
+the same world as the official server's for the seed (`--seed`, its low 32
+bits). The generator keeps state that cannot be shared, so it runs on
+threads of its own (`--worldgen-threads`, 2 by default; each keeps its own
+copy, about 500 MB) that make whole columns (32 × 32 × 320, with block
+rotations) into the section cache, each column once: a join and the
+start-up warm-up ask for their whole area at once and the threads share it
+out. A new player appears at the world's first spawn point (on the spawn
+room of the spawn zone) instead of the stand-in spawn. With two threads on
+a 4-core machine the 225 columns of a join on a fresh server are out in
+about 8 s (the client is ready for gameplay after about 2 s); afterwards
+they come from the cache. Fluids, tints and environments are not sent from
+the generator yet.
+
 The spawn teleport waits for the gameplay flag of `ClientReady`; the list
 update of spec 27 comes with it, and right after it `BuilderToolsEnabledTools`
 (an empty list), for every player.

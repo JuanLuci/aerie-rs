@@ -8092,6 +8092,18 @@ fn block_of(sec: Pos, index: i32) -> Pos {
 }
 
 impl Hub {
+    /// Per block key (lower case): its id and what the world generator
+    /// needs to know of it.
+    pub fn generator_blocks(
+        &self,
+    ) -> std::collections::HashMap<String, (i32, crate::terrain::BlockFacts)> {
+        self.rules
+            .generator_facts()
+            .into_iter()
+            .map(|(id, key, transparent, faces)| (key.to_lowercase(), (id, (transparent, faces))))
+            .collect()
+    }
+
     pub fn with_rules(mut self, r: crate::support::Rules) -> Self {
         self.rules = r;
         self

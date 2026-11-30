@@ -1,8 +1,259 @@
-//! Aerie's own terrain: rolling hills from value noise, grass over dirt over
-//! stone over bedrock, and oak trees. Deterministic for a seed; flat around
-//! the spawn so a player lands on the ground.
+//! The built world's terrain. With the game's world generator running
+//! (`Real`, started at start-up), every section comes from it: the same
+//! world as the official server's for the seed (spec 40). Without it, Aerie's
+//! own stand-in: rolling hills from value noise, grass over dirt over stone
+//! over bedrock, and oak trees, flat around the spawn.
+
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex, OnceLock, mpsc};
 
 use crate::chunk::{SIZE, Section, index};
+
+/// Sections a column of the built world has (320 blocks).
+pub const SECTIONS: i32 = 10;
+
+/// Generated sections by (seed, cx, cy, cz), kept for the server's
+/// lifetime.
+type Sections = Mutex<HashMap<(u64, i32, i32, i32), Cached>>;
+
+fn sections() -> &'static Sections {
+    static CACHE: OnceLock<Sections> = OnceLock::new();
+    CACHE.get_or_init(Default::default)
+}
+
+/// Columns being made, and a signal when one is done.
+type Making = (
+    Mutex<std::collections::HashSet<(i32, i32)>>,
+    std::sync::Condvar,
+);
+
+/// The game's world generator, on threads of their own (it keeps state that
+/// cannot be shared): they make whole columns of sections into the section
+/// cache, each column once.
+pub struct Real {
+    requests: Mutex<mpsc::Sender<(i32, i32)>>,
+    seed: u64,
+    making: Arc<Making>,
+    /// Where players first appear: the world's first spawn point and its
+    /// yaw.
+    pub spawn: ([f64; 3], f32),
+}
+
+static REAL: OnceLock<Arc<Real>> = OnceLock::new();
+
+/// The running world generator, once started.
+pub fn real() -> Option<&'static Arc<Real>> {
+    REAL.get()
+}
+
+/// What the generator needs to know of a block: light passes through it,
+/// and the faces it needs support on (face, whether each requirement turns
+/// with the block).
+pub type BlockFacts = (bool, Vec<(i32, Vec<bool>)>);
+
+struct Facts(HashMap<String, BlockFacts>);
+
+impl crate::worldgen::caves::BlockInfo for Facts {
+    fn transparent(&self, block: u16) -> bool {
+        self.get(block).is_some_and(|f| f.0)
+    }
+
+    fn needs_support(&self, block: u16, rotation: u8, down: bool) -> bool {
+        let Some(f) = self.get(block) else {
+            return false;
+        };
+        let target = if down {
+            aerie_protocol::proto::BlockNeighbor::DOWN.0
+        } else {
+            aerie_protocol::proto::BlockNeighbor::UP.0
+        };
+        if rotation == 0 {
+            return f.1.iter().any(|(face, _)| *face == target);
+        }
+        let (yaw, pitch, roll) = crate::support::rotation(rotation as i32);
+        f.1.iter().any(|(face, reqs)| {
+            reqs.iter().any(|&turns| {
+                let to = if turns {
+                    crate::support::DIRS
+                        .get(*face as usize)
+                        .and_then(|&d| {
+                            let t = crate::support::rotate(d, yaw, pitch, roll);
+                            crate::support::DIRS.iter().position(|x| *x == t)
+                        })
+                        .map_or(*face, |i| i as i32)
+                } else {
+                    *face
+                };
+                to == target
+            })
+        })
+    }
+}
+
+impl Facts {
+    fn get(&self, block: u16) -> Option<&BlockFacts> {
+        self.0
+            .get(&crate::worldgen::blocks::block_name(block).to_lowercase())
+    }
+}
+
+impl Real {
+    /// Opens the world generator from `Assets.zip` for the seed on
+    /// `threads` threads of their own (each with its own copy) and makes it
+    /// the world's terrain. `blocks`: per block key (lower case), its id and
+    /// facts.
+    pub fn start(
+        assets: std::path::PathBuf,
+        seed: u64,
+        blocks: HashMap<String, (i32, BlockFacts)>,
+        threads: usize,
+    ) -> anyhow::Result<()> {
+        let (tx, rx) = mpsc::channel::<(i32, i32)>();
+        let rx = Arc::new(Mutex::new(rx));
+        let making: Arc<Making> = Arc::default();
+        let blocks = Arc::new(blocks);
+        let (ready_tx, ready_rx) = mpsc::channel();
+        for n in 0..threads.max(1) {
+            let (assets, blocks, rx, ready_tx, making) = (
+                assets.clone(),
+                blocks.clone(),
+                rx.clone(),
+                ready_tx.clone(),
+                making.clone(),
+            );
+            std::thread::Builder::new()
+                .name(format!("worldgen-{n}"))
+                .spawn(move || {
+                    let opened =
+                        crate::worldgen::World::open(&assets, seed as i64).and_then(|mut w| {
+                            let spawn = w
+                                .spawn_points()?
+                                .first()
+                                .map_or(([16.5, 140.0, 16.5], 0.0), |s| (s.at, s.yaw));
+                            Ok((w, spawn))
+                        });
+                    let (mut w, spawn) = match opened {
+                        Ok(x) => x,
+                        Err(e) => {
+                            let _ = ready_tx.send(Err(e));
+                            return;
+                        }
+                    };
+                    let _ = ready_tx.send(Ok(spawn));
+                    let facts = Facts(
+                        blocks
+                            .iter()
+                            .map(|(k, (_, f))| (k.clone(), f.clone()))
+                            .collect(),
+                    );
+                    // Generator block numbers to the world's block ids.
+                    let mut ids: Vec<Option<i32>> = Vec::new();
+                    loop {
+                        let next = rx.lock().unwrap().recv();
+                        let Ok((cx, cz)) = next else { break };
+                        let sections = match w.chunk_surface(cx, cz, &facts, None) {
+                            Ok(c) => to_sections(&c, |b| {
+                                let i = b as usize;
+                                if ids.len() <= i {
+                                    ids.resize(i + 1, None);
+                                }
+                                *ids[i].get_or_insert_with(|| {
+                                    let name =
+                                        crate::worldgen::blocks::block_name(b).to_lowercase();
+                                    blocks.get(&name).map_or_else(
+                                        || {
+                                            tracing::warn!("worldgen: no block id for {name}");
+                                            0
+                                        },
+                                        |(id, _)| *id,
+                                    )
+                                })
+                            }),
+                            Err(e) => {
+                                tracing::warn!("worldgen: column {cx} {cz}: {e:#}");
+                                (0..SECTIONS).map(|_| Section::default()).collect()
+                            }
+                        };
+                        w.forget();
+                        {
+                            let mut cache = self::sections().lock().unwrap();
+                            for (y, s) in sections.iter().enumerate() {
+                                cache.insert((seed, cx, y as i32, cz), pack(s));
+                            }
+                        }
+                        making.0.lock().unwrap().remove(&(cx, cz));
+                        making.1.notify_all();
+                    }
+                })?;
+        }
+        drop(ready_tx);
+        let mut spawn = None;
+        for _ in 0..threads.max(1) {
+            spawn = Some(ready_rx.recv()??);
+        }
+        let spawn = spawn.expect("one thread at least");
+        let _ = REAL.set(Arc::new(Real {
+            requests: Mutex::new(tx),
+            seed,
+            making,
+            spawn,
+        }));
+        Ok(())
+    }
+
+    /// Asks for column (cx, cz) unless it is made or being made.
+    fn want(&self, cx: i32, cz: i32) {
+        if sections()
+            .lock()
+            .unwrap()
+            .contains_key(&(self.seed, cx, 0, cz))
+        {
+            return;
+        }
+        let mut making = self.making.0.lock().unwrap();
+        if making.insert((cx, cz)) && self.requests.lock().unwrap().send((cx, cz)).is_err() {
+            making.remove(&(cx, cz));
+        }
+    }
+
+    /// Asks for these columns at once (the generator threads share them
+    /// out), without waiting.
+    pub fn prefetch(&self, columns: &[(i32, i32)]) {
+        for &(cx, cz) in columns {
+            self.want(cx, cz);
+        }
+    }
+
+    /// Waits until column (cx, cz) is in the section cache.
+    fn column(&self, cx: i32, cz: i32) {
+        self.want(cx, cz);
+        let mut making = self.making.0.lock().unwrap();
+        while making.contains(&(cx, cz)) {
+            making = self.making.1.wait(making).unwrap();
+        }
+    }
+}
+
+/// A generated chunk's cells as sections of world block ids and rotations.
+fn to_sections(c: &crate::worldgen::blocks::Chunk, mut id: impl FnMut(u16) -> i32) -> Vec<Section> {
+    let mut out: Vec<Section> = (0..SECTIONS).map(|_| Section::default()).collect();
+    for (cy, s) in out.iter_mut().enumerate() {
+        for y in 0..SIZE {
+            let wy = (cy * SIZE + y) as i32;
+            for z in 0..SIZE {
+                for x in 0..SIZE {
+                    let cell = c.get(x, wy, z);
+                    if cell.block != 0 {
+                        let i = index(x, y, z);
+                        s.blocks[i] = id(cell.block);
+                        s.rotations[i] = cell.rotation as i32;
+                    }
+                }
+            }
+        }
+    }
+    out
+}
 
 /// Block ids the generator uses (from the BlockTypes registry).
 #[derive(Clone, Copy, Debug)]
@@ -89,6 +340,15 @@ impl Generator {
 
     /// The block at (x, y, z) of the world.
     pub fn block(&self, x: i32, y: i32, z: i32) -> i32 {
+        if real().is_some() {
+            let s = SIZE as i32;
+            let sec = self.section(x.div_euclid(s), y.div_euclid(s), z.div_euclid(s));
+            return sec.blocks[index(
+                x.rem_euclid(s) as usize,
+                y.rem_euclid(s) as usize,
+                z.rem_euclid(s) as usize,
+            )];
+        }
         let p = &self.palette;
         let h = self.height(x, z);
         if y == 0 {
@@ -128,13 +388,23 @@ impl Generator {
 
     /// Section (cx, cy, cz).
     pub fn section(&self, cx: i32, cy: i32, cz: i32) -> Section {
-        static CACHE: std::sync::OnceLock<
-            std::sync::Mutex<std::collections::HashMap<(u64, i32, i32, i32), Cached>>,
-        > = std::sync::OnceLock::new();
-        let cache = CACHE.get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()));
+        let cache = sections();
         let key = (self.seed, cx, cy, cz);
         if let Some(c) = cache.lock().unwrap().get(&key) {
             return unpack(c);
+        }
+        if let Some(r) = real() {
+            if !(0..SECTIONS).contains(&cy) {
+                return Section::default();
+            }
+            // The generator makes whole columns into the cache.
+            r.column(cx, cz);
+            return cache
+                .lock()
+                .unwrap()
+                .get(&key)
+                .map(unpack)
+                .unwrap_or_default();
         }
         let s = self.make_section(cx, cy, cz);
         cache.lock().unwrap().insert(key, pack(&s));
@@ -169,12 +439,20 @@ impl Generator {
 /// else its distinct ids and one byte per block (the generator uses a few ids).
 enum Cached {
     Uniform(i32),
-    Mixed { palette: Vec<i32>, idx: Box<[u8]> },
+    Mixed {
+        palette: Vec<i32>,
+        idx: Box<[u8]>,
+        /// The blocks' rotations, when any is turned.
+        rotations: Option<Box<[u8]>>,
+    },
+    /// More than 256 kinds of block: as it is.
+    Full(Box<[i32]>, Box<[i32]>),
 }
 
 fn pack(s: &Section) -> Cached {
     let first = s.blocks[0];
-    if s.blocks.iter().all(|&b| b == first) {
+    let turned = s.rotations.iter().any(|&r| r != 0);
+    if !turned && s.blocks.iter().all(|&b| b == first) {
         return Cached::Uniform(first);
     }
     let mut palette = Vec::new();
@@ -182,18 +460,21 @@ fn pack(s: &Section) -> Cached {
     for &b in &s.blocks {
         let pos = match palette.iter().position(|&x| x == b) {
             Some(i) => i,
+            None if palette.len() == 256 => {
+                return Cached::Full(s.blocks.clone().into(), s.rotations.clone().into());
+            }
             None => {
                 let i = palette.len();
                 palette.push(b);
                 i
             }
         };
-        debug_assert!(pos < 256, "too many block ids in one section");
         idx.push(pos as u8);
     }
     Cached::Mixed {
         palette,
         idx: idx.into_boxed_slice(),
+        rotations: turned.then(|| s.rotations.iter().map(|&r| r as u8).collect()),
     }
 }
 
@@ -205,10 +486,23 @@ fn unpack(c: &Cached) -> Section {
                 s.blocks.fill(*b);
             }
         }
-        Cached::Mixed { palette, idx } => {
+        Cached::Mixed {
+            palette,
+            idx,
+            rotations,
+        } => {
             for (dst, &i) in s.blocks.iter_mut().zip(idx.iter()) {
                 *dst = palette[i as usize];
             }
+            if let Some(r) = rotations {
+                for (dst, &v) in s.rotations.iter_mut().zip(r.iter()) {
+                    *dst = v as i32;
+                }
+            }
+        }
+        Cached::Full(b, r) => {
+            s.blocks.copy_from_slice(b);
+            s.rotations.copy_from_slice(r);
         }
     }
     s
