@@ -15,6 +15,7 @@
 
 mod account;
 mod astar;
+mod block_spawners;
 mod brain;
 mod cache;
 mod chains;

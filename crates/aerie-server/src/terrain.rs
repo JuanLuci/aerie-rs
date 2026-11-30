@@ -75,6 +75,8 @@ pub fn real() -> Option<&'static Arc<Real>> {
 /// Ids by name in a registry the server sends.
 struct Ids {
     blocks: HashMap<String, i32>,
+    /// How each block type may be turned, by name.
+    variants: HashMap<String, crate::block_spawners::Variants>,
     fluids: HashMap<String, i32>,
     envs: HashMap<String, i32>,
 }
@@ -121,6 +123,17 @@ impl Real {
                 .flatten()
                 .filter_map(|(i, b)| Some((b.name.clone()?, *i)))
                 .collect(),
+            variants: block_types
+                .block_types
+                .iter()
+                .flatten()
+                .filter_map(|(_, b)| {
+                    Some((
+                        b.name.clone()?,
+                        crate::block_spawners::Variants::from_registry(b.variant_rotation.0),
+                    ))
+                })
+                .collect(),
             fluids: fluids
                 .fluids
                 .iter()
@@ -135,6 +148,13 @@ impl Real {
                 .collect(),
         });
         let block_types = Arc::new(block_types);
+        // The block-spawner tables, for the cells prefabs leave with one.
+        let tables = Arc::new(
+            crate::block_spawners::Tables::open(&assets).unwrap_or_else(|e| {
+                tracing::warn!("block spawners: {e:#}");
+                Default::default()
+            }),
+        );
         // Made columns are kept with the world, per file version, seed and
         // registries (their ids): a column is made once in the world's life.
         let store = world.map(|w| {
@@ -151,7 +171,7 @@ impl Real {
         let making: Arc<Making> = Arc::default();
         let (ready_tx, ready_rx) = mpsc::channel();
         for n in 0..threads.max(1) {
-            let (assets, ids, block_types, rx, ready_tx, making, store) = (
+            let (assets, ids, block_types, rx, ready_tx, making, store, tables) = (
                 assets.clone(),
                 ids.clone(),
                 block_types.clone(),
@@ -159,6 +179,7 @@ impl Real {
                 ready_tx.clone(),
                 making.clone(),
                 store.clone(),
+                tables.clone(),
             );
             std::thread::Builder::new()
                 .name(format!("worldgen-{n}"))
@@ -191,7 +212,15 @@ impl Real {
                             .and_then(|b| read_column(&b))
                             .or_else(|| {
                                 let column = match w.generate(cx, cz, &info) {
-                                    Ok(g) => map.column(&g, &ids),
+                                    Ok(g) => {
+                                        let made = Made {
+                                            ids: &ids,
+                                            tables: &tables,
+                                            seed: seed as i64,
+                                            at: (cx, cz),
+                                        };
+                                        map.column(&g, &made)
+                                    }
                                     Err(e) => {
                                         tracing::warn!("worldgen: column {cx} {cz}: {e:#}");
                                         empty_column()
@@ -314,9 +343,59 @@ fn lookup(
     })
 }
 
+/// What making a column needs besides the generator's output.
+struct Made<'a> {
+    ids: &'a Ids,
+    tables: &'a crate::block_spawners::Tables,
+    seed: i64,
+    /// The column (cx, cz).
+    at: (i32, i32),
+}
+
+impl Made<'_> {
+    /// The block-spawner cells of a generated column resolved, by cell
+    /// index: the block id and rotation each becomes (spec 40). A cell
+    /// whose table or block is unknown stays as the generator left it.
+    fn spawned(&self, g: &crate::worldgen::Generated) -> HashMap<usize, (i32, u8)> {
+        let s = SIZE as i32;
+        let variants = |name: &str| {
+            self.ids
+                .variants
+                .get(name)
+                .copied()
+                .unwrap_or(crate::block_spawners::Variants::None)
+        };
+        let mut out = HashMap::new();
+        for (at, table) in &g.spawners {
+            let i = *at as i32;
+            let pos = [
+                self.at.0 * s + i % s,
+                i / (s * s),
+                self.at.1 * s + i / s % s,
+            ];
+            let spawner = g.cells[*at].rotation;
+            let Some((e, rotation)) = self
+                .tables
+                .resolve(table, pos, self.seed, spawner, variants)
+            else {
+                tracing::warn!("worldgen: no block spawner table {table} at {pos:?}");
+                continue;
+            };
+            let Some(&id) = self.ids.blocks.get(&e.block) else {
+                tracing::warn!("worldgen: no block id for {} (spawner at {pos:?})", e.block);
+                continue;
+            };
+            out.insert(*at, (id, rotation));
+        }
+        out
+    }
+}
+
 impl Mapper {
-    fn column(&mut self, g: &crate::worldgen::Generated, ids: &Ids) -> Column {
+    fn column(&mut self, g: &crate::worldgen::Generated, made: &Made) -> Column {
         use crate::worldgen::blocks::{block_name, env_name, fluid_name};
+        let ids = made.ids;
+        let spawned = made.spawned(g);
         let mut data = Vec::with_capacity(SECTIONS as usize);
         let mut fluids = Vec::with_capacity(SECTIONS as usize);
         let mut envs = Vec::with_capacity(SECTIONS as usize);
@@ -332,12 +411,23 @@ impl Mapper {
                         let at = ((cy * SIZE + y) * SIZE + z) * SIZE + x;
                         let c = g.cells[at];
                         let i = index(x, y, z);
-                        if c.block != 0 {
-                            s.blocks[i] =
-                                lookup(&mut self.blocks, c.block, block_name, &ids.blocks, "block");
+                        if let Some(&(id, rotation)) = spawned.get(&at) {
+                            // A block spawner: the block it becomes, whole.
+                            s.blocks[i] = id;
+                            s.rotations[i] = rotation as i32;
+                        } else {
+                            if c.block != 0 {
+                                s.blocks[i] = lookup(
+                                    &mut self.blocks,
+                                    c.block,
+                                    block_name,
+                                    &ids.blocks,
+                                    "block",
+                                );
+                            }
+                            s.rotations[i] = c.rotation as i32;
+                            s.fillers[i] = c.filler as i32;
                         }
-                        s.rotations[i] = c.rotation as i32;
-                        s.fillers[i] = c.filler as i32;
                         if c.fluid != 0 {
                             fl[i] =
                                 lookup(&mut self.fluids, c.fluid, fluid_name, &ids.fluids, "fluid");
@@ -370,7 +460,7 @@ impl Mapper {
 
 /// The version of the kept columns' files: raise it when the generator's
 /// output changes, so worlds make their columns again.
-const STORE_VERSION: u32 = 2;
+const STORE_VERSION: u32 = 3;
 
 /// A column as a file: its tint bytes, then per section its block data,
 /// fluids and environments, each with a u32 length; all compressed.

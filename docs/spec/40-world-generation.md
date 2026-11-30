@@ -438,6 +438,36 @@ last slot down) filled with the block columns in the order of a first such
 table, then the columns holding only entities; within a column, upwards.
 Spawning goes at most 10 deep.
 
+### Block spawners
+
+A prefab cell can also name a table of blocks (its components give a
+table id; the cell's block is the spawner block). The generator keeps the
+table with the cell when it writes it; any later write to that cell
+(another prefab, caves, water, a spawned prefab's air) drops it, while a
+write the cell's priority refuses leaves it. The world replaces such a
+cell as soon as it takes the chunk, before any player sees it.
+
+The tables are in the assets' block spawner folder, one file per id: a
+list of entries, each a block name (`Empty` for nothing), a weight, a
+turning mode (none, random, or kept from the spawner, the default) and
+optionally the block entity the block brings (a chest's loot list). For
+the cell at world position (x, y, z), with the world's full 64-bit seed:
+
+- One entry: that one. Several: a value in 0..1 from the four-number
+  mixing hash of x, y, z and the seed plus a fixed offset (in the code),
+  capped just under 1 and scaled by the sum of the weights, picks the
+  entry by taking the weights off in file order.
+- Turn: none when the mode says so or when the block cannot turn. Kept:
+  the spawner cell's yaw (the prefab's turn included). Random: a quarter
+  turn from the low 16 bits of the same position hash. The yaw then fits
+  the block's variants: any yaw for blocks that face four ways, 0 or 90°
+  for wall-like ones, none for those that only flip.
+- The block goes in whole, no filler offset, with the entry's block
+  entity (or the block type's own). Every block the assets' tables name
+  is one cell, so no filler parts are needed.
+
+An unknown table or block leaves the spawner block.
+
 ### Surface prefabs
 
 A biome's `Prefabs.Entries` (an array there gives an empty list) each
@@ -558,12 +588,18 @@ point is (16.5, −2147483648, 16.5).
   and the block properties the generator needs (from a capture or from
   the block registry the server sends).
 
+`crates/aerie-server/src/block_spawners.rs` reads the tables and resolves
+a spawner cell; `terrain.rs` does it for every cell `Generated.spawners`
+lists when it makes a column (the kept columns' file version went to 3,
+so worlds made before remake theirs).
+
 The whole chunk: `World::generate(cx, cz, info)` returns a `Generated`
 with `cells` (block, rotation, filler, fluid and level of every cell, at
 index `(y * 32 + z) * 32 + x`, y 0..319; names through
 `blocks::block_name` and `blocks::fluid_name`), `env` (the environment of
-every cell, same index, names through `blocks::env_name`) and `tints`
-(per column, at `z * 32 + x`, `0xAARRGGBB`). `info` is a
+every cell, same index, names through `blocks::env_name`), `tints`
+(per column, at `z * 32 + x`, `0xAARRGGBB`) and `spawners` (the cells
+left with a block-spawner table: index and table id, in index order). `info` is a
 `capture::CapturedInfo`, made from the block registry with
 `CapturedInfo::from_registry`.
 
@@ -581,6 +617,7 @@ aerie-server worldgen --assets Assets.zip --seed SEED paste CX CZ 'KEY,TURN,X,Y,
 aerie-server worldgen --assets Assets.zip --seed SEED surface CAPTURE CX,CZ... [TYPES]
 aerie-server worldgen --assets Assets.zip --seed SEED full CAPTURE CX,CZ...
 aerie-server worldgen --assets Assets.zip --seed SEED uniques
+aerie-server worldgen --assets Assets.zip --seed SEED spawners CAPTURE CX0 CZ0 CX1 CZ1
 aerie-server worldgen --assets Assets.zip --seed SEED caveprefabs ZONE#I X0 Z0 X1 Z1
 aerie-server worldgen --assets Assets.zip captured CAPTURE CX CZ
 aerie-server worldgen noise < lines      # noise KIND SEED X Y [Z] per line
@@ -595,7 +632,8 @@ with the caves carved too (the capture gives block properties: what light
 passes through, what needs support); `surface` prints chunks after the
 caves (only the listed `zone#index` types, if given), the biomes'
 surface prefabs and the unique prefabs; `uniques` lists the unique
-prefabs and the spawn points; `full` prints whole chunks as the world
+prefabs and the spawn points; `spawners` lists the block-spawner cells
+of the chunks in a rectangle as `x y z rotation table`; `full` prints whole chunks as the world
 gets them, per column `x z tint=AARRGGBB:` then runs over every row as
 `Block[@rotation][^filler][+Fluid~level]/Environment`; `caveprefabs` lists the caves of one type
 whose entry points fall in a rectangle, with how many nodes they carve
@@ -745,3 +783,17 @@ fluids (water, lava, tar, partial levels from prefabs), 12,900 with
 fillers and 16 to 60 environments per set. On the way: the block masks'
 exact names (see Caves), which also settled the two chunks of the
 surface prefab difference above, and the bare sections.
+
+Block spawners, in the world players see (seed 1796049298795, probe joins
+on the official server and on Aerie, at the spawn and after moving to
+three more places, 4,796 sections in both): all 141 spawner cells there
+hold the same block with the same rotation on both (11 tables: village,
+dungeon, temple, lumberjack and ancient chests, all four yaws, and a
+weighted table that gave nothing in one cell and a chest in another).
+The other differences are the official world living on (crops growing,
+grass spreading, lava meeting water, a mushroom exploding), not the
+generator. The official server also sends, for some of these cells
+shortly after the chunk, a block update with the same block and
+rotation the chunk already holds; Aerie does not, which changes nothing
+a player sees. Neither sends anything of the chests' block entities at
+join.
