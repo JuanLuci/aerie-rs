@@ -1037,6 +1037,8 @@ pub struct Ctx {
     pub hit_detail: Option<String>,
     /// An inventory move that waits for the chain's slot change.
     pub moved: Option<Move>,
+    /// A creature's role: its interaction variables replace the item's.
+    pub role: Option<String>,
 }
 
 /// An item move between two slots: (section, slot), a quantity, (section,
@@ -1622,6 +1624,11 @@ impl Manager {
                 host.cancel(u.chain_id, u.forked_id);
             }
         }
+    }
+
+    /// Whether a chain is running or about to start.
+    pub fn has_chains(&self) -> bool {
+        !self.chains.is_empty() || !self.starting.is_empty()
     }
 
     pub fn is_idle(&self) -> bool {
@@ -2517,7 +2524,23 @@ impl Manager {
             Op::Run { inter, .. } => book.inter_at(*inter).map_or(W::NONE, Self::waits),
             Op::Jump(_) => W::NONE,
         };
-        if wait == W::CLIENT && chain.entries[e].client.is_none() {
+        if std::env::var("AERIE_CHAIN_DEBUG").is_ok() && !chain.requires_client {
+            eprintln!(
+                "chain {} op {} counter {} root {} {:?} wait {:?} state {:?}",
+                chain.id,
+                index,
+                chain.counter,
+                chain.root,
+                match &op {
+                    Op::Run { inter, .. } => book.inter_at(*inter).map(|x| x.ty.clone()),
+                    Op::Jump(j) => Some(format!("jump {j}")),
+                },
+                wait,
+                chain.entries[e].state()
+            );
+        }
+        // A chain no client runs (a creature's) never waits for one.
+        if wait == W::CLIENT && chain.requires_client && chain.entries[e].client.is_none() {
             if host.waiting_for_client() {
                 return Ok(None);
             }
@@ -2856,14 +2879,19 @@ impl Manager {
                 if failed(state(chain)) || !first {
                     return;
                 }
-                let next = chain
-                    .ctx
-                    .original
-                    .as_ref()
-                    .and_then(|k| book.items.get(k))
-                    .and_then(|i| i.vars.get(var))
-                    .copied()
-                    .or((*default != NONE).then_some(*default));
+                // A creature's role variables (inline roots named after
+                // the role), else the item's, else the default.
+                let next = match &chain.ctx.role {
+                    Some(role) => book.root_named(&format!("*{role}_{var}")),
+                    None => chain
+                        .ctx
+                        .original
+                        .as_ref()
+                        .and_then(|k| book.items.get(k))
+                        .and_then(|i| i.vars.get(var))
+                        .copied(),
+                }
+                .or((*default != NONE).then_some(*default));
                 match next {
                     Some(r) => {
                         set(chain, St::FINISHED);

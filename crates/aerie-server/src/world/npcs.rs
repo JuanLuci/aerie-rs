@@ -306,6 +306,51 @@ impl Hub {
         }
     }
 
+    /// A creature starts an attack: a chain of its own of the attack's
+    /// root (else its weapon's root of that type), with its role's
+    /// interaction variables. Without such a root nothing starts.
+    fn npc_attack(
+        &self,
+        c: &Npc,
+        ai: &mut crate::npc_ai::Ai,
+        root: Option<&str>,
+        ty: &str,
+        _charge_for: f64,
+        pause: f64,
+    ) {
+        use proto::InteractionType as IT;
+        let it = match ty {
+            "Secondary" => IT::SECONDARY,
+            "Ability1" => IT::ABILITY1,
+            "Ability2" => IT::ABILITY2,
+            "Ability3" => IT::ABILITY3,
+            _ => IT::PRIMARY,
+        };
+        let held = (c.equipment.1 != "Empty").then(|| c.equipment.1.clone());
+        let Some(r) = (match root {
+            Some(n) => self.chains.root_named(n),
+            None => self.chains.held_root(held.as_deref(), it),
+        }) else {
+            return;
+        };
+        let ctx = crate::chains::Ctx {
+            section: crate::inventory::HOTBAR,
+            slot: 0,
+            original: held.clone(),
+            held,
+            role: Some(c.role.key.clone()),
+            ..Default::default()
+        };
+        let data = proto::InteractionChainData {
+            entity_id: -1,
+            target_slot: i32::MIN,
+            ..Default::default()
+        };
+        ai.chains.start_server(&self.chains, it, ctx, r, data);
+        ai.attacking = true;
+        ai.attack_pause = pause;
+    }
+
     /// One creature's tick: its senses refresh, its brain runs (once its
     /// spawn lock is over), its body and head steer (also while new), and
     /// what changed goes to those who see it.
@@ -347,6 +392,8 @@ impl Hub {
             joins: Vec::new(),
             beacons: Vec::new(),
             taken: Vec::new(),
+            executing: ai.attacking || ai.attack_pause > 0.0,
+            attack: None,
         };
         ai.brain.sense(dt, &seer);
         // While still new only the behaviour waits: the body still moves
@@ -409,6 +456,7 @@ impl Hub {
         let joins = std::mem::take(&mut seer.joins);
         let beacons = std::mem::take(&mut seer.beacons);
         let taken = std::mem::take(&mut seer.taken);
+        let attack = seer.attack.take();
         if let Some((at, rot)) = seer.new_leash.take() {
             ai.leash = at;
             ai.leash_rotation = rot;
@@ -430,6 +478,17 @@ impl Hub {
         }
         if let Some(d) = landed {
             g.npc_falls.push((id, d));
+        }
+        if let Some((root, ty, charge_for, pause, _friendly)) = attack {
+            self.npc_attack(c, ai, root.as_deref(), &ty, charge_for, pause);
+        }
+        // The combat support's tick, after the steering: the pause runs
+        // down, a finished attack is forgotten.
+        if ai.attack_pause > 0.0 {
+            ai.attack_pause -= dt as f64;
+        }
+        if ai.attacking && !ai.chains.has_chains() {
+            ai.attacking = false;
         }
         for (slot, anim) in played {
             if ai.play(&slot, anim.as_deref()) {
@@ -610,6 +669,11 @@ struct Seer<'a, 'b> {
     beacons: Vec<(i32, String, Option<u64>, f64)>,
     /// Dropped items taken this tick.
     taken: Vec<i32>,
+    /// Whether its attack still runs or pauses.
+    executing: bool,
+    /// An attack the brain started: (root, type, charge time, pause,
+    /// friendly damage).
+    attack: Option<(Option<String>, String, f64, f64, bool)>,
 }
 
 impl Seer<'_, '_> {
@@ -767,6 +831,13 @@ impl crate::brain::World for Seer<'_, '_> {
             })
             .filter(|s| crate::sense::dist2(s.position, self.at) <= r2)
             .collect()
+    }
+    fn executing_attack(&self) -> bool {
+        self.executing
+    }
+    fn attack(&mut self, attack: Option<&str>, ty: &str, charge_for: f64, pause: f64, friendly: bool) {
+        self.attack = Some((attack.map(str::to_owned), ty.to_owned(), charge_for, pause, friendly));
+        self.executing = true;
     }
     fn entity(&self, id: u64) -> Option<crate::sense::Seen> {
         let id = id as i32;

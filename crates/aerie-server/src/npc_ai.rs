@@ -26,6 +26,36 @@ impl Rng for Dice {
     }
 }
 
+/// A creature's interaction chains. A copy of a creature starts with none
+/// running.
+#[derive(Default)]
+pub struct Chains(pub crate::chains::Manager);
+
+impl Clone for Chains {
+    fn clone(&self) -> Self {
+        Chains::default()
+    }
+}
+
+impl std::fmt::Debug for Chains {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Chains")
+    }
+}
+
+impl std::ops::Deref for Chains {
+    type Target = crate::chains::Manager;
+    fn deref(&self) -> &Self::Target {
+        &self.0
+    }
+}
+
+impl std::ops::DerefMut for Chains {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        &mut self.0
+    }
+}
+
 #[derive(Clone, Debug)]
 pub struct Ai {
     pub brain: Brain,
@@ -39,6 +69,12 @@ pub struct Ai {
     pub leash_rotation: (f32, f32),
     /// How far it has fallen since it was last on the ground.
     pub fall: f64,
+    /// Its own interaction chains (attacks).
+    pub chains: Chains,
+    /// Seconds before it may attack again, and whether its last attack's
+    /// chain still runs.
+    pub attack_pause: f64,
+    pub attacking: bool,
     /// Its flock, if any.
     pub flock: Option<u32>,
     /// Roles its flocks may hold, and whether it can lead one.
@@ -206,6 +242,9 @@ impl Ai {
             leash: at,
             leash_rotation: (0.0, yaw),
             fall: 0.0,
+            chains: Default::default(),
+            attack_pause: 0.0,
+            attacking: false,
             flock: None,
             flock_roles,
             can_lead: tree

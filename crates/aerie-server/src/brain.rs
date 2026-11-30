@@ -71,6 +71,16 @@ pub trait World {
     fn position(&self) -> [f64; 3] {
         [0.0; 3]
     }
+    /// Whether the NPC's last attack still runs or its pause lasts.
+    fn executing_attack(&self) -> bool {
+        false
+    }
+    /// Starts an attack: the named root interaction (else the held
+    /// weapon's of the type), charging for `charge_for` seconds, then no
+    /// new attack for `pause` seconds.
+    fn attack(&mut self, attack: Option<&str>, ty: &str, charge_for: f64, pause: f64, friendly: bool) {
+        let _ = (attack, ty, charge_for, pause, friendly);
+    }
     fn rotation(&self) -> (f32, f32) {
         (0.0, 0.0)
     }
@@ -570,6 +580,14 @@ enum ActionKind {
     SetMarkedTarget(String),
     /// Remembers the sensed entity as hostile (with a target memory).
     AddToHostileMemory,
+    /// Starts an attack chain (when no attack runs or pauses).
+    Attack {
+        attack: Option<String>,
+        ty: String,
+        charge_for: f64,
+        pause: [f64; 2],
+        friendly: bool,
+    },
     /// One of weighted actions, picked among those that can run and kept
     /// until it finishes.
     Random {
@@ -1183,6 +1201,21 @@ impl Builder<'_> {
                 duration: v.get("Duration").and_then(Value::as_f64).unwrap_or(10.0),
             },
             "AddToHostileTargetMemory" => ActionKind::AddToHostileMemory,
+            "Attack" => ActionKind::Attack {
+                attack: v
+                    .get("Attack")
+                    .and_then(Value::as_str)
+                    .filter(|a| !a.is_empty())
+                    .map(str::to_owned),
+                ty: v
+                    .get("AttackType")
+                    .and_then(Value::as_str)
+                    .unwrap_or("Primary")
+                    .to_owned(),
+                charge_for: v.get("ChargeFor").and_then(Value::as_f64).unwrap_or(0.0),
+                pause: range(v.get("AttackPauseRange"), [0.0, 0.0]),
+                friendly: b(v, "DamageFriendlies", false),
+            },
             "SetMarkedTarget" => ActionKind::SetMarkedTarget(
                 v.get("TargetSlot")
                     .and_then(Value::as_str)
@@ -2276,6 +2309,7 @@ impl Action {
                 }
             }
             ActionKind::Sequence(l) => base && l.can_execute(r),
+            ActionKind::Attack { .. } => base && !r.world.executing_attack(),
             ActionKind::Random {
                 actions,
                 available,
@@ -2440,6 +2474,17 @@ impl Action {
                     r.states.attitude_overrides.insert(t, (a, *duration));
                     r.states.attitudes.remove(&t);
                 }
+            }
+            ActionKind::Attack {
+                attack,
+                ty,
+                charge_for,
+                pause,
+                friendly,
+            } => {
+                let p = pause[0] + r.rng.next() * (pause[1] - pause[0]);
+                r.world
+                    .attack(attack.as_deref(), ty, *charge_for, p, *friendly);
             }
             ActionKind::AddToHostileMemory => {
                 if let (Some(m), Some(t)) = (
@@ -3509,6 +3554,46 @@ mod tests {
         step(&mut b3, &mut w2);
         assert!(b3.states.memory.is_none());
         w2.0.clear();
+    }
+
+    /// The Attack action starts an attack (its pause drawn from its range)
+    /// only while no attack runs or pauses.
+    #[test]
+    fn attack_action() {
+        #[derive(Default)]
+        struct W {
+            busy: bool,
+            started: Vec<(Option<String>, String, f64)>,
+        }
+        impl World for W {
+            fn executing_attack(&self) -> bool {
+                self.busy
+            }
+            fn attack(&mut self, a: Option<&str>, ty: &str, _c: f64, pause: f64, _f: bool) {
+                self.started.push((a.map(str::to_owned), ty.to_owned(), pause));
+                self.busy = true;
+            }
+        }
+        let role = json!({"Instructions": [{"Sensor": {"Type": "Any"},
+            "Actions": [{"Type": "Attack", "Attack": "Root_Bite", "AttackPauseRange": [2.0, 3.0]}]}]});
+        let mut rng = Fixed(0.5);
+        let mut brain = Brain::build(&role, &mut rng);
+        let mut w = W::default();
+        let env = Flat;
+        let mut walk = Walk::new(Params::default(), PIG, 0.5, [0.0; 3], 0.0);
+        for _ in 0..3 {
+            let (mut body, mut head) = (Steering::default(), Steering::default());
+            let mut cx = Cx {
+                walk: &mut walk,
+                env: &env,
+                leash: [0.0; 3],
+                speed_mult: 1.0,
+                rng: &mut rng,
+                target: None,
+            };
+            brain.tick(1.0 / 30.0, &mut w, &mut cx, &mut body, &mut head);
+        }
+        assert_eq!(w.started, vec![(Some("Root_Bite".into()), "Primary".into(), 2.5)]);
     }
 
     /// The Damage sensor: the attacker that dealt the most is marked; a
