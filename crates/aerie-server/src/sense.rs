@@ -20,6 +20,9 @@ pub struct Seen {
     pub crouching: bool,
     pub in_flock: bool,
     pub eye_height: f64,
+    /// Item ids in its main and off hand.
+    pub main_hand: Option<String>,
+    pub off_hand: Option<String>,
 }
 
 /// How often the cache is refreshed (seconds).
@@ -153,6 +156,47 @@ impl Attitude {
 pub trait FilterCx {
     fn sees(&mut self, s: &Seen) -> bool;
     fn attitude(&mut self, s: &Seen) -> Attitude;
+    /// Whether `s` is a member of the NPC group (`$self` counting the
+    /// NPC's own role).
+    fn in_group(&mut self, s: &Seen, group: &str) -> bool;
+    /// Whether `s` is within `cone` radians of where the NPC's head faces.
+    fn in_view(&mut self, s: &Seen, cone: f32) -> bool;
+}
+
+/// Glob match with `*` and `?`.
+pub fn glob(p: &str, s: &str) -> bool {
+    fn go(p: &[u8], s: &[u8]) -> bool {
+        match (p.first(), s.first()) {
+            (None, None) => true,
+            (Some(b'*'), _) => go(&p[1..], s) || (!s.is_empty() && go(p, &s[1..])),
+            (Some(b'?'), Some(_)) => go(&p[1..], &s[1..]),
+            (Some(a), Some(b)) if a == b => go(&p[1..], &s[1..]),
+            _ => false,
+        }
+    }
+    go(p.as_bytes(), s.as_bytes())
+}
+
+/// Whether (x, z) lies in the view sector of `cone` radians around
+/// `heading` seen from the viewer.
+pub fn in_view_sector(xv: f64, zv: f64, heading: f32, cone: f32, x: f64, z: f64) -> bool {
+    let pi = std::f32::consts::PI;
+    if cone > pi {
+        return !in_view_sector(xv, zv, heading + pi, 2.0 * pi - cone, x, z);
+    }
+    let (x, z) = (x - xv, z - zv);
+    if x * x + z * z <= 1.0e-6 {
+        return true;
+    }
+    let mut a = crate::trig::heading_from(x, z) - heading;
+    while a < -pi {
+        a += 2.0 * pi;
+    }
+    while a > pi {
+        a -= 2.0 * pi;
+    }
+    a *= 2.0;
+    -cone <= a && a <= cone
 }
 
 /// Sorts filters cheapest first (stable), as the official sensors do.
@@ -174,6 +218,18 @@ pub enum Filter {
     LineOfSight,
     /// The NPC's attitude towards the target is one of these.
     Attitude(Vec<Attitude>),
+    /// The target is in one of `include` (if any) and none of `exclude`.
+    NpcGroup {
+        include: Vec<String>,
+        exclude: Vec<String>,
+    },
+    /// The target is within this many radians of where the head faces.
+    ViewSector(f32),
+    /// The target holds a matching item (0 main hand, 1 off hand, 2 either).
+    ItemInHand {
+        items: Vec<String>,
+        hand: u8,
+    },
     /// A filter type not supported yet: never passes.
     Unsupported(String),
 }
@@ -207,6 +263,38 @@ impl Filter {
                 Filter::Or(l)
             }
             "LineOfSight" => Filter::LineOfSight,
+            "NPCGroup" => {
+                let l = |k: &str| -> Vec<String> {
+                    v.get(k)
+                        .and_then(|a| a.as_array())
+                        .into_iter()
+                        .flatten()
+                        .filter_map(|x| x.as_str().map(str::to_owned))
+                        .collect()
+                };
+                Filter::NpcGroup {
+                    include: l("IncludeGroups"),
+                    exclude: l("ExcludeGroups"),
+                }
+            }
+            "ViewSector" => Filter::ViewSector(
+                (v.get("ViewSector").and_then(|x| x.as_f64()).unwrap_or(0.0) * std::f64::consts::PI
+                    / 180.0) as f32,
+            ),
+            "ItemInHand" => Filter::ItemInHand {
+                items: v
+                    .get("Items")
+                    .and_then(|a| a.as_array())
+                    .into_iter()
+                    .flatten()
+                    .filter_map(|x| x.as_str().map(str::to_owned))
+                    .collect(),
+                hand: match v.get("Hand").and_then(|h| h.as_str()) {
+                    Some("Main") => 0,
+                    Some("OffHand") => 1,
+                    _ => 2,
+                },
+            },
             "Attitude" => Filter::Attitude(
                 v.get("Attitudes")
                     .and_then(|a| a.as_array())
@@ -248,6 +336,8 @@ impl Filter {
                 c as i32
             }
             Filter::LineOfSight => 400,
+            Filter::NpcGroup { .. } => 200,
+            Filter::ViewSector(_) | Filter::ItemInHand { .. } => 300,
             Filter::Attitude(_) | Filter::MovementState(_) => 0,
             Filter::Flock(_) => 100,
             Filter::Unsupported(_) => 0,
@@ -262,6 +352,22 @@ impl Filter {
             Filter::Or(l) => l.iter().any(|f| f.passes(s, cx)),
             Filter::LineOfSight => cx.sees(s),
             Filter::Attitude(list) => list.contains(&cx.attitude(s)),
+            Filter::NpcGroup { include, exclude } => {
+                (include.is_empty() || include.iter().any(|g| cx.in_group(s, g)))
+                    && (exclude.is_empty() || !exclude.iter().any(|g| cx.in_group(s, g)))
+            }
+            Filter::ViewSector(cone) => *cone == 0.0 || cx.in_view(s, *cone),
+            Filter::ItemInHand { items, hand } => {
+                let m = |i: &Option<String>| {
+                    i.as_ref()
+                        .is_some_and(|id| !id.is_empty() && items.iter().any(|p| glob(p, id)))
+                };
+                match hand {
+                    0 => m(&s.main_hand),
+                    1 => m(&s.off_hand),
+                    _ => m(&s.main_hand) || m(&s.off_hand),
+                }
+            }
             Filter::MovementState(state) => match state.as_str() {
                 "Crouching" => s.crouching,
                 _ => false,

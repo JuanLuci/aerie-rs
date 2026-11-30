@@ -72,6 +72,8 @@ pub struct Book {
     use_npc: Option<i32>,
     /// Behaviour trees by role (lowercase key).
     brains: HashMap<String, Value>,
+    /// NPC groups: their roles (and `$player`, `$self`).
+    groups: HashMap<String, std::collections::HashSet<String>>,
     /// Attitude groups: role (or `$player`, `$self`) → attitude.
     attitudes: HashMap<String, HashMap<String, crate::sense::Attitude>>,
 }
@@ -113,6 +115,11 @@ impl Book {
             let mut p = l.splitn(3, ' ');
             match (p.next(), p.next(), p.next()) {
                 (Some("X"), Some("use"), Some(i)) => b.use_npc = i.trim().parse().ok(),
+                (Some("G"), Some(key), Some(j)) => {
+                    if let Ok(v) = serde_json::from_str::<Vec<String>>(j) {
+                        b.groups.insert(key.to_owned(), v.into_iter().collect());
+                    }
+                }
                 (Some("A"), Some(key), Some(j)) => {
                     if let Ok(Value::Object(m)) = serde_json::from_str::<Value>(j) {
                         let map = m
@@ -248,6 +255,18 @@ impl Book {
             Some(r) => r,
         };
         map.get(key).copied()
+    }
+
+    /// Whether a player (`role` None) or an NPC of `role` is in an NPC
+    /// group (`own`, the asking NPC's role, counts as `$self`).
+    pub fn in_group(&self, group: &str, role: Option<&str>, own: &str) -> bool {
+        let Some(set) = self.groups.get(group) else {
+            return false;
+        };
+        match role {
+            None => set.contains("$player"),
+            Some(r) => (r == own && set.contains("$self")) || set.contains(r),
+        }
     }
 
     /// A role's behaviour tree.

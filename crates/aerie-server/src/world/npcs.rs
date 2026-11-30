@@ -315,6 +315,7 @@ impl Hub {
             me: id,
             at: c.position,
             body: (c.body.pitch, c.body.yaw),
+            head_yaw: c.look.yaw,
             eye: c.model.eye_height as f64,
             role: c.role.key.clone(),
             played: Vec::new(),
@@ -516,6 +517,7 @@ struct Seer<'a, 'b> {
     me: i32,
     at: [f64; 3],
     body: (f32, f32),
+    head_yaw: f32,
     eye: f64,
     role: String,
     played: Vec<(String, Option<String>)>,
@@ -531,11 +533,14 @@ impl Seer<'_, '_> {
             return None;
         }
         let p = e.position.as_ref()?;
+        let item = |section: i32, slot: i32| e.inv.get(section, slot).map(|s| s.item);
         Some(crate::sense::Seen {
             id: id as u64,
             position: [p.x, p.y, p.z],
             player: true,
             eye_height: self.eye_players,
+            main_hand: item(crate::inventory::HOTBAR, e.hotbar_slot),
+            off_hand: item(crate::inventory::UTILITY, e.utility_slot),
             ..Default::default()
         })
     }
@@ -551,6 +556,8 @@ impl Seer<'_, '_> {
             player: false,
             role: Some(c.role.key.clone()),
             eye_height: c.model.eye_height as f64,
+            main_hand: (c.equipment.1 != "Empty").then(|| c.equipment.1.clone()),
+            off_hand: (c.equipment.2 != "Empty").then(|| c.equipment.2.clone()),
             ..Default::default()
         })
     }
@@ -600,6 +607,13 @@ impl crate::brain::World for Seer<'_, '_> {
     }
     fn line_of_sight(&self, from: [f64; 3], to: [f64; 3]) -> bool {
         crate::sense::line_of_sight(self.live, from, to)
+    }
+    fn in_group(&self, group: &str, target: &crate::sense::Seen) -> bool {
+        self.book
+            .in_group(group, target.role.as_deref(), &self.role)
+    }
+    fn head_yaw(&self) -> f32 {
+        self.head_yaw
     }
     fn attitude(
         &self,

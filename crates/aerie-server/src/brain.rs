@@ -103,6 +103,14 @@ pub trait World {
     fn attitude(&self, _group: Option<&str>, _target: &Seen) -> Option<Attitude> {
         None
     }
+    /// Whether `target` is a member of an NPC group.
+    fn in_group(&self, _group: &str, _target: &Seen) -> bool {
+        false
+    }
+    /// The yaw the NPC's head faces.
+    fn head_yaw(&self) -> f32 {
+        self.rotation().1
+    }
     /// Whether nothing opaque lies between two points.
     fn line_of_sight(&self, _from: [f64; 3], _to: [f64; 3]) -> bool {
         true
@@ -1256,6 +1264,20 @@ impl FilterCx for RunCx<'_, '_> {
     }
     fn attitude(&mut self, s: &Seen) -> Attitude {
         attitude(self.0, s)
+    }
+    fn in_group(&mut self, s: &Seen, group: &str) -> bool {
+        self.0.world.in_group(group, s)
+    }
+    fn in_view(&mut self, s: &Seen, cone: f32) -> bool {
+        let me = self.0.world.position();
+        crate::sense::in_view_sector(
+            me[0],
+            me[2],
+            self.0.world.head_yaw(),
+            cone,
+            s.position[0],
+            s.position[2],
+        )
     }
 }
 

@@ -564,6 +564,14 @@ fn attitude_lines(ctx: &Ctx, roles: &BTreeMap<String, Value>) -> String {
     tags.extend(roles.keys().cloned());
     let mut done = BTreeMap::new();
     let mut out = String::new();
+    // Each NPC group's members, for group filters.
+    for key in groups.own.keys() {
+        let set = group_roles(key, &groups.own, &tags, &mut done, &mut Vec::new());
+        out += &format!(
+            "G {key} {}\n",
+            serde_json::to_string(&set).unwrap_or_default()
+        );
+    }
     for (key, a) in &atts.own {
         let mut map = serde_json::Map::new();
         // In the official order: later attitudes win.
