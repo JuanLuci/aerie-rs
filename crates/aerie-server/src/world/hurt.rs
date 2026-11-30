@@ -371,9 +371,17 @@ impl Hub {
             e.stats
                 .set(&self.stat_types, h, 0.0, crate::stats::Predictable::None);
         }
-        if e.effects.clear(&self.effects) {
+        // Its effects end once the tick's chains ran (an effect the
+        // killing hit put on is listed, then taken away), at once outside
+        // a tick.
+        if g.in_tick {
+            g.dead_players.push(pid);
+        } else if e.effects.clear(&self.effects) {
             e.mods_dirty = true;
         }
+        let Some(e) = g.players.get_mut(&pid) else {
+            return;
+        };
         let show_data = !e.creative;
         let lost = if show_data {
             self.death_losses(e)
@@ -603,6 +611,14 @@ impl Hub {
         }
         // Knockbacks of the tick's hits.
         self.pushes_step(g, dt, &mut sends);
+        // Players that died this tick: their effects end.
+        for pid in std::mem::take(&mut g.dead_players) {
+            if let Some(e) = g.players.get_mut(&pid)
+                && e.effects.clear(&self.effects)
+            {
+                e.mods_dirty = true;
+            }
+        }
         // Creatures that died this tick: their effects end (each its own
         // way), their death animation plays.
         for (nid, ids) in std::mem::take(&mut g.npc_deaths) {
@@ -1013,8 +1029,18 @@ impl Hub {
     }
 
     /// The stamina a blocked hit takes from the player guarding.
-    fn guard_stamina(&self, g: &mut Inner, pid: i32, guard: &serde_json::Value, initial: f32, drain: f32) {
-        let (Some(h), Some(st)) = (self.stat_types.index("Health"), self.stat_types.index("Stamina")) else {
+    fn guard_stamina(
+        &self,
+        g: &mut Inner,
+        pid: i32,
+        guard: &serde_json::Value,
+        initial: f32,
+        drain: f32,
+    ) {
+        let (Some(h), Some(st)) = (
+            self.stat_types.index("Health"),
+            self.stat_types.index("Stamina"),
+        ) else {
             return;
         };
         let Some(e) = g.players.get_mut(&pid) else {
@@ -1022,7 +1048,12 @@ impl Hub {
         };
         let max = e.stats.max(h).unwrap_or(100.0);
         if let Some(cost) = damage::guard_stamina(guard, initial, max) {
-            e.stats.add(&self.stat_types, st, -(cost * drain), crate::stats::Predictable::None);
+            e.stats.add(
+                &self.stat_types,
+                st,
+                -(cost * drain),
+                crate::stats::Predictable::None,
+            );
         }
     }
 
@@ -1277,7 +1308,7 @@ mod tests {
             "Effects": {"Knockback": {"Force": 1}, "WorldParticles": [{"SystemId": "Spark"}]},
         });
         let mut out = super::super::Outgoing::default();
-        assert!(hub.melee(&mut g, wolf, &step, &ctx, &mut out));
+        assert_eq!(hub.melee(&mut g, wolf, &step, &ctx, &mut out), LANDED);
         assert_eq!(g.players.get(&a).unwrap().stats.get(1), Some(90.0));
         // Its particles, then where the hit came from.
         let got: Vec<u32> = out

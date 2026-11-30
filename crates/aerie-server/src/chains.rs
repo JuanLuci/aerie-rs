@@ -1845,7 +1845,10 @@ impl Manager {
             if d.state != St::NOT_FINISHED {
                 return None;
             }
-            let op = book.root(d.root_interaction)?.ops.get(d.operation_counter as usize)?;
+            let op = book
+                .root(d.root_interaction)?
+                .ops
+                .get(d.operation_counter as usize)?;
             let Op::Run { inter, .. } = op else {
                 return None;
             };

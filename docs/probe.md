@@ -98,6 +98,7 @@ window's slots are the section `windowN` (N is the window id, usually 1).
 | `slot N` | the active hotbar slot |
 | `use X Y Z [FACE]` | a `Use` interaction on the block, as a client sends it: the held item's use root fails over to the block's use root. Both roots come from the registries this server sent; the block must be known (the step waits up to 5 s for its section). `FACE`: `up`, `down`, `north` (default), `south`, `east`, `west` |
 | `attack [creature\|player]` | turns to the nearest creature (or player) with a hit box and runs the primary attack of what the probe holds, as a client runs it: the chain runner acts as the client (a chaining step takes its first branch, a charging step is let go at once, a selector sweeps the entities the probe sees and the cells around it) and the states a client sends go out tick by tick, the selector's hits (the entity, where it was hit and stood, where the probe stood) and the forks they make included. The interactions come from the registries this server sent. |
+| `block SECS` | the secondary interaction of what the probe holds (a sword's or a shield's guard), run as a client runs it (see `attack`) with the button held `SECS` seconds, then let go; the step returns once the chain ended. |
 | `act SECTION KIND` | an inventory action: `take_all`, `put_all`, `quick_stack`, `sort` |
 | `move FS FSLOT QTY TS TSLOT` | moves `QTY` items from one slot to another |
 | `close [ID]` | closes a window (the last one opened by default) |

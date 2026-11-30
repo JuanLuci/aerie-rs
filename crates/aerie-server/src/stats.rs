@@ -476,7 +476,11 @@ impl StatMap {
             return 0.0;
         };
         let before = v.value;
-        let after = v.set(if max { before.max(value) } else { before.min(value) });
+        let after = v.set(if max {
+            before.max(value)
+        } else {
+            before.min(value)
+        });
         if p != Predictable::None || after != before {
             let op = if max {
                 proto::EntityStatOp::MAX

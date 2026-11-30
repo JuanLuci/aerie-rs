@@ -194,6 +194,43 @@ with its last velocity in the air).
 Roles with `UseFixedKnockback` (five in the assets) move differently;
 that is not done.
 
+### Blocking
+
+A player holding a guard (the secondary interaction of a sword or a
+shield: a wielding step, held as long as the button is) guards against
+hits from entities. The guard counts while its step runs (from its first
+tick until it ends or fails); on the official server a guard fails when
+the `Stamina_Broken` effect comes on (stamina run out, the stat's minimum
+value effects), and does not start while it is on.
+
+For each hit from an entity, before resistances:
+
+- a guard with damage modifiers multiplies the hit by its cause's (1 for
+  a cause it does not name) and blocks it;
+- its angled guard (`AngledWielding`: an angle and a distance either side,
+  in degrees from where the player's body faces) does the same with its
+  own modifiers when the attacker stands within it (the angle of the
+  attacker seen from the player, from the game's table arctangent, turned
+  by π and the body's yaw) and names the hit's cause;
+- the knockback is multiplied by the guard's knockback modifier for the
+  cause, and the angled one's when the attacker is within it (both
+  whether or not the hit is blocked).
+
+A blocked hit shows the guard's `BlockedEffects` where they set something
+(a sword: the `Shield_Block` particles, its guard hit sound) in place of
+the step's, costs the player stamina (the hit's first amount, before
+armor enhancements, over what a stamina point is worth: `StaminaCost`
+`Damage`, or a share of the maximum health, 0.04 by default; times the
+step's `StaminaDrainMultiplier`), and sends the attacker's damage step to
+its blocked branch (a creature's bite then skips its on-hit steps: no red
+flash). Blocked to nothing, the hit plays no hurt animation; the player
+still gets a `DamageInfo` of 0. Stamina does not regenerate while a guard
+is held (the stat's `Wielding` condition). The guard step's last step puts
+the regeneration delay at most −0.5 (a `Min` operation).
+
+A player's death clears its effects once the tick's chains ran (an effect
+the killing hit put on is listed, then taken away the same tick).
+
 ### Causes the server starts itself
 
 - **Falls.** Each tick, before it applies what a client reported, the
@@ -319,8 +356,10 @@ player who still carries a broken item is told
 
 ## Not done yet
 
-- Wielding (blocking) and its stamina, angled and targeted damage (their
-  own calculators, effects and branches), elemental conversion and damage
+- A guard broken by stamina running out (the stamina stat's minimum
+  value effects, `Stamina_Broken`, are not run by the server), a guard's
+  `BlockedInteractions` (creatures' guards); angled and targeted damage
+  (their own calculators, effects and branches), elemental conversion and damage
   attributes; the forks of the blocks a player's swing sweeps.
 - `UseFixedKnockback` roles' knockback; armor of creatures wears,
   invisibly, on the official server, not here.
@@ -400,6 +439,21 @@ plays. Left: the reticle events' tag indexes (each server numbers tags its
 own way, its item reticles alike), the pig's random model scale, and when
 the watcher hears of the attacker's steps (the client's packets reach the
 two servers at different ticks).
+
+Blocking: a `Wolf_Black` biting the probe (the probe 1.5 blocks from where
+it spawned, facing it), the probe holding its guard 8 s (`block 8`) with
+`Weapon_Sword_Iron`, then with `Weapon_Shield_Copper` held in the hotbar,
+then not guarding, on both servers. Same per bite: unguarded, the impact
+particles and sound, the hurt animation, the hit indicator, a 25 knockback,
+the health change and red flash; guarded, the `Shield_Block` particles and
+the guard's hit sound (the sword's, the shield's own), no hurt animation, a
+hit indicator of 0, a knockback of a quarter (6.25), stamina −(first amount
+/ 10) with the sword, / 12 with the shield, no red flash, the bite's chain
+ending at its blocked branch (its plays alike); the guard's start (stamina
+−0.5), no stamina regeneration while guarding, its end (the regeneration
+delay's `Min` −0.5, then the same regeneration ticks); on the killing bite
+the red flash listed and taken away in the same update. Left: which bites
+fall inside the guard (the wolf's timing), the random amounts.
 
 Not compared: creatures hit by creatures; knockback types other than
 `Directional`, camera effects named by a step, player sounds, model

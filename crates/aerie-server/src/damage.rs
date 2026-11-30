@@ -453,7 +453,8 @@ pub fn guard(g: &Value, cause: &str, from: [f64; 3], at: [f64; 3], yaw: f32) -> 
         return out;
     };
     let rad = |k: &str| {
-        (angled.get(k).and_then(Value::as_f64).unwrap_or(0.0) as f32) * (std::f64::consts::PI / 180.0) as f32
+        (angled.get(k).and_then(Value::as_f64).unwrap_or(0.0) as f32)
+            * (std::f64::consts::PI / 180.0) as f32
     };
     let within = || {
         let pi = std::f64::consts::PI as f32;
@@ -1165,6 +1166,62 @@ mod tests {
             k.vector([0.0, 0.0, 0.0], 0.0, [0.0, 0.0, 2.0]),
             [0.0, 0.0, -1.0]
         ));
+    }
+
+    /// A sword's guard: no damage modifier of its own, an angled one
+    /// (90° either side of where the body faces) that stops physical
+    /// damage and keeps a quarter of the knockback.
+    #[test]
+    fn a_guard_blocks_from_the_front_only() {
+        let g = serde_json::json!({
+            "AngledWielding": {
+                "Angle": 0, "AngleDistance": 90,
+                "DamageModifiers": {"Physical": 0},
+                "KnockbackModifiers": {"Physical": 0.25}
+            },
+            "StaminaCost": {"Value": 10, "CostType": "Damage"}
+        });
+        // Facing −z (yaw 0), the attacker in front, then behind.
+        let at = [0.0, 64.0, 0.0];
+        let front = guard(&g, "Physical", [0.3, 64.0, -1.5], at, 0.0);
+        assert_eq!(
+            front,
+            Guarded {
+                damage: 0.0,
+                knockback: 0.25,
+                blocked: true
+            }
+        );
+        let back = guard(&g, "Physical", [0.0, 64.0, 1.5], at, 0.0);
+        assert_eq!(
+            back,
+            Guarded {
+                damage: 1.0,
+                knockback: 1.0,
+                blocked: false
+            }
+        );
+        // A cause it does not name goes through.
+        assert!(!guard(&g, "Fall", [0.0, 64.0, -1.5], at, 0.0).blocked);
+        // Any damage modifier blocks, the cause's or 1.
+        let plain = serde_json::json!({"DamageModifiers": {"Fire": 0.5}});
+        let b = guard(&plain, "Physical", [0.0, 64.0, 1.5], at, 0.0);
+        assert!(b.blocked && b.damage == 1.0);
+        assert_eq!(guard_stamina(&g, 24.5, 100.0), Some(2.45));
+        let pct = serde_json::json!({"StaminaCost": {}});
+        assert_eq!(guard_stamina(&pct, 8.0, 100.0), Some(2.0));
+        // The guard's blocked effects take the place of the step's.
+        let step = HitEffects::parse(&serde_json::json!({
+            "WorldSoundEventId": "Bite", "WorldParticles": [{"SystemId": "Blood"}],
+            "Knockback": {"Force": 1}
+        }));
+        let fx = HitEffects::blocked(
+            Some(&step),
+            &HitEffects::parse(&serde_json::json!({"WorldSoundEventId": "Clang"})),
+        );
+        assert_eq!(fx.world_sound.as_deref(), Some("Clang"));
+        assert_eq!(fx.world_particles, step.world_particles);
+        assert!(fx.knockback.is_some());
     }
 
     #[test]

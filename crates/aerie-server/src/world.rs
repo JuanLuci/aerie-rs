@@ -572,6 +572,8 @@ struct Inner {
     /// Death animations of creatures killed this tick, played at the
     /// damage stage (after the tick's chains).
     npc_deaths: Vec<(i32, Vec<String>)>,
+    /// Players that died this tick, whose effects end at the damage stage.
+    dead_players: Vec<i32>,
     /// Knockbacks entities took, applied at the damage stage (spec 39).
     pushes: BTreeMap<i32, crate::damage::Pushed>,
     /// Component updates only one viewer gets this tick: (viewer, entity,
@@ -1577,7 +1579,7 @@ impl Hub {
     fn stats_step(&self, g: &mut Inner, dt: f32) {
         for (pid, e) in g.players.iter_mut() {
             let who = StatWho {
-            wielding: self.wielding_of(e),
+                wielding: self.wielding_of(e),
                 creative: e.creative,
                 sprinting: e.sprinting,
                 gliding: e.gliding,
@@ -5170,7 +5172,7 @@ impl Hub {
             // So have its stats: a creative player's health regeneration
             // fires at once, and the update shows the result.
             let who = StatWho {
-            wielding: self.wielding_of(e),
+                wielding: self.wielding_of(e),
                 creative: e.creative,
                 sprinting: e.sprinting,
                 gliding: e.gliding,
