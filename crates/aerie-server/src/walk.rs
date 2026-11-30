@@ -46,6 +46,29 @@ impl Default for Steering {
     }
 }
 
+/// Navigation states of the path finder.
+pub mod nav {
+    pub const INIT: u8 = 0;
+    pub const PROGRESSING: u8 = 1;
+    pub const BLOCKED: u8 = 2;
+    pub const DEFER: u8 = 3;
+    pub const AT_GOAL: u8 = 4;
+    pub const ABORTED: u8 = 5;
+
+    /// A state by its asset name (the enum name in any case).
+    pub fn parse(s: &str) -> Option<u8> {
+        Some(match s.to_ascii_uppercase().as_str() {
+            "INIT" => INIT,
+            "PROGRESSING" => PROGRESSING,
+            "BLOCKED" => BLOCKED,
+            "DEFER" => DEFER,
+            "AT_GOAL" => AT_GOAL,
+            "ABORTED" => ABORTED,
+            _ => return None,
+        })
+    }
+}
+
 impl Steering {
     pub fn clear(&mut self) {
         self.clear_translation();
@@ -462,6 +485,12 @@ pub struct Walk {
     /// Backing away from (or strafing around) a target (a role flag the
     /// IsBackingAway sensor reads).
     pub backing_away: bool,
+    /// The path finder's navigation state (`nav::*`), its throttled time
+    /// and the target's squared move since the last path, as the Nav
+    /// sensor reads them.
+    pub nav: u8,
+    pub nav_throttle: f64,
+    pub nav_delta2: f64,
     fully_rotated: bool,
     current_relative_speed: f64,
     fall_start_height: f64,
@@ -633,6 +662,9 @@ impl Walk {
             last_states_kind: None,
             obstructed: false,
             backing_away: false,
+            nav: nav::AT_GOAL,
+            nav_throttle: 0.0,
+            nav_delta2: 0.0,
             fully_rotated: true,
             current_relative_speed: 0.0,
             fall_start_height: 0.0,

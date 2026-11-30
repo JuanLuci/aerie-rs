@@ -79,6 +79,11 @@ pub trait World {
     fn backing_away(&self) -> bool {
         false
     }
+    /// The path finder's navigation state, throttled time and the
+    /// target's squared move since the last path.
+    fn nav(&self) -> (u8, f64, f64) {
+        (crate::walk::nav::INIT, 0.0, 0.0)
+    }
     /// Starts an attack: the named root interaction (else the held
     /// weapon's of the type), charging for `charge_for` seconds, then no
     /// new attack for `pause` seconds.
@@ -501,6 +506,14 @@ enum SensorKind {
     HasHostileMemory,
     /// Whether it is backing away from a target.
     BackingAway,
+    /// The path finder's state: one of these (any when empty), throttled
+    /// for at least this long, the target moved at least this far
+    /// (squared).
+    Nav {
+        states: Vec<u8>,
+        throttle: f64,
+        delta2: f64,
+    },
     /// Damage taken since the last tick: combat (from an attacker, marked
     /// in a slot) or by cause.
     Damage {
@@ -989,6 +1002,24 @@ impl Builder<'_> {
             }
             "HasHostileTargetMemory" => SensorKind::HasHostileMemory,
             "IsBackingAway" => SensorKind::BackingAway,
+            "Nav" => SensorKind::Nav {
+                states: v
+                    .get("NavStates")
+                    .and_then(Value::as_array)
+                    .into_iter()
+                    .flatten()
+                    .filter_map(|s| s.as_str().and_then(crate::walk::nav::parse))
+                    .collect(),
+                throttle: v
+                    .get("ThrottleDuration")
+                    .and_then(Value::as_f64)
+                    .unwrap_or(0.0),
+                delta2: v
+                    .get("TargetDelta")
+                    .and_then(Value::as_f64)
+                    .unwrap_or(0.0)
+                    .powi(2),
+            },
             "Damage" => SensorKind::Damage {
                 combat: b(v, "Combat", true),
                 friendly: b(v, "Friendly", false),
@@ -2204,6 +2235,16 @@ impl Sensor {
                 r.states.flags.get(name).copied().unwrap_or(false) == *value
             }
             SensorKind::BackingAway => base && r.world.backing_away(),
+            SensorKind::Nav {
+                states,
+                throttle,
+                delta2,
+            } => {
+                let (state, t, d2) = r.world.nav();
+                base && (*throttle == 0.0 || t >= *throttle)
+                    && (*delta2 == 0.0 || d2 >= *delta2)
+                    && (states.is_empty() || states.contains(&state))
+            }
             SensorKind::HasHostileMemory => {
                 base && r
                     .states
@@ -2992,6 +3033,11 @@ impl Brain {
             a.tick_delays(dt);
         }
         self.states = states;
+        // Before the motions the navigation state is "at goal": only a
+        // path-finding motion that runs this tick says otherwise.
+        cx.walk.nav = crate::walk::nav::AT_GOAL;
+        cx.walk.nav_throttle = 0.0;
+        cx.walk.nav_delta2 = 0.0;
         // The body motion: a new one is activated (the old one deactivated
         // and its instruction's actions told the motion ended), then it
         // steers.
@@ -3902,10 +3948,14 @@ mod tests {
             eye: f64,
             player: [f64; 3],
             player_eye: f64,
+            nav: (u8, f64, f64),
         }
         impl World for One {
             fn play_animation(&mut self, slot: &str, a: Option<&str>) {
                 self.log.play_animation(slot, a);
+            }
+            fn nav(&self) -> (u8, f64, f64) {
+                self.nav
             }
             fn position(&self) -> [f64; 3] {
                 self.npc
@@ -3954,6 +4004,7 @@ mod tests {
             eye: case["npc_eye"].as_f64().unwrap(),
             player: v3(&case["player"]),
             player_eye: case["player_eye"].as_f64().unwrap(),
+            nav: (crate::walk::nav::INIT, 0.0, 0.0),
         };
         let mut rng = Fixed(case["phase"].as_f64().unwrap_or(0.0));
         let mut brain = Brain::build(&role, &mut rng);
@@ -4035,6 +4086,7 @@ mod tests {
             }
             walk.steer(&env, &mut body, &mut head, dt as f64);
             w.npc = walk.position;
+            w.nav = (walk.nav, walk.nav_throttle, walk.nav_delta2);
             lock -= dt;
             for a in w.log.0.drain(..) {
                 println!("{tick} anim {a}");

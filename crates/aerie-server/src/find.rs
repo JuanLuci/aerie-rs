@@ -172,8 +172,25 @@ impl Find {
         self.force_recompute();
     }
 
-    pub fn activate(&mut self) {
-        self.reset_nav();
+    /// Sets the navigation state (a starting-over one resets first).
+    pub fn set_nav(&mut self, walk: &mut Walk, state: u8) {
+        use crate::walk::nav;
+        if matches!(state, nav::INIT | nav::AT_GOAL | nav::ABORTED) {
+            self.reset_nav();
+        }
+        walk.nav = state;
+        walk.nav_throttle = self.throttle.throttled_time;
+        walk.nav_delta2 = self.target_delta2;
+    }
+
+    /// Throttling: the retry delay armed, still progressing.
+    fn set_throttling(&mut self, cx: &mut Cx) {
+        self.throttle.arm(cx.rng);
+        self.set_nav(cx.walk, crate::walk::nav::PROGRESSING);
+    }
+
+    pub fn activate(&mut self, walk: &mut Walk) {
+        self.set_nav(walk, crate::walk::nav::INIT);
         self.was_steering = false;
     }
 
@@ -230,6 +247,7 @@ impl Find {
     fn continue_path(&mut self, h: &mut dyn Hooks, cx: &mut Cx) -> bool {
         let mut progress = self.astar.compute(cx.walk, cx.env, h, self.nodes_per_tick);
         if progress == Progress::Computing {
+            self.set_nav(cx.walk, crate::walk::nav::PROGRESSING);
             return true;
         }
         let reached = progress == Progress::Accomplished;
@@ -309,7 +327,7 @@ impl Find {
                 if h.looks_at_target() {
                     Self::look_at(cx, target, out);
                 }
-                self.throttle.arm(cx.rng);
+                self.set_throttling(cx);
                 return true;
             }
             self.throttle.reset();
@@ -333,10 +351,12 @@ impl Find {
             {
                 self.was_steering = true;
                 self.last_pathed = me;
+                self.set_nav(cx.walk, crate::walk::nav::PROGRESSING);
                 return true;
             }
             if !self.use_pathfinder {
                 self.was_steering = false;
+                self.set_nav(cx.walk, crate::walk::nav::BLOCKED);
                 return false;
             }
             self.force_recompute();
@@ -354,9 +374,11 @@ impl Find {
                     self.set_path(cx.walk, cx.env, me);
                 } else if !self.astar.computing() {
                     if unobstructed && (!self.can_skip || !h.should_skip(cx, me, target)) {
+                        self.set_nav(cx.walk, crate::walk::nav::PROGRESSING);
                         return false;
                     }
                     if self.should_defer(target) {
+                        self.set_nav(cx.walk, crate::walk::nav::DEFER);
                         if h.looks_at_target() {
                             Self::look_at(cx, target, out);
                         }
@@ -364,7 +386,7 @@ impl Find {
                     }
                     if !self.start_path(h, cx, me) {
                         self.no_path();
-                        self.reset_nav();
+                        self.set_nav(cx.walk, crate::walk::nav::ABORTED);
                         return false;
                     }
                 }
@@ -384,16 +406,18 @@ impl Find {
             }
         }
         if self.astar.computing() && self.continue_path(h, cx) && self.follower.current.is_none() {
+            self.set_nav(cx.walk, crate::walk::nav::PROGRESSING);
             return true;
         }
         if self.follower.current.is_none() {
             if self.astar.path.is_none() {
-                self.throttle.arm(cx.rng);
+                self.set_throttling(cx);
                 return false;
             }
             self.set_path(cx.walk, cx.env, me);
         }
         self.follower.execute(&self.astar, me, out);
+        self.set_nav(cx.walk, crate::walk::nav::PROGRESSING);
         true
     }
 }

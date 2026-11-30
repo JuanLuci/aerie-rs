@@ -394,6 +394,7 @@ impl Hub {
             taken: Vec::new(),
             executing: ai.attacking || ai.attack_pause > 0.0,
             backing_away: ai.walk.backing_away,
+            nav: (ai.walk.nav, ai.walk.nav_throttle, ai.walk.nav_delta2),
             attack: None,
         };
         ai.brain.sense(dt, &seer);
@@ -674,6 +675,8 @@ struct Seer<'a, 'b> {
     executing: bool,
     /// Whether it is backing away (its walk's flag).
     backing_away: bool,
+    /// Its path finder's state (from its walk).
+    nav: (u8, f64, f64),
     /// An attack the brain started: (root, type, charge time, pause,
     /// friendly damage).
     attack: Option<(Option<String>, String, f64, f64, bool)>,
@@ -840,6 +843,9 @@ impl crate::brain::World for Seer<'_, '_> {
     }
     fn backing_away(&self) -> bool {
         self.backing_away
+    }
+    fn nav(&self) -> (u8, f64, f64) {
+        self.nav
     }
     fn attack(
         &mut self,
