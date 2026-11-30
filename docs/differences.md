@@ -28,10 +28,11 @@ server).
 - **uncompared — the Random rotation mode of spawner entries** (no asset
   uses it), cave prefab displacement and prefab biome masks (no asset uses
   them), environments on prefab entries.
-- **value — memory.** The section, extras and column-packet caches keep
-  every column made in memory (the server sits around 1.1 GB with a
-  join's area made, against 339 MB without the generator). Every column
-  is also on disk, so they can be bounded to the columns near players.
+- **value — memory.** With a join's area made, the server sits around
+  0.9 GB (one worldgen thread) to 1.0 GB (three), against 339 MB without
+  the generator. That is the generator itself (about 155 MB), the bounded
+  terrain caches, and what the allocator keeps after the generation work.
+  The server's own setup (registries) is most of the 339 MB.
 - **value — block registry order.** In one official run, 11 pairs of
   adjacent block ids (for example `Rock_Stone_Brick_Ornate`) were in the
   other order from Aerie's. Earlier official captures disagree with each
