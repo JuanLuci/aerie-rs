@@ -4,6 +4,7 @@
 mod app;
 mod blocks;
 mod config;
+mod device;
 mod diag;
 mod gfx;
 mod input;
@@ -61,6 +62,8 @@ fn finish(r: &Result<()>) {
 #[unsafe(no_mangle)]
 fn android_main(app: winit::platform::android::activity::AndroidApp) {
     use winit::platform::android::EventLoopBuilderExtAndroid;
+    // The event loop is made once in a process: a second start ends it (device.rs).
+    device::begin(&app);
     // The log file, the panic hook and the record of how the last run ended, in the app's
     // private folder; logcat still gets every line.
     if let Some(root) = app.internal_data_path() {
@@ -109,4 +112,6 @@ fn android_main(app: winit::platform::android::activity::AndroidApp) {
         .map_err(anyhow::Error::from)
         .and_then(|el| app::run_window(cfg, el));
     finish(&r);
+    // Android may start a new activity in this process; the event loop cannot be made again.
+    device::finish_and_exit();
 }

@@ -194,7 +194,7 @@ fn key_values(line: &str) -> String {
     out
 }
 
-/// `/Users/ana/…`, `/home/ana/…`, `C:\Users\Ana Silva\…` (also JSON-escaped): the folder after
+/// A user's folder in a path on Mac, Linux or Windows (also JSON-escaped): the folder after
 /// `Users` or `home` becomes [`USER`], the rest of the path stays. Windows names have spaces, so
 /// the name runs to the next separator, quote, bracket or line end.
 fn user_folders(text: &str) -> String {
@@ -433,7 +433,7 @@ mod tests {
         let win = ["C:", "Users", "Ana Silva", "x"].join("\\");
         assert_eq!(
             scrub_with(&format!("{win}\nnext"), None),
-            "C:\\Users\\<user>\\x\nnext"
+            format!("{}\nnext", ["C:", "Users", USER, "x"].join("\\"))
         );
         assert_eq!(scrub_with("/usr/home/", None), "/usr/home/");
     }
