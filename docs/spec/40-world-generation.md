@@ -239,6 +239,43 @@ the filling.
 Cave writes have their own priorities: fillings replace everything but
 cave prefabs, cave covers replace cave fillings.
 
+### Prefabs inside caves
+
+A node type may list prefabs to scatter inside it (`Prefabs.Entries`:
+stalactites, roots, rocks): each entry names prefab keys with weights
+(`Prefab`, `Weight`, a listed weight shared by the files a key names) and
+a `Config`: `Iterations` (5), `Placement` (`CEILING`, `FLOOR`, or the
+default: the middle height of the node's box), `Rotations` (all four),
+`Displacement` (a range picked by a hash of the world seed, the column
+and the node), `NoiseMask`, `HeightThreshold` and `Mask` (a block mask
+as surface prefabs use). `BiomeMask` is not built yet: a type using it
+is skipped.
+
+Only children get prefabs, never the entry node, and only when their
+shape has a box (an empty line has none). Right after a child's shape is
+made, before it joins the cave, it draws from its own random sequence
+(seeded from the world seed plus the node's seed offset, so the growth
+draws are untouched), entry by entry: the number of tries (always a
+draw), then per try a column at random within the node's box (no draw
+along an axis where the box is one block wide). That box grows with each
+prefab placed, so later tries reach further. A try keeps its prefab when
+the column passes the noise mask; the height is found (the floor: the row
+under the lowest cell the shape takes in that column, searching from the
+bottom of its box, or below the centre for an ellipsoid; the ceiling: the
+row over the highest, searching down from the top of the box, or down to
+the centre; none means no prefab), plus the displacement, truncated; the
+height rule passes there (drawing when between 0 and 1); and the parent's
+shape does not take that cell. Then the weighted pick of the file (always
+a draw) and the turn (always a draw, even among one).
+
+A node's box with its prefabs decides which chunks the node reaches.
+When a cave is carved into a chunk, all its nodes there are carved first;
+then, node by node in the same order, each prefab whose turned box
+reaches the chunk is pasted: priority 7 (39 when the cave type has
+`Submerge`), the entry's block mask, no ground following, and the random
+sequence of its spawners seeded by a hash of its column. A prefab's box
+here is the prefab alone, without what it may spawn.
+
 ## Prefabs
 
 Prefabs are block structures in `Server/Prefabs/**.prefab.json`
@@ -408,6 +445,7 @@ aerie-server worldgen --assets Assets.zip prefabs KEY...
 aerie-server worldgen --assets Assets.zip --seed SEED paste CX CZ 'KEY,TURN,X,Y,Z,FIT;...'
 aerie-server worldgen --assets Assets.zip --seed SEED surface CAPTURE CX,CZ... [TYPES]
 aerie-server worldgen --assets Assets.zip --seed SEED uniques
+aerie-server worldgen --assets Assets.zip --seed SEED caveprefabs ZONE#I X0 Z0 X1 Z1
 aerie-server worldgen --assets Assets.zip captured CAPTURE CX CZ
 aerie-server worldgen noise < lines      # noise KIND SEED X Y [Z] per line
 ```
@@ -421,7 +459,9 @@ with the caves carved too (the capture gives block properties: what light
 passes through, what needs support); `surface` prints chunks after the
 caves (only the listed `zone#index` types, if given), the biomes'
 surface prefabs and the unique prefabs; `uniques` lists the unique
-prefabs and the spawn points; `captured` prints a captured chunk the
+prefabs and the spawn points; `caveprefabs` lists the caves of one type
+whose entry points fall in a rectangle, with the prefabs their nodes
+place; `captured` prints a captured chunk the
 same way; `compare` counts equal and different cells
 over every complete chunk of a capture and lists the most frequent
 differences.
@@ -433,8 +473,7 @@ In the order they will be done, each compared block for block:
 1. The rest of the caves: those built from prefab pieces (most of the
    shallow, deep and volcanic caves, dungeons, mineshafts), distorted
    shapes, biome masks and entries in another zone's folder (these types are
-   skipped for now, about 94 of 229), and the prefabs caves place
-   (stalactites, crystals, ores in some caves).
+   skipped for now, about 94 of 229), and the prefabs those caves place.
 2. Prefab placement: blocks placed by chance (no prefab uses them yet);
    the prefab-piece caves.
 3. Water and other fluids (after caves and prefabs: they fill what is
@@ -529,3 +568,13 @@ turned (a moss hanging from a cave ceiling), the requirements that turn
 with it move to the turned face. The caves' removal of covers left
 hanging uses the turned faces: with the unturned ones, 4 of the chunks
 above differed by one to two cells.
+
+Prefabs inside caves (seeds -4084405, 12345, 752969067): the 13 cave
+types of the comparisons above that place prefabs (mountain, plateau and
+surface caves, the geyser cave). Among 4,500 random chunks within 12,000
+blocks, the 51 where the official cave prefabs changed something (869
+columns), each after block population, the 135 cave types with their
+prefabs and the surface and unique prefabs: every cell equal; 12 more
+random chunks too. The plateau and geyser caves place no prefab on the
+official server either (450 and 526 chunks around 50 and 60 such caves:
+no change), and none in Aerie over 24,000 and 32,000 blocks across.
