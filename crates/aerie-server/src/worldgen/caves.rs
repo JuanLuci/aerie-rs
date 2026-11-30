@@ -10,6 +10,7 @@
 //! it with the node's filling (air, ore...), under the type's block mask,
 //! and puts the node's covers on the floors and ceilings it made.
 
+use std::cell::OnceCell;
 use std::collections::HashMap;
 
 use anyhow::{Result, anyhow, bail};
@@ -19,6 +20,8 @@ use super::blocks::{Cell, Chunk, Mask, parse_block, parse_cells};
 use super::java::{self, Lcg, Text, floor};
 use super::load::{Node, SeedPath, Source, json_f32, json_f64};
 use super::noise::{Prop, Range};
+use super::placement::{height_rule, pick_weighted, read_keys, resolve_keys};
+use super::prefabs::{Paste, Store, Turn, paste};
 use super::zones::{Curve, HEIGHT, PointGen};
 
 const SALT_CAVES: Text = Text::known(2003130424, 14);
@@ -29,6 +32,9 @@ const SALT_COVER: Text = Text::known(537249880, 19);
 const NAME_ENTRY: Text = Text::known(1032600700, 9);
 /// The name prefix of a child node written inside its parent.
 const NAME_CHILD: Text = Text::known(-1529146624, 14);
+const SALT_PREFABS: Text = Text::known(1012043010, 20);
+const SALT_PREFAB_ENTRY: Text = Text::known(-2071809677, 16);
+const SALT_PREFAB_CONFIG: Text = Text::known(141884001, 17);
 
 /// Properties of blocks the carving needs.
 pub trait BlockInfo {
@@ -102,11 +108,35 @@ enum ShapeKind {
         rounded: bool,
     },
     Ellipsoid,
+    /// A prefab pasted whole.
+    Prefab,
     Unsupported,
+}
+
+/// The prefabs of a prefab-shaped node.
+struct PrefabShape {
+    keys: Vec<String>,
+    /// The files the keys name, in order, once resolved.
+    paths: OnceCell<Vec<String>>,
+    mask: Option<BlockMask>,
+}
+
+impl PrefabShape {
+    fn paths(&self, store: &Store) -> Result<&Vec<String>> {
+        if let Some(p) = self.paths.get() {
+            return Ok(p);
+        }
+        let list: Vec<String> = self.keys.iter().flat_map(|k| store.resolve(k)).collect();
+        if list.is_empty() {
+            bail!("no prefab found for {:?}", self.keys);
+        }
+        Ok(self.paths.get_or_init(|| list))
+    }
 }
 
 struct ShapeGen {
     kind: ShapeKind,
+    prefab: Option<PrefabShape>,
     radius: Range,
     radius_xyz: [Range; 3],
     middle: Option<Range>,
@@ -115,7 +145,7 @@ struct ShapeGen {
 }
 
 /// A cave node's shape in the world.
-#[derive(Clone, Debug)]
+#[derive(Clone)]
 enum Shape {
     Line {
         o: [f64; 3],
@@ -137,11 +167,57 @@ enum Shape {
         low: [i32; 3],
         high: [i32; 3],
     },
+    /// A prefab: its anchor at `o`, turned.
+    Prefab {
+        o: [f64; 3],
+        path: String,
+        prefab: std::rc::Rc<super::prefabs::Prefab>,
+        turn: Turn,
+        low: [i32; 3],
+        high: [i32; 3],
+    },
+}
+
+/// A position turned around the vertical axis by quarter turns (as
+/// prefab blocks turn).
+fn turn_xz(t: Turn, v: [f64; 3]) -> [f64; 3] {
+    let (x, z) = (v[0], v[2]);
+    match t.0 & 3 {
+        0 => [x, v[1], z],
+        1 => [z, v[1], -x],
+        2 => [-x, v[1], -z],
+        _ => [-z, v[1], x],
+    }
+}
+
+/// The yaw (radians) of a quarter turn.
+fn turn_yaw(t: Turn) -> f32 {
+    match t.0 & 3 {
+        0 => 0.0,
+        1 => (-std::f64::consts::PI / 2.0) as f32,
+        2 => (-std::f64::consts::PI) as f32,
+        _ => (-std::f64::consts::PI * 3.0 / 2.0) as f32,
+    }
+}
+
+/// The first and last row a prefab column holds (relative to the
+/// anchor), for the column at (x, z) once turned by `t`: the column the
+/// unturned prefab has at `t` applied to (x, z).
+fn prefab_column(p: &super::prefabs::Prefab, t: Turn, x: i32, z: i32) -> Option<(i32, i32)> {
+    let (qx, qz) = (t.x(x, z), t.z(x, z));
+    let mut r: Option<(i32, i32)> = None;
+    for &(cx, cy, cz, _) in &p.cells {
+        if cx == qx && cz == qz {
+            r = Some(r.map_or((cy, cy), |(a, b)| (a.min(cy), b.max(cy))));
+        }
+    }
+    r
 }
 
 impl Shape {
     fn end(&self) -> [f64; 3] {
         match self {
+            Shape::Prefab { o, .. } => *o,
             Shape::Line { o, v } | Shape::Tube { o, v, .. } => {
                 [o[0] + v[0], o[1] + v[1], o[2] + v[2]]
             }
@@ -152,9 +228,9 @@ impl Shape {
     fn bounds(&self) -> Option<([i32; 3], [i32; 3])> {
         match self {
             Shape::Line { .. } => None,
-            Shape::Tube { low, high, .. } | Shape::Ellipsoid { low, high, .. } => {
-                Some((*low, *high))
-            }
+            Shape::Tube { low, high, .. }
+            | Shape::Ellipsoid { low, high, .. }
+            | Shape::Prefab { low, high, .. } => Some((*low, *high)),
         }
     }
 
@@ -169,6 +245,11 @@ impl Shape {
     /// A point given as fractions of the shape (where children attach).
     fn anchor(&self, a: [f64; 3]) -> [f64; 3] {
         match self {
+            Shape::Prefab { low, high, .. } => {
+                let f =
+                    |i: usize| floor((high[i] - low[i]) as f64 * a[i] + low[i] as f64) as f64 + 0.5;
+                [f(0), f(1), f(2)]
+            }
             Shape::Line { o, v } => [o[0] + v[0] * a[0], o[1] + v[1] * a[0], o[2] + v[2] * a[0]],
             Shape::Tube {
                 o, v, r1, r2, rm, ..
@@ -192,7 +273,7 @@ impl Shape {
 
     fn replaces(&self, t: &CaveType, seed: i32, x: f64, z: f64, y: i32) -> bool {
         match self {
-            Shape::Line { .. } => false,
+            Shape::Line { .. } | Shape::Prefab { .. } => false,
             Shape::Tube {
                 o,
                 v,
@@ -232,6 +313,59 @@ impl Shape {
                 fx * fx + fy * fy + fz * fz <= f * f
             }
         }
+    }
+}
+
+impl Shape {
+    /// The row under the lowest cell the shape takes in a column (-1 if
+    /// none): the first taken row from the bottom of the box (for an
+    /// ellipsoid, below its centre).
+    fn floor_at(&self, t: &CaveType, seed: i32, x: f64, z: f64) -> i32 {
+        match self {
+            Shape::Line { .. } => -1,
+            Shape::Prefab {
+                o, prefab, turn, ..
+            } => prefab_column(prefab, *turn, (x - o[0]) as i32, (z - o[2]) as i32)
+                .map_or(-1, |c| c.0),
+            Shape::Tube { low, high, .. } => (low[1]..high[1])
+                .find(|&y| self.replaces(t, seed, x, z, y))
+                .map_or(-1, |y| y - 1),
+            Shape::Ellipsoid { o, low, .. } => {
+                let mut y = low[1];
+                while (y as f64) < o[1] {
+                    if self.replaces(t, seed, x, z, y) {
+                        return y - 1;
+                    }
+                    y += 1;
+                }
+                -1
+            }
+        }
+    }
+
+    /// The row over the highest cell the shape takes in a column (-1 if
+    /// none), searched from the top of the box down (for an ellipsoid,
+    /// above its centre).
+    fn ceiling_at(&self, t: &CaveType, seed: i32, x: f64, z: f64) -> i32 {
+        let (high, stop) = match self {
+            Shape::Line { .. } => return -1,
+            Shape::Prefab {
+                o, prefab, turn, ..
+            } => {
+                return prefab_column(prefab, *turn, (x - o[0]) as i32, (z - o[2]) as i32)
+                    .map_or(-1, |c| c.1);
+            }
+            Shape::Tube { low, high, .. } => (high[1], low[1] as f64),
+            Shape::Ellipsoid { o, high, .. } => (high[1], o[1]),
+        };
+        let mut y = high;
+        while (y as f64) > stop {
+            if self.replaces(t, seed, x, z, y) {
+                return y + 1;
+            }
+            y -= 1;
+        }
+        -1
     }
 }
 
@@ -281,6 +415,30 @@ struct ChildEntry {
     pitch: Orient,
     yaw: Orient,
     chance: f64,
+    /// Turns a prefab child may take (on top of a prefab parent's).
+    turns: Vec<Turn>,
+    yaw_mode: YawMode,
+}
+
+/// How a child's yaw starts from a prefab parent's turn.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum YawMode {
+    /// The parent's yaw.
+    Node,
+    /// The parent's yaw plus its turn's.
+    Sum,
+    /// The parent's turn's yaw.
+    Prefab,
+}
+
+impl YawMode {
+    fn combine(self, parent: f32, turn: Option<Turn>) -> f32 {
+        match (self, turn) {
+            (YawMode::Sum, Some(t)) => parent + turn_yaw(t),
+            (YawMode::Prefab, Some(t)) => turn_yaw(t),
+            _ => parent,
+        }
+    }
 }
 
 struct CoverEntry {
@@ -294,6 +452,101 @@ struct CoverEntry {
     ceiling: bool,
 }
 
+/// Where a cave prefab stands in its node's column.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Placement {
+    /// Hanging from the row above the shape.
+    Ceiling,
+    /// On the row under the shape.
+    Floor,
+    /// At the middle height of the node's box.
+    Middle,
+}
+
+/// Prefabs a node scatters inside itself (stalactites, rocks).
+struct PrefabEntry {
+    /// (key, weight given in the file)
+    keys: Vec<(String, Option<f64>)>,
+    /// (path, weight) and their sum, once resolved.
+    list: OnceCell<(Vec<(String, f64)>, f64)>,
+    turns: Vec<Turn>,
+    placement: Placement,
+    mask: Option<BlockMask>,
+    iterations: Range,
+    displacement: Option<Range>,
+    map: Mask,
+    height: Option<Curve>,
+}
+
+impl PrefabEntry {
+    fn read(seed: SeedPath, e: &Node, supported: &mut bool) -> Result<PrefabEntry> {
+        let prefab = e
+            .get("Prefab")?
+            .ok_or_else(|| anyhow!("a cave prefab entry needs Prefab"))?;
+        let keys = read_keys(e, &prefab)?;
+        let seed = seed.append(SALT_PREFAB_CONFIG);
+        let empty = Value::Object(Default::default());
+        let c = match e.get("Config")? {
+            Some(c) => c,
+            None => Node::new(e.src, &empty)?,
+        };
+        if c.has("BiomeMask") {
+            // Biome masks of cave prefabs: not built yet.
+            *supported = false;
+        }
+        let turns = match c.get("Rotations")? {
+            None => (0..4).map(Turn).collect(),
+            Some(r) => match &r.v {
+                Value::Array(a) => {
+                    if a.is_empty() {
+                        bail!("an empty list of rotations");
+                    }
+                    a.iter()
+                        .map(|t| Turn::parse(t.as_str().unwrap_or_default()))
+                        .collect::<Result<Vec<_>>>()?
+                }
+                Value::String(t) => vec![Turn::parse(t)?],
+                v => bail!("bad rotations {v}"),
+            },
+        };
+        let placement = match c.str_or("Placement", "DEFAULT")?.as_str() {
+            "CEILING" => Placement::Ceiling,
+            "FLOOR" => Placement::Floor,
+            "DEFAULT" => Placement::Middle,
+            p => bail!("bad cave prefab placement {p}"),
+        };
+        Ok(PrefabEntry {
+            keys,
+            list: OnceCell::new(),
+            turns,
+            placement,
+            mask: match c.get("Mask")? {
+                Some(m) if !m.v.is_null() => Some(BlockMask::read(&m)?),
+                _ => None,
+            },
+            iterations: Range::read(c.get("Iterations")?.as_ref(), (5.0, 5.0))?,
+            displacement: match c.get("Displacement")? {
+                Some(d) => Some(Range::read(Some(&d), (0.0, 0.0))?),
+                None => None,
+            },
+            map: Mask::read(seed, c.get("NoiseMask")?.as_ref())?,
+            height: match c.get("HeightThreshold")? {
+                Some(h) => Some(Curve::read(seed, &h)?),
+                None => None,
+            },
+        })
+    }
+
+    fn list(&self, store: &Store) -> Result<&(Vec<(String, f64)>, f64)> {
+        if let Some(l) = self.list.get() {
+            return Ok(l);
+        }
+        let list = resolve_keys(store, &self.keys)?;
+        let sum = list.iter().fold(0.0, |a, e| a + e.1);
+        Ok(self.list.get_or_init(|| (list, sum)))
+    }
+}
+
 struct NodeType {
     /// (cell, weight)
     fillings: Vec<(Cell, f64)>,
@@ -303,6 +556,7 @@ struct NodeType {
     covers: Vec<CoverEntry>,
     priority: i32,
     children: Vec<ChildEntry>,
+    prefabs: Vec<PrefabEntry>,
 }
 
 /// Picks among weighted things: no draw when there is one.
@@ -470,8 +724,82 @@ impl BlockMask {
     }
 }
 
+/// Where a cave may grow, by the biome under a node's start or end: bits
+/// 1 (grow there), 2 (carve and place prefabs there) and 4 (keep trying
+/// the next children when it may not grow).
+struct BiomeFlags {
+    /// Biome ids where it grows (`None`: everywhere).
+    generate: Option<Vec<i32>>,
+    /// Biome ids where it is carved (`None`: everywhere).
+    populate: Option<Vec<i32>>,
+    /// The bits before the two lists: 4, or 0 with `Terminate`.
+    default: i32,
+}
+
+impl BiomeFlags {
+    fn eval(&self, id: i32) -> i32 {
+        let mut out = self.default;
+        if self.generate.as_ref().is_none_or(|g| g.contains(&id)) {
+            out |= 1;
+        }
+        if self.populate.as_ref().is_none_or(|p| p.contains(&id)) {
+            out |= 2;
+        }
+        out
+    }
+
+    fn read(n: &Node, zones: &[super::zones::Zone], zi: usize) -> Result<Option<BiomeFlags>> {
+        let list = |k: &str| -> Result<Option<Vec<i32>>> {
+            let Some(v) = n.get(k)? else {
+                return Ok(None);
+            };
+            let Value::Array(a) = &v.v else {
+                return Ok(None);
+            };
+            let mut ids = Vec::new();
+            for r in a {
+                let rule = super::uniques::BiomeRule::parse(r.as_str().unwrap_or_default())?;
+                let zone = match &rule.zone {
+                    Some(name) => zones
+                        .iter()
+                        .find(|z| z.name == *name)
+                        .ok_or_else(|| anyhow!("no zone {name}"))?,
+                    None => &zones[zi],
+                };
+                let mut found = false;
+                for (i, b) in zone.biomes.iter().enumerate() {
+                    if rule.tile.is_some_and(|t| t != (i < zone.tiles)) {
+                        continue;
+                    }
+                    if rule.name == "*" || b.name == rule.name {
+                        found = true;
+                        ids.push(b.id);
+                    }
+                }
+                if !found {
+                    bail!("no biome {} in {}", rule.name, zone.name);
+                }
+            }
+            // An empty list allows everything.
+            Ok((!ids.is_empty()).then_some(ids))
+        };
+        let generate = list("Generate")?;
+        let populate = list("Populate")?;
+        if generate.is_none() && populate.is_none() {
+            return Ok(None);
+        }
+        let terminate = n.raw("Terminate").as_bool().unwrap_or(false);
+        Ok(Some(BiomeFlags {
+            generate,
+            populate,
+            default: if terminate { 0 } else { 4 },
+        }))
+    }
+}
+
 pub struct CaveType {
     pub name: String,
+    biome_mask: Option<BiomeFlags>,
     nodes: Vec<NodeType>,
     entry: usize,
     yaw: FRange,
@@ -485,6 +813,8 @@ pub struct CaveType {
     fixed_entry: Option<(Range, Option<Prop>)>,
     fluid: (Cell, i32),
     surface_limited: bool,
+    /// Its prefabs paste as submerged.
+    submerge: bool,
     pub max_size: f64,
     /// Everything in it is something Aerie can build yet.
     pub supported: bool,
@@ -565,6 +895,7 @@ impl Loader<'_> {
                 "CYLINDER" => ShapeKind::Tube { rounded: false },
                 "ELLIPSOID" => ShapeKind::Ellipsoid,
                 "EMPTY_LINE" => ShapeKind::Line,
+                "PREFAB" => ShapeKind::Prefab,
                 _ => ShapeKind::Unsupported,
             },
         };
@@ -585,8 +916,29 @@ impl Loader<'_> {
                 r("Radius", (5.0, 5.0))
             }
         };
+        let prefab = if kind == ShapeKind::Prefab {
+            let p = n.req("Prefab")?;
+            let keys = match &p.v {
+                Value::Array(a) => a
+                    .iter()
+                    .map(|k| k.as_str().unwrap_or_default().to_string())
+                    .collect(),
+                v => vec![v.as_str().unwrap_or_default().to_string()],
+            };
+            Some(PrefabShape {
+                keys,
+                paths: OnceCell::new(),
+                mask: match n.get("Mask")? {
+                    Some(m) if !m.v.is_null() => Some(BlockMask::read(&m)?),
+                    _ => None,
+                },
+            })
+        } else {
+            None
+        };
         let shape = ShapeGen {
             kind,
+            prefab,
             radius_xyz: if kind == ShapeKind::Ellipsoid {
                 [axis("RadiusX")?, axis("RadiusY")?, axis("RadiusZ")?]
             } else {
@@ -635,6 +987,20 @@ impl Loader<'_> {
                 _ => covers.push(read_cover(seed, &c)?),
             }
         }
+        let mut prefabs = Vec::new();
+        if let Some(c) = n.get("Prefabs")?
+            && !c.v.is_null()
+        {
+            let pseed = seed.append(SALT_PREFABS);
+            for (i, e) in c.req("Entries")?.array()?.iter().enumerate() {
+                let e = Node::new(self.src, e)?;
+                let eseed = pseed.append_str(&format!("-{i}")).append(SALT_PREFAB_ENTRY);
+                prefabs.push(
+                    PrefabEntry::read(eseed, &e, &mut self.supported)
+                        .map_err(|err| anyhow!("cave prefab entry {i}: {err:#}"))?,
+                );
+            }
+        }
         let idx = self.nodes.len();
         self.nodes.push(Some(NodeType {
             fillings,
@@ -644,6 +1010,7 @@ impl Loader<'_> {
             covers,
             priority: n.i32_or("Priority", 0)?,
             children: vec![],
+            prefabs,
         }));
         if let Some(k) = key {
             self.by_name.insert(k.to_string(), idx);
@@ -718,9 +1085,31 @@ impl Loader<'_> {
                 Ok(Orient::Keep)
             }
         };
-        if e.has("Rotation") && e.req("Rotation")?.v != Value::String("ROTATION_0".into()) {
-            self.supported = false;
-        }
+        let turn = |v: &Value| -> Result<Turn> {
+            // Numbers are read as their text (90 -> "90").
+            let s = match v {
+                Value::Number(n) => n.to_string(),
+                v => v.as_str().unwrap_or_default().to_string(),
+            };
+            Turn::parse(&if s.starts_with("ROTATION_") {
+                s.to_string()
+            } else {
+                format!("ROTATION_{s}")
+            })
+        };
+        let turns = match e.get("Rotation")? {
+            None => vec![Turn(0)],
+            Some(r) => match &r.v {
+                Value::Array(a) => a.iter().map(turn).collect::<Result<_>>()?,
+                v => vec![turn(v)?],
+            },
+        };
+        let yaw_mode = match e.str_or("YawMode", "NODE")?.as_str() {
+            "NODE" => YawMode::Node,
+            "SUM" => YawMode::Sum,
+            "PREFAB" => YawMode::Prefab,
+            m => bail!("bad yaw mode {m}"),
+        };
         Ok(ChildEntry {
             types,
             anchor: vec3("Anchor")?,
@@ -738,6 +1127,8 @@ impl Loader<'_> {
             pitch: orient("PitchAdd", "PitchSet")?,
             yaw: orient("YawAdd", "YawSet")?,
             chance: e.f64_or("Chance", 1.0)?,
+            turns,
+            yaw_mode,
         })
     }
 }
@@ -783,9 +1174,11 @@ fn read_cover(seed: SeedPath, n: &Node) -> Result<CoverEntry> {
 pub fn read_zone(
     src: &Source,
     zone_seed: SeedPath,
-    zone: &str,
+    zones: &[super::zones::Zone],
+    zi: usize,
     names: &mut Names,
 ) -> Result<Vec<CaveType>> {
+    let zone = zones[zi].name.as_str();
     let dir = format!("Zones/{zone}/Cave/");
     let path = format!("{dir}Caves.json");
     if !src.exists(&path) {
@@ -799,13 +1192,14 @@ pub fn read_zone(
         let name = t.req("Name")?.as_str()?.to_string();
         let tseed = seed.append_str(&format!("-\"{name}\"")).append(SALT_TYPE);
         out.push(
-            read_type(src, tseed, &dir, &name, &t, names)
+            read_type(src, tseed, &dir, &name, &t, names, zones, zi)
                 .map_err(|e| anyhow!("cave type {name}: {e:#}"))?,
         );
     }
     Ok(out)
 }
 
+#[allow(clippy::too_many_arguments)]
 fn read_type(
     src: &Source,
     seed: SeedPath,
@@ -813,6 +1207,8 @@ fn read_type(
     name: &str,
     t: &Node,
     names: &mut Names,
+    zones: &[super::zones::Zone],
+    zi: usize,
 ) -> Result<CaveType> {
     let points = PointGen::read(seed, &t.req("EntryPoints")?)?;
     let mut l = Loader {
@@ -845,9 +1241,10 @@ fn read_type(
     let pitch = FRange::read(t.get("Pitch")?.as_ref(), (-15.0, -15.0), true)?;
     let depth = FRange::read(t.get("Depth")?.as_ref(), (80.0, 80.0), false)?;
     let factors = Curve::read(seed, &t.req("HeightRadiusFactor")?)?;
-    if t.has("BiomeMask") {
-        l.supported = false;
-    }
+    let biome_mask = match t.get("BiomeMask")? {
+        Some(m) => BiomeFlags::read(&m, zones, zi)?,
+        None => None,
+    };
     let mask = match t.get("BlockMask")? {
         None => BlockMask::allow(),
         Some(m) => BlockMask::read(&m)?,
@@ -890,6 +1287,7 @@ fn read_type(
     }
     Ok(CaveType {
         name: name.to_string(),
+        biome_mask,
         nodes,
         entry,
         yaw,
@@ -903,6 +1301,7 @@ fn read_type(
         fixed_entry,
         fluid,
         surface_limited: t.raw("SurfaceLimited").as_bool().unwrap_or(true),
+        submerge: t.raw("Submerge").as_bool().unwrap_or(false),
         max_size,
         supported: l.supported,
     })
@@ -915,6 +1314,49 @@ pub struct CaveNode {
     seed_offset: i32,
     yaw: f32,
     pitch: f32,
+    /// The shape's box grown by its prefabs' boxes: (low x, y, z, high
+    /// x, y, z).
+    bounds: Option<[i32; 6]>,
+    prefabs: Vec<CavePrefab>,
+}
+
+/// A prefab a node placed.
+struct CavePrefab {
+    path: String,
+    turn: Turn,
+    /// Its entry in the node type.
+    entry: usize,
+    at: [i32; 3],
+    /// (low x, low z, high x, high z)
+    bounds: [i32; 4],
+}
+
+impl CaveNode {
+    fn new(node: usize, shape: Shape, seed_offset: i32, yaw: f32, pitch: f32) -> CaveNode {
+        // A box that is flat along an axis has no geometry.
+        let bounds = shape
+            .bounds()
+            .filter(|(l, h)| h[0] > l[0] && h[1] > l[1] && h[2] > l[2])
+            .map(|(l, h)| [l[0], l[1], l[2], h[0], h[1], h[2]]);
+        CaveNode {
+            node,
+            shape,
+            seed_offset,
+            yaw,
+            pitch,
+            bounds,
+            prefabs: vec![],
+        }
+    }
+}
+
+/// A random offset between two bounds (no draw when they are equal).
+fn between(min: i32, max: i32, r: &mut Lcg) -> i32 {
+    if max <= min {
+        min
+    } else {
+        r.next_int(max - min) + min
+    }
 }
 
 /// A grown cave: its nodes with geometry, by chunk, in carving order.
@@ -944,11 +1386,61 @@ impl CaveType {
         origin: [f64; 3],
         yaw: f32,
         pitch: f32,
-    ) -> Shape {
+        store: &Store,
+    ) -> Result<Shape> {
         let g = &nt.shape;
-        let offset = child.map_or([0.0; 3], |c| c.offset);
+        // A prefab parent turns its children's offsets with it.
+        let parent_turn = parent.and_then(|p| match &p.shape {
+            Shape::Prefab { turn, .. } => Some(*turn),
+            _ => None,
+        });
+        let mut offset = child.map_or([0.0; 3], |c| c.offset);
+        if let Some(t) = parent_turn {
+            offset = turn_xz(t, offset);
+        }
         let with = |o: [f64; 3]| [o[0] + offset[0], o[1] + offset[1], o[2] + offset[2]];
-        match g.kind {
+        Ok(match g.kind {
+            ShapeKind::Prefab => {
+                let ps = g.prefab.as_ref().unwrap();
+                let paths = ps.paths(store)?;
+                let path = paths[r.next_int(paths.len() as i32) as usize].clone();
+                let (o, turn) = match child {
+                    None => (origin, Turn(r.next_int(4) as u8)),
+                    Some(c) => {
+                        let mut t = if c.turns.len() == 1 {
+                            c.turns[0]
+                        } else {
+                            c.turns[r.next_int(c.turns.len() as i32) as usize]
+                        };
+                        if let Some(pt) = parent_turn {
+                            t = t.add(pt);
+                        }
+                        (with(origin), t)
+                    }
+                };
+                let prefab = store.get(&path)?;
+                let sp = store.spread(&path)?;
+                let (ax, az) = (turn.x(sp[0], sp[1]), turn.z(sp[0], sp[1]));
+                let (bx, bz) = (turn.x(sp[2], sp[3]), turn.z(sp[2], sp[3]));
+                let low = [
+                    floor(o[0] + ax.min(bx) as f64),
+                    floor(o[1] + prefab.min[1] as f64),
+                    floor(o[2] + az.min(bz) as f64),
+                ];
+                let high = [
+                    ceil(o[0] + ax.max(bx) as f64),
+                    ceil(o[1] + prefab.max[1] as f64),
+                    ceil(o[2] + az.max(bz) as f64),
+                ];
+                Shape::Prefab {
+                    o,
+                    path,
+                    prefab,
+                    turn,
+                    low,
+                    high,
+                }
+            }
             ShapeKind::Line | ShapeKind::Unsupported => {
                 let l = g.length.value(r.next_double());
                 Shape::Line {
@@ -1019,11 +1511,29 @@ impl CaveType {
                     high,
                 }
             }
+        })
+    }
+
+    /// The biome mask's bits for the biome under a point (all when the
+    /// type has no mask).
+    fn flags(&self, biome: &mut dyn FnMut(i32, i32) -> i32, p: [f64; 3]) -> i32 {
+        match &self.biome_mask {
+            None => 7,
+            Some(m) => m.eval(biome(floor(p[0]), floor(p[2]))),
         }
     }
 
-    /// Grows the cave whose entry point is (x, z), from ground height `y`.
-    pub fn grow(&self, seed: i32, x: i32, y: i32, z: i32) -> Cave {
+    /// Grows the cave whose entry point is (x, z), from ground height `y`;
+    /// `biome` gives the biome id of a column.
+    pub fn grow(
+        &self,
+        seed: i32,
+        x: i32,
+        y: i32,
+        z: i32,
+        store: &Store,
+        biome: &mut dyn FnMut(i32, i32) -> i32,
+    ) -> Result<Cave> {
         let off = java::mix(java::mix4(seed as i64, x as i64, y as i64, z as i64)) as i32;
         let mut r = Lcg::new(off as i64);
         let oy = match &self.fixed_entry {
@@ -1041,28 +1551,123 @@ impl CaveType {
             by_chunk: HashMap::new(),
         };
         let origin = [x as f64, oy as f64, z as f64];
+        let start = self.flags(biome, origin);
+        if start & 1 == 0 {
+            cave.compile(self);
+            return Ok(cave);
+        }
         let depth = floor(self.depth.get(&mut r) as f64);
         let nt = &self.nodes[self.entry];
         let yaw = self.yaw.get(&mut r);
         let pitch = self.pitch.get(&mut r);
         let so = r.next_i32();
-        let shape = self.shape(nt, &mut r, None, None, origin, yaw, pitch);
-        let node = CaveNode {
-            node: self.entry,
-            shape,
-            seed_offset: seed.wrapping_add(so),
-            yaw,
-            pitch,
-        };
-        let idx = cave.add(node);
-        self.grow_from(seed, &mut cave, idx, depth, &mut r);
+        let shape = self.shape(nt, &mut r, None, None, origin, yaw, pitch, store)?;
+        let end = self.flags(biome, shape.end());
+        if end & 1 != 0 {
+            let mut node = CaveNode::new(self.entry, shape, seed.wrapping_add(so), yaw, pitch);
+            // A node the mask does not let populate still leads on.
+            if start & end & 2 == 0 {
+                node.bounds = None;
+            }
+            let idx = cave.add(node);
+            self.grow_from(seed, &mut cave, idx, depth, &mut r, store, biome)?;
+        }
         cave.compile(self);
-        cave
+        Ok(cave)
     }
 
-    fn grow_from(&self, seed: i32, cave: &mut Cave, parent: usize, depth: i32, r: &mut Lcg) {
+    /// Places the prefabs of a child node (with geometry) inside it, with
+    /// a random sequence of its own: per entry, a number of tries at random
+    /// columns of the node's box (grown by the prefabs placed so far), at
+    /// its floor, ceiling or middle height.
+    fn place_prefabs(
+        &self,
+        seed: i32,
+        parent: &Shape,
+        node: &mut CaveNode,
+        store: &Store,
+    ) -> Result<()> {
+        let nt = &self.nodes[node.node];
+        if nt.prefabs.is_empty() {
+            return Ok(());
+        }
+        let mut r = Lcg::new(seed.wrapping_add(node.seed_offset) as i64);
+        for (ei, e) in nt.prefabs.iter().enumerate() {
+            let tries = floor(e.iterations.value(r.next_double()));
+            for _ in 0..tries {
+                let Some(b) = node.bounds else {
+                    return Ok(());
+                };
+                let x = between(b[0], b[3], &mut r);
+                let z = between(b[2], b[5], &mut r);
+                if !e.map.test(seed, x, z) {
+                    continue;
+                }
+                let (xf, zf) = (x as f64, z as f64);
+                let base = match e.placement {
+                    Placement::Ceiling => node.shape.ceiling_at(self, seed, xf, zf),
+                    Placement::Floor => node.shape.floor_at(self, seed, xf, zf),
+                    Placement::Middle => ((b[4] - b[1]) as f64 * 0.5 + b[1] as f64) as i32,
+                };
+                let y = if base == -1 {
+                    -1
+                } else {
+                    let d = match &e.displacement {
+                        None => 0.0,
+                        Some(range) => range.value(java::random4(
+                            seed as i64,
+                            x as i64,
+                            z as i64,
+                            seed.wrapping_add(node.seed_offset) as i64,
+                        )),
+                    };
+                    (base as f64 + d) as i32
+                };
+                if y == -1
+                    || !height_rule(e.height.as_ref(), seed, x, z, y, &mut r)
+                    || parent.replaces(self, seed, xf, zf, y)
+                {
+                    continue;
+                }
+                let (list, sum) = e.list(store)?;
+                let path = pick_weighted(list, *sum, r.next_double())
+                    .ok_or_else(|| anyhow!("no cave prefab picked"))?
+                    .to_string();
+                let turn = e.turns[r.next_int(e.turns.len() as i32) as usize];
+                let p = store.get(&path)?;
+                let [x0, z0, x1, z1] = p.turned(turn);
+                let pb = [x + x0, y + p.min[1], z + z0, x + x1, y + p.max[1], z + z1];
+                if let Some(nb) = node.bounds.as_mut() {
+                    for k in 0..3 {
+                        nb[k] = nb[k].min(pb[k]);
+                        nb[k + 3] = nb[k + 3].max(pb[k + 3]);
+                    }
+                }
+                node.prefabs.push(CavePrefab {
+                    path,
+                    turn,
+                    entry: ei,
+                    at: [x, y, z],
+                    bounds: [pb[0], pb[2], pb[3], pb[5]],
+                });
+            }
+        }
+        Ok(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn grow_from(
+        &self,
+        seed: i32,
+        cave: &mut Cave,
+        parent: usize,
+        depth: i32,
+        r: &mut Lcg,
+        store: &Store,
+        biome: &mut dyn FnMut(i32, i32) -> i32,
+    ) -> Result<()> {
         if depth <= 0 {
-            return;
+            return Ok(());
         }
         let pt = &self.nodes[cave.nodes[parent].node];
         let mut order: Vec<usize> = (0..pt.children.len()).collect();
@@ -1085,13 +1690,29 @@ impl CaveType {
                     continue;
                 }
                 if made >= count {
-                    return;
+                    return Ok(());
                 }
                 let p = &cave.nodes[parent];
+                let parent_turn = match &p.shape {
+                    Shape::Prefab { turn, .. } => Some(*turn),
+                    _ => None,
+                };
                 let origin = if ce.anchor == [0.0; 3] {
                     p.shape.end()
                 } else {
-                    p.shape.anchor(ce.anchor)
+                    // A turned prefab parent turns the anchor around the
+                    // middle of its cell box.
+                    let a = match parent_turn {
+                        Some(t) if t.0 != 0 => {
+                            let v = turn_xz(
+                                t,
+                                [ce.anchor[0] - 0.5, ce.anchor[1] - 0.5, ce.anchor[2] - 0.5],
+                            );
+                            [v[0] + 0.5, v[1] + 0.5, v[2] + 0.5]
+                        }
+                        _ => ce.anchor,
+                    };
+                    p.shape.anchor(a)
                 };
                 let ti = pick(&ce.types, r);
                 let nt = &self.nodes[ti];
@@ -1100,7 +1721,7 @@ impl CaveType {
                 if !height_ok(&nt.height, seed, ox, oy, oz) {
                     continue;
                 }
-                let yaw = ce.yaw.apply(p.yaw, r);
+                let yaw = ce.yaw.apply(ce.yaw_mode.combine(p.yaw, parent_turn), r);
                 let pitch = ce.pitch.apply(p.pitch, r);
                 let hash = r.next_i32();
                 let shape = self.shape(
@@ -1111,18 +1732,28 @@ impl CaveType {
                     origin,
                     yaw,
                     pitch,
-                );
+                    store,
+                )?;
                 let (ex, ey, ez) = at(shape.end());
                 if !height_ok(&nt.height, seed, ex, ey, ez) {
                     continue;
                 }
-                let idx = cave.add(CaveNode {
-                    node: ti,
-                    shape,
-                    seed_offset: hash,
-                    yaw,
-                    pitch,
-                });
+                let flags = self.flags(biome, shape.end());
+                if flags & 1 == 0 {
+                    if flags & 4 == 0 {
+                        // No more repeats of this child entry.
+                        break;
+                    }
+                    continue;
+                }
+                let mut node = CaveNode::new(ti, shape, hash, yaw, pitch);
+                if flags & 2 == 0 {
+                    node.bounds = None;
+                }
+                if node.bounds.is_some() {
+                    self.place_prefabs(seed, &cave.nodes[parent].shape, &mut node, store)?;
+                }
+                let idx = cave.add(node);
                 let mut next = depth - 1;
                 if let Some(l) = &ce.limit {
                     let lim = floor(range_draw(l, r));
@@ -1130,10 +1761,11 @@ impl CaveType {
                         next = lim;
                     }
                 }
-                self.grow_from(seed, cave, idx, next, r);
+                self.grow_from(seed, cave, idx, next, r, store, biome)?;
                 made += 1;
             }
         }
+        Ok(())
     }
 }
 
@@ -1147,11 +1779,11 @@ impl Cave {
     /// priority (stable).
     fn compile(&mut self, t: &CaveType) {
         for (i, n) in self.nodes.iter().enumerate() {
-            let Some((low, high)) = n.shape.bounds() else {
+            let Some(b) = n.bounds else {
                 continue;
             };
-            for cx in low[0] >> 5..=high[0] >> 5 {
-                for cz in low[2] >> 5..=high[2] >> 5 {
+            for cx in b[0] >> 5..=b[3] >> 5 {
+                for cz in b[2] >> 5..=b[5] >> 5 {
                     self.by_chunk.entry((cx, cz)).or_default().push(i);
                 }
             }
@@ -1161,7 +1793,9 @@ impl Cave {
         }
     }
 
-    /// Carves the nodes reaching chunk (cx, cz) into it.
+    /// Carves the nodes reaching chunk (cx, cz) into it, then pastes
+    /// their prefabs that reach it, node by node.
+    #[allow(clippy::too_many_arguments)]
     pub fn carve(
         &self,
         t: &CaveType,
@@ -1170,15 +1804,65 @@ impl Cave {
         cz: i32,
         out: &mut Chunk,
         info: &dyn BlockInfo,
-    ) {
+        store: &Store,
+    ) -> Result<()> {
         let Some(list) = self.by_chunk.get(&(cx, cz)) else {
-            return;
+            return Ok(());
         };
         for &i in list {
             let n = &self.nodes[i];
+            if let Shape::Prefab {
+                o, prefab, turn, ..
+            } = &n.shape
+            {
+                // A prefab node is pasted whole: no fill, no covers.
+                let ps = t.nodes[n.node].shape.prefab.as_ref().unwrap();
+                let mask = ps
+                    .mask
+                    .as_ref()
+                    .map(|m| move |cur: Cell, next: Cell| m.replaces(cur, next));
+                let how = Paste {
+                    at: [floor(o[0]), floor(o[1]), floor(o[2])],
+                    turn: *turn,
+                    priority: 8,
+                    fit: false,
+                    mask: mask.as_ref().map(|m| m as &dyn Fn(Cell, Cell) -> bool),
+                    seed: java::mix2(o[0].to_bits() as i64, o[2].to_bits() as i64)
+                        .wrapping_mul(1406794441),
+                    spawn: None,
+                };
+                paste(store, prefab, &how, cx, cz, out, &mut |_, _| 0)?;
+                continue;
+            }
             let mut r = Lcg::new(seed.wrapping_add(n.seed_offset) as i64);
             carve_node(t, n, seed, cx, cz, out, info, &mut r);
         }
+        for &i in list {
+            let n = &self.nodes[i];
+            for cp in &n.prefabs {
+                if !super::placement::touches_chunk(cx, cz, cp.bounds) {
+                    continue;
+                }
+                let e = &t.nodes[n.node].prefabs[cp.entry];
+                let mask = e
+                    .mask
+                    .as_ref()
+                    .map(|m| move |cur: Cell, next: Cell| m.replaces(cur, next));
+                let how = Paste {
+                    at: cp.at,
+                    turn: cp.turn,
+                    priority: if t.submerge { 39 } else { 7 },
+                    fit: false,
+                    mask: mask.as_ref().map(|m| m as &dyn Fn(Cell, Cell) -> bool),
+                    seed: java::mix(java::mix2(cp.at[0] as i64, cp.at[2] as i64))
+                        .wrapping_mul(-99562191),
+                    spawn: None,
+                };
+                let p = store.get(&cp.path)?;
+                paste(store, &p, &how, cx, cz, out, &mut |_, _| 0)?;
+            }
+        }
+        Ok(())
     }
 }
 
@@ -1316,6 +2000,13 @@ fn pick_part(parts: &[(Cell, i32, f64)], r: &mut Lcg) -> (Cell, i32) {
     pick(&list, r)
 }
 
+/// The prefabs a grown cave placed: (path, quarter turns, position).
+pub type PlacedPrefabs = Vec<(String, u8, [i32; 3])>;
+
+/// A grown cave as listed: its entry point, how many nodes are carved,
+/// and the prefabs it placed.
+pub type GrownCave = ((i32, i32), usize, PlacedPrefabs);
+
 /// The cave types of all zones, and the caves grown so far.
 pub struct Caves {
     /// Per zone, its cave types.
@@ -1329,6 +2020,49 @@ impl Caves {
             zones,
             grown: HashMap::new(),
         }
+    }
+
+    /// The caves of type `ti` of zone `zi` whose entry points fall in a
+    /// rectangle (that pass the zone, mask and height rules): their entry
+    /// point, how many nodes are carved, and the prefabs their nodes
+    /// placed, as (path, turn, position).
+    #[allow(clippy::too_many_arguments)]
+    pub fn prefabs_in(
+        &self,
+        seed: i32,
+        zi: usize,
+        ti: usize,
+        low: (f64, f64),
+        high: (f64, f64),
+        zone_at: &mut dyn FnMut(i32, i32) -> usize,
+        height: &mut dyn FnMut(i32, i32) -> i32,
+        biome: &mut dyn FnMut(i32, i32) -> i32,
+        store: &Store,
+    ) -> Result<Vec<GrownCave>> {
+        let t = &self.zones[zi][ti];
+        let mut points = Vec::new();
+        t.points
+            .collect(seed, low, high, |x, z| points.push((x, z)));
+        let mut out = Vec::new();
+        for (px, pz) in points {
+            let (x, z) = (floor(px), floor(pz));
+            if zone_at(x, z) != zi || !t.map.test(seed, x, z) {
+                continue;
+            }
+            let h = height(x, z);
+            if t.height.is_some() && !height_ok(&t.height, seed.wrapping_add(-173220171), x, h, z) {
+                continue;
+            }
+            let cave = t.grow(seed, x, h, z, store, biome)?;
+            let list = cave
+                .nodes
+                .iter()
+                .flat_map(|n| n.prefabs.iter().map(|p| (p.path.clone(), p.turn.0, p.at)))
+                .collect();
+            let carved = cave.nodes.iter().filter(|n| n.bounds.is_some()).count();
+            out.push(((x, z), carved, list));
+        }
+        Ok(out)
     }
 
     /// Carves every supported cave reaching chunk (cx, cz), zone by zone and
@@ -1345,7 +2079,9 @@ impl Caves {
         zone_at: &mut dyn FnMut(i32, i32) -> usize,
         height: &mut dyn FnMut(i32, i32) -> i32,
         only: &dyn Fn(usize, usize) -> bool,
-    ) {
+        biome: &mut dyn FnMut(i32, i32) -> i32,
+        store: &Store,
+    ) -> Result<()> {
         for zi in 0..self.zones.len() {
             for ti in 0..self.zones[zi].len() {
                 let t = &self.zones[zi][ti];
@@ -1374,13 +2110,14 @@ impl Caves {
                     }
                     let key = (zi, ti, x, z);
                     if !self.grown.contains_key(&key) {
-                        let cave = t.grow(seed, x, h, z);
+                        let cave = t.grow(seed, x, h, z, store, biome)?;
                         self.grown.insert(key, cave);
                     }
-                    self.grown[&key].carve(t, seed, cx, cz, out, info);
+                    self.grown[&key].carve(t, seed, cx, cz, out, info, store)?;
                 }
             }
         }
+        Ok(())
     }
 }
 
@@ -1402,6 +2139,7 @@ mod tests {
         };
         let t = CaveType {
             name: String::new(),
+            biome_mask: None,
             nodes: vec![],
             entry: 0,
             yaw: FRange {
@@ -1431,6 +2169,7 @@ mod tests {
             fixed_entry: None,
             fluid: (Cell::default(), -1),
             surface_limited: false,
+            submerge: false,
             max_size: 0.0,
             supported: true,
         };

@@ -30,15 +30,15 @@ const UNIQUE_CATEGORY: i32 = i32::MAX;
 
 /// A biome rule: `Zone.Name#Type`, each part optional (`*` or no name:
 /// every biome).
-struct BiomeRule {
-    zone: Option<String>,
-    name: String,
+pub(super) struct BiomeRule {
+    pub(super) zone: Option<String>,
+    pub(super) name: String,
     /// Tile biomes only (`true`), custom ones only (`false`), or both.
-    tile: Option<bool>,
+    pub(super) tile: Option<bool>,
 }
 
 impl BiomeRule {
-    fn parse(rule: &str) -> Result<BiomeRule> {
+    pub(super) fn parse(rule: &str) -> Result<BiomeRule> {
         let zone_mark = rule.find('.').map_or(-1, |i| i as i64);
         let type_mark = rule.find('#').map_or(-1, |i| i as i64);
         let zone = (zone_mark > 0).then(|| rule[..zone_mark as usize].to_string());
