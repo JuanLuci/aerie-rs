@@ -9,6 +9,7 @@
 
 pub mod blocks;
 pub mod capture;
+pub mod caves;
 pub mod climate;
 pub mod java;
 pub mod load;
@@ -129,6 +130,80 @@ impl World {
             },
         );
         Ok(out)
+    }
+
+    /// The chunk after block population and the caves Aerie builds
+    /// (`only`: just these cave types, as `zone#index`).
+    pub fn chunk_caves(
+        &mut self,
+        cx: i32,
+        cz: i32,
+        info: &dyn caves::BlockInfo,
+        only: Option<&[String]>,
+    ) -> Result<blocks::Chunk> {
+        let mut out = self.chunk_blocks(cx, cz)?;
+        let mut caves = self
+            .wg
+            .caves
+            .borrow_mut()
+            .take()
+            .ok_or_else(|| anyhow::anyhow!("caves busy"))?;
+        let names: Vec<String> = self.wg.zones.iter().map(|z| z.name.clone()).collect();
+        let seed = self.seed();
+        let failed = std::cell::RefCell::new(None);
+        {
+            let cell = std::cell::RefCell::new(&mut *self);
+            let mut zone_at = |x: i32, z: i32| -> usize {
+                let r = cell.borrow_mut().column(x, z);
+                match r {
+                    Ok(c) => c.zone,
+                    Err(e) => {
+                        *failed.borrow_mut() = Some(e);
+                        usize::MAX
+                    }
+                }
+            };
+            let mut height =
+                |x: i32, z: i32| -> i32 { cell.borrow_mut().height(x, z).unwrap_or(0) };
+            let filter = |zi: usize, ti: usize| {
+                only.is_none_or(|o| o.iter().any(|s| *s == format!("{}#{ti}", names[zi])))
+            };
+            caves.carve(
+                seed,
+                cx,
+                cz,
+                &mut out,
+                info,
+                &mut zone_at,
+                &mut height,
+                &filter,
+            );
+        }
+        *self.wg.caves.borrow_mut() = Some(caves);
+        if let Some(e) = failed.into_inner() {
+            return Err(e);
+        }
+        Ok(out)
+    }
+
+    /// The cave types Aerie builds, as `zone#index`.
+    pub fn supported_caves(&self) -> Vec<String> {
+        let c = self.wg.caves.borrow();
+        let mut out = Vec::new();
+        for (zi, types) in c
+            .as_ref()
+            .map(|c| &c.zones)
+            .into_iter()
+            .flatten()
+            .enumerate()
+        {
+            for (ti, t) in types.iter().enumerate() {
+                if t.supported {
+                    out.push(format!("{}#{ti}", self.wg.zones[zi].name));
+                }
+            }
+        }
+        out
     }
 
     fn gen_ref(&self) -> &Generator {
@@ -254,11 +329,12 @@ pub fn cli(args: &[String]) -> Result<()> {
                 .get(1)
                 .ok_or_else(|| anyhow::anyhow!("compare CAPTURE"))?;
             let cap = capture::Captured::read(Path::new(dir))?;
+            let info = capture::CapturedInfo::new(&cap);
             let (mut same, mut differ) = (0u64, 0u64);
             let mut pairs: HashMap<(String, String), u64> = HashMap::new();
             let chunks = cap.columns();
             for &(cx, cz) in &chunks {
-                let c = w.chunk_blocks(cx, cz)?;
+                let c = w.chunk_caves(cx, cz, &info, None)?;
                 for lx in 0..32 {
                     for lz in 0..32 {
                         for y in 0..zones::HEIGHT as i32 {
@@ -317,6 +393,25 @@ pub fn cli(args: &[String]) -> Result<()> {
                     }
                 }
             }
+            for l in blocks::describe(&c) {
+                println!("{l}");
+            }
+        }
+        Some("caves") => {
+            // caves CAPTURE CX CZ: a chunk with the caves Aerie builds; the
+            // capture gives block properties. The cave types used go to
+            // stderr.
+            let dir = rest
+                .get(1)
+                .ok_or_else(|| anyhow::anyhow!("caves CAPTURE CX CZ"))?;
+            let n: Vec<i32> = rest[2..4]
+                .iter()
+                .map(|s| s.parse())
+                .collect::<Result<_, _>>()?;
+            let cap = capture::Captured::read(Path::new(dir))?;
+            let info = capture::CapturedInfo::new(&cap);
+            eprintln!("supported {}", w.supported_caves().join(","));
+            let c = w.chunk_caves(n[0], n[1], &info, None)?;
             for l in blocks::describe(&c) {
                 println!("{l}");
             }

@@ -14,6 +14,8 @@ use crate::chunk::{SIZE, Section, index};
 /// The sections of a capture (last one sent wins) and block names by id.
 pub struct Captured {
     pub names: Vec<String>,
+    /// Per block id: light passes through, needs support below, above.
+    pub props: Vec<(bool, bool, bool)>,
     pub sections: HashMap<(i32, i32, i32), Vec<i32>>,
 }
 
@@ -21,6 +23,7 @@ impl Captured {
     pub fn read(dir: &Path) -> Result<Captured> {
         let index_tsv = std::fs::read_to_string(dir.join("index.tsv")).context("index.tsv")?;
         let mut names: Vec<String> = Vec::new();
+        let mut props: Vec<(bool, bool, bool)> = Vec::new();
         let mut sections = HashMap::new();
         for line in index_tsv.lines() {
             let mut f = line.split('\t');
@@ -42,6 +45,15 @@ impl Captured {
                     if names.len() <= i {
                         names.resize(i + 1, String::new());
                     }
+                    if props.len() <= i {
+                        props.resize(i + 1, (false, false, false));
+                    }
+                    let faces: Vec<i32> = b.support.iter().flatten().map(|(n, _)| n.0).collect();
+                    props[i] = (
+                        b.opacity == proto::Opacity::TRANSPARENT,
+                        faces.contains(&proto::BlockNeighbor::DOWN.0),
+                        faces.contains(&proto::BlockNeighbor::UP.0),
+                    );
                     names[i] = b.name.unwrap_or_default();
                 }
             } else {
@@ -60,7 +72,11 @@ impl Captured {
                 sections.insert((c.x, c.y, c.z), blocks);
             }
         }
-        Ok(Captured { names, sections })
+        Ok(Captured {
+            names,
+            props,
+            sections,
+        })
     }
 
     /// The block id at a world position (`None` where nothing was sent).
@@ -93,5 +109,41 @@ impl Captured {
             .collect();
         out.sort();
         out
+    }
+}
+
+/// Block properties taken from a capture's block registry, by name.
+pub struct CapturedInfo {
+    by_name: HashMap<String, (bool, bool, bool)>,
+}
+
+impl CapturedInfo {
+    pub fn new(c: &Captured) -> Self {
+        let by_name = c
+            .names
+            .iter()
+            .cloned()
+            .zip(c.props.iter().copied())
+            .collect();
+        Self { by_name }
+    }
+
+    fn get(&self, block: u16) -> (bool, bool, bool) {
+        let n = super::blocks::block_name(block);
+        self.by_name
+            .get(&n)
+            .copied()
+            .unwrap_or((false, false, false))
+    }
+}
+
+impl super::caves::BlockInfo for CapturedInfo {
+    fn transparent(&self, block: u16) -> bool {
+        self.get(block).0
+    }
+
+    fn needs_support(&self, block: u16, _rotation: u8, down: bool) -> bool {
+        let p = self.get(block);
+        if down { p.1 } else { p.2 }
     }
 }
