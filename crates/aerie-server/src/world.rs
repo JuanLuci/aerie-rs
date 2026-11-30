@@ -9078,6 +9078,10 @@ impl Hub {
                 .players
                 .iter()
                 .filter_map(|(pid, e)| {
+                    // The dead pick nothing up (spec 39).
+                    if e.life.dead.is_some() {
+                        return None;
+                    }
                     let p = e.position.as_ref()?;
                     let d2 = dist2([p.x, p.y, p.z], it.pos);
                     (d2 <= items::PICKUP_RADIUS * items::PICKUP_RADIUS).then_some((d2, *pid))
