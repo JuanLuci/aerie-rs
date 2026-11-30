@@ -1,8 +1,413 @@
-//! Aerie's own terrain: rolling hills from value noise, grass over dirt over
-//! stone over bedrock, and oak trees. Deterministic for a seed; flat around
-//! the spawn so a player lands on the ground.
+//! The built world's terrain. With the game's world generator running
+//! (`Real`, started at start-up), every section comes from it: the same
+//! world as the official server's for the seed (spec 40). Without it, Aerie's
+//! own stand-in: rolling hills from value noise, grass over dirt over stone
+//! over bedrock, and oak trees, flat around the spawn.
+
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex, OnceLock, mpsc};
+
+use aerie_protocol::proto;
+use aerie_protocol::wire::Wire;
 
 use crate::chunk::{SIZE, Section, index};
+
+/// Sections a column of the built world has (320 blocks).
+pub const SECTIONS: i32 = 10;
+
+/// Generated sections by (seed, cx, cy, cz), kept for the server's
+/// lifetime.
+type Sections = Mutex<HashMap<(u64, i32, i32, i32), Cached>>;
+
+fn sections() -> &'static Sections {
+    static CACHE: OnceLock<Sections> = OnceLock::new();
+    CACHE.get_or_init(Default::default)
+}
+
+/// What a column of the game's generator carries besides its blocks, as
+/// the bytes its packets send: its tints (`SetColumn.tintmap`) and per
+/// section its fluids (`SetFluids.data`) and environments
+/// (`SetChunkEnvironments.environments`).
+pub struct Extras {
+    pub tint: Vec<u8>,
+    pub fluids: Vec<Vec<u8>>,
+    pub envs: Vec<Vec<u8>>,
+}
+
+type ExtrasMap = Mutex<HashMap<(u64, i32, i32), Arc<Extras>>>;
+
+fn extras_map() -> &'static ExtrasMap {
+    static MAP: OnceLock<ExtrasMap> = OnceLock::new();
+    MAP.get_or_init(Default::default)
+}
+
+/// The tints, fluids and environments of a made column (`None` with the
+/// stand-in terrain or before the column is made).
+pub fn extras(seed: u64, cx: i32, cz: i32) -> Option<Arc<Extras>> {
+    extras_map().lock().unwrap().get(&(seed, cx, cz)).cloned()
+}
+
+/// Columns being made, and a signal when one is done.
+type Making = (
+    Mutex<std::collections::HashSet<(i32, i32)>>,
+    std::sync::Condvar,
+);
+
+/// The game's world generator, on threads of their own (it keeps state that
+/// cannot be shared): they make whole columns into the caches, each column
+/// once.
+pub struct Real {
+    requests: Mutex<mpsc::Sender<(i32, i32)>>,
+    seed: u64,
+    making: Arc<Making>,
+    /// Where players first appear: the world's first spawn point and its
+    /// yaw.
+    pub spawn: ([f64; 3], f32),
+}
+
+static REAL: OnceLock<Arc<Real>> = OnceLock::new();
+
+/// The running world generator, once started.
+pub fn real() -> Option<&'static Arc<Real>> {
+    REAL.get()
+}
+
+/// Ids by name in a registry the server sends.
+struct Ids {
+    blocks: HashMap<String, i32>,
+    fluids: HashMap<String, i32>,
+    envs: HashMap<String, i32>,
+}
+
+/// A stable hash of bytes (FNV-1a), for the kept columns' folder.
+fn fnv(parts: &[&[u8]]) -> u64 {
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+    for p in parts {
+        for &b in *p {
+            h = (h ^ b as u64).wrapping_mul(0x0100_0000_01b3);
+        }
+    }
+    h
+}
+
+impl Real {
+    /// Opens the world generator from `Assets.zip` for the seed on
+    /// `threads` threads of their own (each with its own copy) and makes it
+    /// the world's terrain. `registries`: the setup registries the server
+    /// sends (block types, fluids and environments give the ids); made
+    /// columns are kept in `world`.
+    pub fn start(
+        assets: std::path::PathBuf,
+        seed: u64,
+        registries: &[(u32, Vec<u8>)],
+        threads: usize,
+        world: Option<&std::path::Path>,
+    ) -> anyhow::Result<()> {
+        let payload = |id: u32| {
+            registries
+                .iter()
+                .find(|(i, _)| *i == id)
+                .map(|(_, b)| b.as_slice())
+                .unwrap_or_default()
+        };
+        let (blocks_b, fluids_b, envs_b) = (payload(40), payload(83), payload(61));
+        let (block_types, _) = proto::UpdateBlockTypes::decode(blocks_b, 0)?;
+        let (fluids, _) = proto::UpdateFluids::decode(fluids_b, 0)?;
+        let (envs, _) = proto::UpdateEnvironments::decode(envs_b, 0)?;
+        let ids = Arc::new(Ids {
+            blocks: block_types
+                .block_types
+                .iter()
+                .flatten()
+                .filter_map(|(i, b)| Some((b.name.clone()?, *i)))
+                .collect(),
+            fluids: fluids
+                .fluids
+                .iter()
+                .flatten()
+                .filter_map(|(i, f)| Some((f.id.clone()?, *i)))
+                .collect(),
+            envs: envs
+                .environments
+                .iter()
+                .flatten()
+                .filter_map(|(i, e)| Some((e.id.clone()?, *i)))
+                .collect(),
+        });
+        let block_types = Arc::new(block_types);
+        // Made columns are kept with the world, per file version, seed and
+        // registries (their ids): a column is made once in the world's life.
+        let store = world.map(|w| {
+            w.join("terrain").join(format!(
+                "v{STORE_VERSION}-{seed}-{:016x}",
+                fnv(&[blocks_b, fluids_b, envs_b])
+            ))
+        });
+        if let Some(d) = &store {
+            std::fs::create_dir_all(d)?;
+        }
+        let (tx, rx) = mpsc::channel::<(i32, i32)>();
+        let rx = Arc::new(Mutex::new(rx));
+        let making: Arc<Making> = Arc::default();
+        let (ready_tx, ready_rx) = mpsc::channel();
+        for n in 0..threads.max(1) {
+            let (assets, ids, block_types, rx, ready_tx, making, store) = (
+                assets.clone(),
+                ids.clone(),
+                block_types.clone(),
+                rx.clone(),
+                ready_tx.clone(),
+                making.clone(),
+                store.clone(),
+            );
+            std::thread::Builder::new()
+                .name(format!("worldgen-{n}"))
+                .spawn(move || {
+                    let opened =
+                        crate::worldgen::World::open(&assets, seed as i64).and_then(|mut w| {
+                            let spawn = w
+                                .spawn_points()?
+                                .first()
+                                .map_or(([16.5, 140.0, 16.5], 0.0), |s| (s.at, s.yaw));
+                            Ok((w, spawn))
+                        });
+                    let (mut w, spawn) = match opened {
+                        Ok(x) => x,
+                        Err(e) => {
+                            let _ = ready_tx.send(Err(e));
+                            return;
+                        }
+                    };
+                    let _ = ready_tx.send(Ok(spawn));
+                    let info = crate::worldgen::capture::CapturedInfo::from_registry(&block_types);
+                    let mut map = Mapper::default();
+                    let file =
+                        |cx: i32, cz: i32| store.as_ref().map(|d| d.join(format!("{cx}.{cz}.bin")));
+                    loop {
+                        let next = rx.lock().unwrap().recv();
+                        let Ok((cx, cz)) = next else { break };
+                        let made = file(cx, cz)
+                            .and_then(|f| std::fs::read(f).ok())
+                            .and_then(|b| read_column(&b))
+                            .or_else(|| {
+                                let column = match w.generate(cx, cz, &info) {
+                                    Ok(g) => map.column(&g, &ids),
+                                    Err(e) => {
+                                        tracing::warn!("worldgen: column {cx} {cz}: {e:#}");
+                                        empty_column()
+                                    }
+                                };
+                                w.forget();
+                                if let Some(f) = file(cx, cz)
+                                    && let Err(e) = std::fs::write(&f, write_column(&column))
+                                {
+                                    tracing::warn!("worldgen: {}: {e}", f.display());
+                                }
+                                Some(column)
+                            });
+                        if let Some((data, extras)) = made {
+                            let mut cache = self::sections().lock().unwrap();
+                            for (y, d) in data.into_iter().enumerate() {
+                                cache.insert((seed, cx, y as i32, cz), Cached::Encoded(d));
+                            }
+                            drop(cache);
+                            extras_map()
+                                .lock()
+                                .unwrap()
+                                .insert((seed, cx, cz), Arc::new(extras));
+                        }
+                        making.0.lock().unwrap().remove(&(cx, cz));
+                        making.1.notify_all();
+                    }
+                })?;
+        }
+        drop(ready_tx);
+        let mut spawn = None;
+        for _ in 0..threads.max(1) {
+            spawn = Some(ready_rx.recv()??);
+        }
+        let spawn = spawn.expect("one thread at least");
+        let _ = REAL.set(Arc::new(Real {
+            requests: Mutex::new(tx),
+            seed,
+            making,
+            spawn,
+        }));
+        Ok(())
+    }
+
+    /// Asks for column (cx, cz) unless it is made or being made.
+    fn want(&self, cx: i32, cz: i32) {
+        if sections()
+            .lock()
+            .unwrap()
+            .contains_key(&(self.seed, cx, 0, cz))
+        {
+            return;
+        }
+        let mut making = self.making.0.lock().unwrap();
+        if making.insert((cx, cz)) && self.requests.lock().unwrap().send((cx, cz)).is_err() {
+            making.remove(&(cx, cz));
+        }
+    }
+
+    /// Asks for these columns at once (the generator threads share them
+    /// out), without waiting.
+    pub fn prefetch(&self, columns: &[(i32, i32)]) {
+        for &(cx, cz) in columns {
+            self.want(cx, cz);
+        }
+    }
+
+    /// Waits until column (cx, cz) is in the caches.
+    fn column(&self, cx: i32, cz: i32) {
+        self.want(cx, cz);
+        let mut making = self.making.0.lock().unwrap();
+        while making.contains(&(cx, cz)) {
+            making = self.making.1.wait(making).unwrap();
+        }
+    }
+}
+
+/// A made column: each section's `SetChunk.data` (empty for air) and its
+/// extras.
+type Column = (Vec<Vec<u8>>, Extras);
+
+fn empty_column() -> Column {
+    let none = |n: usize| (0..n).map(|_| vec![0u8, 0]).collect::<Vec<_>>();
+    (
+        (0..SECTIONS).map(|_| Vec::new()).collect(),
+        Extras {
+            tint: crate::chunk::tintmap(&[0; 1024]),
+            fluids: none(SECTIONS as usize),
+            envs: none(SECTIONS as usize),
+        },
+    )
+}
+
+/// The generator's own numbers for blocks, fluids and environments turned
+/// into the server's registry ids (remembered).
+#[derive(Default)]
+struct Mapper {
+    blocks: Vec<Option<i32>>,
+    fluids: Vec<Option<i32>>,
+    envs: Vec<Option<i32>>,
+}
+
+fn lookup(
+    memo: &mut Vec<Option<i32>>,
+    n: u16,
+    name: impl Fn(u16) -> String,
+    ids: &HashMap<String, i32>,
+    what: &str,
+) -> i32 {
+    let i = n as usize;
+    if memo.len() <= i {
+        memo.resize(i + 1, None);
+    }
+    *memo[i].get_or_insert_with(|| {
+        let k = name(n);
+        ids.get(&k).copied().unwrap_or_else(|| {
+            tracing::warn!("worldgen: no {what} id for {k}");
+            0
+        })
+    })
+}
+
+impl Mapper {
+    fn column(&mut self, g: &crate::worldgen::Generated, ids: &Ids) -> Column {
+        use crate::worldgen::blocks::{block_name, env_name, fluid_name};
+        let mut data = Vec::with_capacity(SECTIONS as usize);
+        let mut fluids = Vec::with_capacity(SECTIONS as usize);
+        let mut envs = Vec::with_capacity(SECTIONS as usize);
+        let volume = SIZE * SIZE * SIZE;
+        for cy in 0..SECTIONS as usize {
+            let mut s = Section::default();
+            let mut fl = vec![0i32; volume];
+            let mut lv = vec![0u8; volume];
+            let mut en = vec![0i32; volume];
+            for y in 0..SIZE {
+                for z in 0..SIZE {
+                    for x in 0..SIZE {
+                        let at = ((cy * SIZE + y) * SIZE + z) * SIZE + x;
+                        let c = g.cells[at];
+                        let i = index(x, y, z);
+                        if c.block != 0 {
+                            s.blocks[i] =
+                                lookup(&mut self.blocks, c.block, block_name, &ids.blocks, "block");
+                        }
+                        s.rotations[i] = c.rotation as i32;
+                        s.fillers[i] = c.filler as i32;
+                        if c.fluid != 0 {
+                            fl[i] =
+                                lookup(&mut self.fluids, c.fluid, fluid_name, &ids.fluids, "fluid");
+                        }
+                        lv[i] = c.level;
+                        en[i] = lookup(
+                            &mut self.envs,
+                            g.env[at],
+                            env_name,
+                            &ids.envs,
+                            "environment",
+                        );
+                    }
+                }
+            }
+            data.push(s.encode().unwrap_or_default());
+            fluids.push(crate::chunk::fluids_data(&fl, &lv));
+            envs.push(crate::chunk::environments_data(&en));
+        }
+        (
+            data,
+            Extras {
+                tint: crate::chunk::tintmap(&g.tints),
+                fluids,
+                envs,
+            },
+        )
+    }
+}
+
+/// The version of the kept columns' files: raise it when the generator's
+/// output changes, so worlds make their columns again.
+const STORE_VERSION: u32 = 2;
+
+/// A column as a file: its tint bytes, then per section its block data,
+/// fluids and environments, each with a u32 length; all compressed.
+fn write_column(c: &Column) -> Vec<u8> {
+    let mut out = Vec::new();
+    let mut put = |b: &[u8]| {
+        out.extend((b.len() as u32).to_le_bytes());
+        out.extend(b);
+    };
+    put(&c.1.tint);
+    for i in 0..SECTIONS as usize {
+        put(&c.0[i]);
+        put(&c.1.fluids[i]);
+        put(&c.1.envs[i]);
+    }
+    zstd::bulk::compress(&out, 3).unwrap_or_default()
+}
+
+/// A column from its file (`None` when it cannot be read).
+fn read_column(bytes: &[u8]) -> Option<Column> {
+    let raw = zstd::bulk::decompress(bytes, 1 << 24).ok()?;
+    let mut at = 0usize;
+    let mut take = || -> Option<Vec<u8>> {
+        let n = u32::from_le_bytes(raw.get(at..at + 4)?.try_into().ok()?) as usize;
+        let b = raw.get(at + 4..at + 4 + n)?.to_vec();
+        at += 4 + n;
+        Some(b)
+    };
+    let tint = take()?;
+    let (mut data, mut fluids, mut envs) = (Vec::new(), Vec::new(), Vec::new());
+    for _ in 0..SECTIONS {
+        data.push(take()?);
+        fluids.push(take()?);
+        envs.push(take()?);
+    }
+    Some((data, Extras { tint, fluids, envs }))
+}
 
 /// Block ids the generator uses (from the BlockTypes registry).
 #[derive(Clone, Copy, Debug)]
@@ -89,6 +494,15 @@ impl Generator {
 
     /// The block at (x, y, z) of the world.
     pub fn block(&self, x: i32, y: i32, z: i32) -> i32 {
+        if real().is_some() {
+            let s = SIZE as i32;
+            let sec = self.section(x.div_euclid(s), y.div_euclid(s), z.div_euclid(s));
+            return sec.blocks[index(
+                x.rem_euclid(s) as usize,
+                y.rem_euclid(s) as usize,
+                z.rem_euclid(s) as usize,
+            )];
+        }
         let p = &self.palette;
         let h = self.height(x, z);
         if y == 0 {
@@ -128,13 +542,23 @@ impl Generator {
 
     /// Section (cx, cy, cz).
     pub fn section(&self, cx: i32, cy: i32, cz: i32) -> Section {
-        static CACHE: std::sync::OnceLock<
-            std::sync::Mutex<std::collections::HashMap<(u64, i32, i32, i32), Cached>>,
-        > = std::sync::OnceLock::new();
-        let cache = CACHE.get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()));
+        let cache = sections();
         let key = (self.seed, cx, cy, cz);
         if let Some(c) = cache.lock().unwrap().get(&key) {
             return unpack(c);
+        }
+        if let Some(r) = real() {
+            if !(0..SECTIONS).contains(&cy) {
+                return Section::default();
+            }
+            // The generator makes whole columns into the cache.
+            r.column(cx, cz);
+            return cache
+                .lock()
+                .unwrap()
+                .get(&key)
+                .map(unpack)
+                .unwrap_or_default();
         }
         let s = self.make_section(cx, cy, cz);
         cache.lock().unwrap().insert(key, pack(&s));
@@ -169,12 +593,23 @@ impl Generator {
 /// else its distinct ids and one byte per block (the generator uses a few ids).
 enum Cached {
     Uniform(i32),
-    Mixed { palette: Vec<i32>, idx: Box<[u8]> },
+    Mixed {
+        palette: Vec<i32>,
+        idx: Box<[u8]>,
+        /// The blocks' rotations, when any is turned.
+        rotations: Option<Box<[u8]>>,
+    },
+    /// More than 256 kinds of block: as it is.
+    Full(Box<[i32]>, Box<[i32]>),
+    /// A section of the game's generator, as `SetChunk.data` (empty for
+    /// air).
+    Encoded(Vec<u8>),
 }
 
 fn pack(s: &Section) -> Cached {
     let first = s.blocks[0];
-    if s.blocks.iter().all(|&b| b == first) {
+    let turned = s.rotations.iter().any(|&r| r != 0);
+    if !turned && s.blocks.iter().all(|&b| b == first) {
         return Cached::Uniform(first);
     }
     let mut palette = Vec::new();
@@ -182,18 +617,21 @@ fn pack(s: &Section) -> Cached {
     for &b in &s.blocks {
         let pos = match palette.iter().position(|&x| x == b) {
             Some(i) => i,
+            None if palette.len() == 256 => {
+                return Cached::Full(s.blocks.clone().into(), s.rotations.clone().into());
+            }
             None => {
                 let i = palette.len();
                 palette.push(b);
                 i
             }
         };
-        debug_assert!(pos < 256, "too many block ids in one section");
         idx.push(pos as u8);
     }
     Cached::Mixed {
         palette,
         idx: idx.into_boxed_slice(),
+        rotations: turned.then(|| s.rotations.iter().map(|&r| r as u8).collect()),
     }
 }
 
@@ -205,9 +643,29 @@ fn unpack(c: &Cached) -> Section {
                 s.blocks.fill(*b);
             }
         }
-        Cached::Mixed { palette, idx } => {
+        Cached::Mixed {
+            palette,
+            idx,
+            rotations,
+        } => {
             for (dst, &i) in s.blocks.iter_mut().zip(idx.iter()) {
                 *dst = palette[i as usize];
+            }
+            if let Some(r) = rotations {
+                for (dst, &v) in s.rotations.iter_mut().zip(r.iter()) {
+                    *dst = v as i32;
+                }
+            }
+        }
+        Cached::Full(b, r) => {
+            s.blocks.copy_from_slice(b);
+            s.rotations.copy_from_slice(r);
+        }
+        Cached::Encoded(d) => {
+            if !d.is_empty()
+                && let Ok(d) = Section::decode(d)
+            {
+                s = d;
             }
         }
     }
@@ -267,6 +725,23 @@ mod tests {
         let direct = g.make_section(1, 2, 3);
         assert_eq!(first.blocks, second.blocks);
         assert_eq!(first.blocks, direct.blocks);
+    }
+
+    /// A column written to its file reads back the same.
+    #[test]
+    fn kept_columns_read_back() {
+        let g = generator();
+        let mut s = g.make_section(0, 2, 0);
+        s.rotations[5] = 3;
+        s.fillers[7] = 33;
+        let mut column = empty_column();
+        column.0[2] = s.encode().unwrap();
+        column.1.envs[4] = crate::chunk::environments_data(&[3; 32768]);
+        let back = read_column(&write_column(&column)).unwrap();
+        assert_eq!(back.0, column.0);
+        assert_eq!(back.1.envs, column.1.envs);
+        assert_eq!(back.1.tint, column.1.tint);
+        assert_eq!(unpack(&Cached::Encoded(back.0[2].clone())), s);
     }
 
     #[test]

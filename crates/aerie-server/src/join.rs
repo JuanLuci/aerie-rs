@@ -482,7 +482,7 @@ fn seen_by_others(
 }
 
 pub fn player_entity_packet_for_check(client_id: i32, parts: &PlayerParts) -> Result<Vec<u8>> {
-    Ok(player_entity(client_id, parts, SPAWN)?.payload)
+    Ok(player_entity(client_id, parts, spawn())?.payload)
 }
 
 fn player_entity(client_id: i32, parts: &PlayerParts, at: (f64, f64, f64)) -> Result<Out> {
@@ -567,6 +567,12 @@ fn player_entity(client_id: i32, parts: &PlayerParts, at: (f64, f64, f64)) -> Re
 pub const WORLD_UUID: uuid::Uuid = uuid::Uuid::from_u128(0xae1e_0000_0000_4000_8000_0000_0000_0001);
 /// Above the terrain (64 layers) or, without it, in the air.
 const SPAWN: (f64, f64, f64) = (16.0, 66.0, 16.0);
+
+/// Where a new player appears: the world's first spawn point when the
+/// game's world generator makes the terrain, else the stand-in spawn.
+fn spawn() -> (f64, f64, f64) {
+    crate::terrain::real().map_or(SPAWN, |r| (r.spawn.0[0], r.spawn.0[1], r.spawn.0[2]))
+}
 
 /// One packet to send, already serialized.
 #[derive(Clone)]
@@ -694,10 +700,11 @@ fn at_spawn(p: Out) -> Result<Out> {
     for e in u.updates.iter_mut().flatten() {
         for c in e.updates.iter_mut().flatten() {
             if let proto::ComponentUpdate::TransformUpdate(t) = c {
+                let at = spawn();
                 t.transform.position = Some(proto::Position {
-                    x: SPAWN.0,
-                    y: SPAWN.1,
-                    z: SPAWN.2,
+                    x: at.0,
+                    y: at.1,
+                    z: at.2,
                 });
             }
         }
@@ -780,6 +787,9 @@ fn encode_column(
         }
         sections.push(section);
     }
+    // The game's generator's tints, environments and fluids, when it makes
+    // the terrain.
+    let extras = generator.and_then(|g| crate::terrain::extras(g.seed, cx, cz));
     // The highest block that is not transparent in each column (index
     // z * 32 + x; none: i32::MIN), as the official heightmap (spec 10).
     let mut heightmap = vec![i32::MIN; 1024];
@@ -802,7 +812,10 @@ fn encode_column(
             x: cx,
             z: cz,
             heightmap: heightmap.clone(),
-            tintmap: uniform_tint(GRASS_TINT),
+            tintmap: match &extras {
+                Some(x) => x.tint.iter().map(|&b| b as i8).collect(),
+                None => uniform_tint(GRASS_TINT),
+            },
         },
     )?];
     for (cy, section) in sections.into_iter().enumerate() {
@@ -826,14 +839,22 @@ fn encode_column(
                 data: data.map(|d| d.into_iter().map(|b| b as i8).collect()),
             },
         )?);
-        // The empty forms the official server sends.
+        // The generator's environments and fluids, else the empty forms
+        // the official server sends.
+        let (envs, fluids) = match &extras {
+            Some(x) => (
+                x.envs[cy as usize].iter().map(|&b| b as i8).collect(),
+                x.fluids[cy as usize].iter().map(|&b| b as i8).collect(),
+            ),
+            None => (vec![0, 0], vec![0, 0]),
+        };
         out.push(Out::new(
             id::SET_CHUNK_ENVIRONMENTS,
             &proto::SetChunkEnvironments {
                 x: cx,
                 y: cy,
                 z: cz,
-                environments: vec![0, 0],
+                environments: envs,
             },
         )?);
         out.push(Out::new(
@@ -842,7 +863,7 @@ fn encode_column(
                 x: cx,
                 y: cy,
                 z: cz,
-                data: Some(vec![0, 0]),
+                data: Some(fluids),
             },
         )?);
     }
@@ -978,7 +999,11 @@ fn built(
 /// Makes the built terrain around the spawn once, so joins find it in the
 /// cache (spec 05).
 pub fn warm_terrain(generator: &crate::terrain::Generator, opaque: &dyn Fn(i32) -> bool) {
-    for (cx, cz) in terrain_area(SPAWN) {
+    let area = terrain_area(spawn());
+    if let Some(r) = crate::terrain::real() {
+        r.prefetch(&area);
+    }
+    for (cx, cz) in area {
         if let Err(e) = column(
             cx,
             cz,
@@ -1254,7 +1279,7 @@ async fn in_world(
     let start = hub
         .saved_position(player.uuid)
         .filter(|p| p.y > 0.0)
-        .map_or(SPAWN, |p| (p.x, p.y, p.z));
+        .map_or_else(spawn, |p| (p.x, p.y, p.z));
     let overlay = |x, y, z| hub.changes_in(x, y, z);
     hub.set_ground(layers.clone(), generator.clone());
     let mut pending = None;
@@ -1488,7 +1513,12 @@ async fn in_world(
         // answered between columns.
         let started = std::time::Instant::now();
         let mut build_t = Duration::ZERO;
-        for at in terrain_area(start) {
+        let area = terrain_area(start);
+        // The game's generator makes the columns on its threads meanwhile.
+        if let Some(r) = crate::terrain::real() {
+            r.prefetch(&area);
+        }
+        for at in area {
             while let Ok(f) = tokio::time::timeout(Duration::ZERO, g.next()).await {
                 if !client_packet(&f?, hub, client_id, &mut ready, &mut seen) {
                     return Ok(());
