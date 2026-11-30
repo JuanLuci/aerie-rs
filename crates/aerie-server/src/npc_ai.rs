@@ -37,6 +37,8 @@ pub struct Ai {
     /// Where it is leashed to, and the rotation kept with it.
     pub leash: [f64; 3],
     pub leash_rotation: (f32, f32),
+    /// How far it has fallen since it was last on the ground.
+    pub fall: f64,
     /// Its flock, if any.
     pub flock: Option<u32>,
     /// Roles its flocks may hold, and whether it can lead one.
@@ -203,6 +205,7 @@ impl Ai {
             states: Default::default(),
             leash: at,
             leash_rotation: (0.0, yaw),
+            fall: 0.0,
             flock: None,
             flock_roles,
             can_lead: tree

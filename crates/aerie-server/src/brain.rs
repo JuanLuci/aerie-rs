@@ -243,6 +243,10 @@ pub struct States {
     pub flags: HashMap<String, bool>,
     /// Marked entities by target slot.
     pub marked: HashMap<String, u64>,
+    /// Damage taken since the last tick (cleared after it).
+    pub damage: DamageData,
+    /// NPC groups whose damage is ignored unless a sensor asks for it.
+    pub disable_damage_groups: Vec<String>,
     /// Stored positions by slot. A slot never stored reads as the origin,
     /// as the official server allocates them zeroed.
     pub positions: HashMap<String, [f64; 3]>,
@@ -285,6 +289,56 @@ pub struct Transitions {
     lists: Vec<Vec<(i64, usize)>>,
     actions: Vec<Actions>,
     current: Vec<usize>,
+}
+
+/// Damage the NPC took since its last tick, as the official damage data
+/// keeps it: by attacker and by cause, the attacker that dealt the most.
+#[derive(Clone, Debug, Default)]
+pub struct Suffered {
+    /// Attackers in the order they first hit, with their damage.
+    pub by_attacker: Vec<(u64, f64)>,
+    pub by_cause: HashMap<String, f64>,
+    max: f64,
+    pub most: Option<u64>,
+}
+
+impl Suffered {
+    fn record(&mut self, cause: &str, attacker: Option<u64>, amount: f64) {
+        *self.by_cause.entry(cause.to_owned()).or_default() += amount;
+        if let Some(a) = attacker {
+            let d = match self.by_attacker.iter_mut().find(|(i, _)| *i == a) {
+                Some(e) => {
+                    e.1 += amount;
+                    e.1
+                }
+                None => {
+                    self.by_attacker.push((a, amount));
+                    amount
+                }
+            };
+            if d > self.max {
+                self.max = d;
+                self.most = Some(a);
+            }
+        }
+    }
+
+    fn has(&self, cause: &str) -> bool {
+        self.by_cause.get(cause).is_some_and(|d| *d > 0.0)
+    }
+}
+
+/// All damage, and the direct part (no damage over time).
+#[derive(Clone, Debug, Default)]
+pub struct DamageData {
+    pub all: Suffered,
+    pub direct: Suffered,
+}
+
+impl DamageData {
+    fn get(&self, dot: bool) -> &Suffered {
+        if dot { &self.all } else { &self.direct }
+    }
 }
 
 /// Things a sensor tells the motions and actions of its instruction.
@@ -363,6 +417,17 @@ enum SensorKind {
         range: f64,
         slot: Option<String>,
         consume: bool,
+    },
+    /// Damage taken since the last tick: combat (from an attacker, marked
+    /// in a slot) or by cause.
+    Damage {
+        combat: bool,
+        friendly: bool,
+        dot: bool,
+        drowning: bool,
+        environment: bool,
+        other: bool,
+        slot: Option<String>,
     },
     /// A stored position (or a marked entity's) within [min, range].
     ReadPosition {
@@ -813,6 +878,18 @@ impl Builder<'_> {
                 }
                 SensorKind::SelfSensor { flock }
             }
+            "Damage" => SensorKind::Damage {
+                combat: b(v, "Combat", true),
+                friendly: b(v, "Friendly", false),
+                dot: b(v, "IncludeDoT", true),
+                drowning: b(v, "Drowning", false),
+                environment: b(v, "Environment", false),
+                other: b(v, "Other", false),
+                slot: v
+                    .get("TargetSlot")
+                    .and_then(Value::as_str)
+                    .map(str::to_owned),
+            },
             "ReadPosition" => SensorKind::ReadPosition {
                 slot: v
                     .get("Slot")
@@ -1284,6 +1361,13 @@ impl Brain {
             }
         }
         brain.states.attitude_clear = 0.1;
+        brain.states.disable_damage_groups = role
+            .get("DisableDamageGroups")
+            .and_then(Value::as_array)
+            .into_iter()
+            .flatten()
+            .filter_map(|g| g.as_str().map(str::to_owned))
+            .collect();
         brain.states.attitude_group = role
             .get("AttitudeGroup")
             .and_then(Value::as_str)
@@ -1913,6 +1997,51 @@ impl Sensor {
             }
             SensorKind::Flag { name, value } => {
                 r.states.flags.get(name).copied().unwrap_or(false) == *value
+            }
+            SensorKind::Damage {
+                combat,
+                friendly,
+                dot,
+                drowning,
+                environment,
+                other,
+                slot,
+            } => {
+                self.info.target = None;
+                self.info.position = None;
+                if !base {
+                    return false;
+                }
+                let d = r.states.damage.get(*dot).clone();
+                if *combat {
+                    let attacker = d.most.or_else(|| d.by_attacker.first().map(|a| a.0));
+                    // The attacker counts while it is there and alive.
+                    if let Some(t) = attacker.and_then(|a| r.world.entity(a)).filter(|t| !t.dead) {
+                        self.info.target = Some(t.id);
+                        self.info.position = Some(t.position);
+                        if !*friendly
+                            && r.states
+                                .disable_damage_groups
+                                .iter()
+                                .any(|g| r.world.in_group(g, &t))
+                        {
+                            return false;
+                        }
+                        if let Some(s) = slot {
+                            r.states.marked.insert(s.clone(), t.id);
+                        }
+                        return true;
+                    }
+                    if d.has("Physical") || d.has("Projectile") {
+                        return true;
+                    }
+                }
+                *drowning && d.has("Drowning")
+                    || *environment && d.has("Environment")
+                    || *other
+                        && ["Fall", "OutOfWorld", "Suffocation", "Command"]
+                            .iter()
+                            .any(|c| d.has(c))
             }
             SensorKind::ReadPosition {
                 slot,
@@ -2740,6 +2869,20 @@ impl Brain {
         }
     }
 
+    /// Notes damage the NPC took (`attacker` only when NPCs can detect it;
+    /// `dot` for damage over time). Its behaviour senses it next.
+    pub fn suffer(&mut self, cause: &str, attacker: Option<u64>, amount: f64, dot: bool) {
+        self.states.damage.all.record(cause, attacker, amount);
+        if !dot {
+            self.states.damage.direct.record(cause, attacker, amount);
+        }
+    }
+
+    /// Forgets the damage taken, after the NPC's steering (every tick).
+    pub fn clear_damage(&mut self) {
+        self.states.damage = DamageData::default();
+    }
+
     /// Queues a beacon message for the NPC (kept only when its role listens
     /// to it); `age` -1 never expires.
     pub fn receive(&mut self, message: &str, target: Option<u64>, age: f64) {
@@ -3101,6 +3244,96 @@ mod tests {
             brain.world_tick(1.0 / 30.0);
         }
         assert!(brain.states.attitude_overrides.is_empty(), "ran out");
+    }
+
+    /// The Damage sensor: the attacker that dealt the most is marked; a
+    /// disabled group's damage is ignored unless Friendly; causes without
+    /// an attacker by kind; damage is sensed until cleared.
+    #[test]
+    fn damage_sensor() {
+        struct W;
+        impl World for W {
+            fn entity(&self, id: u64) -> Option<Seen> {
+                (id == 7 || id == 8).then(|| Seen {
+                    id,
+                    player: id == 7,
+                    position: [id as f64, 0.0, 0.0],
+                    ..Seen::default()
+                })
+            }
+            fn in_group(&self, group: &str, t: &Seen) -> bool {
+                group == "Players" && t.player
+            }
+        }
+        let run = |role: Value, hits: &[(&str, Option<u64>, f64)]| -> (bool, Option<u64>) {
+            let mut rng = Fixed(0.0);
+            let mut brain = Brain::build(&role, &mut rng);
+            for (c, a, n) in hits {
+                brain.suffer(c, *a, *n, false);
+            }
+            let env = Flat;
+            let mut walk = Walk::new(Params::default(), PIG, 0.5, [0.0; 3], 0.0);
+            let (mut body, mut head) = (Steering::default(), Steering::default());
+            let mut cx = Cx {
+                walk: &mut walk,
+                env: &env,
+                leash: [0.0; 3],
+                speed_mult: 1.0,
+                rng: &mut rng,
+                target: None,
+            };
+            brain.tick(1.0 / 30.0, &mut W, &mut cx, &mut body, &mut head);
+            (
+                brain.states.flags.get("Hit").copied().unwrap_or(false),
+                brain.states.marked.get("LockedTarget").copied(),
+            )
+        };
+        let role = |sensor: Value, extra: Value| {
+            let mut r = json!({"Instructions": [{"Sensor": sensor,
+                "Actions": [{"Type": "SetFlag", "Name": "Hit"}]}]});
+            if let Value::Object(m) = extra {
+                r.as_object_mut().unwrap().extend(m);
+            }
+            r
+        };
+        let combat = json!({"Type": "Damage", "TargetSlot": "LockedTarget"});
+        assert_eq!(run(role(combat.clone(), json!({})), &[]), (false, None));
+        assert_eq!(
+            run(
+                role(combat.clone(), json!({})),
+                &[("Physical", Some(8), 2.0), ("Physical", Some(7), 3.0)]
+            ),
+            (true, Some(7)),
+            "the one that dealt the most"
+        );
+        let groups = json!({"DisableDamageGroups": ["Players"]});
+        assert_eq!(
+            run(
+                role(combat.clone(), groups.clone()),
+                &[("Physical", Some(7), 3.0)]
+            ),
+            (false, None)
+        );
+        let friendly = json!({"Type": "Damage", "Friendly": true, "TargetSlot": "LockedTarget"});
+        assert_eq!(
+            run(role(friendly, groups), &[("Physical", Some(7), 3.0)]),
+            (true, Some(7))
+        );
+        // No attacker: physical damage still counts as combat; a fall only
+        // with Other.
+        assert_eq!(
+            run(role(combat.clone(), json!({})), &[("Physical", None, 1.0)]),
+            (true, None)
+        );
+        assert_eq!(
+            run(role(combat, json!({})), &[("Fall", None, 1.0)]),
+            (false, None)
+        );
+        let other = json!({"Type": "Damage", "Combat": false, "Other": true});
+        assert_eq!(
+            run(role(other, json!({})), &[("Fall", None, 1.0)]),
+            (true, None)
+        );
     }
 
     /// Random actions: the pick walks the runnable actions taking their

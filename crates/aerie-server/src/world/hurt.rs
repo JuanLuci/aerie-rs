@@ -530,6 +530,15 @@ impl Hub {
         let h = self.stat_types.index("Health")?;
         let book = &self.stat_types.damage;
         let tick = g.tick;
+        // The attacker as the creature's behaviour knows it: only when
+        // creatures can detect it (not a creative player).
+        let seen_attacker = match d.source {
+            Source::Entity(a) => match g.players.get(&a) {
+                Some(e) => (!e.creative).then_some(a as u64),
+                None => Some(a as u64),
+            },
+            _ => None,
+        };
         let c = g.npcs.get_mut(&nid)?;
         if c.corpse.is_some() || c.role.invulnerable {
             return None;
@@ -550,6 +559,10 @@ impl Hub {
             amount,
             tick,
         });
+        if let Some(ai) = c.ai.as_mut() {
+            ai.brain
+                .suffer(&d.cause, seen_attacker, amount as f64, false);
+        }
         let min = c.stats.min(h).unwrap_or(0.0);
         let cause = book.cause(&d.cause);
         let states = proto::MovementStates::default();
@@ -595,6 +608,10 @@ impl Hub {
     /// removed once their time is up.
     pub(super) fn hurt_step(&self, g: &mut Inner, dt: f32, out: &mut super::Outgoing) {
         let mut sends = Sends::new();
+        // Creatures' landings of this tick.
+        for (nid, d) in std::mem::take(&mut g.npc_falls) {
+            self.hurt_npc(g, nid, Damage::new(Source::None, "Fall", d as f32));
+        }
         let h = self.stat_types.index("Health");
         let ids: Vec<i32> = g.players.keys().copied().collect();
         for pid in ids {
