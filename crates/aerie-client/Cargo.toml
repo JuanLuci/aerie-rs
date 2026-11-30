@@ -15,6 +15,7 @@ name = "aerie-client"
 path = "src/main.rs"
 
 [dependencies]
+ab_glyph = "0.2"
 aerie-assets = { path = "../aerie-assets" }
 aerie-auth = { path = "../aerie-auth" }
 aerie-protocol = { path = "../aerie-protocol" }

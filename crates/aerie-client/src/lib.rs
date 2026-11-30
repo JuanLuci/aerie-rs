@@ -12,7 +12,7 @@ mod mesh;
 mod net;
 mod platform;
 mod setup;
-mod text;
+mod ui;
 mod world;
 
 pub use config::{Config, USAGE};

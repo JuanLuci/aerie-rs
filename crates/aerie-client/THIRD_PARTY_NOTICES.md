@@ -20,6 +20,8 @@ in `LICENSES/MIT-Horizon.txt`.
 | `crates/horizon-client/src/android.rs` (`main`, `finish_and_exit`) | `src/device.rs` (`begin`, `first_start`, `finish_and_exit`), `src/lib.rs` | the guard against making winit's event loop twice in one process: a second start ends the process, and the end of a run finishes the activity and ends the process; the Java call became the NDK's `ANativeActivity_finish` |
 | `crates/horizon-client/src/android.rs` (`frame_hint`, `FrameHints`) | `src/device.rs` (`frame_hint`) | the performance hint session (ADPF) of the render thread and the frame rate vote on the window, looked up in `libandroid.so` at run time; the display's maximum rate (a Java call there) is not used, and the cap is an option of the client |
 | `crates/horizon-client/src/android.rs` (`thermal`, `thermal_status`, `thermal_headroom`) | `src/device.rs` | the thermal status and headroom of the NDK, looked up at run time; shown in the log line of the frame rate |
+| `crates/horizon-client/src/ui_theme.rs` | `src/ui/` | the design only, no code: an immediate-mode `Ui` laid out in dp, one pass that draws and records the hit rectangles, a glyph cache per face and size and rounded-corner masks packed in a shelf atlas (rewritten on Aerie's own pipeline; the snapshot's draws through that project's HUD atlas) |
+| `crates/horizon-theme/src/lib.rs` | `src/ui/theme.rs` | the dark palette's colour values, the spacing scale and the radii, trimmed; type sizes and control heights are Aerie's own |
 
 Rule: nothing is taken from another game's own code. The snapshot is a client for another game, and much of it is that game's code ported to Rust (its renderer, light engine, models, mesher, protocol and the like); none of that is used here, even where it would fit. Only device and infrastructure code is reused (packaging, the Android process, drivers and GPU workarounds, hints to the system), and each such file is listed above.
 
@@ -30,8 +32,16 @@ state and settings, and were not used.
 None of the snapshot's patched third-party crates (`third_party/`) is used: the client builds on
 the crates.io releases of `winit`, `wgpu` and `android-activity`.
 
+## Fonts (SIL Open Font License 1.1)
+
+`assets/fonts/Geist-Regular.ttf`, `Geist-SemiBold.ttf` and `GeistMono-Regular.ttf` are the Geist and
+Geist Mono faces, Copyright 2024 The Geist Project Authors (https://github.com/vercel/geist-font),
+copied unchanged from the same snapshot (`crates/horizon-theme/fonts/`). The licence text is in
+`LICENSES/OFL-Geist.txt` (and next to the fonts). The fonts are bundled in the client and never sold
+by themselves.
+
 ## Crates
 
-The client depends on crates from crates.io (wgpu, winit, quinn, rustls, image, glam, bytemuck,
+The client depends on crates from crates.io (wgpu, winit, quinn, rustls, image, glam, bytemuck, ab_glyph,
 and others, see `Cargo.lock`). They are not copied into the repository and keep their own
 licences (MIT, Apache-2.0 and similar).
