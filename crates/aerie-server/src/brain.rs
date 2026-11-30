@@ -105,6 +105,16 @@ pub trait World {
     fn near(&self, _radius: f64, _players: bool) -> Vec<Seen> {
         Vec::new()
     }
+    /// Dropped items within `radius` (as entities: `main_hand` is the item).
+    fn near_items(&self, _radius: f64) -> Vec<Seen> {
+        Vec::new()
+    }
+    /// A dropped item by id, if it is still there.
+    fn item(&self, _id: u64) -> Option<Seen> {
+        None
+    }
+    /// Takes a dropped item away (picked up and destroyed).
+    fn take_item(&mut self, _id: u64) {}
     /// An entity by id, if it still exists.
     fn entity(&self, _id: u64) -> Option<Seen> {
         None
@@ -233,6 +243,9 @@ pub struct States {
     pub flags: HashMap<String, bool>,
     /// Marked entities by target slot.
     pub marked: HashMap<String, u64>,
+    /// Stored positions by slot. A slot never stored reads as the origin,
+    /// as the official server allocates them zeroed.
+    pub positions: HashMap<String, [f64; 3]>,
     /// Beacon messages the role listens to: message → (target, age left,
     /// queued). Messages it has no sensor for are not kept.
     pub beacons: HashMap<String, (Option<u64>, f64, bool)>,
@@ -337,12 +350,26 @@ enum SensorKind {
     },
     /// The NPC's flock leader (its position and entity).
     FlockLeader,
+    /// The nearest dropped item in range the filters accept.
+    DroppedItem {
+        range: f64,
+        items: Vec<String>,
+        view: f32,
+        los: bool,
+    },
     /// A queued beacon message's target within range (marked in a slot).
     Beacon {
         message: String,
         range: f64,
         slot: Option<String>,
         consume: bool,
+    },
+    /// A stored position (or a marked entity's) within [min, range].
+    ReadPosition {
+        slot: String,
+        marked: bool,
+        min: f64,
+        range: f64,
     },
     /// A sensor type not supported yet: never matches.
     Unsupported(String),
@@ -407,7 +434,32 @@ enum ActionKind {
     },
     /// Clears a target slot.
     ReleaseTarget(String),
+    /// Stores the sensed position in a slot.
+    StorePosition(String),
+    /// Overrides the NPC's attitude towards the sensed entity for a while.
+    OverrideAttitude {
+        attitude: Option<Attitude>,
+        duration: f64,
+    },
+    /// Marks the sensed entity in a slot (clears it without one).
+    SetMarkedTarget(String),
+    /// One of weighted actions, picked among those that can run and kept
+    /// until it finishes.
+    Random {
+        actions: Vec<(f64, Action)>,
+        available: Vec<usize>,
+        total: f64,
+        current: Option<usize>,
+    },
     JoinFlock,
+    /// Takes the sensed dropped item (or, hoovering, the nearest matching
+    /// one) within range, then waits its delay.
+    PickUp {
+        range: f64,
+        items: Vec<String>,
+        hoover: bool,
+        delay: Delay,
+    },
     FlockBeacon {
         message: String,
         slot: Option<String>,
@@ -671,6 +723,28 @@ impl Builder<'_> {
                 },
             },
             "FlockLeader" => SensorKind::FlockLeader,
+            "DroppedItem" => {
+                if v.get("Attitudes")
+                    .and_then(Value::as_array)
+                    .is_some_and(|a| !a.is_empty())
+                {
+                    self.note("filter", "item attitudes");
+                }
+                SensorKind::DroppedItem {
+                    range: v.get("Range").and_then(Value::as_f64).unwrap_or(1.0),
+                    items: v
+                        .get("Items")
+                        .and_then(Value::as_array)
+                        .into_iter()
+                        .flatten()
+                        .filter_map(|x| x.as_str().map(str::to_owned))
+                        .collect(),
+                    view: (v.get("ViewSector").and_then(Value::as_f64).unwrap_or(0.0)
+                        * std::f64::consts::PI
+                        / 180.0) as f32,
+                    los: b(v, "LineOfSight", false),
+                }
+            }
             "Beacon" => SensorKind::Beacon {
                 message: v
                     .get("Message")
@@ -739,6 +813,16 @@ impl Builder<'_> {
                 }
                 SensorKind::SelfSensor { flock }
             }
+            "ReadPosition" => SensorKind::ReadPosition {
+                slot: v
+                    .get("Slot")
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .to_owned(),
+                marked: b(v, "UseMarkedTarget", false),
+                min: v.get("MinRange").and_then(Value::as_f64).unwrap_or(0.0),
+                range: v.get("Range").and_then(Value::as_f64).unwrap_or(0.0),
+            },
             "Leash" => SensorKind::Leash {
                 range: v.get("Range").and_then(Value::as_f64).unwrap_or(0.0),
             },
@@ -876,6 +960,31 @@ impl Builder<'_> {
                 b(v, "Atomic", false),
             )),
             "JoinFlock" => ActionKind::JoinFlock,
+            "PickUpItem" => {
+                let storage = v
+                    .get("StorageTarget")
+                    .and_then(Value::as_str)
+                    .unwrap_or("Hotbar");
+                if storage != "Destroy" {
+                    self.note("pick-up storage", storage);
+                }
+                ActionKind::PickUp {
+                    range: v.get("Range").and_then(Value::as_f64).unwrap_or(1.0),
+                    items: v
+                        .get("Items")
+                        .and_then(Value::as_array)
+                        .into_iter()
+                        .flatten()
+                        .filter_map(|x| x.as_str().map(str::to_owned))
+                        .collect(),
+                    hoover: b(v, "Hoover", false),
+                    delay: Delay {
+                        range: range(v.get("Delay"), [0.0, 0.0]),
+                        left: 0.0,
+                        delaying: false,
+                    },
+                }
+            }
             "FlockBeacon" => ActionKind::FlockBeacon {
                 message: v
                     .get("Message")
@@ -893,6 +1002,42 @@ impl Builder<'_> {
                 to_self: b(v, "SendToSelf", true),
                 leader_only: b(v, "SendToLeaderOnly", false),
             },
+            "Random" => ActionKind::Random {
+                actions: v
+                    .get("Actions")
+                    .and_then(Value::as_array)
+                    .into_iter()
+                    .flatten()
+                    .filter(|w| w.get("Enabled").and_then(Value::as_bool) != Some(false))
+                    .map(|w| {
+                        let weight = w.get("Weight").and_then(Value::as_f64).unwrap_or(1.0);
+                        let a = w.get("Action").cloned().unwrap_or(Value::Null);
+                        (weight, self.action(&a))
+                    })
+                    .collect(),
+                available: Vec::new(),
+                total: 0.0,
+                current: None,
+            },
+            "OverrideAttitude" => ActionKind::OverrideAttitude {
+                attitude: v
+                    .get("Attitude")
+                    .and_then(Value::as_str)
+                    .and_then(Attitude::parse),
+                duration: v.get("Duration").and_then(Value::as_f64).unwrap_or(10.0),
+            },
+            "SetMarkedTarget" => ActionKind::SetMarkedTarget(
+                v.get("TargetSlot")
+                    .and_then(Value::as_str)
+                    .unwrap_or("LockedTarget")
+                    .to_owned(),
+            ),
+            "StorePosition" => ActionKind::StorePosition(
+                v.get("Slot")
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .to_owned(),
+            ),
             "ReleaseTarget" => ActionKind::ReleaseTarget(
                 v.get("TargetSlot")
                     .and_then(Value::as_str)
@@ -1130,6 +1275,14 @@ impl Brain {
         for m in names {
             brain.states.beacons.insert(m, (None, 0.0, false));
         }
+        for n in &brain.nodes {
+            brain.cache.item_radius = brain.cache.item_radius.max(n.sensor.item_range());
+            for a in &n.actions.list {
+                if let ActionKind::PickUp { range, .. } = &a.kind {
+                    brain.cache.item_radius = brain.cache.item_radius.max(*range);
+                }
+            }
+        }
         brain.states.attitude_clear = 0.1;
         brain.states.attitude_group = role
             .get("AttitudeGroup")
@@ -1211,6 +1364,11 @@ fn register_action(a: &mut Action, rng: &mut dyn Rng) {
     }
     if let ActionKind::Sequence(l) = &mut a.kind {
         l.list.iter_mut().for_each(|x| register_action(x, rng));
+    }
+    if let ActionKind::Random { actions, .. } = &mut a.kind {
+        actions
+            .iter_mut()
+            .for_each(|(_, x)| register_action(x, rng));
     }
 }
 
@@ -1472,6 +1630,18 @@ fn sense_entity(e: &EntitySensor, r: &mut Run) -> Option<u64> {
 
 impl Sensor {
     /// The search ranges the entity sensors in this sensor need.
+    /// How far this sensor lists dropped items.
+    fn item_range(&self) -> f64 {
+        match &self.kind {
+            SensorKind::DroppedItem { range, .. } => *range,
+            SensorKind::Not(s) => s.item_range(),
+            SensorKind::And(l) | SensorKind::Or(l) => {
+                l.iter().map(Sensor::item_range).fold(0.0, f64::max)
+            }
+            _ => 0.0,
+        }
+    }
+
     /// The beacon messages this sensor listens to.
     fn beacon_names(&self, out: &mut Vec<String>) {
         match &self.kind {
@@ -1688,6 +1858,53 @@ impl Sensor {
                 self.info.position = Some(t.position);
                 true
             }
+            SensorKind::DroppedItem {
+                range,
+                items,
+                view,
+                los,
+            } => {
+                self.info.target = None;
+                self.info.position = None;
+                if !base {
+                    return false;
+                }
+                let me = r.world.position();
+                let heading = r.world.head_yaw();
+                let cache = r.cache;
+                for &id in &cache.items {
+                    let Some(it) = r.world.item(id) else {
+                        continue;
+                    };
+                    let d2 = crate::sense::dist2(it.position, me);
+                    if d2 >= *range * *range {
+                        break;
+                    }
+                    if *view > 0.0
+                        && !crate::sense::in_view_sector(
+                            me[0],
+                            me[2],
+                            heading,
+                            *view,
+                            it.position[0],
+                            it.position[2],
+                        )
+                    {
+                        continue;
+                    }
+                    if *los && !sees(r, &it) {
+                        continue;
+                    }
+                    let name = it.main_hand.as_deref().unwrap_or("");
+                    if !items.is_empty() && !items.iter().any(|p| crate::sense::glob(p, name)) {
+                        continue;
+                    }
+                    self.info.target = Some(id);
+                    self.info.position = Some(it.position);
+                    return true;
+                }
+                false
+            }
             SensorKind::FlockLeader => {
                 let l = if base { r.world.flock_leader() } else { None };
                 self.info.target = l.as_ref().map(|s| s.id);
@@ -1696,6 +1913,41 @@ impl Sensor {
             }
             SensorKind::Flag { name, value } => {
                 r.states.flags.get(name).copied().unwrap_or(false) == *value
+            }
+            SensorKind::ReadPosition {
+                slot,
+                marked,
+                min,
+                range,
+            } => {
+                self.info.target = None;
+                self.info.position = None;
+                if !base {
+                    return false;
+                }
+                let at = if *marked {
+                    match r
+                        .states
+                        .marked
+                        .get(slot.as_str())
+                        .and_then(|&id| r.world.entity(id))
+                    {
+                        Some(t) => t.position,
+                        None => return false,
+                    }
+                } else {
+                    r.states
+                        .positions
+                        .get(slot.as_str())
+                        .copied()
+                        .unwrap_or([0.0; 3])
+                };
+                let d2 = crate::sense::dist2(r.world.position(), at);
+                if d2 > *range * *range || d2 < *min * *min {
+                    return false;
+                }
+                self.info.position = Some(at);
+                true
             }
             SensorKind::Unsupported(_) => false,
         }
@@ -1730,7 +1982,53 @@ impl Action {
                 }
             }
             ActionKind::Sequence(l) => base && l.can_execute(r),
-            ActionKind::JoinFlock => base && r.info.as_ref().is_some_and(|i| i.position.is_some()),
+            ActionKind::Random {
+                actions,
+                available,
+                total,
+                current,
+            } => {
+                if !base || actions.is_empty() {
+                    return false;
+                }
+                if let Some(c) = *current {
+                    return actions[c].1.can_execute(r, index);
+                }
+                available.clear();
+                *total = 0.0;
+                for (i, (w, a)) in actions.iter_mut().enumerate() {
+                    if a.can_execute(r, index) {
+                        available.push(i);
+                        *total += *w;
+                    }
+                }
+                !available.is_empty()
+            }
+            ActionKind::JoinFlock
+            | ActionKind::StorePosition(_)
+            | ActionKind::OverrideAttitude { .. } => {
+                base && r.info.as_ref().is_some_and(|i| i.position.is_some())
+            }
+            ActionKind::PickUp {
+                range,
+                hoover,
+                delay,
+                ..
+            } => {
+                if !base || delay.delaying {
+                    return false;
+                }
+                if *hoover {
+                    !r.cache.items.is_empty()
+                } else {
+                    let me = r.world.position();
+                    r.info
+                        .as_ref()
+                        .and_then(|i| i.target)
+                        .and_then(|t| r.world.item(t))
+                        .is_some_and(|it| crate::sense::dist2(it.position, me) <= *range * *range)
+                }
+            }
             ActionKind::Unsupported(_) => false,
             _ => base,
         }
@@ -1837,6 +2135,23 @@ impl Action {
             ActionKind::ReleaseTarget(slot) => {
                 r.states.marked.remove(slot.as_str());
             }
+            ActionKind::StorePosition(slot) => {
+                if let Some(p) = r.info.as_ref().and_then(|i| i.position) {
+                    r.states.positions.insert(slot.clone(), p);
+                }
+            }
+            ActionKind::OverrideAttitude { attitude, duration } => {
+                if let (Some(t), Some(a)) = (r.info.as_ref().and_then(|i| i.target), *attitude) {
+                    r.states.attitude_overrides.insert(t, (a, *duration));
+                    r.states.attitudes.remove(&t);
+                }
+            }
+            ActionKind::SetMarkedTarget(slot) => {
+                match r.info.as_ref().and_then(|i| i.target) {
+                    Some(t) => r.states.marked.insert(slot.clone(), t),
+                    None => r.states.marked.remove(slot.as_str()),
+                };
+            }
             ActionKind::FlockBeacon {
                 message,
                 slot,
@@ -1852,12 +2167,75 @@ impl Action {
                 r.world
                     .flock_beacon(message, target, *age, *to_self, *leader_only);
             }
+            ActionKind::PickUp {
+                range,
+                items,
+                hoover,
+                delay,
+            } => {
+                let id = if *hoover {
+                    let me = r.world.position();
+                    let cache = r.cache;
+                    cache.items.iter().copied().find(|&id| {
+                        r.world.item(id).is_some_and(|it| {
+                            crate::sense::dist2(it.position, me) < *range * *range
+                                && (items.is_empty()
+                                    || items.iter().any(|p| {
+                                        crate::sense::glob(p, it.main_hand.as_deref().unwrap_or(""))
+                                    }))
+                        })
+                    })
+                } else {
+                    r.info.as_ref().and_then(|i| i.target)
+                };
+                delay.prepare(r.rng);
+                delay.delaying = delay.left > 0.0;
+                match id {
+                    Some(id) => r.world.take_item(id),
+                    None => return false,
+                }
+            }
             ActionKind::JoinFlock => {
                 if let Some(t) = r.info.as_ref().and_then(|i| i.target) {
                     r.world.join_flock(t);
                 }
             }
             ActionKind::Sequence(l) => return l.execute(r),
+            ActionKind::Random {
+                actions,
+                available,
+                total,
+                current,
+            } => {
+                if available.is_empty() {
+                    return true;
+                }
+                let c = match *current {
+                    Some(c) => c,
+                    None => {
+                        // Walks the available actions taking off their
+                        // weights from a random part of the total.
+                        let mut c = available[0];
+                        let mut left = *total * r.rng.next() - actions[c].0;
+                        for &i in &available[1..] {
+                            if left < 0.0 {
+                                break;
+                            }
+                            c = i;
+                            left -= actions[c].0;
+                        }
+                        *total = left;
+                        *current = Some(c);
+                        c
+                    }
+                };
+                let finished = actions[c].1.execute(r);
+                if finished {
+                    actions[c].1.clear_once(r.rng);
+                    *current = None;
+                }
+                return finished;
+            }
         }
         true
     }
@@ -1878,6 +2256,17 @@ impl Action {
                 }
             }
             ActionKind::Sequence(l) => l.list.iter_mut().for_each(|a| a.tick_delays(dt)),
+            ActionKind::Random { actions, .. } => {
+                actions.iter_mut().for_each(|(_, a)| a.tick_delays(dt))
+            }
+            ActionKind::PickUp { delay, .. } => {
+                if delay.delaying {
+                    delay.left -= dt;
+                    if delay.left <= 0.0 {
+                        delay.delaying = false;
+                    }
+                }
+            }
             _ => {}
         }
     }
@@ -1910,6 +2299,7 @@ impl Action {
                 delay.delaying || action.as_ref().is_some_and(|a| a.is_busy())
             }
             ActionKind::Sequence(l) => l.list.iter().any(Action::is_busy),
+            ActionKind::Random { actions, .. } => actions.iter().any(|(_, a)| a.is_busy()),
             _ => false,
         }
     }
@@ -2279,11 +2669,6 @@ impl Brain {
                 }
             }
         }
-        self.states.attitude_clear -= dt;
-        if self.states.attitude_clear <= 0.0 {
-            self.states.attitudes.clear();
-            self.states.attitude_clear = 0.1;
-        }
         self.states.los_ttl -= dt as f32;
         if self.states.los_ttl <= 0.0 {
             self.states.los_ttl = 0.09 + cx.rng.next() as f32 * 0.02;
@@ -2328,9 +2713,31 @@ impl Brain {
     /// Refreshes who the NPC sees (every tick, also while its behaviour is
     /// still locked after spawning).
     pub fn sense(&mut self, dt: f32, world: &dyn World) {
+        self.world_tick(dt);
         let at = world.position();
-        self.cache
-            .tick(dt, at, &|radius, players| world.near(radius, players));
+        self.cache.tick(
+            dt,
+            at,
+            &|radius, players| world.near(radius, players),
+            &|radius| world.near_items(radius),
+        );
+    }
+
+    /// The official world support's tick: attitude overrides run out and
+    /// the attitude cache clears every 0.1 s. It runs every tick from the
+    /// tick the creature is made (the spawn lock only holds the behaviour
+    /// back), after the behaviour; run before the next behaviour tick, as
+    /// `sense` does, it is the same.
+    pub fn world_tick(&mut self, dt: f32) {
+        self.states.attitude_overrides.retain(|_, o| {
+            o.1 = (o.1 - dt as f64).max(0.0);
+            o.1 > 0.0
+        });
+        self.states.attitude_clear -= dt as f64;
+        if self.states.attitude_clear <= 0.0 {
+            self.states.attitudes.clear();
+            self.states.attitude_clear = 0.1;
+        }
     }
 
     /// Queues a beacon message for the NPC (kept only when its role listens
@@ -2566,6 +2973,171 @@ mod tests {
         b2.receive("Hi", Some(7), 1.0);
         step(&mut b2, &mut w);
         assert_eq!(w.0.0.len(), 1);
+    }
+
+    /// Stored positions: a slot never stored reads as the origin, a stored
+    /// one as what the instruction sensed, and with UseMarkedTarget the
+    /// slot's entity, all within [MinRange, Range].
+    #[test]
+    fn stored_positions() {
+        struct W(Log, [f64; 3]);
+        impl World for W {
+            fn play_animation(&mut self, slot: &str, a: Option<&str>) {
+                self.0.play_animation(slot, a);
+            }
+            fn position(&self) -> [f64; 3] {
+                self.1
+            }
+            fn entity(&self, id: u64) -> Option<Seen> {
+                (id == 7).then(|| Seen {
+                    id: 7,
+                    position: [3.0, 0.0, 0.0],
+                    ..Seen::default()
+                })
+            }
+        }
+        let run = |role: Value, w: &mut W, prep: &dyn Fn(&mut Brain)| -> Brain {
+            let mut rng = Fixed(0.0);
+            let mut brain = Brain::build(&role, &mut rng);
+            prep(&mut brain);
+            let env = Flat;
+            let mut walk = Walk::new(Params::default(), PIG, 0.5, w.1, 0.0);
+            let (mut body, mut head) = (Steering::default(), Steering::default());
+            let mut cx = Cx {
+                walk: &mut walk,
+                env: &env,
+                leash: [0.0; 3],
+                speed_mult: 1.0,
+                rng: &mut rng,
+                target: None,
+            };
+            brain.tick(1.0 / 30.0, w, &mut cx, &mut body, &mut head);
+            brain
+        };
+        let read = json!({"Instructions": [{"Sensor": {"Type": "ReadPosition", "Slot": "Spot", "Range": 1.0},
+            "Actions": [{"Type": "PlayAnimation", "Slot": "Action", "Animation": "Near"}]}]});
+        let mut w = W(Log::default(), [0.5, 0.0, 0.0]);
+        run(read.clone(), &mut w, &|_| {});
+        assert_eq!(w.0.0, vec!["Action:Near"], "unset slot reads as the origin");
+        let mut w = W(Log::default(), [5.0, 0.0, 0.0]);
+        run(read.clone(), &mut w, &|_| {});
+        assert!(w.0.0.is_empty());
+        run(read, &mut w, &|b| {
+            b.states.positions.insert("Spot".into(), [5.5, 0.0, 0.0]);
+        });
+        assert_eq!(w.0.0, vec!["Action:Near"]);
+        // StorePosition keeps what the sensor saw.
+        let store = json!({"Instructions": [{"Sensor": {"Type": "Target", "TargetSlot": "LockedTarget"},
+            "Actions": [{"Type": "StorePosition", "Slot": "Spot"}]}]});
+        let mut w = W(Log::default(), [0.0; 3]);
+        let b = run(store, &mut w, &|b| {
+            b.states.marked.insert("LockedTarget".into(), 7);
+        });
+        assert_eq!(b.states.positions.get("Spot"), Some(&[3.0, 0.0, 0.0]));
+        // UseMarkedTarget reads the slot's entity.
+        let marked = |min: f64| {
+            json!({"Instructions": [{"Sensor": {"Type": "ReadPosition", "Slot": "LockedTarget",
+                "UseMarkedTarget": true, "MinRange": min, "Range": 4.0},
+                "Actions": [{"Type": "PlayAnimation", "Slot": "Action", "Animation": "Near"}]}]})
+        };
+        run(marked(1.0), &mut w, &|_| {});
+        assert!(w.0.0.is_empty(), "nothing marked");
+        let mark = |b: &mut Brain| {
+            b.states.marked.insert("LockedTarget".into(), 7);
+        };
+        run(marked(1.0), &mut w, &mark);
+        assert_eq!(w.0.0, vec!["Action:Near"]);
+        run(marked(3.5), &mut w, &mark);
+        assert_eq!(w.0.0.len(), 1, "closer than MinRange");
+    }
+
+    /// SetMarkedTarget marks the sensed entity (and clears the slot without
+    /// one); OverrideAttitude holds an attitude for its duration, counted
+    /// by the world tick.
+    #[test]
+    fn mark_and_override() {
+        struct W;
+        impl World for W {
+            fn near(&self, _r: f64, players: bool) -> Vec<Seen> {
+                if players {
+                    vec![Seen {
+                        id: 7,
+                        player: true,
+                        position: [1.0, 0.0, 0.0],
+                        ..Seen::default()
+                    }]
+                } else {
+                    Vec::new()
+                }
+            }
+            fn entity(&self, id: u64) -> Option<Seen> {
+                self.near(0.0, true).into_iter().find(|s| s.id == id)
+            }
+        }
+        let role = json!({"Instructions": [{"Sensor": {"Type": "Player", "Range": 5},
+            "Actions": [{"Type": "SetMarkedTarget", "TargetSlot": "Hunted"},
+                        {"Type": "OverrideAttitude", "Attitude": "Friendly", "Duration": 0.1}]}]});
+        let mut rng = Fixed(0.0);
+        let mut brain = Brain::build(&role, &mut rng);
+        let env = Flat;
+        let mut walk = Walk::new(Params::default(), PIG, 0.5, [0.0; 3], 0.0);
+        brain.sense(1.0 / 30.0, &W);
+        let (mut body, mut head) = (Steering::default(), Steering::default());
+        let mut cx = Cx {
+            walk: &mut walk,
+            env: &env,
+            leash: [0.0; 3],
+            speed_mult: 1.0,
+            rng: &mut rng,
+            target: None,
+        };
+        brain.tick(1.0 / 30.0, &mut W, &mut cx, &mut body, &mut head);
+        assert_eq!(brain.states.marked.get("Hunted"), Some(&7));
+        assert_eq!(
+            brain.states.attitude_overrides.get(&7).map(|o| o.0),
+            Some(Attitude::Friendly)
+        );
+        for _ in 0..3 {
+            brain.world_tick(1.0 / 30.0);
+        }
+        assert!(brain.states.attitude_overrides.is_empty(), "ran out");
+    }
+
+    /// Random actions: the pick walks the runnable actions taking their
+    /// weights off a random part of their total.
+    #[test]
+    fn random_action() {
+        let role = json!({"Instructions": [{"Sensor": {"Type": "Any"},
+            "Actions": [{"Type": "Random", "Actions": [
+                {"Weight": 1.0, "Action": {"Type": "SetFlag", "Name": "A"}},
+                {"Weight": 3.0, "Action": {"Type": "SetFlag", "Name": "B"}}]}]}]});
+        for (roll, flag) in [(0.0, "A"), (0.2, "A"), (0.3, "B"), (0.9, "B")] {
+            let mut rng = Fixed(roll);
+            let mut brain = Brain::build(&role, &mut rng);
+            let env = Flat;
+            let mut walk = Walk::new(Params::default(), PIG, 0.5, [0.0; 3], 0.0);
+            let (mut body, mut head) = (Steering::default(), Steering::default());
+            let mut cx = Cx {
+                walk: &mut walk,
+                env: &env,
+                leash: [0.0; 3],
+                speed_mult: 1.0,
+                rng: &mut rng,
+                target: None,
+            };
+            brain.tick(
+                1.0 / 30.0,
+                &mut Log::default(),
+                &mut cx,
+                &mut body,
+                &mut head,
+            );
+            assert_eq!(
+                brain.states.flags.keys().collect::<Vec<_>>(),
+                vec![flag],
+                "{roll}"
+            );
+        }
     }
 
     /// A pig on flat ground: wander in a circle for a while, rest, repeat.
@@ -2829,6 +3401,9 @@ mod tests {
             .flatten()
             .map(|(k, v)| (k.parse().unwrap(), v.as_f64().unwrap() as f32))
             .collect();
+        // The official creature is made the tick before its first update
+        // (tick 0 here); its world support already ticks then.
+        brain.world_tick(dt);
         for tick in 0..ticks {
             let dt = dts.get(&tick).copied().unwrap_or(dt);
             // The cache refreshes before the players' moves of the tick land.

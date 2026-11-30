@@ -329,6 +329,7 @@ impl Hub {
             new_leash: None,
             joins: Vec::new(),
             beacons: Vec::new(),
+            taken: Vec::new(),
         };
         ai.brain.sense(dt, &seer);
         if c.new_for > 0.0 {
@@ -364,12 +365,18 @@ impl Hub {
         let played = std::mem::take(&mut seer.played);
         let joins = std::mem::take(&mut seer.joins);
         let beacons = std::mem::take(&mut seer.beacons);
+        let taken = std::mem::take(&mut seer.taken);
         if let Some((at, rot)) = seer.new_leash.take() {
             ai.leash = at;
             ai.leash_rotation = rot;
         }
         for t in joins {
             join_flock(g, id, ai, t as i32);
+        }
+        for it in taken {
+            if g.items.remove(&it).is_some() {
+                g.gone.push(it);
+            }
         }
         for (to, m, target, age) in beacons {
             if to == id {
@@ -553,6 +560,8 @@ struct Seer<'a, 'b> {
     joins: Vec<u64>,
     /// Beacon messages to deliver: (to, message, target, age).
     beacons: Vec<(i32, String, Option<u64>, f64)>,
+    /// Dropped items taken this tick.
+    taken: Vec<i32>,
 }
 
 impl Seer<'_, '_> {
@@ -634,6 +643,31 @@ impl crate::brain::World for Seer<'_, '_> {
             });
         }
         self.seen_player(leader).or_else(|| self.seen_npc(leader))
+    }
+    fn near_items(&self, radius: f64) -> Vec<crate::sense::Seen> {
+        let r2 = radius * radius;
+        self.g
+            .items
+            .keys()
+            .filter_map(|&i| self.item(i as u64))
+            .filter(|s| crate::sense::dist2(s.position, self.at) <= r2)
+            .collect()
+    }
+    fn item(&self, id: u64) -> Option<crate::sense::Seen> {
+        let id = id as i32;
+        if self.taken.contains(&id) {
+            return None;
+        }
+        let it = self.g.items.get(&id)?;
+        Some(crate::sense::Seen {
+            id: id as u64,
+            position: it.pos,
+            main_hand: Some(it.item.clone()),
+            ..Default::default()
+        })
+    }
+    fn take_item(&mut self, id: u64) {
+        self.taken.push(id as i32);
     }
     fn join_flock(&mut self, target: u64) {
         self.joins.push(target);
