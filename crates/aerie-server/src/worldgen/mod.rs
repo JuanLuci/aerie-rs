@@ -38,6 +38,9 @@ pub struct World {
     pub seeded: std::sync::Arc<Seeded>,
     pub prefabs: std::sync::Arc<prefabs::Store>,
     columns: fx::FxMap<(i32, i32), Column>,
+    /// Columns worked out by any fork, kept between chunks (neighbouring
+    /// chunks need many of the same ones).
+    kept: std::sync::Arc<KeptColumns>,
     /// The unique prefabs, once found (shared by the forks).
     uniques: std::sync::Arc<std::sync::OnceLock<Vec<uniques::Placed>>>,
 }
@@ -61,6 +64,7 @@ impl World {
             seeded: std::sync::Arc::new(seeded),
             prefabs,
             columns: Default::default(),
+            kept: std::sync::Arc::new(KeptColumns::new()),
             uniques: Default::default(),
         })
     }
@@ -73,6 +77,7 @@ impl World {
             seeded: self.seeded.clone(),
             prefabs: self.prefabs.clone(),
             columns: Default::default(),
+            kept: self.kept.clone(),
             uniques: self.uniques.clone(),
         }
     }
@@ -87,6 +92,7 @@ impl World {
             wg: &self.wg,
             seeded: &self.seeded,
             columns: &mut self.columns,
+            kept: &self.kept,
         }
     }
 
@@ -415,6 +421,52 @@ pub struct Lookup<'a> {
     pub wg: &'a Generator,
     pub seeded: &'a Seeded,
     columns: &'a mut fx::FxMap<(i32, i32), Column>,
+    kept: &'a KeptColumns,
+}
+
+/// Columns kept for every fork, in shards (each with its own lock); a
+/// shard holding `KEPT_SHARD` new columns starts afresh, keeping the last
+/// lot as old ones (a column found among the old ones is new again).
+pub struct KeptColumns {
+    shards: Vec<std::sync::Mutex<[fx::FxMap<(i32, i32), Column>; 2]>>,
+}
+
+const KEPT_SHARDS: usize = 64;
+const KEPT_SHARD: usize = 2048;
+
+impl KeptColumns {
+    fn new() -> Self {
+        Self {
+            shards: (0..KEPT_SHARDS).map(|_| Default::default()).collect(),
+        }
+    }
+
+    fn shard(&self, x: i32, z: i32) -> &std::sync::Mutex<[fx::FxMap<(i32, i32), Column>; 2]> {
+        // Neighbouring 8x8 blocks of columns share a shard.
+        let h = ((x >> 3) as u32).wrapping_mul(0x9e37_79b1) ^ ((z >> 3) as u32).wrapping_mul(0x85eb_ca6b);
+        &self.shards[(h >> 26) as usize % KEPT_SHARDS]
+    }
+
+    fn get(&self, x: i32, z: i32) -> Option<Column> {
+        let mut s = self.shard(x, z).lock().unwrap();
+        if let Some(c) = s[0].get(&(x, z)) {
+            return Some(*c);
+        }
+        let c = s[1].remove(&(x, z))?;
+        Self::put(&mut s, x, z, c);
+        Some(c)
+    }
+
+    fn insert(&self, x: i32, z: i32, c: Column) {
+        Self::put(&mut self.shard(x, z).lock().unwrap(), x, z, c);
+    }
+
+    fn put(s: &mut [fx::FxMap<(i32, i32), Column>; 2], x: i32, z: i32, c: Column) {
+        if s[0].len() >= KEPT_SHARD {
+            s[1] = std::mem::take(&mut s[0]);
+        }
+        s[0].insert((x, z), c);
+    }
 }
 
 impl Lookup<'_> {
@@ -423,7 +475,14 @@ impl Lookup<'_> {
         if let Some(c) = self.columns.get(&(x, z)) {
             return Ok(*c);
         }
-        let c = self.wg.column(self.seeded, x, z)?;
+        let c = match self.kept.get(x, z) {
+            Some(c) => c,
+            None => {
+                let c = self.wg.column(self.seeded, x, z)?;
+                self.kept.insert(x, z, c);
+                c
+            }
+        };
         self.columns.insert((x, z), c);
         Ok(c)
     }
