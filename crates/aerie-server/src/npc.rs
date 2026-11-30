@@ -72,6 +72,8 @@ pub struct Book {
     use_npc: Option<i32>,
     /// Behaviour trees by role (lowercase key).
     brains: HashMap<String, Value>,
+    /// Target memory seconds by combat balance asset.
+    memory: HashMap<String, f32>,
     /// NPC groups: their roles (and `$player`, `$self`).
     groups: HashMap<String, std::collections::HashSet<String>>,
     /// Attitude groups: role (or `$player`, `$self`) → attitude.
@@ -129,6 +131,11 @@ impl Book {
                             })
                             .collect();
                         b.attitudes.insert(key.to_owned(), map);
+                    }
+                }
+                (Some("T"), Some(key), Some(d)) => {
+                    if let Ok(d) = d.trim().parse() {
+                        b.memory.insert(key.to_owned(), d);
                     }
                 }
                 (Some("B"), Some(key), Some(j)) => {
@@ -267,6 +274,11 @@ impl Book {
             None => set.contains("$player"),
             Some(r) => (r == own && set.contains("$self")) || set.contains(r),
         }
+    }
+
+    /// How long a combat balance asset keeps targets in memory.
+    pub fn memory_duration(&self, asset: &str) -> Option<f32> {
+        self.memory.get(asset).copied()
     }
 
     /// A role's behaviour tree.
