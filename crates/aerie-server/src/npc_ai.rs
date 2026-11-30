@@ -213,8 +213,8 @@ impl Ai {
     }
 
     /// Notes an animation played in `slot`; `false` when nothing changes
-    /// (a status, movement or face slot already playing it). Action
-    /// animations always play.
+    /// (a status, movement or face slot already playing it; a slot that
+    /// never played anything plays none). Action animations always play.
     pub fn play(&mut self, slot: &str, animation: Option<&str>) -> bool {
         let now = animation.map(str::to_owned);
         match self.anims.iter_mut().find(|(s, _)| s == slot) {
@@ -224,7 +224,12 @@ impl Ai {
                 }
                 *cur = now;
             }
-            None => self.anims.push((slot.to_owned(), now)),
+            None => {
+                if slot != "Action" && now.is_none() {
+                    return false;
+                }
+                self.anims.push((slot.to_owned(), now));
+            }
         }
         true
     }
@@ -255,6 +260,7 @@ mod tests {
             0.0,
             7,
         );
+        assert!(!ai.play("Status", None), "nothing played yet");
         assert!(ai.play("Status", Some("Eat")));
         assert!(!ai.play("Status", Some("Eat")));
         assert!(ai.play("Action", Some("Curious")));

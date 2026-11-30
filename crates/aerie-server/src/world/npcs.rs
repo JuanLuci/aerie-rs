@@ -276,15 +276,18 @@ impl Hub {
             let Some(mut c) = g.npcs.remove(&id) else {
                 continue;
             };
+            // The spawn window runs down first: the official new-spawn
+            // system runs before the behaviour, which starts in the tick
+            // the window passes.
+            if c.new_for > 0.0 {
+                c.new_for -= dt;
+            }
             if let Some(mut ai) = c.ai.take() {
                 // A dead creature no longer thinks (spec 39).
                 if !c.frozen && c.corpse.is_none() {
                     self.npc_think(g, ground, id, &mut c, &mut ai, dt, updates);
                 }
                 c.ai = Some(ai);
-            }
-            if c.new_for > 0.0 {
-                c.new_for -= dt;
             }
             g.npcs.insert(id, c);
         }
