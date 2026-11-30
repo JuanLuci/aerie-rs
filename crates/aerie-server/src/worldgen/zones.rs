@@ -495,6 +495,8 @@ pub struct Zone {
     pub tiles: usize,
     /// The largest `MaxSize` of its biomes' prefab patterns.
     pub extents: i32,
+    /// The prefabs it places once per world.
+    pub uniques: super::uniques::Uniques,
     weights_sum: f64,
     grid: PointGen,
 }
@@ -572,7 +574,10 @@ pub struct Column {
 /// Placement of the unique zones for one seed.
 pub struct Seeded {
     pub seed: i32,
+    /// In the order of the mask's list.
     pub uniques: Vec<Placed>,
+    /// Indices into `uniques` in the order they were placed.
+    pub order: Vec<usize>,
 }
 
 impl Generator {
@@ -672,9 +677,15 @@ impl Generator {
 
     /// Places the unique zones for a world seed.
     pub fn seeded(&self, seed: i32) -> Seeded {
-        let uniques = self
-            .climate
-            .place_uniques(seed)
+        let mut placed = self.climate.place_uniques(seed);
+        let mut by_index: Vec<usize> = placed.iter().map(|p| p.0).collect();
+        by_index.sort();
+        let order = placed
+            .iter()
+            .map(|p| by_index.iter().position(|&i| i == p.0).unwrap_or(0))
+            .collect();
+        placed.sort_by_key(|p| p.0);
+        let uniques = placed
             .into_iter()
             .map(|(i, at)| {
                 let e = &self.climate.uniques[i];
@@ -686,7 +697,11 @@ impl Generator {
                 }
             })
             .collect();
-        Seeded { seed, uniques }
+        Seeded {
+            seed,
+            uniques,
+            order,
+        }
     }
 
     /// The zone and border distance at a column. `last_fade` stands for
@@ -824,12 +839,14 @@ fn read_zone(
         .map(|c| c.max_size)
         .max()
         .unwrap_or(0);
+    let uniques = super::uniques::Uniques::read(seed, &zone_json).context("unique prefabs")?;
     Ok(Zone {
         id,
         name: name.to_string(),
         biomes,
         tiles,
         extents,
+        uniques,
         weights_sum,
         grid,
     })

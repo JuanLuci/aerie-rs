@@ -332,6 +332,47 @@ Per chunk, after the caves:
 A prefab's horizontal bounds count the columns that hold only entities
 too.
 
+### Unique prefabs and the spawn point
+
+A zone's `UniquePrefabs.Entries` are prefabs placed once per world (the
+spawn's room and ruins, the temple): `Name`, `Prefab` with `Weights`, an
+optional `Category` (else the highest priority) and a `Config`:
+`Anchor`, `MaxDistance` (100), `MaxAttempts` (5000), `ExclusionRadius`
+(50), `BorderExclusion` (25), `NoiseMask`, `BiomeMask` (rules
+`Zone.Biome#Type`, each part optional), `HeightThreshold`, `Parent`,
+`OnWater`, `Rotations`, `Mask`, `FitHeightmap`, `Submerge`, `IsSpawn` and
+`SpawnOffset` (0, −5000, 0).
+
+They are found once per seed, zone by zone: first the unique zones, in
+the order they were placed, then the other zones in id order. Each zone
+has one random sequence (seeded from the world seed and the zone's path),
+and per entry, in order:
+
+1. The position. In a unique zone, its centre, moved eight times by half
+   the offset the climate mask's distortion gives there (rounded towards
+   zero), so that the distorted point falls near the centre. Elsewhere, up
+   to `MaxAttempts` + 1 tries of a random distance and angle (the sine
+   table) around the anchor; a try fails within the exclusion radius of
+   the zone's earlier unique prefabs (theirs or its own), outside the noise
+   mask, zone or biome mask, closer than `BorderExclusion` to the zone
+   border, on the height rule, or on the ground block (the covers drawn as
+   for surface prefabs, always); if all fail, the anchor. The row is the
+   ground, or the highest water level for `OnWater`.
+2. A weighted draw of the prefab file (none for one).
+3. The turn: a draw among `Rotations`, or none (unturned).
+
+Per chunk, after the surface prefabs, those whose bounds (with what they
+spawn, turned) reach it are pasted like them (priority 9, or 41 when
+`Submerge`), with no height condition. A surface pattern with an
+`ExclusionRadius` places nothing within that distance (horizontal,
+squared) of a unique prefab of a higher category.
+
+The spawn points are those of the unique prefabs with `IsSpawn`: the
+position plus the `SpawnOffset` turned with the prefab, plus 0.5 on x and
+z, facing the opposite of the prefab's turn; then shuffled with a random
+sequence seeded from the seed (one point gives no draw). Without any, the
+point is (16.5, −2147483648, 16.5).
+
 ## In Aerie
 
 `crates/aerie-server/src/worldgen/`:
@@ -351,6 +392,7 @@ too.
   migrations), quarter turns and pasting.
 - `placement.rs`: the biomes' surface prefabs (patterns, candidates,
   pasting).
+- `uniques.rs`: unique prefabs, their placement and the spawn points.
 - `capture.rs`: reads the terrain of a probe capture, for comparisons.
 
 The generator is not yet used for the world players see (spec 08's terrain
@@ -365,6 +407,7 @@ aerie-server worldgen --assets Assets.zip --seed SEED compare CAPTURE
 aerie-server worldgen --assets Assets.zip prefabs KEY...
 aerie-server worldgen --assets Assets.zip --seed SEED paste CX CZ 'KEY,TURN,X,Y,Z,FIT;...'
 aerie-server worldgen --assets Assets.zip --seed SEED surface CAPTURE CX,CZ... [TYPES]
+aerie-server worldgen --assets Assets.zip --seed SEED uniques
 aerie-server worldgen --assets Assets.zip captured CAPTURE CX CZ
 aerie-server worldgen noise < lines      # noise KIND SEED X Y [Z] per line
 ```
@@ -376,8 +419,9 @@ and above it. `blocks` prints a chunk after block population, one line per
 column as runs `from-to=Block[@rotation][+Fluid]`; `caves` prints it
 with the caves carved too (the capture gives block properties: what light
 passes through, what needs support); `surface` prints chunks after the
-caves (only the listed `zone#index` types, if given) and the biomes'
-surface prefabs; `captured` prints a captured chunk the
+caves (only the listed `zone#index` types, if given), the biomes'
+surface prefabs and the unique prefabs; `uniques` lists the unique
+prefabs and the spawn points; `captured` prints a captured chunk the
 same way; `compare` counts equal and different cells
 over every complete chunk of a capture and lists the most frequent
 differences.
@@ -392,8 +436,7 @@ In the order they will be done, each compared block for block:
    skipped for now, about 94 of 229), and the prefabs caves place
    (stalactites, crystals, ores in some caves).
 2. Prefab placement: blocks placed by chance (no prefab uses them yet);
-   the unique prefabs (the spawn), the exclusion of surface prefabs
-   around them, and the spawn point; the prefab-piece caves.
+   the prefab-piece caves.
 3. Water and other fluids (after caves and prefabs: they fill what is
    still open below each biome's water level).
 4. Tints and environments.
@@ -469,3 +512,20 @@ and 524 candidates refused by them), deep searches (477), displacements
 (447), water levels (218), ground following (41), fixed rotations (24)
 and spawners (14). No pattern of the assets has base checks or a
 category.
+
+Unique prefabs (seeds −4084405, 12345, 752969067): name, position,
+turn, prefab file and bounds of both (the spawn room, the temple) and the
+spawn point (position and yaw, to the bit) equal to the official
+generator's. 360 chunks (all those the two prefabs reach, the rest at
+random within 700 blocks of them), with block population, caves, surface
+prefabs and unique prefabs: every cell equal. The exclusion matters
+there: without it, 5 of the 49 chunks around an excluded point differ
+(seeds 12345 and 752969067). The assets place unique prefabs only in
+unique zones, so the random search away from a zone centre is not
+compared.
+
+A block that needs support on a face says so for its unturned form;
+turned (a moss hanging from a cave ceiling), the requirements that turn
+with it move to the turned face. The caves' removal of covers left
+hanging uses the turned faces: with the unturned ones, 4 of the chunks
+above differed by one to two cells.

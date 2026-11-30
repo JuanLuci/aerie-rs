@@ -11,11 +11,16 @@ use anyhow::{Context, Result};
 
 use crate::chunk::{SIZE, Section, index};
 
+/// Light passes through; the faces needing support, each with whether
+/// its requirements turn with the block.
+pub type Props = (bool, Vec<(i32, Vec<bool>)>);
+
 /// The sections of a capture (last one sent wins) and block names by id.
 pub struct Captured {
     pub names: Vec<String>,
-    /// Per block id: light passes through, needs support below, above.
-    pub props: Vec<(bool, bool, bool)>,
+    /// Per block id: light passes through, and the faces it needs
+    /// support on (face, whether each requirement turns with the block).
+    pub props: Vec<Props>,
     pub sections: HashMap<(i32, i32, i32), Vec<i32>>,
 }
 
@@ -23,7 +28,7 @@ impl Captured {
     pub fn read(dir: &Path) -> Result<Captured> {
         let index_tsv = std::fs::read_to_string(dir.join("index.tsv")).context("index.tsv")?;
         let mut names: Vec<String> = Vec::new();
-        let mut props: Vec<(bool, bool, bool)> = Vec::new();
+        let mut props: Vec<Props> = Vec::new();
         let mut sections = HashMap::new();
         for line in index_tsv.lines() {
             let mut f = line.split('\t');
@@ -46,14 +51,15 @@ impl Captured {
                         names.resize(i + 1, String::new());
                     }
                     if props.len() <= i {
-                        props.resize(i + 1, (false, false, false));
+                        props.resize(i + 1, (false, Vec::new()));
                     }
-                    let faces: Vec<i32> = b.support.iter().flatten().map(|(n, _)| n.0).collect();
-                    props[i] = (
-                        b.opacity == proto::Opacity::TRANSPARENT,
-                        faces.contains(&proto::BlockNeighbor::DOWN.0),
-                        faces.contains(&proto::BlockNeighbor::UP.0),
-                    );
+                    let faces = b
+                        .support
+                        .iter()
+                        .flatten()
+                        .map(|(n, reqs)| (n.0, reqs.iter().map(|q| q.rotate).collect()))
+                        .collect();
+                    props[i] = (b.opacity == proto::Opacity::TRANSPARENT, faces);
                     names[i] = b.name.unwrap_or_default();
                 }
             } else {
@@ -114,7 +120,7 @@ impl Captured {
 
 /// Block properties taken from a capture's block registry, by name.
 pub struct CapturedInfo {
-    by_name: HashMap<String, (bool, bool, bool)>,
+    by_name: HashMap<String, Props>,
 }
 
 impl CapturedInfo {
@@ -123,27 +129,51 @@ impl CapturedInfo {
             .names
             .iter()
             .cloned()
-            .zip(c.props.iter().copied())
+            .zip(c.props.iter().cloned())
             .collect();
         Self { by_name }
     }
 
-    fn get(&self, block: u16) -> (bool, bool, bool) {
-        let n = super::blocks::block_name(block);
-        self.by_name
-            .get(&n)
-            .copied()
-            .unwrap_or((false, false, false))
+    fn get(&self, block: u16) -> Option<&Props> {
+        self.by_name.get(&super::blocks::block_name(block))
     }
 }
 
 impl super::caves::BlockInfo for CapturedInfo {
     fn transparent(&self, block: u16) -> bool {
-        self.get(block).0
+        self.get(block).is_some_and(|p| p.0)
     }
 
-    fn needs_support(&self, block: u16, _rotation: u8, down: bool) -> bool {
-        let p = self.get(block);
-        if down { p.1 } else { p.2 }
+    /// Whether the block, turned so, needs support on its bottom (`down`)
+    /// or top face: unturned, the faces listed; turned, the face each
+    /// requirement ends on (those that do not turn stay).
+    fn needs_support(&self, block: u16, rotation: u8, down: bool) -> bool {
+        let Some(p) = self.get(block) else {
+            return false;
+        };
+        let target = if down {
+            proto::BlockNeighbor::DOWN.0
+        } else {
+            proto::BlockNeighbor::UP.0
+        };
+        if rotation == 0 {
+            return p.1.iter().any(|(f, _)| *f == target);
+        }
+        let (yaw, pitch, roll) = crate::support::rotation(rotation as i32);
+        p.1.iter().any(|(f, reqs)| {
+            reqs.iter().any(|&turns| {
+                let to = if turns {
+                    let d = crate::support::DIRS.get(*f as usize).copied();
+                    d.and_then(|d| {
+                        let t = crate::support::rotate(d, yaw, pitch, roll);
+                        crate::support::DIRS.iter().position(|x| *x == t)
+                    })
+                    .map_or(*f, |i| i as i32)
+                } else {
+                    *f
+                };
+                to == target
+            })
+        })
     }
 }
