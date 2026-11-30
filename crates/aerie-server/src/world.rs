@@ -182,6 +182,8 @@ struct Entry {
     /// A hit wore its armor this tick: the armor goes out next tick
     /// (spec 39).
     armor_worn: bool,
+    /// A hit wore its weapon this tick: the hotbar goes out next tick.
+    weapon_worn: bool,
     sprinting: bool,
     gliding: bool,
     /// Creative settings from `SyncPlayerPreferences`: reach and no
@@ -561,6 +563,9 @@ struct Inner {
     npc_falls: Vec<(i32, i32)>,
     /// What players' deaths dropped, waiting for the world to be unlocked.
     death_drops: Vec<(Vec<Stack>, [f64; 3])>,
+    /// Death animations of creatures killed this tick, played at the
+    /// damage stage (after the tick's chains).
+    npc_deaths: Vec<(i32, Vec<String>)>,
     /// Knockbacks entities took, applied at the damage stage (spec 39).
     pushes: BTreeMap<i32, crate::damage::Pushed>,
     /// Component updates only one viewer gets this tick: (viewer, entity,
@@ -2061,6 +2066,7 @@ impl Hub {
                     equipment_pending: None,
                     equipment_outdated: false,
                     armor_worn: false,
+                    weapon_worn: false,
                     sprinting: false,
                     gliding: false,
                     creative_distance: 10,
@@ -7927,6 +7933,10 @@ impl crate::chains::Host for ChainHost<'_> {
     fn network_id(&self) -> i32 {
         self.pid
     }
+
+    fn body(&self, id: i32) -> Option<crate::hitzone::Body> {
+        self.hub.body_of(self.g, id)
+    }
 }
 
 /// Packets and drops a world step produces, sent once the locks are gone.
@@ -9409,7 +9419,16 @@ impl Hub {
                     continue;
                 }
                 match mine.iter_mut().rev().find(|u| u.network_id == *entity) {
-                    Some(u) => u.updates.get_or_insert_with(Vec::new).push(c.clone()),
+                    // Queued at the hit: ahead of the stat changes the
+                    // tick's end adds.
+                    Some(u) => {
+                        let list = u.updates.get_or_insert_with(Vec::new);
+                        let at = list
+                            .iter()
+                            .position(|x| matches!(x, proto::ComponentUpdate::EntityStatsUpdate(_)))
+                            .unwrap_or(list.len());
+                        list.insert(at, c.clone());
+                    }
                     None => mine.push(proto::EntityUpdate {
                         network_id: *entity,
                         removed: None,

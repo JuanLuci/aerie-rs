@@ -289,7 +289,7 @@ impl Hub {
         {
             return None;
         }
-        let amount = damage::rounded(filtered);
+        let amount = damage::rounded(filtered * d.later);
         let after = e.stats.add(
             &self.stat_types,
             h,
@@ -536,7 +536,7 @@ impl Hub {
         if c.corpse.is_some() || c.role.invulnerable || c.effects.invulnerable {
             return None;
         }
-        let amount = damage::rounded(filtered);
+        let amount = damage::rounded(filtered * d.later);
         let after = c.stats.add(
             &self.stat_types,
             h,
@@ -560,20 +560,11 @@ impl Hub {
         let cause = book.cause(&d.cause);
         let states = proto::MovementStates::default();
         let dies = after <= min;
-        let model = c.model.clone();
         self.hit_show(g, nid, &d, sends);
-        if amount > 0.0
-            && let Some(a) = damage::first_bound(
-                Some(&model),
-                &damage::animation_ids(&cause.animation, "Hurt", &states),
-            )
-        {
-            g.npc_anims.push(proto::PlayAnimation {
-                entity_id: nid,
-                item_animations_id: None,
-                animation_id: Some(a),
-                slot: proto::AnimationSlot(1),
-            });
+        // The animations go out at once, as a player's do.
+        if amount > 0.0 {
+            let ids = damage::animation_ids(&cause.animation, "Hurt", &states);
+            self.animate(g, nid, &ids, sends);
         }
         self.hit_reports(g, nid, &d, amount, dies, sends);
         if dies {
@@ -581,19 +572,10 @@ impl Hub {
                 c.stats
                     .set(&self.stat_types, h, 0.0, crate::stats::Predictable::None);
                 c.corpse = Some(damage::CORPSE_TIME);
-                c.effects.clear(&self.effects);
             }
-            if let Some(a) = damage::first_bound(
-                Some(&model),
-                &damage::animation_ids(&cause.death_animation, "Death", &states),
-            ) {
-                g.npc_anims.push(proto::PlayAnimation {
-                    entity_id: nid,
-                    item_animations_id: None,
-                    animation_id: Some(a),
-                    slot: proto::AnimationSlot(1),
-                });
-            }
+            // Played once the tick's chains ran.
+            let ids = damage::animation_ids(&cause.death_animation, "Death", &states);
+            g.npc_deaths.push((nid, ids));
         }
         Some(amount)
     }
@@ -615,6 +597,14 @@ impl Hub {
         }
         // Knockbacks of the tick's hits.
         self.pushes_step(g, dt, &mut sends);
+        // Creatures that died this tick: their effects end (each its own
+        // way), their death animation plays.
+        for (nid, ids) in std::mem::take(&mut g.npc_deaths) {
+            if let Some(c) = g.npcs.get_mut(&nid) {
+                c.effects.clear(&self.effects);
+            }
+            self.animate(g, nid, &ids, &mut sends);
+        }
         let h = self.stat_types.index("Health");
         let ids: Vec<i32> = g.players.keys().copied().collect();
         for pid in ids {
@@ -806,7 +796,16 @@ impl Hub {
                     (None, Some(c)) => c.effects.knockback(&self.effects),
                     _ => 1.0,
                 };
-                Some(super::hit::pushed(k, hit, target_at, m * push_more))
+                // A client's hit: from where its client saw both.
+                let (from, target_at) = match ctx.seen {
+                    Some((a, t)) => (a, t),
+                    None => (hit.from, target_at),
+                };
+                let seen = damage::Hit {
+                    from,
+                    ..hit.clone()
+                };
+                Some(super::hit::pushed(k, &seen, target_at, m * push_more))
             }
             _ => None,
         };
@@ -827,14 +826,35 @@ impl Hub {
             }
             a = (a + add) * factor.max(0.0);
             let mut d = Damage::new(Source::Entity(pid), cause, a);
+            let is_first = std::mem::take(&mut first);
             if let Some(mut h) = hit.clone() {
-                if !std::mem::take(&mut first) {
+                if !is_first {
                     h.effects = None;
                 }
                 d.hit = Some(Box::new(h));
             }
+            // The step's first hit counts among the select step's hits:
+            // after the first entity, each deals less.
+            use std::sync::atomic::Ordering::SeqCst;
+            let counts = is_first && self.filtered(g, target, &d) > 0.0;
+            let before = ctx.hits.as_ref().map_or(0, |h| h.load(SeqCst));
+            if counts && before > 0 {
+                let f = |k: &str| {
+                    calc.get(k)
+                        .and_then(serde_json::Value::as_f64)
+                        .unwrap_or(0.0) as f32
+                };
+                d.later = (1.0 - f("SequentialModifierStep") * before as f32)
+                    .max(f("SequentialModifierMinimum"));
+            }
             if self.hurt(g, target, d, &mut sends).is_none() {
                 continue;
+            }
+            if counts {
+                if let Some(h) = &ctx.hits {
+                    h.fetch_add(1, SeqCst);
+                }
+                self.stats_on_hit(g, pid, v, before + 1);
             }
             if self.stat_types.damage.cause(cause).durability_loss {
                 wears += 1;
@@ -870,13 +890,39 @@ impl Hub {
             let slot = e.hotbar_slot;
             e.inv
                 .set(crate::inventory::HOTBAR, slot, Some(worn.clone()));
-            e.inv_dirty.insert(crate::inventory::HOTBAR);
+            e.weapon_worn = true;
             if worn.broken() {
                 self.tell_broken(pid, &st, out);
             }
         }
         out.to.extend(sends);
         true
+    }
+
+    /// What the step's hit gives its attacker (`StatsOnHit`): each stat's
+    /// amount times the multiplier of the number of entities the select
+    /// step hit so far (the last one past the list), predicted by the
+    /// attacker's own client.
+    fn stats_on_hit(&self, g: &mut Inner, attacker: i32, v: &serde_json::Value, hits: u32) {
+        use crate::stats::Predictable;
+        for s in v["StatsOnHit"].as_array().into_iter().flatten() {
+            let (Some(stat), Some(amount)) = (s[0].as_i64(), s[1].as_f64()) else {
+                continue;
+            };
+            let list = s[2].as_array();
+            let m = list
+                .and_then(|l| l.get(hits as usize - 1))
+                .and_then(serde_json::Value::as_f64)
+                .unwrap_or_else(|| s[3].as_f64().unwrap_or(0.0));
+            let (Ok(i), add) = (usize::try_from(stat), (m * amount) as f32) else {
+                continue;
+            };
+            if let Some(e) = g.players.get_mut(&attacker) {
+                e.stats.add(&self.stat_types, i, add, Predictable::Own);
+            } else if let Some(c) = g.npcs.get_mut(&attacker) {
+                c.stats.add(&self.stat_types, i, add, Predictable::None);
+            }
+        }
     }
 
     /// Whether a hit's knockback is cancelled with its damage: a player
@@ -1051,6 +1097,7 @@ mod tests {
         let pig = 5000;
         let mut g = hub.inner.lock().unwrap();
         g.npcs.insert(pig, npc);
+        g.players.get_mut(&a).unwrap().tracked.insert(pig);
         let mut sends = Sends::new();
         let d = Damage::new(Source::Entity(a), "Physical", 30.0);
         assert_eq!(hub.hurt(&mut g, pig, d, &mut sends), Some(30.0));
@@ -1061,17 +1108,16 @@ mod tests {
             (h.attacker, h.cause.as_str(), h.amount),
             (Some(a), "Physical", 30.0)
         );
-        assert_eq!(
-            g.npc_anims.last().unwrap().animation_id.as_deref(),
-            Some("Hurt")
-        );
+        let anim = |sends: &Sends| {
+            let (_, (i, b)) = sends.last().unwrap();
+            assert_eq!(*i, id::PLAY_ANIMATION);
+            proto::PlayAnimation::decode(b, 0).unwrap().0.animation_id
+        };
+        assert_eq!(anim(&sends).as_deref(), Some("Hurt"));
         let d = Damage::new(Source::Entity(a), "Physical", 80.0);
         hub.hurt(&mut g, pig, d, &mut sends);
         assert_eq!(g.npcs.get(&pig).unwrap().corpse, Some(damage::CORPSE_TIME));
-        assert_eq!(
-            g.npc_anims.last().unwrap().animation_id.as_deref(),
-            Some("Death")
-        );
+        assert_eq!(g.npc_deaths.last().map(|d| d.0), Some(pig));
         // A corpse takes no more hits and goes once its time is up.
         let d = Damage::new(Source::Entity(a), "Physical", 1.0);
         assert_eq!(hub.hurt(&mut g, pig, d, &mut sends), None);

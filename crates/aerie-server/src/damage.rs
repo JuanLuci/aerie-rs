@@ -278,6 +278,9 @@ pub struct Damage {
     /// A melee hit's side of it: where it came from and landed, what it
     /// shows.
     pub hit: Option<Box<Hit>>,
+    /// What the amount is multiplied by once resistances took their part
+    /// (a select step's later hits deal less).
+    pub later: f32,
 }
 
 /// Where a melee hit came from and where it landed, and what it shows
@@ -300,6 +303,7 @@ impl Damage {
             cause: cause.to_owned(),
             amount,
             hit: None,
+            later: 1.0,
         }
     }
 

@@ -29,10 +29,12 @@ impl NpcHost<'_> {
             hub_rules: &self.hub.rules,
         }
     }
+}
 
+impl Hub {
     /// A player as hit volumes see it: its model's box, grown or shrunk
     /// by the offset of its stance.
-    fn player_body(&self, id: i32, e: &super::Entry) -> Option<Body> {
+    pub(super) fn player_body(&self, id: i32, e: &super::Entry) -> Option<Body> {
         if !e.in_world {
             return None;
         }
@@ -48,7 +50,7 @@ impl NpcHost<'_> {
             let mut b = m
                 .asset_id
                 .as_deref()
-                .and_then(|a| self.hub.npc_book.hitbox(a, scale))
+                .and_then(|a| self.npc_book.hitbox(a, scale))
                 .or_else(|| {
                     m.hitbox.as_ref().map(|h| {
                         [h.min_x, h.min_y, h.min_z, h.max_x, h.max_y, h.max_z].map(|v| v as f64)
@@ -72,13 +74,17 @@ impl NpcHost<'_> {
             invulnerable: e.creative,
             dead: e.life.dead.is_some(),
             attackable: true,
+            rotation: e
+                .body
+                .as_ref()
+                .map_or([0.0; 3], |d| [d.yaw, d.pitch, d.roll]),
         })
     }
 
-    fn npc_body(&self, id: i32, c: &crate::npc::Npc) -> Body {
+    pub(super) fn npc_body(&self, id: i32, c: &crate::npc::Npc) -> Body {
         let m = &c.model;
         let scale = if m.scale > 0.0 { m.scale } else { 1.0 };
-        let hitbox = self.hub.npc_book.hitbox(&c.role.model, scale).or_else(|| {
+        let hitbox = self.npc_book.hitbox(&c.role.model, scale).or_else(|| {
             m.hitbox
                 .as_ref()
                 .map(|h| [h.min_x, h.min_y, h.min_z, h.max_x, h.max_y, h.max_z].map(|v| v as f64))
@@ -91,7 +97,16 @@ impl NpcHost<'_> {
             invulnerable: c.role.invulnerable,
             dead: c.corpse.is_some(),
             attackable: true,
+            rotation: [c.body.yaw, c.body.pitch, c.body.roll],
         }
+    }
+
+    /// An entity as hit volumes and hits see it, by network id.
+    pub(super) fn body_of(&self, g: &Inner, id: i32) -> Option<Body> {
+        if let Some(e) = g.players.get(&id) {
+            return self.player_body(id, e);
+        }
+        g.npcs.get(&id).map(|c| self.npc_body(id, c))
     }
 }
 
@@ -128,7 +143,7 @@ impl Scene for NpcHost<'_> {
             .g
             .players
             .iter()
-            .filter_map(|(id, e)| self.player_body(*id, e))
+            .filter_map(|(id, e)| self.hub.player_body(*id, e))
             .filter(|b| near(b.at))
             .collect();
         out.extend(
@@ -136,7 +151,7 @@ impl Scene for NpcHost<'_> {
                 .npcs
                 .iter()
                 .filter(|(_, c)| near(c.position))
-                .map(|(id, c)| self.npc_body(*id, c)),
+                .map(|(id, c)| self.hub.npc_body(*id, c)),
         );
         out
     }
@@ -148,13 +163,13 @@ impl Scene for NpcHost<'_> {
             .npcs
             .iter()
             .filter(|(_, c)| inside(c.position))
-            .map(|(id, c)| self.npc_body(*id, c))
+            .map(|(id, c)| self.hub.npc_body(*id, c))
             .collect();
         out.extend(
             self.g
                 .players
                 .iter()
-                .filter_map(|(id, e)| self.player_body(*id, e))
+                .filter_map(|(id, e)| self.hub.player_body(*id, e))
                 .filter(|b| inside(b.at)),
         );
         out
