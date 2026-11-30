@@ -333,6 +333,39 @@ pub struct ProbeMove {
     pub target: [f64; 3],
     pub constraints: u8,
     pub edge_blocked: bool,
+    /// The walked segments, when recording (path finding).
+    pub segments: Option<Vec<Segment>>,
+}
+
+/// What a recorded probe segment ends in.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Seg {
+    Start,
+    Move,
+    BlockedGround,
+    HitWall,
+    BlockedWall,
+    Climb,
+    HitEdge,
+    BlockedEdge,
+    Drop,
+    BlockedDrop,
+    End,
+}
+
+impl Seg {
+    /// Whether positions between this segment's start and end lie on a line.
+    pub fn interpolates(self) -> bool {
+        !matches!(self, Seg::Start | Seg::Climb | Seg::Drop | Seg::BlockedDrop)
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct Segment {
+    pub position: [f64; 3],
+    /// Distance walked from the start (horizontal).
+    pub distance: f64,
+    pub kind: Seg,
 }
 
 impl ProbeMove {
@@ -344,7 +377,61 @@ impl ProbeMove {
             target: add(from, direction),
             constraints,
             edge_blocked: false,
+            segments: None,
         }
+    }
+
+    /// Records a segment when recording.
+    fn seg(&mut self, kind: Seg, distance: f64) {
+        let position = self.position;
+        if let Some(v) = &mut self.segments {
+            v.push(Segment {
+                position,
+                distance,
+                kind,
+            });
+        }
+    }
+
+    /// Turns the last recorded segment into `kind`.
+    fn last_seg(&mut self, kind: Seg) {
+        if let Some(l) = self.segments.as_mut().and_then(|v| v.last_mut()) {
+            l.kind = kind;
+        }
+    }
+
+    /// The position `distance` along the recorded walk.
+    pub fn position_at(&self, distance: f64) -> Option<[f64; 3]> {
+        let segs = self.segments.as_ref()?;
+        if segs.len() < 2 {
+            return None;
+        }
+        if distance <= 0.0 {
+            return Some(segs[0].position);
+        }
+        let mut i = 1;
+        let mut seg = segs[0];
+        let mut prev = seg;
+        while i < segs.len() {
+            prev = seg;
+            seg = segs[i];
+            if seg.distance >= distance {
+                break;
+            }
+            i += 1;
+        }
+        Some(if seg.distance <= distance {
+            seg.position
+        } else if seg.kind.interpolates() {
+            let l = (distance - prev.distance) / (seg.distance - prev.distance);
+            [
+                prev.position[0] + (seg.position[0] - prev.position[0]) * l,
+                prev.position[1] + (seg.position[1] - prev.position[1]) * l,
+                prev.position[2] + (seg.position[2] - prev.position[2]) * l,
+            ]
+        } else {
+            prev.position
+        })
     }
 }
 
@@ -1958,6 +2045,10 @@ impl Walk {
     /// How far the NPC could walk from the probe's start towards its target
     /// (probeMove).
     pub fn probe(&mut self, w: &dyn Env, pm: &mut ProbeMove) -> f64 {
+        pm.edge_blocked = false;
+        if let Some(v) = &mut pm.segments {
+            v.clear();
+        }
         let mut movement = pm.direction;
         let mut left = movement[0] * movement[0] * SELECT[0]
             + movement[1] * movement[1] * SELECT[1]
@@ -1988,13 +2079,24 @@ impl Walk {
             movement[1] * SELECT[1],
             movement[2] * SELECT[2],
         ];
+        if pm.segments.is_some() {
+            let p = pm.position;
+            pm.position = initial;
+            pm.seg(Seg::Start, 0.0);
+            pm.position = p;
+        }
         if !on_ground {
             match self.drop_blocked(w, pm.position, drop, cons) {
                 Err(()) => {
                     pm.edge_blocked = true;
-                    return plane(initial, pm.position);
+                    let d = plane(initial, pm.position);
+                    pm.seg(Seg::BlockedDrop, d);
+                    return d;
                 }
-                Ok(landing) => pm.position = landing,
+                Ok(landing) => {
+                    pm.position = landing;
+                    pm.seg(Seg::Drop, plane(initial, pm.position));
+                }
             }
         }
         let towards = |p: [f64; 3]| -> ([f64; 3], f64) {
@@ -2031,14 +2133,20 @@ impl Walk {
                             && self.valid_walk_position(w, initial, cons)
                         {
                             pm.position = before;
-                            return plane(initial, before);
+                            let d = plane(initial, before);
+                            pm.seg(Seg::BlockedGround, d);
+                            return d;
                         }
                         (movement, left) = towards(pm.position);
                     }
                     if c.normal == UP {
-                        return plane(initial, pm.position);
+                        let d = plane(initial, pm.position);
+                        pm.seg(Seg::BlockedGround, d);
+                        return d;
                     }
+                    pm.seg(Seg::HitWall, plane(initial, pm.position));
                     if !c.known || left < 0.010000000000000002 || !self.climbable(w, &c, cons) {
+                        pm.last_seg(Seg::BlockedWall);
                         return plane(initial, pm.position);
                     }
                     let climb = if short {
@@ -2049,9 +2157,11 @@ impl Walk {
                             .0
                     };
                     if climb <= 0.0 {
+                        pm.last_seg(Seg::BlockedWall);
                         return plane(initial, pm.position);
                     }
                     pm.position = fma(pm.position, climb, UP);
+                    pm.seg(Seg::Climb, plane(initial, pm.position));
                     (movement, left) = towards(pm.position);
                 }
                 _ => {
@@ -2062,25 +2172,37 @@ impl Walk {
                             && self.valid_walk_position(w, initial, cons)
                         {
                             pm.position = before;
-                            return plane(initial, before);
+                            let d = plane(initial, before);
+                            pm.seg(Seg::BlockedGround, d);
+                            return d;
                         }
-                        return plane(initial, pm.position);
+                        let d = plane(initial, pm.position);
+                        pm.seg(Seg::Move, d);
+                        return d;
                     }
                     pm.position = fma(pm.position, end_slide, movement);
+                    pm.seg(Seg::HitEdge, plane(initial, pm.position));
                     match self.drop_blocked(w, pm.position, drop, cons) {
                         Err(()) => {
                             if wade || self.valid_walk_position(w, initial, cons) {
                                 pm.edge_blocked = true;
+                                pm.last_seg(Seg::BlockedEdge);
                                 return plane(initial, pm.position);
                             }
+                            pm.seg(Seg::Drop, plane(initial, pm.position));
                         }
-                        Ok(landing) => pm.position = landing,
+                        Ok(landing) => {
+                            pm.position = landing;
+                            pm.seg(Seg::Drop, plane(initial, pm.position));
+                        }
                     }
                     (movement, left) = towards(pm.position);
                 }
             }
         }
-        plane(initial, pm.position)
+        let d = plane(initial, pm.position);
+        pm.seg(Seg::End, d);
+        d
     }
 }
 

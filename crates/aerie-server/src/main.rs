@@ -14,6 +14,7 @@
 //! ```
 
 mod account;
+mod astar;
 mod brain;
 mod cache;
 mod chains;
