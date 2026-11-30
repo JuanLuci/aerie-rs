@@ -18,7 +18,7 @@ use crate::ui::Ui;
 /// Radians per pixel of mouse motion.
 const MOUSE_LOOK: f32 = 0.0025;
 /// The touch settings, in the app's folder.
-const TOUCH_FILE: &str = "touch.json";
+pub const TOUCH_FILE: &str = "touch.json";
 
 pub struct Controls {
     pub pos: [f64; 3],
@@ -35,6 +35,8 @@ pub struct Controls {
     /// The app's folder: the settings and Bedrock's buttons live there.
     data: Option<PathBuf>,
     fetching: Option<mpsc::Receiver<Result<(), String>>>,
+    /// What Bedrock's buttons must be (the built-in manifest; tests swap it).
+    manifest: bedrock::Manifest,
     /// Whether anything but the network moved the camera.
     pub moved: bool,
     /// Set once a touch has been seen (at once on a phone): the controls are
@@ -56,6 +58,7 @@ impl Controls {
             game_icons: Vec::new(),
             data: None,
             fetching: None,
+            manifest: bedrock::Manifest::builtin(),
             moved: false,
             touch_seen: cfg!(target_os = "android"),
         }
@@ -85,7 +88,7 @@ impl Controls {
         if self.touch.settings.button_art == ButtonArt::Bedrock
             && let Some(data) = self.data.clone()
         {
-            if let Some(files) = bedrock::load(&data, &bedrock::Manifest::builtin()) {
+            if let Some(files) = bedrock::load(&data, &self.manifest) {
                 self.art = Art::bedrock(&files);
                 return;
             }
@@ -167,6 +170,13 @@ impl Controls {
         self.overlay.panel = Some(p);
     }
 
+    /// Whether Bedrock's buttons are in the app's folder and intact.
+    fn buttons_installed(&self) -> bool {
+        self.data
+            .as_deref()
+            .is_some_and(|d| bedrock::installed(d, &self.manifest))
+    }
+
     fn act(&mut self, hit: Hit) -> Option<String> {
         let panel = self.overlay.panel;
         match hit {
@@ -186,10 +196,17 @@ impl Controls {
                 self.overlay.panel = None;
                 self.pick_art();
             }
-            // Bedrock's buttons are only fetched after the question.
+            // Already there and intact: just used. Missing or damaged: the
+            // question first, since only then is anything downloaded.
             Hit::Art(ButtonArt::Bedrock) => {
                 if self.touch.settings.button_art != ButtonArt::Bedrock {
-                    self.overlay.panel = Some(Panel::Consent);
+                    if self.buttons_installed() {
+                        self.touch.settings.button_art = ButtonArt::Bedrock;
+                        self.save();
+                        self.pick_art();
+                    } else {
+                        self.overlay.panel = Some(Panel::Consent);
+                    }
                 }
             }
             Hit::Art(a) => {
@@ -222,13 +239,8 @@ impl Controls {
             self.touch.settings_requested = false;
             self.overlay.panel = Some(Panel::Settings);
         }
-        // Asked once, before anything is downloaded, when touch is in use.
-        if self.touch_seen
-            && self.touch.settings.button_art == ButtonArt::Ask
-            && self.overlay.panel.is_none()
-        {
-            self.overlay.panel = Some(Panel::Consent);
-        }
+        // The first choice is asked on the setup screens (`menu.rs`), never
+        // here: not asked yet draws the game's icons and asks nothing.
         let t = self.touch.poll();
         let held = |k: KeyCode| self.held.contains(&k);
         let key = |a: KeyCode, b: KeyCode| held(a) as i32 as f32 - held(b) as i32 as f32;
@@ -344,52 +356,108 @@ mod tests {
         assert!(c.pos[1] > y);
     }
 
-    #[test]
-    fn the_question_comes_once_and_the_answer_is_saved() {
-        let dir = std::env::temp_dir().join(format!("aerie-input-{}", std::process::id()));
+    fn temp(name: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("aerie-input-{name}-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
-        let size = (2400.0, 1080.0);
+        dir
+    }
+
+    const SIZE: (f32, f32) = (2400.0, 1080.0);
+
+    /// Taps the gear and waits a frame: the settings panel is open.
+    fn open_settings(c: &mut Controls) {
+        let gear = c.touch.placement(crate::touch::Control::Settings).center;
+        c.touch(0, 1, (gear[0] * SIZE.0, gear[1] * SIZE.1), SIZE);
+        c.update(0.0, SIZE, 2.625);
+        assert_eq!(c.overlay.panel, Some(Panel::Settings));
+    }
+
+    fn tap(c: &mut Controls, id: u64, hit: Hit) -> Option<String> {
+        let at = find(c, SIZE, |c, p| c.overlay.press(p) == Some(hit));
+        c.touch(0, id, at, SIZE)
+    }
+
+    #[test]
+    fn the_first_choice_is_never_asked_in_the_game() {
+        let dir = temp("first");
         let mut c = Controls::new();
         c.setup_touch(&dir, None);
         c.touch_seen = true;
-        c.update(0.0, size, 2.625);
+        assert_eq!(c.touch.settings.button_art, ButtonArt::Ask);
+        for _ in 0..3 {
+            c.update(0.0, SIZE, 2.625);
+            let _ = c.ui(SIZE);
+        }
+        assert!(
+            !c.panel_open(),
+            "not asked yet is asked on the setup screens"
+        );
+        assert_eq!(c.art_style(), crate::touch::art::Style::Plain);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_choice_already_made_brings_no_popup_in_the_game() {
+        let dir = temp("chosen");
+        for art in [ButtonArt::Game, ButtonArt::Bedrock] {
+            // As the setup screen saves it.
+            let s = Settings {
+                button_art: art,
+                ..Settings::default()
+            };
+            s.save(&dir.join(TOUCH_FILE)).unwrap();
+            let mut c = Controls::new();
+            c.manifest = bedrock::install_fake(&dir);
+            c.setup_touch(&dir, None);
+            c.touch_seen = true;
+            c.update(0.0, SIZE, 2.625);
+            let _ = c.ui(SIZE);
+            assert!(!c.panel_open(), "{art:?}");
+            assert_eq!(c.touch.settings.button_art, art);
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn installed_buttons_are_switched_back_to_without_a_popup() {
+        let dir = temp("installed");
+        let s = Settings {
+            button_art: ButtonArt::Game,
+            ..Settings::default()
+        };
+        s.save(&dir.join(TOUCH_FILE)).unwrap();
+        let mut c = Controls::new();
+        c.manifest = bedrock::install_fake(&dir);
+        c.setup_touch(&dir, None);
+        c.touch_seen = true;
+        c.update(0.0, SIZE, 2.625);
+        open_settings(&mut c);
+        tap(&mut c, 2, Hit::Art(ButtonArt::Bedrock));
+        assert_eq!(c.overlay.panel, Some(Panel::Settings), "no question");
+        assert_eq!(c.touch.settings.button_art, ButtonArt::Bedrock);
+        assert_eq!(c.art_style(), crate::touch::art::Style::Bedrock);
+        assert!(c.fetching.is_none(), "nothing downloaded");
+        assert_eq!(
+            Settings::load(&dir.join(TOUCH_FILE)).button_art,
+            ButtonArt::Bedrock,
+            "saved"
+        );
+        // Back to the game's icons, then a damaged file: now it asks.
+        tap(&mut c, 3, Hit::Art(ButtonArt::Game));
+        assert_eq!(c.touch.settings.button_art, ButtonArt::Game);
+        std::fs::write(bedrock::folder(&dir).join("up.png"), b"changed").unwrap();
+        tap(&mut c, 4, Hit::Art(ButtonArt::Bedrock));
+        assert_eq!(c.overlay.panel, Some(Panel::Consent));
+        assert_eq!(c.touch.settings.button_art, ButtonArt::Game);
+        // Taps on the world go to the question while it is open.
+        assert_eq!(c.touch(0, 5, (5.0, 5.0), SIZE), None);
         assert!(c.panel_open());
-        let _ = c.ui(size);
-        // Taps on the world go to the panel while it is open.
-        assert_eq!(c.touch(0, 1, (5.0, 5.0), size), None);
-        assert!(c.panel_open());
-        // The link.
-        let eula = find(&mut c, size, |c, p| c.overlay.press(p) == Some(Hit::Eula));
-        assert_eq!(c.touch(0, 2, eula, size).as_deref(), Some(popup::EULA_URL));
-        let no = find(&mut c, size, |c, p| {
-            c.overlay.press(p) == Some(Hit::NoThanks)
-        });
-        c.touch(0, 3, no, size);
+        assert_eq!(tap(&mut c, 6, Hit::Eula).as_deref(), Some(popup::EULA_URL));
+        // "No thanks" keeps what was there.
+        tap(&mut c, 7, Hit::NoThanks);
         assert!(!c.panel_open());
         assert_eq!(c.touch.settings.button_art, ButtonArt::Game);
-        c.update(0.0, size, 2.625);
-        assert!(!c.panel_open(), "asked once");
-        // Saved, and changed later from the settings button.
-        let mut again = Controls::new();
-        again.setup_touch(&dir, None);
-        again.touch_seen = true;
-        again.update(0.0, size, 2.625);
-        assert_eq!(again.touch.settings.button_art, ButtonArt::Game);
-        assert!(!again.panel_open(), "not asked again after a restart");
-        let gear = again
-            .touch
-            .placement(crate::touch::Control::Settings)
-            .center;
-        again.touch(0, 1, (gear[0] * size.0, gear[1] * size.1), size);
-        again.update(0.0, size, 2.625);
-        assert_eq!(again.overlay.panel, Some(Panel::Settings));
-        let bedrock = find(&mut again, size, |c, p| {
-            c.overlay.press(p) == Some(Hit::Art(ButtonArt::Bedrock))
-        });
-        again.touch(0, 2, bedrock, size);
-        // Choosing Bedrock asks the question first.
-        assert_eq!(again.overlay.panel, Some(Panel::Consent));
         let _ = std::fs::remove_dir_all(&dir);
     }
 

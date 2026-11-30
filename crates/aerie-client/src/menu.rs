@@ -6,6 +6,7 @@ use std::time::{Duration, Instant};
 use crate::gfx::UiVertex;
 use crate::platform;
 use crate::setup::Setup;
+use crate::touch::popup;
 use crate::ui::theme::{Color, control, radius, size, space};
 use crate::ui::{Face, Look, Rect, Style, Ui};
 
@@ -32,15 +33,20 @@ pub enum Action {
     CopyCode(String),
     /// The address field was tapped: bring up the keyboard on it.
     EditAddress,
+    /// The answer to "Download Bedrock buttons?": save it, and download them
+    /// when it is yes.
+    BedrockButtons(bool),
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Hit {
     Field,
     Join,
     Retry,
     OpenLink,
     CopyCode,
+    /// The question about Bedrock's buttons.
+    Ask(popup::Hit),
 }
 
 /// The sign-in code and where to use it.
@@ -82,6 +88,10 @@ pub struct Menu {
     pub insets: [f32; 4],
     /// A line kept at the bottom of every screen (the last start was cut short).
     pub notice: Option<String>,
+    /// Bedrock's buttons have not been asked about yet: the question comes
+    /// over the download screen (or the server choice when there was nothing
+    /// to download), on a touch screen, before the world.
+    pub ask_buttons: bool,
     hits: Vec<(Rect, Hit)>,
     opened: Instant,
 }
@@ -108,6 +118,7 @@ impl Menu {
             generation: 0,
             insets: [0.0; 4],
             notice: None,
+            ask_buttons: false,
             hits: Vec::new(),
             opened: Instant::now(),
         }
@@ -159,13 +170,15 @@ impl Menu {
 
     /// Starts the steps again (after a failure); a download resumes.
     pub fn restart(&mut self) {
-        let (address, touch, can_copy, notice) = (
+        let (address, touch, can_copy, notice, ask) = (
             std::mem::take(&mut self.address),
             self.touch,
             self.can_copy,
             self.notice.take(),
+            self.ask_buttons,
         );
         *self = Self::new(Screen::SignIn);
+        self.ask_buttons = ask;
         self.cursor = address.chars().count();
         self.address = address;
         self.touch = touch;
@@ -221,7 +234,16 @@ impl Menu {
         changed
     }
 
+    /// Whether the question about Bedrock's buttons is up (it takes every tap,
+    /// and the world waits for the answer).
+    pub fn asking(&self) -> bool {
+        self.ask_buttons && self.touch && matches!(self.screen, Screen::Download | Screen::Server)
+    }
+
     pub fn enter(&mut self) -> Option<Action> {
+        if self.asking() {
+            return None;
+        }
         match self.screen {
             Screen::Server if !self.address.trim().is_empty() => {
                 Some(Action::Join(self.address.trim().to_owned()))
@@ -233,8 +255,18 @@ impl Menu {
 
     /// A click or a tap at `p` (pixels), as laid out by the last `draw`.
     pub fn press(&mut self, p: (f32, f32)) -> Option<Action> {
-        let hit = self.hits.iter().find(|(r, _)| r.contains(p))?.1.clone();
+        let hit = self.hits.iter().find(|(r, _)| r.contains(p))?.1;
         match hit {
+            Hit::Ask(popup::Hit::Eula) => Some(Action::OpenLink(popup::EULA_URL.to_owned())),
+            Hit::Ask(popup::Hit::Download) => {
+                self.ask_buttons = false;
+                Some(Action::BedrockButtons(true))
+            }
+            Hit::Ask(popup::Hit::NoThanks) => {
+                self.ask_buttons = false;
+                Some(Action::BedrockButtons(false))
+            }
+            Hit::Ask(_) => None,
             Hit::Field => Some(Action::EditAddress),
             Hit::Join => self.enter(),
             Hit::Retry => Some(Action::Retry),
@@ -293,6 +325,9 @@ impl Menu {
             for (i, l) in lines.iter().enumerate() {
                 ui.text_centered(cx, at + i as f32 * ui.line_h(st), st, l);
             }
+        }
+        if self.asking() {
+            popup::ask(&mut ui, Hit::Ask);
         }
         let (verts, hits) = ui.finish();
         self.hits = hits;
@@ -708,5 +743,70 @@ mod tests {
             .unwrap()
             .clone();
         assert_eq!(m.press((r.x + 1.0, r.y + 1.0)), Some(Action::Retry));
+    }
+
+    /// Where `want` was laid out, tapped.
+    fn tap_on(m: &mut Menu, want: Hit) -> Option<Action> {
+        let (r, _) = *m.hits.iter().find(|(_, h)| *h == want).unwrap();
+        m.press((r.x + r.w / 2.0, r.y + r.h / 2.0))
+    }
+
+    #[test]
+    fn the_buttons_question_comes_over_the_download_and_is_answered_once() {
+        let mut m = Menu::new(Screen::SignIn);
+        m.touch = true;
+        m.ask_buttons = true;
+        // Not over the sign-in.
+        assert!(!m.asking());
+        m.apply(Setup::SignedIn("Someone".into()));
+        m.apply(Setup::Progress {
+            done: 5,
+            total: Some(10),
+        });
+        assert!(m.asking());
+        m.draw((2400.0, 1080.0));
+        // Its words and its targets, over the screen.
+        for hit in [popup::Hit::Eula, popup::Hit::Download, popup::Hit::NoThanks] {
+            assert!(m.hits.iter().any(|(_, h)| *h == Hit::Ask(hit)), "{hit:?}");
+        }
+        assert_eq!(m.press((2.0, 2.0)), None, "the screen under it is covered");
+        assert_eq!(
+            tap_on(&mut m, Hit::Ask(popup::Hit::Eula)),
+            Some(Action::OpenLink(popup::EULA_URL.into()))
+        );
+        assert!(m.asking());
+        assert_eq!(
+            tap_on(&mut m, Hit::Ask(popup::Hit::Download)),
+            Some(Action::BedrockButtons(true))
+        );
+        assert!(!m.asking());
+        m.apply(Setup::Unpacking);
+        m.apply(Setup::Ready);
+        m.draw((2400.0, 1080.0));
+        assert!(!m.hits.iter().any(|(_, h)| matches!(h, Hit::Ask(_))));
+    }
+
+    #[test]
+    fn with_the_game_files_already_there_the_server_choice_asks_first() {
+        let mut m = Menu::new(Screen::Server);
+        m.touch = true;
+        m.ask_buttons = true;
+        m.address = "play.example.org".into();
+        m.draw((1080.0, 2160.0));
+        assert!(m.asking());
+        // Joining waits for the answer.
+        assert_eq!(m.enter(), None);
+        assert_eq!(
+            tap_on(&mut m, Hit::Ask(popup::Hit::NoThanks)),
+            Some(Action::BedrockButtons(false))
+        );
+        assert_eq!(m.enter(), Some(Action::Join("play.example.org".into())));
+        // Kept across a retry once answered; a desktop is not asked.
+        m.restart();
+        assert!(!m.ask_buttons);
+        let mut desk = Menu::new(Screen::Server);
+        desk.touch = false;
+        desk.ask_buttons = true;
+        assert!(!desk.asking());
     }
 }
