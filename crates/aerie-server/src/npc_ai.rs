@@ -224,7 +224,10 @@ impl Ai {
     pub fn new(tree: &Value, hitbox: [f64; 6], eye: f32, at: [f64; 3], yaw: f32, seed: u64) -> Ai {
         let mut dice = Dice(seed | 1);
         let brain = Brain::build(tree, &mut dice);
-        let walk = Walk::new(walk_params(tree), hitbox, eye, at, yaw);
+        let mut walk = Walk::new(walk_params(tree), hitbox, eye, at, yaw);
+        let f = |k: &str, d: f64| tree.get(k).and_then(Value::as_f64).unwrap_or(d);
+        walk.knockback_scale = f("KnockbackScale", 1.0).max(0.0);
+        walk.inertia = f("Inertia", 1.0);
         let mut flock_roles: Vec<String> = tree
             .get("FlockAllowedNPC")
             .and_then(Value::as_array)

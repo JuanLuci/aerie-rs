@@ -484,6 +484,8 @@ fn model_facts(ctx: &Ctx, key: &str) -> Result<Option<Value>> {
         "box": a.get("HitBox").filter(|h| h.is_object()).map(boxed),
         "details": details,
         "sets": sets,
+        "mass": a.obj("PhysicsValues").map_or(68.0, |p| p.f64_or("Mass", 68.0)),
+        "drag": a.obj("PhysicsValues").map_or(0.5, |p| p.f64_or("DragCoefficient", 0.5)),
     })))
 }
 

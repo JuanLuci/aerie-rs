@@ -162,6 +162,38 @@ entry likewise, as long as there is one. The attacker's effects'
 `OutgoingDamage` for the cause or a parent then give
 `max(0, (amount + flat) × (1 + percent))`.
 
+### Knockback on creatures
+
+The knockback reaches a creature's body at the tick's damage stage, the
+same vector a player is sent (its horizontal part ×25 without a velocity
+configuration). The body multiplies it by the role's `KnockbackScale`
+(default 1) and, without a configuration, its horizontal part by
+0.18 × 0.242 (the default movement settings' velocity resistance); it is
+added to the body's applied velocities (a `Set` replaces them), each with
+its configuration's resistances or the default ones (0.82 on the ground;
+0.995 in the air, down to 0.96 below speed 10, linearly).
+
+While any applied velocity (or external velocity) runs, the creature is
+pushed, not walked: it cannot steer (body motions that need it wait), its
+move is the sum of the applied velocities plus the external one over the
+tick, a velocity that has gone or is going down loses its vertical part on
+the ground, and the external velocity falls towards the body's terminal
+speed (from the model's mass and drag coefficient, scaled with the model,
+and its box's footprint). The move is a plain physics move: blocks stop
+it, the ground catches it, nothing is climbed. After the move each applied
+velocity decays across by its resistance (ground or air, by where the body
+is after the move) to the power 60/30, and goes once its squared length
+is below 0.001; the external velocity is damped across (0.82 on the
+ground, the air drag in the air, squared) and its parts under 0.1 are
+dropped.
+
+A dead creature keeps its body: it no longer thinks, but it falls and is
+pushed the same way (when not pushed, it stops on the ground and falls
+with its last velocity in the air).
+
+Roles with `UseFixedKnockback` (five in the assets) move differently;
+that is not done.
+
 ### Causes the server starts itself
 
 - **Falls.** Each tick, before it applies what a client reported, the
@@ -290,9 +322,8 @@ player who still carries a broken item is told
 - Wielding (blocking) and its stamina, angled and targeted damage (their
   own calculators, effects and branches), elemental conversion and damage
   attributes; the forks of the blocks a player's swing sweeps.
-- Knockback on creatures (their motion takes no velocity instructions
-  yet); armor of creatures wears, invisibly, on the official server, not
-  here.
+- `UseFixedKnockback` roles' knockback; armor of creatures wears,
+  invisibly, on the official server, not here.
 - The void, drowning, suffocation; creatures' falls.
 - A creature's death interaction; the items it picked up (dropped on
   death with `PickupDropOnDeath`); the role's rule on who may hurt it; the
@@ -304,6 +335,13 @@ player who still carries a broken item is told
 - Creatures' stats are sent only when they change, to those who see them.
 
 ## Checked against the official server
+
+Creature knockback: an iron sword hit on a walking Pig on a flat world
+(the probe's `approach` and `attack` steps): the pig's move per tick after
+the hit (0.07028, 0.06848, 0.03826, 0.01136, 0.00158, then walking again)
+and its 0.01406 rise match the official server to the tick, within the
+official tick-length jitter (about 1e-6). The killing blow's push on a
+dead body is not compared.
 
 The probe script `tools/diff/damage.txt` (a hit by command, a fall, a
 killing blow by command, a respawn) and `tools/diff/damage.py`, which lists

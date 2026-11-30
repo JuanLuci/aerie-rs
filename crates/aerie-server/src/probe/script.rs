@@ -52,6 +52,9 @@ pub enum Step {
     /// A chat line, then a wait for the server's reply.
     Command(String),
     Goto([f64; 3]),
+    /// A movement to this distance from the nearest creature, on the
+    /// probe's side of it, at the creature's height.
+    Approach(f64),
     Look(f32, f32),
     Slot(i32),
     Use([i32; 3], i32),
@@ -150,6 +153,10 @@ pub fn parse_line(text: &str) -> Result<Option<Step>> {
             let v = nums(&w, 3, "goto")?;
             Step::Goto([v[0], v[1], v[2]])
         }
+        "approach" => Step::Approach(match w.first() {
+            Some(_) => nums(&w, 1, "approach")?[0],
+            None => 1.5,
+        }),
         "look" => {
             let v = nums(&w, 2, "look")?;
             Step::Look(v[0], v[1])
@@ -418,6 +425,34 @@ impl Run {
                     if !self.wait(mark, &Wait::Chat(None), WAIT).await {
                         warn!("line {}: no reply to `{t}`", l.number);
                     }
+                }
+                Step::Approach(d) => {
+                    let to = {
+                        let s = self.state.lock().unwrap();
+                        let (_, e) = super::client::nearest(&s, false)
+                            .context("approach: no creature in view")?;
+                        let at = s.position.context("approach: position not known")?;
+                        let (dx, dz) = (at[0] - e.at[0], at[2] - e.at[2]);
+                        let l = (dx * dx + dz * dz).sqrt();
+                        let (ux, uz) = if l > 0.0 {
+                            (dx / l, dz / l)
+                        } else {
+                            (0.0, 1.0)
+                        };
+                        [e.at[0] + ux * d, e.at[1], e.at[2] + uz * d]
+                    };
+                    self.send(packet(
+                        id::CLIENT_MOVEMENT,
+                        &proto::ClientMovement {
+                            absolute_position: Some(proto::Position {
+                                x: to[0],
+                                y: to[1],
+                                z: to[2],
+                            }),
+                            ..Default::default()
+                        },
+                    )?)?;
+                    self.state.lock().unwrap().position = Some(to);
                 }
                 Step::Goto([x, y, z]) => {
                     self.send(packet(
