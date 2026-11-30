@@ -419,6 +419,13 @@ enum ActionKind {
     ReleaseTarget(String),
     /// Stores the sensed position in a slot.
     StorePosition(String),
+    /// Overrides the NPC's attitude towards the sensed entity for a while.
+    OverrideAttitude {
+        attitude: Option<Attitude>,
+        duration: f64,
+    },
+    /// Marks the sensed entity in a slot (clears it without one).
+    SetMarkedTarget(String),
     /// One of weighted actions, picked among those that can run and kept
     /// until it finishes.
     Random {
@@ -940,6 +947,19 @@ impl Builder<'_> {
                 total: 0.0,
                 current: None,
             },
+            "OverrideAttitude" => ActionKind::OverrideAttitude {
+                attitude: v
+                    .get("Attitude")
+                    .and_then(Value::as_str)
+                    .and_then(Attitude::parse),
+                duration: v.get("Duration").and_then(Value::as_f64).unwrap_or(10.0),
+            },
+            "SetMarkedTarget" => ActionKind::SetMarkedTarget(
+                v.get("TargetSlot")
+                    .and_then(Value::as_str)
+                    .unwrap_or("LockedTarget")
+                    .to_owned(),
+            ),
             "StorePosition" => ActionKind::StorePosition(
                 v.get("Slot")
                     .and_then(Value::as_str)
@@ -1845,7 +1865,9 @@ impl Action {
                 }
                 !available.is_empty()
             }
-            ActionKind::JoinFlock | ActionKind::StorePosition(_) => {
+            ActionKind::JoinFlock
+            | ActionKind::StorePosition(_)
+            | ActionKind::OverrideAttitude { .. } => {
                 base && r.info.as_ref().is_some_and(|i| i.position.is_some())
             }
             ActionKind::Unsupported(_) => false,
@@ -1958,6 +1980,18 @@ impl Action {
                 if let Some(p) = r.info.as_ref().and_then(|i| i.position) {
                     r.states.positions.insert(slot.clone(), p);
                 }
+            }
+            ActionKind::OverrideAttitude { attitude, duration } => {
+                if let (Some(t), Some(a)) = (r.info.as_ref().and_then(|i| i.target), *attitude) {
+                    r.states.attitude_overrides.insert(t, (a, *duration));
+                    r.states.attitudes.remove(&t);
+                }
+            }
+            ActionKind::SetMarkedTarget(slot) => {
+                match r.info.as_ref().and_then(|i| i.target) {
+                    Some(t) => r.states.marked.insert(slot.clone(), t),
+                    None => r.states.marked.remove(slot.as_str()),
+                };
             }
             ActionKind::FlockBeacon {
                 message,
@@ -2440,11 +2474,6 @@ impl Brain {
                 }
             }
         }
-        self.states.attitude_clear -= dt;
-        if self.states.attitude_clear <= 0.0 {
-            self.states.attitudes.clear();
-            self.states.attitude_clear = 0.1;
-        }
         self.states.los_ttl -= dt as f32;
         if self.states.los_ttl <= 0.0 {
             self.states.los_ttl = 0.09 + cx.rng.next() as f32 * 0.02;
@@ -2489,9 +2518,27 @@ impl Brain {
     /// Refreshes who the NPC sees (every tick, also while its behaviour is
     /// still locked after spawning).
     pub fn sense(&mut self, dt: f32, world: &dyn World) {
+        self.world_tick(dt);
         let at = world.position();
         self.cache
             .tick(dt, at, &|radius, players| world.near(radius, players));
+    }
+
+    /// The official world support's tick: attitude overrides run out and
+    /// the attitude cache clears every 0.1 s. It runs every tick from the
+    /// tick the creature is made (the spawn lock only holds the behaviour
+    /// back), after the behaviour; run before the next behaviour tick, as
+    /// `sense` does, it is the same.
+    pub fn world_tick(&mut self, dt: f32) {
+        self.states.attitude_overrides.retain(|_, o| {
+            o.1 = (o.1 - dt as f64).max(0.0);
+            o.1 > 0.0
+        });
+        self.states.attitude_clear -= dt as f64;
+        if self.states.attitude_clear <= 0.0 {
+            self.states.attitudes.clear();
+            self.states.attitude_clear = 0.1;
+        }
     }
 
     /// Queues a beacon message for the NPC (kept only when its role listens
@@ -2805,6 +2852,58 @@ mod tests {
         assert_eq!(w.0.0.len(), 1, "closer than MinRange");
     }
 
+    /// SetMarkedTarget marks the sensed entity (and clears the slot without
+    /// one); OverrideAttitude holds an attitude for its duration, counted
+    /// by the world tick.
+    #[test]
+    fn mark_and_override() {
+        struct W;
+        impl World for W {
+            fn near(&self, _r: f64, players: bool) -> Vec<Seen> {
+                if players {
+                    vec![Seen {
+                        id: 7,
+                        player: true,
+                        position: [1.0, 0.0, 0.0],
+                        ..Seen::default()
+                    }]
+                } else {
+                    Vec::new()
+                }
+            }
+            fn entity(&self, id: u64) -> Option<Seen> {
+                self.near(0.0, true).into_iter().find(|s| s.id == id)
+            }
+        }
+        let role = json!({"Instructions": [{"Sensor": {"Type": "Player", "Range": 5},
+            "Actions": [{"Type": "SetMarkedTarget", "TargetSlot": "Hunted"},
+                        {"Type": "OverrideAttitude", "Attitude": "Friendly", "Duration": 0.1}]}]});
+        let mut rng = Fixed(0.0);
+        let mut brain = Brain::build(&role, &mut rng);
+        let env = Flat;
+        let mut walk = Walk::new(Params::default(), PIG, 0.5, [0.0; 3], 0.0);
+        brain.sense(1.0 / 30.0, &W);
+        let (mut body, mut head) = (Steering::default(), Steering::default());
+        let mut cx = Cx {
+            walk: &mut walk,
+            env: &env,
+            leash: [0.0; 3],
+            speed_mult: 1.0,
+            rng: &mut rng,
+            target: None,
+        };
+        brain.tick(1.0 / 30.0, &mut W, &mut cx, &mut body, &mut head);
+        assert_eq!(brain.states.marked.get("Hunted"), Some(&7));
+        assert_eq!(
+            brain.states.attitude_overrides.get(&7).map(|o| o.0),
+            Some(Attitude::Friendly)
+        );
+        for _ in 0..3 {
+            brain.world_tick(1.0 / 30.0);
+        }
+        assert!(brain.states.attitude_overrides.is_empty(), "ran out");
+    }
+
     /// Random actions: the pick walks the runnable actions taking their
     /// weights off a random part of their total.
     #[test]
@@ -3103,6 +3202,9 @@ mod tests {
             .flatten()
             .map(|(k, v)| (k.parse().unwrap(), v.as_f64().unwrap() as f32))
             .collect();
+        // The official creature is made the tick before its first update
+        // (tick 0 here); its world support already ticks then.
+        brain.world_tick(dt);
         for tick in 0..ticks {
             let dt = dts.get(&tick).copied().unwrap_or(dt);
             // The cache refreshes before the players' moves of the tick land.
