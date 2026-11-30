@@ -529,7 +529,83 @@ pub struct Walk {
     horizontal_idle: bool,
     result: Search,
     tmp: Search,
+    /// Velocities applied to the body (knockbacks), each decaying with
+    /// its resistances; while any runs the body is pushed, not walked.
+    pub applied: Vec<Applied>,
+    /// The external velocity (only its fall while pushed here).
+    pub external: [f64; 3],
+    ignore_damping: bool,
+    /// The role's `KnockbackScale`.
+    pub knockback_scale: f64,
+    /// The model's mass and drag coefficient (its terminal speed).
+    pub mass: f64,
+    pub drag: f64,
+    /// The creature is dead (it no longer walks; it falls or is pushed).
+    pub dead: bool,
+    /// The role's `Inertia`.
+    pub inertia: f64,
 }
+
+/// How a velocity applied to a body decays: its resistance per 1/60 s on
+/// the ground and in the air, from `*_max` below the threshold speed to
+/// the plain value at it (linearly with the speed, or its square).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Resistance {
+    pub ground: f32,
+    pub ground_max: f32,
+    pub air: f32,
+    pub air_max: f32,
+    pub threshold: f32,
+    pub squared: bool,
+}
+
+impl Resistance {
+    /// Without a velocity configuration of its own.
+    pub const DEFAULT: Resistance = Resistance {
+        ground: 0.82,
+        ground_max: 0.82,
+        air: 0.995,
+        air_max: 0.96,
+        threshold: 10.0,
+        squared: false,
+    };
+
+    fn at(&self, v: [f64; 3], ground: bool) -> f32 {
+        let (min, max) = if ground {
+            (self.ground, self.ground_max)
+        } else {
+            (self.air, self.air_max)
+        };
+        if max < 0.0 {
+            return min;
+        }
+        let (len, limit) = if self.squared {
+            (dot(v, v) as f32, self.threshold * self.threshold)
+        } else {
+            (len(v) as f32, self.threshold)
+        };
+        if len < limit {
+            let mul = len / limit;
+            min * mul + max * (1.0 - mul)
+        } else {
+            min
+        }
+    }
+}
+
+/// A velocity applied to the body.
+#[derive(Clone, Debug)]
+pub struct Applied {
+    pub velocity: [f64; 3],
+    pub resistance: Resistance,
+    can_clear: bool,
+}
+
+/// The world's ticks per second (the knockback decay assumes it).
+const TPS: f64 = 30.0;
+/// The movement settings' velocity resistance (the scale of a knockback
+/// without a configuration of its own, across).
+const VELOCITY_RESISTANCE: f32 = 0.242;
 
 const UP: [f64; 3] = [0.0, 1.0, 0.0];
 const DOWN: [f64; 3] = [0.0, -1.0, 0.0];
@@ -553,6 +629,26 @@ fn fma(a: [f64; 3], s: f64, b: [f64; 3]) -> [f64; 3] {
 
 fn dot(a: [f64; 3], b: [f64; 3]) -> f64 {
     a[0] * b[0] + a[1] * b[1] + a[2] * b[2]
+}
+
+/// The sign of `v` (0 for 0).
+fn signum(v: f64) -> f64 {
+    if v > 0.0 {
+        1.0
+    } else if v < 0.0 {
+        -1.0
+    } else {
+        v
+    }
+}
+
+/// `v` mapped from one range onto another, clamped to the new one.
+fn to_range(v: f64, from_min: f64, from_max: f64, to_min: f64, to_max: f64) -> f64 {
+    if to_min == to_max || from_min == from_max {
+        return to_min;
+    }
+    let n = (v - from_min) * (to_max - to_min) / (from_max - from_min) + to_min;
+    n.clamp(to_min.min(to_max), to_min.max(to_max))
 }
 
 fn len(a: [f64; 3]) -> f64 {
@@ -704,7 +800,228 @@ impl Walk {
             horizontal_idle: false,
             result: Search::new(),
             tmp: Search::new(),
+            applied: Vec::new(),
+            external: [0.0; 3],
+            ignore_damping: false,
+            knockback_scale: 1.0,
+            mass: 68.0,
+            drag: 0.5,
+            dead: false,
+            inertia: 1.0,
         }
+    }
+
+    /// Whether a velocity pushes the body (it is not walked then).
+    pub fn forced(&self) -> bool {
+        self.external != [0.0; 3] || !self.applied.is_empty()
+    }
+
+    /// Adds a velocity (a knockback): scaled by the role's knockback scale
+    /// and, without a resistance of its own, across by the movement
+    /// settings' scale.
+    pub fn add_velocity(&mut self, v: [f64; 3], resistance: Option<Resistance>) {
+        let mut v = [
+            v[0] * self.knockback_scale,
+            v[1] * self.knockback_scale,
+            v[2] * self.knockback_scale,
+        ];
+        if resistance.is_none() {
+            let across = 0.18000000000000005 * VELOCITY_RESISTANCE as f64;
+            v[0] *= across;
+            v[2] *= across;
+        }
+        self.applied.push(Applied {
+            velocity: v,
+            resistance: resistance.unwrap_or(Resistance::DEFAULT),
+            can_clear: false,
+        });
+        self.ignore_damping = false;
+    }
+
+    /// Replaces every velocity with one (scaled by the role's knockback
+    /// scale).
+    pub fn set_velocity(&mut self, v: [f64; 3], resistance: Option<Resistance>) {
+        let v = [
+            v[0] * self.knockback_scale,
+            v[1] * self.knockback_scale,
+            v[2] * self.knockback_scale,
+        ];
+        self.applied.clear();
+        self.external = [0.0; 3];
+        self.ignore_damping = false;
+        if dot(v, v) != 0.0 {
+            self.applied.push(Applied {
+                velocity: v,
+                resistance: resistance.unwrap_or(Resistance::DEFAULT),
+                can_clear: false,
+            });
+        }
+    }
+
+    /// The fall speed after `dt` under gravity towards the body's terminal
+    /// speed (from its mass, drag and the box's footprint).
+    fn new_fall_speed(&self, dt: f64, fall: f64) -> f64 {
+        let b = self.hitbox;
+        let area = ((b[3] - b[0]) * (b[5] - b[2])).abs();
+        let terminal =
+            -(64.0 * (self.mass * 1000.0) / (0.001225 * (area * 1_000_000.0) * self.drag)).sqrt();
+        let ratio = (fall / terminal).abs();
+        let step = 32.0 * (signum(terminal) - signum(fall) * (ratio * ratio * ratio)) * dt;
+        if fall < terminal && step > 0.0 {
+            (fall + step).min(terminal)
+        } else if fall > terminal && step < 0.0 {
+            (fall + step).max(terminal)
+        } else {
+            fall
+        }
+    }
+
+    /// The pushed body's move (the applied velocities plus the external
+    /// one, which falls).
+    fn push_move(&mut self, dt: f64) -> [f64; 3] {
+        let mut t = self.external;
+        for e in &mut self.applied {
+            if e.velocity[1] + self.external[1] <= 0.0 || e.velocity[1] < 0.0 {
+                e.can_clear = true;
+            }
+            if self.on_ground && e.can_clear {
+                e.velocity[1] = 0.0;
+            }
+            t = add(t, e.velocity);
+        }
+        let mut t = [t[0] * dt, t[1] * dt, t[2] * dt];
+        if !self.on_ground || self.external[1] >= 0.0 || self.external[1].is_nan() {
+            self.external[1] = self.new_fall_speed(dt, self.external[1]);
+        } else if t[1] < 0.0 {
+            t[1] = 0.0;
+            self.external[1] = 0.0;
+        }
+        t
+    }
+
+    /// After the move: the external velocity is damped across (unless
+    /// ignoring damping) and the applied ones decay; spent ones go.
+    fn decay_pushes(&mut self) {
+        if self.external != [0.0; 3] && !self.ignore_damping {
+            if dot(self.external, self.external) >= 1.0000000000000002e-10 {
+                let drag = if self.on_ground {
+                    0.82
+                } else {
+                    let h = (self.external[0] * self.external[0]
+                        + self.external[2] * self.external[2])
+                        .sqrt();
+                    to_range(h, 6.0, 10.0, 0.96f32 as f64, 0.995f32 as f64)
+                };
+                let drag = f64::powf(drag, 60.0 / TPS);
+                self.external[0] *= drag;
+                self.external[2] *= drag;
+                let eps = 0.1f32 as f64;
+                for c in &mut self.external {
+                    if c.abs() <= eps {
+                        *c = 0.0;
+                    }
+                }
+            } else {
+                self.external = [0.0; 3];
+            }
+        }
+        let exponent = 60.0 / TPS;
+        let ground = self.on_ground;
+        for e in &mut self.applied {
+            let r = e.resistance.at(e.velocity, ground);
+            let scale = (r as f64).powf(exponent);
+            e.velocity[0] *= scale;
+            e.velocity[2] *= scale;
+        }
+        self.applied
+            .retain(|e| dot(e.velocity, e.velocity) >= 0.001);
+    }
+
+    /// A move under physics alone (dead or pushed): blocks stop it, the
+    /// ground catches it, nothing is climbed.
+    fn physics_move(&mut self, w: &dyn Env, dt: f64, t: [f64; 3]) -> f64 {
+        self.result.set_collision_and_walkable(collision::SOLID, 13);
+        self.obstructed = false;
+        let old = self.result.set_damage_blocking(false);
+        let mut r = std::mem::take(&mut self.result);
+        r.find(w, None, self.hitbox, self.position, t, false);
+        r.set_damage_blocking(old);
+        let collision = r.first_collision().cloned();
+        let ground_hit = r.collisions.iter().any(|c| c.normal == UP);
+        let (start_slide, end_slide) = if r.sliding {
+            (r.slide_start, r.slide_end)
+        } else {
+            (f64::MAX, f64::MAX)
+        };
+        self.result = r;
+        self.last_valid = self.position;
+        let was_on_ground = self.on_ground;
+        let Some(c) = collision else {
+            self.position = add(self.position, t);
+            self.on_ground = start_slide <= 1.0 && end_slide >= 1.0;
+            if self.on_ground {
+                self.set_kind(Kind::Standing);
+            } else {
+                self.set_kind(Kind::Dropping);
+                if was_on_ground {
+                    self.fall_start_height = self.position[1];
+                    self.fall_speed = 0.0;
+                }
+            }
+            if !self.valid_position(w, self.position) {
+                let (p, scale) = self.bisect(w, self.last_valid, self.position);
+                self.position = p;
+                if scale == 0.0 {
+                    self.obstructed = true;
+                }
+            }
+            self.process_triggers(w);
+            return dt;
+        };
+        let scale = c.start;
+        self.position = c.point;
+        let rest = sub(add(self.last_valid, t), c.point);
+        if rest != [0.0; 3] {
+            let d = dot(rest, c.normal);
+            self.position = add(self.position, fma(rest, -d, c.normal));
+        }
+        let mut scale = scale;
+        if !self.valid_position(w, self.position) {
+            let (p, s) = self.bisect(w, self.last_valid, self.position);
+            self.position = p;
+            scale *= s;
+        }
+        if !self.forced() {
+            if c.normal == UP {
+                self.set_kind(Kind::Standing);
+                if !self.on_ground {
+                    self.on_ground = true;
+                    self.read_ground(w);
+                }
+                self.fall_speed = 0.0;
+            } else if c.normal == DOWN {
+                self.fall_speed = 0.0;
+                self.set_kind(Kind::Dropping);
+            } else {
+                self.obstructed = true;
+                self.set_kind(Kind::Standing);
+            }
+        } else {
+            if self.ignore_damping {
+                self.ignore_damping = false;
+                self.external = [0.0; 3];
+            }
+            if ground_hit {
+                self.on_ground = true;
+                self.fall_speed = 0.0;
+            }
+            self.set_kind(Kind::Dropping);
+            if c.normal == DOWN {
+                self.fall_speed = 0.0;
+            }
+        }
+        self.process_triggers(w);
+        dt * scale
     }
 
     fn set_kind(&mut self, k: Kind) {
@@ -729,10 +1046,10 @@ impl Walk {
         self.on_ground && self.below.is_some() && self.below_solid
     }
 
-    /// Whether the controller may steer (on solid ground; death and
-    /// knockback are not handled here yet).
+    /// Whether the controller may steer: alive, not pushed, on solid
+    /// ground.
     pub fn can_steer(&self) -> bool {
-        self.on_solid_ground()
+        !self.dead && !self.forced() && self.on_solid_ground()
     }
 
     /// Re-reads the ground under the box (after the position changed).
@@ -1373,6 +1690,36 @@ impl Walk {
             self.p.max_vertical_speed
         };
         let max_horizontal = self.maximum_speed();
+        if self.dead && !self.forced() {
+            self.climb_up_distance = 0.0;
+            self.current_climb_forward = 0.0;
+            self.max_climb_forward = 0.0;
+            s.set_yaw(self.yaw);
+            if self.on_ground {
+                s.set_pitch(0.0);
+            } else {
+                s.set_pitch(self.pitch);
+                t = w.velocity();
+            }
+            t[1] = self.new_fall_speed(dt, t[1]);
+            return [t[0] * dt, t[1] * dt, t[2] * dt];
+        }
+        if self.forced() {
+            self.climb_up_distance = 0.0;
+            self.current_climb_forward = 0.0;
+            self.max_climb_forward = 0.0;
+            t = self.push_move(dt);
+            if self.on_ground && self.ignore_damping {
+                let speed = len(self.external) - dt * self.inertia * self.p.acceleration * 5.0;
+                self.external = if speed > 0.0 {
+                    normalize(self.external, speed)
+                } else {
+                    [0.0; 3]
+                };
+            }
+            s.set_yaw(self.yaw);
+            return t;
+        }
         if movement_blocked {
             return t;
         }
@@ -1938,7 +2285,11 @@ impl Walk {
         if !w.could_breathe_cached() {
             self.relaxed |= BREATHE | WADE;
         }
-        self.execute_move(w, dt, t);
+        if self.dead || self.forced() {
+            self.physics_move(w, dt, t);
+        } else {
+            self.execute_move(w, dt, t);
+        }
         if self.obstructed && !self.on_ground {
             self.move_speed = 0.0;
         }
@@ -1968,6 +2319,7 @@ impl Walk {
         self.pitch = 0.0;
         self.roll = 0.0;
         self.head = [head.pitch, head.yaw, head.roll];
+        self.decay_pushes();
     }
 
     /// Updates the movement states from the tick's velocity.
@@ -2330,6 +2682,34 @@ mod tests {
             let mut head = Steering::default();
             w.steer(pen, &mut body, &mut head, DT);
         }
+    }
+
+    /// A knockback without a resistance of its own pushes the body (it
+    /// cannot steer meanwhile) by its velocity scaled across, decaying on
+    /// the ground until it is spent.
+    #[test]
+    fn knockback_pushes_and_decays() {
+        let pen = Pen::floor();
+        let mut w = pig([0.5, 64.0, 0.5]);
+        let mut head = Steering::default();
+        w.steer(&pen, &mut Steering::default(), &mut head, DT);
+        assert!(w.on_ground && w.can_steer());
+        w.add_velocity([0.0, 0.0, 25.0], None);
+        assert!(w.forced() && !w.can_steer());
+        let mut moves = Vec::new();
+        for _ in 0..60 {
+            let z = w.position[2];
+            w.steer(&pen, &mut Steering::default(), &mut head, DT);
+            moves.push(w.position[2] - z);
+            if !w.forced() {
+                break;
+            }
+        }
+        let first = 25.0 * 0.18000000000000005 * (0.242f32 as f64) * DT;
+        assert!((moves[0] - first).abs() < 1.0e-12, "{moves:?}");
+        assert!(moves.windows(2).all(|m| m[1] < m[0]), "{moves:?}");
+        assert!(!w.forced() && moves.len() < 60);
+        assert_eq!(w.position[1], 64.0);
     }
 
     /// On flat ground the NPC walks at its full speed along the steering.

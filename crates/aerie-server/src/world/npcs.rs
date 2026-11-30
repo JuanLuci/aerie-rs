@@ -166,6 +166,7 @@ impl Hub {
                 body.yaw,
                 rand::thread_rng().r#gen(),
             ));
+            (ai.walk.mass, ai.walk.drag) = self.npc_book.physics(&role.model, model.scale);
             // A role with a combat balance asset remembers its targets.
             if let Some(d) = ai
                 .brain
@@ -294,8 +295,10 @@ impl Hub {
                 c.new_for -= dt;
             }
             if let Some(mut ai) = c.ai.take() {
-                // A dead creature no longer thinks (spec 39).
-                if !c.frozen && c.corpse.is_none() {
+                // A dead creature no longer thinks (spec 39), but its body
+                // still falls and is pushed.
+                ai.walk.dead = c.corpse.is_some();
+                if !c.frozen {
                     self.npc_think(g, ground, id, &mut c, &mut ai, dt, updates);
                 }
                 // Damage is sensed once: the official damage data is
@@ -486,7 +489,10 @@ impl Hub {
             leave: false,
             particles: Vec::new(),
         };
-        ai.brain.sense(dt, &seer);
+        let dead = ai.walk.dead;
+        if !dead {
+            ai.brain.sense(dt, &seer);
+        }
         // While still new only the behaviour waits: the body still moves
         // (it falls), as the official steering runs regardless.
         let locked = c.new_for > 0.0;
@@ -496,7 +502,7 @@ impl Hub {
             crate::walk::Steering::default(),
         );
         ai.walk.position = c.position;
-        if !locked {
+        if !locked && !dead {
             let mut cx = crate::motions::Cx {
                 walk: &mut ai.walk,
                 env: &live,
