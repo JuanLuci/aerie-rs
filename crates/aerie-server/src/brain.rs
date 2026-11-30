@@ -169,6 +169,11 @@ pub trait World {
     fn head_pitch(&self) -> f32 {
         0.0
     }
+    /// An entity's stat by name: value, minimum, maximum.
+    fn stat(&self, id: u64, name: &str) -> Option<(f32, f32, f32)> {
+        let _ = (id, name);
+        None
+    }
     /// Whether nothing opaque lies between two points.
     fn line_of_sight(&self, _from: [f64; 3], _to: [f64; 3]) -> bool {
         true
@@ -289,6 +294,10 @@ pub struct States {
     pub beacons: HashMap<String, (Option<u64>, f64, bool)>,
     /// Line of sight results by entity, kept for about 0.1 s.
     pub los: HashMap<u64, bool>,
+    /// Inverse line of sight results (from the entity to the NPC).
+    pub los_back: HashMap<u64, bool>,
+    /// A RecomputePath action ran this tick.
+    pub recompute_path: bool,
     pub los_ttl: f32,
     /// Attitudes by entity, cleared every 0.1 s.
     pub attitudes: HashMap<u64, Attitude>,
@@ -549,6 +558,15 @@ enum SensorKind {
     HasHostileMemory,
     /// Whether it is backing away from a target.
     BackingAway,
+    /// How many entities (players when the groups allow them, NPCs in the
+    /// included and none of the excluded groups) are within a distance
+    /// range: within the count range.
+    Count {
+        count: [i64; 2],
+        range: [f64; 2],
+        include: Vec<String>,
+        exclude: Vec<String>,
+    },
     /// The path finder's state: one of these (any when empty), throttled
     /// for at least this long, the target moved at least this far
     /// (squared).
@@ -649,6 +667,8 @@ enum ActionKind {
     SetMarkedTarget(String),
     /// Remembers the sensed entity as hostile (with a target memory).
     AddToHostileMemory,
+    /// Makes the path finder compute a new path this tick.
+    RecomputePath,
     /// Starts an attack chain (when no attack runs or pauses).
     Attack {
         attack: Option<String>,
@@ -1059,6 +1079,23 @@ impl Builder<'_> {
             }
             "HasHostileTargetMemory" => SensorKind::HasHostileMemory,
             "IsBackingAway" => SensorKind::BackingAway,
+            "Count" => {
+                let list = |k: &str| -> Vec<String> {
+                    v.get(k)
+                        .and_then(Value::as_array)
+                        .into_iter()
+                        .flatten()
+                        .filter_map(|x| x.as_str().map(str::to_owned))
+                        .collect()
+                };
+                let c = range(v.get("Count"), [0.0, i64::MAX as f64]);
+                SensorKind::Count {
+                    count: [c[0] as i64, c[1] as i64],
+                    range: range(v.get("Range"), [0.0, f64::MAX]),
+                    include: list("IncludeGroups"),
+                    exclude: list("ExcludeGroups"),
+                }
+            }
             "Nav" => SensorKind::Nav {
                 states: v
                     .get("NavStates")
@@ -1303,6 +1340,7 @@ impl Builder<'_> {
                 duration: v.get("Duration").and_then(Value::as_f64).unwrap_or(10.0),
             },
             "AddToHostileTargetMemory" => ActionKind::AddToHostileMemory,
+            "RecomputePath" => ActionKind::RecomputePath,
             "Attack" => ActionKind::Attack {
                 attack: v
                     .get("Attack")
@@ -1861,6 +1899,30 @@ impl FilterCx for RunCx<'_, '_> {
             s.position[2],
         )
     }
+    fn me(&mut self) -> [f64; 3] {
+        self.0.world.position()
+    }
+    /// From the target's eyes to the NPC's, cached like the forward test.
+    fn seen_by(&mut self, s: &Seen) -> bool {
+        let r = &mut *self.0;
+        if let Some(&v) = r.states.los_back.get(&s.id) {
+            return v;
+        }
+        let me = r.world.position();
+        let v = if crate::sense::dist2(me, s.position) <= 1.0e-12 {
+            true
+        } else {
+            r.world.line_of_sight(
+                [s.position[0], s.position[1] + s.eye_height, s.position[2]],
+                [me[0], me[1] + r.world.eye_height(), me[2]],
+            )
+        };
+        r.states.los_back.insert(s.id, v);
+        v
+    }
+    fn stat(&mut self, s: &Seen, name: &str) -> Option<(f32, f32, f32)> {
+        self.0.world.stat(s.id, name)
+    }
 }
 
 /// Whether `t` passes `filters`.
@@ -2320,6 +2382,53 @@ impl Sensor {
                 r.states.flags.get(name).copied().unwrap_or(false) == *value
             }
             SensorKind::BackingAway => base && r.world.backing_away(),
+            SensorKind::Count {
+                count,
+                range,
+                include,
+                exclude,
+            } => {
+                if !base {
+                    return false;
+                }
+                // Players count when the groups can hold them.
+                let player = Seen {
+                    player: true,
+                    ..Seen::default()
+                };
+                let players = if include.is_empty() {
+                    exclude.is_empty() || !exclude.iter().any(|g| r.world.in_group(g, &player))
+                } else {
+                    include.iter().any(|g| r.world.in_group(g, &player))
+                };
+                let cache = r.cache;
+                let mut n: i64 = 0;
+                for kind in [true, false] {
+                    if kind && !players {
+                        continue;
+                    }
+                    let limit = count[1] - n + 1;
+                    let mut found = 0;
+                    cache.scan(kind, range[0], range[1], |id| {
+                        let Some(t) = r.world.entity(id) else {
+                            return false;
+                        };
+                        let ok = (include.is_empty()
+                            || include.iter().any(|g| r.world.in_group(g, &t)))
+                            && (exclude.is_empty()
+                                || !exclude.iter().any(|g| r.world.in_group(g, &t)));
+                        if ok {
+                            found += 1;
+                        }
+                        found >= limit
+                    });
+                    n += found;
+                    if kind && n > count[1] {
+                        return false;
+                    }
+                }
+                n >= count[0] && n <= count[1]
+            }
             SensorKind::Nav {
                 states,
                 throttle,
@@ -2686,6 +2795,7 @@ impl Action {
                     aim.clear_solution();
                 }
             }
+            ActionKind::RecomputePath => r.states.recompute_path = true,
             ActionKind::AddToHostileMemory => {
                 if let (Some(m), Some(t)) = (
                     r.states.memory.as_mut(),
@@ -3179,6 +3289,7 @@ impl Brain {
         self.states = states;
         // Before the motions the navigation state is "at goal": only a
         // path-finding motion that runs this tick says otherwise.
+        cx.walk.recompute_path = std::mem::take(&mut self.states.recompute_path);
         cx.walk.nav = crate::walk::nav::AT_GOAL;
         cx.walk.nav_throttle = 0.0;
         cx.walk.nav_delta2 = 0.0;
@@ -3227,6 +3338,7 @@ impl Brain {
         if self.states.los_ttl <= 0.0 {
             self.states.los_ttl = 0.09 + cx.rng.next() as f32 * 0.02;
             self.states.los.clear();
+            self.states.los_back.clear();
         }
         if let Some(n) = self.next_head
             && let Some(h) = &self.nodes[n].head
@@ -4147,6 +4259,8 @@ mod tests {
             attacking: u32,
             /// Head pitch and yaw (from the walk).
             head: (f32, f32),
+            /// Where the player looks (pitch, yaw).
+            player_head: (f32, f32),
         }
         impl World for One {
             fn play_animation(&mut self, slot: &str, a: Option<&str>) {
@@ -4196,6 +4310,7 @@ mod tests {
                     eye_height: self.player_eye,
                     // The player model's hit box height.
                     box_y: [0.0, 1.85],
+                    head: self.player_head,
                     ..Seen::default()
                 })
             }
@@ -4223,6 +4338,7 @@ mod tests {
             nav: (crate::walk::nav::INIT, 0.0, 0.0),
             attacking: 0,
             head: (0.0, 0.0),
+            player_head: (0.0, 0.0),
         };
         let mut rng = Fixed(case["phase"].as_f64().unwrap_or(0.0));
         let mut brain = Brain::build(&role, &mut rng);
@@ -4235,11 +4351,20 @@ mod tests {
         for u in &brain.unsupported {
             println!("unsupported: {u}");
         }
-        let moves: Vec<(i64, [f64; 3])> = case["moves"]
+        // A move may also turn the player's head: [tick, at, [pitch, yaw]].
+        let moves: Vec<(i64, [f64; 3], Option<(f32, f32)>)> = case["moves"]
             .as_array()
             .unwrap()
             .iter()
-            .map(|m| (m[0].as_i64().unwrap(), v3(&m[1])))
+            .map(|m| {
+                let look = m.get(2).and_then(Value::as_array).map(|l| {
+                    (
+                        l[0].as_f64().unwrap_or(0.0) as f32,
+                        l[1].as_f64().unwrap_or(0.0) as f32,
+                    )
+                });
+                (m[0].as_i64().unwrap(), v3(&m[1]), look)
+            })
             .collect();
         let ticks = case["ticks"].as_i64().unwrap();
         let mut lock = role
@@ -4285,9 +4410,12 @@ mod tests {
             let dt = dts.get(&tick).copied().unwrap_or(dt);
             // The cache refreshes before the players' moves of the tick land.
             brain.sense(dt, &w);
-            for (t, at) in &moves {
+            for (t, at, look) in &moves {
                 if *t == tick {
                     w.player = *at;
+                    if let Some(l) = look {
+                        w.player_head = *l;
+                    }
                 }
             }
             let (mut body, mut head) = (Steering::default(), Steering::default());

@@ -362,7 +362,7 @@ impl Find {
             self.force_recompute();
         }
         self.was_steering = false;
-        if self.must_recompute(cx) {
+        if self.must_recompute(cx) || cx.walk.recompute_path {
             self.force_recompute();
         }
         if self.follower.current.is_some() {

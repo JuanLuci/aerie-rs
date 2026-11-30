@@ -389,6 +389,7 @@ impl Hub {
             eye_players: self.eye_height,
             book: &self.npc_book,
             chains: &self.chains,
+            stat_types: &self.stat_types,
             flock: ai.flock,
             leash: ai.leash,
             new_leash: None,
@@ -667,6 +668,8 @@ struct Seer<'a, 'b> {
     book: &'a crate::npc::Book,
     /// The interaction book, to read running attacks.
     chains: &'a crate::chains::Book,
+    /// Stat types, to read entities' stats by name.
+    stat_types: &'a crate::stats::Types,
     flock: Option<u32>,
     leash: [f64; 3],
     new_leash: Option<([f64; 3], (f32, f32))>,
@@ -704,6 +707,7 @@ impl Seer<'_, '_> {
             off_hand: item(crate::inventory::UTILITY, e.utility_slot),
             combat: e.chains.combat_view(self.chains, &self.book.combat_tags),
             box_y: self.book.player_box_y,
+            head: e.look.as_ref().map_or((0.0, 0.0), |l| (l.pitch, l.yaw)),
             ..Default::default()
         })
     }
@@ -733,6 +737,7 @@ impl Seer<'_, '_> {
                 .hitbox
                 .as_ref()
                 .map_or([0.0, 0.0], |h| [h.min_y as f64, h.max_y as f64]),
+            head: (c.look.pitch, c.look.yaw),
             ..Default::default()
         })
     }
@@ -896,6 +901,15 @@ impl crate::brain::World for Seer<'_, '_> {
     }
     fn head_pitch(&self) -> f32 {
         self.head_pitch
+    }
+    fn stat(&self, id: u64, name: &str) -> Option<(f32, f32, f32)> {
+        let i = self.stat_types.index(name)?;
+        let id = id as i32;
+        let s = match self.g.players.get(&id) {
+            Some(e) => &e.stats,
+            None => &self.g.npcs.get(&id)?.stats,
+        };
+        Some((s.get(i)?, s.min(i)?, s.max(i)?))
     }
     fn attitude(
         &self,

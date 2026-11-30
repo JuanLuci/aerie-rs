@@ -489,6 +489,8 @@ pub struct Walk {
     /// and the target's squared move since the last path, as the Nav
     /// sensor reads them.
     pub nav: u8,
+    /// A RecomputePath action asked for a new path this tick.
+    pub recompute_path: bool,
     pub nav_throttle: f64,
     pub nav_delta2: f64,
     fully_rotated: bool,
@@ -663,6 +665,7 @@ impl Walk {
             obstructed: false,
             backing_away: false,
             nav: nav::AT_GOAL,
+            recompute_path: false,
             nav_throttle: 0.0,
             nav_delta2: 0.0,
             fully_rotated: true,

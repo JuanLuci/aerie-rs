@@ -30,6 +30,8 @@ pub struct Seen {
     pub combat: Vec<crate::chains::CombatData>,
     /// Its hit box's height range above its feet (min, max y).
     pub box_y: [f64; 2],
+    /// Where its head faces (pitch, yaw).
+    pub head: (f32, f32),
 }
 
 /// How often the cache is refreshed (seconds).
@@ -221,6 +223,20 @@ pub trait FilterCx {
     fn in_group(&mut self, s: &Seen, group: &str) -> bool;
     /// Whether `s` is within `cone` radians of where the NPC's head faces.
     fn in_view(&mut self, s: &Seen, cone: f32) -> bool;
+    /// The NPC's position.
+    fn me(&mut self) -> [f64; 3] {
+        [0.0; 3]
+    }
+    /// Whether `s` sees the NPC (from its eyes to the NPC's).
+    fn seen_by(&mut self, s: &Seen) -> bool {
+        let _ = s;
+        true
+    }
+    /// A stat of `s` by name: value, minimum and maximum.
+    fn stat(&mut self, s: &Seen, name: &str) -> Option<(f32, f32, f32)> {
+        let _ = (s, name);
+        None
+    }
 }
 
 /// Glob match with `*` and `?`.
@@ -298,6 +314,30 @@ pub enum Filter {
         sequence: String,
         elapsed: [f64; 2],
     },
+    /// The target's hit box height relative to the NPC's feet (plus the
+    /// target's eye height, as the official filter adds it) overlaps the
+    /// range.
+    HeightDifference {
+        range: [f64; 2],
+        eye: bool,
+    },
+    /// The target sees the NPC: in its view sector (or cone) and, when
+    /// tested, a clear line from its eyes.
+    SpotsMe {
+        angle: f32,
+        /// 0 sector, 1 cone, 2 none.
+        test: u8,
+        line_of_sight: bool,
+    },
+    /// A ratio of the target's stats within a range (each stat's value,
+    /// minimum or maximum).
+    Stat {
+        stat: String,
+        target: u8,
+        relative: String,
+        relative_target: u8,
+        range: [f64; 2],
+    },
     /// A filter type not supported yet: never passes.
     Unsupported(String),
 }
@@ -349,6 +389,58 @@ impl Filter {
                 (v.get("ViewSector").and_then(|x| x.as_f64()).unwrap_or(0.0) * std::f64::consts::PI
                     / 180.0) as f32,
             ),
+            "HeightDifference" => Filter::HeightDifference {
+                range: match v.get("HeightDifference").and_then(|r| r.as_array()) {
+                    Some(r) if r.len() == 2 => [
+                        r[0].as_f64().unwrap_or(-f64::MAX),
+                        r[1].as_f64().unwrap_or(f64::MAX),
+                    ],
+                    _ => [-f64::MAX, f64::MAX],
+                },
+                eye: v
+                    .get("UseEyePosition")
+                    .and_then(|e| e.as_bool())
+                    .unwrap_or(true),
+            },
+            "SpotsMe" => Filter::SpotsMe {
+                angle: (v.get("ViewAngle").and_then(|a| a.as_f64()).unwrap_or(90.0) as f32)
+                    * (std::f64::consts::PI / 180.0) as f32,
+                test: match v
+                    .get("ViewTest")
+                    .and_then(|t| t.as_str())
+                    .map(str::to_ascii_uppercase)
+                    .as_deref()
+                {
+                    Some("VIEW_CONE") => 1,
+                    Some("NONE") => 2,
+                    _ => 0,
+                },
+                line_of_sight: v
+                    .get("TestLineOfSight")
+                    .and_then(|e| e.as_bool())
+                    .unwrap_or(true),
+            },
+            "Stat" => {
+                let t = |k: &str| match v.get(k).and_then(|x| x.as_str()) {
+                    Some("Min") => 1,
+                    Some("Max") => 2,
+                    _ => 0,
+                };
+                let s = |k: &str| v.get(k).and_then(|x| x.as_str()).unwrap_or("").to_owned();
+                Filter::Stat {
+                    stat: s("Stat"),
+                    target: t("StatTarget"),
+                    relative: s("RelativeTo"),
+                    relative_target: t("RelativeToTarget"),
+                    range: match v.get("ValueRange").and_then(|r| r.as_array()) {
+                        Some(r) if r.len() == 2 => [
+                            r[0].as_f64().unwrap_or(0.0),
+                            r[1].as_f64().unwrap_or(f64::MAX),
+                        ],
+                        _ => [0.0, f64::MAX],
+                    },
+                }
+            }
             "Combat" => Filter::Combat {
                 mode: v
                     .get("Mode")
@@ -424,6 +516,8 @@ impl Filter {
             Filter::ViewSector(_) | Filter::ItemInHand { .. } => 300,
             Filter::Attitude(_) | Filter::MovementState(_) => 0,
             Filter::Flock(_) | Filter::Combat { .. } => 100,
+            Filter::HeightDifference { .. } | Filter::Stat { .. } => 200,
+            Filter::SpotsMe { .. } => 400,
             Filter::Unsupported(_) => 0,
         }
     }
@@ -441,6 +535,63 @@ impl Filter {
                     && (exclude.is_empty() || !exclude.iter().any(|g| cx.in_group(s, g)))
             }
             Filter::ViewSector(cone) => *cone == 0.0 || cx.in_view(s, *cone),
+            Filter::HeightDifference { range, eye } => {
+                let me = cx.me();
+                let pos = me[1] + if *eye { s.eye_height } else { 0.0 };
+                let (lo, hi) = (s.position[1] + s.box_y[0], s.position[1] + s.box_y[1]);
+                lo - pos < range[1] && hi - pos > range[0]
+            }
+            Filter::SpotsMe {
+                angle,
+                test,
+                line_of_sight,
+            } => {
+                let me = cx.me();
+                let seen = match test {
+                    0 => {
+                        in_view_sector(s.position[0], s.position[2], s.head.1, *angle, me[0], me[2])
+                    }
+                    1 => {
+                        let cos = crate::trig::cos(*angle / 2.0);
+                        if cos >= 1.0 {
+                            true
+                        } else {
+                            let v = crate::trig::direction(s.head.0, s.head.1);
+                            let l = (v[0] * v[0] + v[1] * v[1] + v[2] * v[2]).sqrt();
+                            let o = [
+                                me[0] - s.position[0],
+                                me[1] - s.position[1],
+                                me[2] - s.position[2],
+                            ];
+                            let len = (o[0] * o[0] + o[1] * o[1] + o[2] * o[2]).sqrt();
+                            len < 1.0e-6
+                                || (v[0] * o[0] + v[1] * o[1] + v[2] * o[2]) / l > cos as f64 * len
+                        }
+                    }
+                    _ => false,
+                };
+                seen && (!*line_of_sight || cx.seen_by(s))
+            }
+            Filter::Stat {
+                stat,
+                target,
+                relative,
+                relative_target,
+                range,
+            } => {
+                let pick = |v: (f32, f32, f32), t: u8| match t {
+                    1 => v.1,
+                    2 => v.2,
+                    _ => v.0,
+                };
+                match (cx.stat(s, stat), cx.stat(s, relative)) {
+                    (Some(a), Some(b)) => {
+                        let r = (pick(a, *target) / pick(b, *relative_target)) as f64;
+                        r >= range[0] && r <= range[1]
+                    }
+                    _ => false,
+                }
+            }
             Filter::Combat {
                 mode,
                 sequence,
