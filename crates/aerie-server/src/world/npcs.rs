@@ -505,8 +505,20 @@ impl Hub {
                 rng: &mut ai.dice,
                 target: None,
             };
+            let was = (ai.brain.states.main.clone(), ai.brain.states.sub.clone());
             ai.brain
                 .tick(dt as f64, &mut seer, &mut cx, &mut body, &mut head);
+            let st = &ai.brain.states;
+            if (&st.main, &st.sub) != (&was.0, &was.1) {
+                tracing::debug!(
+                    "npc {id} age {}: state {}.{} → {}.{}",
+                    c.age,
+                    was.0,
+                    was.1,
+                    st.main,
+                    st.sub
+                );
+            }
         }
         let from = ai.walk.position;
         ai.walk.steer(&live, &mut body, &mut head, dt as f64);

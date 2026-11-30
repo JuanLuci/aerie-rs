@@ -514,6 +514,10 @@ pub struct Sensor {
     triggered: bool,
     kind: SensorKind,
     pub info: Info,
+    /// And, Or, Not: the target slot cleared when the sensor fails
+    /// (`AutoUnlockTargetSlot`); Not: the slot whose entity it reports when
+    /// it matches (`UseTargetSlot`).
+    slots: Option<Box<(Option<String>, Option<String>)>>,
 }
 
 #[derive(Clone, Debug)]
@@ -946,6 +950,7 @@ impl Builder<'_> {
                 triggered: false,
                 kind: SensorKind::Any,
                 info: Info::default(),
+                slots: None,
             };
         };
         let ty = v.get("Type").and_then(Value::as_str).unwrap_or("");
@@ -1216,11 +1221,17 @@ impl Builder<'_> {
             },
             other => SensorKind::Unsupported(self.note("sensor", other)),
         };
+        let slot = |k: &str| v.get(k).and_then(Value::as_str).map(str::to_owned);
+        let slots = matches!(ty, "And" | "Or" | "Not")
+            .then(|| (slot("AutoUnlockTargetSlot"), slot("UseTargetSlot")))
+            .filter(|s| s.0.is_some() || s.1.is_some())
+            .map(Box::new);
         Sensor {
             once: b(v, "Once", false),
             triggered: false,
             kind,
             info: Info::default(),
+            slots,
         }
     }
 
@@ -1635,6 +1646,7 @@ impl Brain {
                 triggered: false,
                 kind: SensorKind::Any,
                 info: Info::default(),
+                slots: None,
             },
             children,
             body: None,
@@ -2236,31 +2248,68 @@ impl Sensor {
         }
     }
 
+    /// Clears the auto-unlock slot of a composite sensor that failed.
+    fn unlock(&self, r: &mut Run) {
+        if let Some(slot) = self.slots.as_ref().and_then(|b| b.0.as_deref()) {
+            r.states.marked.remove(slot);
+        }
+    }
+
     fn matches(&mut self, r: &mut Run) -> bool {
         let base = !self.once || !self.triggered;
         match &mut self.kind {
             SensorKind::Any => base,
-            SensorKind::Not(s) => base && !s.matches(r),
-            SensorKind::And(list) => {
-                if !base || list.is_empty() {
-                    return false;
+            // Composite sensors report the first matching inner sensor's
+            // position (And, Or), or the entity of their used slot (Not);
+            // failing, they clear their auto-unlock slot.
+            SensorKind::Not(s) => {
+                let ok = base && !s.matches(r);
+                self.info = Info::default();
+                if ok {
+                    let used = self.slots.as_ref().and_then(|b| b.1.as_deref());
+                    let t = used.and_then(|u| r.states.marked.get(u).copied());
+                    self.info.target = t;
+                    self.info.position = t.and_then(|id| r.world.entity(id)).map(|e| e.position);
+                } else {
+                    self.unlock(r);
                 }
-                for s in list.iter_mut() {
-                    if !s.matches(r) {
-                        return false;
+                ok
+            }
+            SensorKind::And(list) => {
+                self.info = Info::default();
+                let mut ok = base && !list.is_empty();
+                if ok {
+                    for s in list.iter_mut() {
+                        if !s.matches(r) {
+                            ok = false;
+                            break;
+                        }
+                        if self.info.position.is_none() && s.info.position.is_some() {
+                            self.info = s.info.clone();
+                        }
                     }
                 }
-                true
+                if !ok {
+                    self.info = Info::default();
+                    self.unlock(r);
+                }
+                ok
             }
             SensorKind::Or(list) => {
-                if !base {
-                    return false;
-                }
+                self.info = Info::default();
                 let mut any = false;
-                for s in list.iter_mut() {
-                    if s.matches(r) {
-                        any = true;
+                if base {
+                    for s in list.iter_mut() {
+                        if s.matches(r) {
+                            any = true;
+                            if self.info.position.is_none() && s.info.position.is_some() {
+                                self.info = s.info.clone();
+                            }
+                        }
                     }
+                }
+                if !any {
+                    self.unlock(r);
                 }
                 any
             }
@@ -3807,6 +3856,59 @@ mod tests {
         assert_eq!(log.0, vec!["Status:Laydown"]);
         step(&mut brain, &mut log, &mut walk);
         assert!(matches!(brain.body_motion(), Some(Body::Nothing)));
+    }
+
+    /// An And reports the first inner sensor with a position (a Not has
+    /// none), so SetMarkedTarget marks the mob an inner Or sensed.
+    #[test]
+    fn composite_sensors_pass_their_match_on() {
+        struct W(Seen);
+        impl World for W {
+            fn near(&self, _r: f64, players: bool) -> Vec<Seen> {
+                if players {
+                    vec![self.0.clone()]
+                } else {
+                    Vec::new()
+                }
+            }
+            fn entity(&self, id: u64) -> Option<Seen> {
+                (id == self.0.id).then(|| self.0.clone())
+            }
+        }
+        let role = json!({"Instructions": [
+            {"Continue": true, "Sensor": {"Type": "Target"},
+             "Actions": [{"Type": "SetFlag", "Name": "Marked"}]},
+            {"Sensor": {"Type": "And", "Sensors": [
+                {"Type": "Not", "Sensor": {"Type": "Target", "Range": 1}},
+                {"Type": "Or", "Sensors": [
+                    {"Type": "State", "State": "Nowhere"},
+                    {"Type": "Player", "Range": 10}]}]},
+             "Actions": [{"Type": "SetMarkedTarget", "TargetSlot": "LockedTarget"}]}]});
+        let mut rng = Fixed(0.0);
+        let mut brain = Brain::build(&role, &mut rng);
+        let mut w = W(Seen {
+            id: 7,
+            position: [5.0, 0.0, 0.0],
+            player: true,
+            ..Seen::default()
+        });
+        let env = Flat;
+        let mut walk = Walk::new(Params::default(), PIG, 0.5, [0.0; 3], 0.0);
+        for _ in 0..2 {
+            brain.sense(1.0 / 30.0, &w);
+            let (mut body, mut head) = (Steering::default(), Steering::default());
+            let mut cx = Cx {
+                walk: &mut walk,
+                env: &env,
+                leash: [0.0; 3],
+                speed_mult: 1.0,
+                target: None,
+                rng: &mut rng,
+            };
+            brain.tick(1.0 / 30.0, &mut w, &mut cx, &mut body, &mut head);
+        }
+        assert_eq!(brain.states.marked.get("LockedTarget"), Some(&7));
+        assert!(brain.states.flags.get("Marked").copied().unwrap_or(false));
     }
 
     /// SetStat runs only on a stat the NPC has, LeaveFlock only in a flock;
