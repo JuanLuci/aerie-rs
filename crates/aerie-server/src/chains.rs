@@ -1037,6 +1037,8 @@ pub struct Ctx {
     pub hit_detail: Option<String>,
     /// An inventory move that waits for the chain's slot change.
     pub moved: Option<Move>,
+    /// A creature's role: its interaction variables replace the item's.
+    pub role: Option<String>,
 }
 
 /// An item move between two slots: (section, slot), a quantity, (section,
@@ -1624,6 +1626,11 @@ impl Manager {
         }
     }
 
+    /// Whether a chain is running or about to start.
+    pub fn has_chains(&self) -> bool {
+        !self.chains.is_empty() || !self.starting.is_empty()
+    }
+
     pub fn is_idle(&self) -> bool {
         self.chains.is_empty()
             && self.queue.is_empty()
@@ -1643,6 +1650,14 @@ impl Manager {
     ) {
         let mut chain = Chain::new(ty, ctx, data, root);
         chain.requires_client = book.root(root).is_some_and(|r| r.needs_remote);
+        self.starting.push(chain);
+    }
+
+    /// A chain of an entity with no client (a creature): the server runs
+    /// every step itself, never waiting for a client.
+    pub fn start_local(&mut self, ty: IT, ctx: Ctx, root: i32, data: p::InteractionChainData) {
+        let mut chain = Chain::new(ty, ctx, data, root);
+        chain.requires_client = false;
         self.starting.push(chain);
     }
 
@@ -2517,7 +2532,8 @@ impl Manager {
             Op::Run { inter, .. } => book.inter_at(*inter).map_or(W::NONE, Self::waits),
             Op::Jump(_) => W::NONE,
         };
-        if wait == W::CLIENT && chain.entries[e].client.is_none() {
+        // A chain no client runs (a creature's) never waits for one.
+        if wait == W::CLIENT && chain.requires_client && chain.entries[e].client.is_none() {
             if host.waiting_for_client() {
                 return Ok(None);
             }
@@ -2642,6 +2658,10 @@ impl Manager {
         }
         let (fork_id, key) = chain.next_fork_id(e);
         let mut f = Chain::new(ty, ctx, data, root);
+        // A creature's forks run without a client too.
+        if !chain.requires_client && chain.ctx.role.is_some() {
+            f.requires_client = false;
+        }
         f.fork_id = Some(fork_id);
         f.base_fork = Some(key);
         f.id = chain.id;
@@ -2856,14 +2876,19 @@ impl Manager {
                 if failed(state(chain)) || !first {
                     return;
                 }
-                let next = chain
-                    .ctx
-                    .original
-                    .as_ref()
-                    .and_then(|k| book.items.get(k))
-                    .and_then(|i| i.vars.get(var))
-                    .copied()
-                    .or((*default != NONE).then_some(*default));
+                // A creature's role variables (inline roots named after
+                // the role), else the item's, else the default.
+                let next = match &chain.ctx.role {
+                    Some(role) => book.root_named(&format!("*{role}_{var}")),
+                    None => chain
+                        .ctx
+                        .original
+                        .as_ref()
+                        .and_then(|k| book.items.get(k))
+                        .and_then(|i| i.vars.get(var))
+                        .copied(),
+                }
+                .or((*default != NONE).then_some(*default));
                 match next {
                     Some(r) => {
                         set(chain, St::FINISHED);

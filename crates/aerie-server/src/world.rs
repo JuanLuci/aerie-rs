@@ -17,6 +17,7 @@ use crate::messages::Msg;
 mod admin;
 mod diagram;
 mod hurt;
+mod npc_chains;
 mod npcs;
 mod tier;
 mod time;
@@ -8411,6 +8412,7 @@ impl Hub {
             // updates go out after.
             hub.effects_step(g, dt);
             hub.chains_step(g, ground, dt, out);
+            hub.npc_chains_step(g, ground, dt, out);
             hub.hurt_step(g, dt, out);
             hub.effects_updates(g);
             let todo = std::mem::take(&mut g.ticking);
