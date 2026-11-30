@@ -393,6 +393,13 @@ fn read(roles: &BTreeMap<String, Value>, key: &str, ui: &[String]) -> Option<(Va
         "invulnerable": flag("Invulnerable"),
         "death": match at("DeathInteraction") { Some(V::S(s)) => Some(s), _ => None },
         "names": strings(at("DisplayNames")),
+        // What it leaves when it dies (spec 39): its drop list, how long
+        // its corpse stays, whether the drops come at once, the particles
+        // of its corpse's removal ("" for none).
+        "drops": match at("DropList") { Some(V::S(s)) if !s.is_empty() => Some(s), _ => None },
+        "corpse": num("DeathAnimationTime", 1.5),
+        "drop_now": flag("DropDeathItemsInstantly"),
+        "particles": match at("DeathParticles") { Some(V::S(s)) => s, _ => "Effect_Death".into() },
     });
     Some((j, model))
 }
