@@ -459,6 +459,9 @@ pub struct Walk {
     previous_kind: Kind,
     last_states_kind: Option<Kind>,
     pub obstructed: bool,
+    /// Backing away from (or strafing around) a target (a role flag the
+    /// IsBackingAway sensor reads).
+    pub backing_away: bool,
     fully_rotated: bool,
     current_relative_speed: f64,
     fall_start_height: f64,
@@ -629,6 +632,7 @@ impl Walk {
             previous_kind: Kind::Standing,
             last_states_kind: None,
             obstructed: false,
+            backing_away: false,
             fully_rotated: true,
             current_relative_speed: 0.0,
             fall_start_height: 0.0,

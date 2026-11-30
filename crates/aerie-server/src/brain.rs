@@ -75,6 +75,10 @@ pub trait World {
     fn executing_attack(&self) -> bool {
         false
     }
+    /// Whether it is backing away from (or strafing around) a target.
+    fn backing_away(&self) -> bool {
+        false
+    }
     /// Starts an attack: the named root interaction (else the held
     /// weapon's of the type), charging for `charge_for` seconds, then no
     /// new attack for `pause` seconds.
@@ -495,6 +499,8 @@ enum SensorKind {
     },
     /// Whether the NPC remembers any hostile.
     HasHostileMemory,
+    /// Whether it is backing away from a target.
+    BackingAway,
     /// Damage taken since the last tick: combat (from an attacker, marked
     /// in a slot) or by cause.
     Damage {
@@ -982,6 +988,7 @@ impl Builder<'_> {
                 SensorKind::SelfSensor { flock }
             }
             "HasHostileTargetMemory" => SensorKind::HasHostileMemory,
+            "IsBackingAway" => SensorKind::BackingAway,
             "Damage" => SensorKind::Damage {
                 combat: b(v, "Combat", true),
                 friendly: b(v, "Friendly", false),
@@ -2196,6 +2203,7 @@ impl Sensor {
             SensorKind::Flag { name, value } => {
                 r.states.flags.get(name).copied().unwrap_or(false) == *value
             }
+            SensorKind::BackingAway => base && r.world.backing_away(),
             SensorKind::HasHostileMemory => {
                 base && r
                     .states
