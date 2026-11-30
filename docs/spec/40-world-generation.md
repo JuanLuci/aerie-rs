@@ -278,6 +278,60 @@ last slot down) filled with the block columns in the order of a first such
 table, then the columns holding only entities; within a column, upwards.
 Spawning goes at most 10 deep.
 
+### Surface prefabs
+
+A biome's `Prefabs.Entries` (an array there gives an empty list) each
+name prefab keys (`Prefab`, a key or a list, with `Weight`s shared evenly
+by the files a key names; one file is taken without a draw) and a
+`Pattern`: a grid of jittered points (`GridGenerator`; an offset moves the
+points), `NoiseMask`, `HeightThreshold`, `Parent` blocks, `Rotations`,
+`Displacement` (a range picked by a hash of the column), `FitHeightmap`,
+`OnWater`, `DeepSearch`, `Submerge`, `MaxSize` (5), `ExclusionRadius`,
+`BaseChecks`, `Mask` (a block mask as caves use) and `Category` (a
+priority from `PrefabCategories.json`; the assets have none, so every
+pattern has the lowest).
+
+Per chunk, after the caves:
+
+1. The biomes that may reach it: those of the columns within 5 of the
+   chunk, plus, on a sweep every 8 blocks further out (by the largest
+   `MaxSize` of all zones), the tile biome found there and the custom
+   biomes that may replace it, when the point is within that zone's own
+   largest `MaxSize` of the chunk. Biomes with a `Prefabs` list only, in
+   id order.
+2. Per biome, per entry (numbered from 1), a seed hashed from the world
+   seed, the biome id and the entry number; the pattern's points over the
+   chunk widened by the largest side of the entry's prefabs (their
+   spawned prefabs included).
+3. Per point (floored), a random sequence seeded by a hash of that seed and
+   the point; in order: the noise mask; the exclusion around unique
+   prefabs of a higher category; the biome at the point must be this one;
+   the weighted prefab draw; the turn (a draw among `Rotations`, or the
+   four turns, always); the height: the ground, or with `DeepSearch` the
+   highest solid row the pattern's curve allows, or on water the highest
+   water level (with `DeepSearch`, the first water entry whose level
+   passes the height rule, drawing), plus the displacement; the height rule
+   at that row (drawing when between 0 and 1); the parent blocks: the
+   biome's covers are drawn as block population would (density, mask,
+   height rule, part), and the first part sunk into the ground (offset
+   −1) must be a parent, then the top block of the first active dynamic
+   layer (else the filling) must be one; the base checks (the first one
+   whose size the prefab reaches: the ground at four points around the
+   middle of the turned base, at the base scale, must not be lower than
+   the prefab's bottom minus the tolerance; a half side of 3 or less is
+   not checked).
+4. A candidate of a category above the lowest present removes the lower
+   ones whose turned boxes it overlaps.
+5. The others are pasted in order, when the horizontal bounds of the
+   prefab and everything it may spawn, turned, reach the chunk: priority 9
+   (41 when `Submerge`), the pattern's mask and ground following, the
+   random sequence seeded by a hash of the position, and spawners that
+   inherit the height condition spawn only where the pattern's height
+   rule passes there.
+
+A prefab's horizontal bounds count the columns that hold only entities
+too.
+
 ## In Aerie
 
 `crates/aerie-server/src/worldgen/`:
@@ -295,6 +349,8 @@ Spawning goes at most 10 deep.
 - `caves.rs`: cave types and nodes, growing caves, carving them.
 - `prefabs.rs`: the prefab store (key resolution, files, block
   migrations), quarter turns and pasting.
+- `placement.rs`: the biomes' surface prefabs (patterns, candidates,
+  pasting).
 - `capture.rs`: reads the terrain of a probe capture, for comparisons.
 
 The generator is not yet used for the world players see (spec 08's terrain
@@ -308,6 +364,7 @@ aerie-server worldgen --assets Assets.zip --seed SEED caves CAPTURE CX CZ
 aerie-server worldgen --assets Assets.zip --seed SEED compare CAPTURE
 aerie-server worldgen --assets Assets.zip prefabs KEY...
 aerie-server worldgen --assets Assets.zip --seed SEED paste CX CZ 'KEY,TURN,X,Y,Z,FIT;...'
+aerie-server worldgen --assets Assets.zip --seed SEED surface CAPTURE CX,CZ... [TYPES]
 aerie-server worldgen --assets Assets.zip captured CAPTURE CX CZ
 aerie-server worldgen noise < lines      # noise KIND SEED X Y [Z] per line
 ```
@@ -318,7 +375,9 @@ every column of a capture's chunks, the height and the official blocks at
 and above it. `blocks` prints a chunk after block population, one line per
 column as runs `from-to=Block[@rotation][+Fluid]`; `caves` prints it
 with the caves carved too (the capture gives block properties: what light
-passes through, what needs support); `captured` prints a captured chunk the
+passes through, what needs support); `surface` prints chunks after the
+caves (only the listed `zone#index` types, if given) and the biomes'
+surface prefabs; `captured` prints a captured chunk the
 same way; `compare` counts equal and different cells
 over every complete chunk of a capture and lists the most frequent
 differences.
@@ -333,11 +392,8 @@ In the order they will be done, each compared block for block:
    skipped for now, about 94 of 229), and the prefabs caves place
    (stalactites, crystals, ores in some caves).
 2. Prefab placement: blocks placed by chance (no prefab uses them yet);
-   the surface prefabs of the biomes (patterns, heights, base
-   checks, priorities between categories), the unique prefabs (the spawn),
-   and the prefab-piece caves.
-   Prefabs (trees, rocks, ruins) and unique prefabs (the spawn); spawn
-   point.
+   the unique prefabs (the spawn), the exclusion of surface prefabs
+   around them, and the spawn point; the prefab-piece caves.
 3. Water and other fluids (after caves and prefabs: they fill what is
    still open below each biome's water level).
 4. Tints and environments.
@@ -399,3 +455,17 @@ each, picked at random among prefabs holding spawner blocks: cave nodes,
 dungeon rooms, ruins; random positions, turns, ground following) give
 every cell equal to the official paste; they changed up to all 1,024
 columns of a chunk.
+
+Surface prefabs: 676 chunks at random positions at least 1,500 blocks
+from the unique zones (seeds −4084405, 12345 and 752969067, within
+8,000 to 16,000 blocks of the origin, all zones), plus the 72 chunks
+around eight shipwrecks (submerged prefabs, seed −4084405), each after
+block population and the 135 cave types above, then the official prefab
+placement: every cell equal in 747 of the 748 chunks; the other differs
+in one cell left by the caves (a cave cover), not by prefabs. The
+prefabs changed 100,008 columns. Over 200 of those chunks, the prefabs
+pasted came from patterns with block masks (1,244), parent blocks (1,049,
+and 524 candidates refused by them), deep searches (477), displacements
+(447), water levels (218), ground following (41), fixed rotations (24)
+and spawners (14). No pattern of the assets has base checks or a
+category.

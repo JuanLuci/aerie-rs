@@ -277,7 +277,7 @@ impl Stack {
         Ok(Stack { entries })
     }
 
-    fn reps(&self, i: usize, seed: i32, x: i32, z: i32) -> i32 {
+    pub fn reps(&self, i: usize, seed: i32, x: i32, z: i32) -> i32 {
         floor(self.entries[i].1.get(seed, x, z))
     }
 }
@@ -296,7 +296,7 @@ pub struct Layer {
 }
 
 impl Layer {
-    fn active(&self, seed: i32, x: i32, z: i32) -> Option<&LayerEntry> {
+    pub fn active(&self, seed: i32, x: i32, z: i32) -> Option<&LayerEntry> {
         if !self.mask.test(seed, x, z) {
             return None;
         }
@@ -418,7 +418,7 @@ impl Cover {
         })
     }
 
-    fn pick(&self, rng: &mut Lcg) -> (Cell, i32) {
+    pub fn pick(&self, rng: &mut Lcg) -> (Cell, i32) {
         if self.parts.len() == 1 {
             return (self.parts[0].0, self.parts[0].1);
         }
@@ -433,11 +433,11 @@ impl Cover {
         (p.0, p.1)
     }
 
-    fn column_ok(&self, rng: &mut Lcg, seed: i32, x: i32, z: i32) -> bool {
+    pub fn column_ok(&self, rng: &mut Lcg, seed: i32, x: i32, z: i32) -> bool {
         rng.next_double() < self.density && self.mask.test(seed, x, z)
     }
 
-    fn height_ok(&self, rng: &mut Lcg, seed: i32, x: i32, z: i32, y: i32) -> bool {
+    pub fn height_ok(&self, rng: &mut Lcg, seed: i32, x: i32, z: i32, y: i32) -> bool {
         let Some(c) = &self.height else {
             return true;
         };

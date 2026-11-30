@@ -338,7 +338,7 @@ fn height_ok(c: &Option<Curve>, seed: i32, x: i32, y: i32, z: i32) -> bool {
 
 /// The block mask of a cave type: which blocks it may replace, by what it
 /// puts there.
-struct BlockMask {
+pub struct BlockMask {
     default: MaskRule,
     /// Rules by what is put (base name, fluid).
     specific: Vec<((String, u16), MaskRule)>,
@@ -428,6 +428,29 @@ impl MaskRule {
 }
 
 impl BlockMask {
+    /// Reads a block mask: `Default` rules and rules `Specific` to what is
+    /// put.
+    pub fn read(m: &Node) -> Result<BlockMask> {
+        let default = match m.get("Default")? {
+            Some(d) => MaskRule::read(&d.array()?)?,
+            None => BlockMask::allow().default,
+        };
+        let mut specific = Vec::new();
+        if let Some(sp) = m.get("Specific")? {
+            for s in sp.array()? {
+                let s = Node::new(m.src, &s)?;
+                let rule_v = s.req("Rule")?.array()?;
+                for c in parse_cells(&s.req("Block")?.v)? {
+                    specific.push((
+                        (super::blocks::block_name(c.block), c.fluid),
+                        MaskRule::read(&rule_v)?,
+                    ));
+                }
+            }
+        }
+        Ok(BlockMask { default, specific })
+    }
+
     fn allow() -> BlockMask {
         BlockMask {
             default: MaskRule {
@@ -438,7 +461,7 @@ impl BlockMask {
         }
     }
 
-    fn replaces(&self, cur: Cell, next: Cell) -> bool {
+    pub fn replaces(&self, cur: Cell, next: Cell) -> bool {
         self.specific
             .iter()
             .find(|((n, f), _)| *f == next.fluid && is_variant(next.block, n))
@@ -827,26 +850,7 @@ fn read_type(
     }
     let mask = match t.get("BlockMask")? {
         None => BlockMask::allow(),
-        Some(m) => {
-            let default = match m.get("Default")? {
-                Some(d) => MaskRule::read(&d.array()?)?,
-                None => BlockMask::allow().default,
-            };
-            let mut specific = Vec::new();
-            if let Some(sp) = m.get("Specific")? {
-                for s in sp.array()? {
-                    let s = Node::new(src, &s)?;
-                    let rule_v = s.req("Rule")?.array()?;
-                    for c in parse_cells(&s.req("Block")?.v)? {
-                        specific.push((
-                            (super::blocks::block_name(c.block), c.fluid),
-                            MaskRule::read(&rule_v)?,
-                        ));
-                    }
-                }
-            }
-            BlockMask { default, specific }
-        }
+        Some(m) => BlockMask::read(&m)?,
     };
     let map = Mask::read(seed, t.get("NoiseMask")?.as_ref())?;
     let height = match t.get("HeightThreshold")? {

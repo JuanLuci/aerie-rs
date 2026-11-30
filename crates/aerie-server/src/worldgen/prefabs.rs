@@ -309,9 +309,11 @@ impl Prefab {
                 super::java::floor(pos["Z"].as_f64().unwrap_or(0.0) - anchor[2] as f64) & 0xFFFF;
             entity_cols.insert(pack(ex, ez));
         }
+        let mut entity_only = Vec::new();
         for k in entity_cols.order() {
             if !col_order.contains(&k) {
                 built.insert(k);
+                entity_only.push(unpack(k));
             }
         }
         let mut children = Vec::new();
@@ -334,7 +336,14 @@ impl Prefab {
                 max[i] = max[i].max(v);
             }
         }
-        if cells.is_empty() {
+        // Columns holding only entities widen the horizontal bounds.
+        for &(x, z) in &entity_only {
+            min[0] = min[0].min(x);
+            max[0] = max[0].max(x);
+            min[2] = min[2].min(z);
+            max[2] = max[2].max(z);
+        }
+        if cells.is_empty() && entity_only.is_empty() {
             (min, max) = ([0; 3], [0; 3]);
         }
         Ok(Prefab {
@@ -355,6 +364,8 @@ pub struct Store {
     files: HashMap<String, usize>,
     migrations: HashMap<i32, HashMap<String, String>>,
     loaded: RefCell<HashMap<String, Rc<Prefab>>>,
+    /// Horizontal bounds with spawned prefabs, by path.
+    spreads: RefCell<HashMap<String, [i32; 4]>>,
 }
 
 impl Store {
@@ -421,6 +432,7 @@ impl Store {
             files,
             migrations,
             loaded: RefCell::new(HashMap::new()),
+            spreads: RefCell::new(HashMap::new()),
         })
     }
 
@@ -491,6 +503,60 @@ impl Store {
     }
 }
 
+impl Store {
+    /// The horizontal bounds (min x, min z, max x, max z) of a prefab,
+    /// unturned, with every prefab its spawners may spawn (each file a key
+    /// names, turned as it would be), at most 10 deep.
+    pub fn spread(&self, path: &str) -> Result<[i32; 4]> {
+        if let Some(b) = self.spreads.borrow().get(path) {
+            return Ok(*b);
+        }
+        let p = self.get(path)?;
+        let mut b = [i32::MAX, i32::MAX, i32::MIN, i32::MIN];
+        self.spread_into(&p, 0, 0, Turn(0), 0, &mut b)?;
+        self.spreads.borrow_mut().insert(path.to_string(), b);
+        Ok(b)
+    }
+
+    fn spread_into(
+        &self,
+        p: &Prefab,
+        x: i32,
+        z: i32,
+        turn: Turn,
+        depth: u32,
+        b: &mut [i32; 4],
+    ) -> Result<()> {
+        if depth >= 10 {
+            return Ok(());
+        }
+        let [x0, z0, x1, z1] = p.turned(turn);
+        b[0] = b[0].min(x + x0);
+        b[1] = b[1].min(z + z0);
+        b[2] = b[2].max(x + x1);
+        b[3] = b[3].max(z + z1);
+        for c in &p.children {
+            let cx = x + turn.x(c.at[0], c.at[2]);
+            let cz = z + turn.z(c.at[0], c.at[2]);
+            for path in self.resolve(&c.key) {
+                let child = self.get(&path)?;
+                self.spread_into(&child, cx, cz, turn.add(c.turn), depth + 1, b)?;
+            }
+        }
+        Ok(())
+    }
+}
+
+impl Prefab {
+    /// The horizontal bounds (min x, min z, max x, max z) once turned: the
+    /// two corners turned, then ordered.
+    pub fn turned(&self, t: Turn) -> [i32; 4] {
+        let (ax, az) = (t.x(self.min[0], self.min[2]), t.z(self.min[0], self.min[2]));
+        let (bx, bz) = (t.x(self.max[0], self.max[2]), t.z(self.max[0], self.max[2]));
+        [ax.min(bx), az.min(bz), ax.max(bx), az.max(bz)]
+    }
+}
+
 /// How a prefab is pasted.
 pub struct Paste<'a> {
     /// Anchor position in the world.
@@ -505,6 +571,10 @@ pub struct Paste<'a> {
     pub mask: Option<&'a dyn Fn(Cell, Cell) -> bool>,
     /// Seeds the draws that pick spawned prefabs.
     pub seed: i64,
+    /// Whether a spawner that inherits the height condition spawns, at
+    /// (x, z, y), drawing from the paste's random sequence (always when
+    /// `None`).
+    pub spawn: Option<&'a dyn Fn(i32, i32, i32, &mut Lcg) -> bool>,
 }
 
 struct State<'a, 'b> {
@@ -634,6 +704,13 @@ impl State<'_, '_> {
                 self.how.priority,
                 Cell::default(),
             );
+        }
+        if c.inherit_height {
+            if let Some(spawn) = self.how.spawn {
+                if !spawn(self.world[0], self.world[2], self.world[1], &mut self.rng) {
+                    return Ok(());
+                }
+            }
         }
         let paths = self.store.resolve(&c.key);
         if paths.is_empty() {
