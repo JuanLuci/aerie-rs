@@ -149,6 +149,9 @@ pub fn first_frame() {
 }
 
 #[cfg(target_os = "android")]
+pub(crate) use imp::with_activity;
+
+#[cfg(target_os = "android")]
 mod imp {
     use super::TextField;
     use jni::objects::{JObject, JValue};
@@ -175,7 +178,7 @@ mod imp {
     }
 
     /// Runs `f` with the JNI environment of this thread and the activity.
-    fn with_activity<T>(
+    pub(crate) fn with_activity<T>(
         f: impl FnOnce(&mut jni::Env, &JObject) -> jni::errors::Result<T>,
     ) -> Result<T, String> {
         let ptr = ACTIVITY.load(Ordering::Acquire);
