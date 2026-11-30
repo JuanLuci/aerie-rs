@@ -667,27 +667,6 @@ impl Rules {
         self.blocks.iter().filter(|b| b.is_some()).count()
     }
 
-    /// Per block id: its key, whether light passes through it, and the
-    /// faces it needs support on (face, whether each requirement turns with
-    /// the block), as the world generator reads them.
-    pub fn generator_facts(&self) -> Vec<(i32, String, bool, Vec<(i32, Vec<bool>)>)> {
-        self.blocks
-            .iter()
-            .enumerate()
-            .filter_map(|(i, b)| {
-                let b = b.as_ref()?;
-                let faces = b
-                    .support
-                    .iter()
-                    .enumerate()
-                    .filter(|(_, reqs)| !reqs.is_empty())
-                    .map(|(f, reqs)| (f as i32, reqs.iter().map(|r| r.rotate).collect()))
-                    .collect();
-                Some((i as i32, b.key.clone(), b.transparent, faces))
-            })
-            .collect()
-    }
-
     pub fn block(&self, id: i32) -> Option<&Block> {
         self.blocks.get(usize::try_from(id).ok()?)?.as_ref()
     }

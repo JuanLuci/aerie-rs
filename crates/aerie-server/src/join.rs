@@ -787,6 +787,9 @@ fn encode_column(
         }
         sections.push(section);
     }
+    // The game's generator's tints, environments and fluids, when it makes
+    // the terrain.
+    let extras = generator.and_then(|g| crate::terrain::extras(g.seed, cx, cz));
     // The highest block that is not transparent in each column (index
     // z * 32 + x; none: i32::MIN), as the official heightmap (spec 10).
     let mut heightmap = vec![i32::MIN; 1024];
@@ -809,7 +812,10 @@ fn encode_column(
             x: cx,
             z: cz,
             heightmap: heightmap.clone(),
-            tintmap: uniform_tint(GRASS_TINT),
+            tintmap: match &extras {
+                Some(x) => x.tint.iter().map(|&b| b as i8).collect(),
+                None => uniform_tint(GRASS_TINT),
+            },
         },
     )?];
     for (cy, section) in sections.into_iter().enumerate() {
@@ -833,14 +839,22 @@ fn encode_column(
                 data: data.map(|d| d.into_iter().map(|b| b as i8).collect()),
             },
         )?);
-        // The empty forms the official server sends.
+        // The generator's environments and fluids, else the empty forms
+        // the official server sends.
+        let (envs, fluids) = match &extras {
+            Some(x) => (
+                x.envs[cy as usize].iter().map(|&b| b as i8).collect(),
+                x.fluids[cy as usize].iter().map(|&b| b as i8).collect(),
+            ),
+            None => (vec![0, 0], vec![0, 0]),
+        };
         out.push(Out::new(
             id::SET_CHUNK_ENVIRONMENTS,
             &proto::SetChunkEnvironments {
                 x: cx,
                 y: cy,
                 z: cz,
-                environments: vec![0, 0],
+                environments: envs,
             },
         )?);
         out.push(Out::new(
@@ -849,7 +863,7 @@ fn encode_column(
                 x: cx,
                 y: cy,
                 z: cz,
-                data: Some(vec![0, 0]),
+                data: Some(fluids),
             },
         )?);
     }

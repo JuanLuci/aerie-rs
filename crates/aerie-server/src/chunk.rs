@@ -82,42 +82,147 @@ const SHORT: u8 = 3;
 /// entries (u8 palette index, i32 value, i16 number of uses) and the
 /// indices (two per byte, high nibble first, or one per byte). An array of
 /// zeros is just the type byte `0`.
-fn paletted(values: &[i32], out: &mut Vec<u8>) {
+pub fn paletted(values: &[i32], out: &mut Vec<u8>) {
     if values.iter().all(|&v| v == 0) {
         out.push(EMPTY);
         return;
     }
-    let mut ids: HashMap<i32, u8> = HashMap::new();
+    let mut ids: HashMap<i32, u16> = HashMap::new();
     let mut entries: Vec<(i32, i16)> = Vec::new();
-    let mut idx = Vec::with_capacity(values.len());
+    let mut idx: Vec<u16> = Vec::with_capacity(values.len());
     for &v in values {
         let i = *ids.entry(v).or_insert_with(|| {
             entries.push((v, 0));
-            (entries.len() - 1) as u8
+            (entries.len() - 1) as u16
         });
         entries[i as usize].1 = entries[i as usize].1.wrapping_add(1);
         idx.push(i);
     }
-    // More than 256 distinct values needs the short palette, not seen yet.
-    assert!(
-        entries.len() <= 256,
-        "section with over 256 distinct values"
-    );
-    let kind = if entries.len() <= 16 { HALF_BYTE } else { BYTE };
+    let kind = match entries.len() {
+        ..=16 => HALF_BYTE,
+        ..=256 => BYTE,
+        _ => SHORT,
+    };
     out.push(kind);
     out.extend_from_slice(&(entries.len() as i16).to_le_bytes());
     for (i, (v, n)) in entries.iter().enumerate() {
-        out.push(i as u8);
+        if kind == SHORT {
+            out.extend_from_slice(&(i as u16).to_le_bytes());
+        } else {
+            out.push(i as u8);
+        }
         out.extend_from_slice(&v.to_le_bytes());
         out.extend_from_slice(&n.to_le_bytes());
     }
-    if kind == HALF_BYTE {
-        for pair in idx.chunks(2) {
-            out.push(pair[0] << 4 | pair[1]);
+    match kind {
+        HALF_BYTE => {
+            for pair in idx.chunks(2) {
+                out.push((pair[0] as u8) << 4 | pair[1] as u8);
+            }
         }
-    } else {
-        out.extend_from_slice(&idx);
+        BYTE => out.extend(idx.iter().map(|&i| i as u8)),
+        _ => {
+            for i in idx {
+                out.extend_from_slice(&i.to_le_bytes());
+            }
+        }
     }
+}
+
+/// A section's fluids as `SetFluids.data`: the fluid ids paletted as block
+/// arrays are, then whether levels follow and, if any level is not 0, one
+/// nibble per block (even indices in the low nibble).
+pub fn fluids_data(fluids: &[i32], levels: &[u8]) -> Vec<u8> {
+    let mut out = Vec::new();
+    paletted(fluids, &mut out);
+    if levels.iter().any(|&l| l & 15 != 0) {
+        out.push(1);
+        let mut nibbles = vec![0u8; VOLUME / 2];
+        for (i, &l) in levels.iter().enumerate() {
+            nibbles[i >> 1] |= (l & 15) << ((i & 1) * 4);
+        }
+        out.extend(nibbles);
+    } else {
+        out.push(0);
+    }
+    out
+}
+
+fn varint(mut v: u32, out: &mut Vec<u8>) {
+    loop {
+        let b = (v & 127) as u8;
+        v >>= 7;
+        if v == 0 {
+            out.push(b);
+            return;
+        }
+        out.push(b | 128);
+    }
+}
+
+/// A section's environments as `SetChunkEnvironments.environments`: mode 0
+/// and the id when the whole section has one; else mode 1 and per column
+/// (z * 32 + x) its runs bottom up: the number of runs less one, the top
+/// row of each run but the last, then each run's id.
+pub fn environments_data(env: &[i32]) -> Vec<u8> {
+    let mut out = Vec::new();
+    if env.iter().all(|&e| e == env[0]) {
+        out.push(0);
+        varint(env[0].max(0) as u32, &mut out);
+        return out;
+    }
+    out.push(1);
+    for c in 0..SIZE * SIZE {
+        let (x, z) = (c & 31, c >> 5);
+        let mut runs: Vec<(u8, i32)> = Vec::new();
+        for y in 0..SIZE {
+            let e = env[index(x, y, z)];
+            match runs.last_mut() {
+                Some(r) if r.1 == e => r.0 = y as u8,
+                _ => runs.push((y as u8, e)),
+            }
+        }
+        out.push((runs.len() - 1) as u8);
+        for r in &runs[..runs.len() - 1] {
+            out.push(r.0);
+        }
+        for r in &runs {
+            varint(r.1.max(0) as u32, &mut out);
+        }
+    }
+    out
+}
+
+/// A column's tints (index z * 32 + x, 0xAARRGGBB) as `SetColumn.tintmap`:
+/// an i16 number of colours, the colours (i32), an i32 byte length (1280)
+/// and one 10-bit colour index per column, low bits first.
+pub fn tintmap(tints: &[u32]) -> Vec<u8> {
+    let mut keys: Vec<u32> = Vec::new();
+    let mut idx = Vec::with_capacity(tints.len());
+    for &t in tints {
+        let i = keys.iter().position(|&k| k == t).unwrap_or_else(|| {
+            keys.push(t);
+            keys.len() - 1
+        });
+        idx.push(i as u32);
+    }
+    let mut out = Vec::with_capacity(2 + keys.len() * 4 + 4 + 1280);
+    out.extend((keys.len() as i16).to_le_bytes());
+    for k in &keys {
+        out.extend(k.to_le_bytes());
+    }
+    let mut bits = vec![0u8; (1024usize * 10).div_ceil(8)];
+    for (i, &v) in idx.iter().enumerate() {
+        for b in 0..10 {
+            if v >> b & 1 != 0 {
+                let at = i * 10 + b;
+                bits[at / 8] |= 1 << (at % 8);
+            }
+        }
+    }
+    out.extend((bits.len() as i32).to_le_bytes());
+    out.extend(bits);
+    out
 }
 
 fn unpalette(d: &[u8], p: &mut usize) -> Result<Vec<i32>> {

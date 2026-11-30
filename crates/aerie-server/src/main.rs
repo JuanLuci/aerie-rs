@@ -577,7 +577,7 @@ async fn main() -> Result<()> {
                 match crate::terrain::Real::start(
                     zip,
                     settings.seed,
-                    settings.hub.generator_blocks(),
+                    &settings.registries,
                     threads,
                     Some(&world),
                 ) {

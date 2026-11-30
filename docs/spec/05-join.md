@@ -158,20 +158,34 @@ the same world as the official server's for the seed (`--seed`, its low 32
 bits). The generator keeps state that cannot be shared, so it runs on
 threads of its own (`--worldgen-threads`; by default one fewer than the
 machine's cores, at least one; each keeps its own copy for now, about
-500 MB) that make whole columns (32 × 32 × 320, with block rotations) into
-the section cache, each column once. A made column is also kept with the
-world (`terrain/v1-SEED/CX.CZ.bin`: per section its block keys, then each
-block's key index and rotation, compressed; about 16 KB a column), so it
-is made once in the world's life; a file that cannot be read (an unknown
-key) is made again, and the version in the folder name is raised when the
-generator's output changes. After a restart the 225 columns of a join are
-read back in about 10 ms, the same bytes. A join and the start-up warm-up
-ask for their whole area at once and the threads share it out. A new player appears at the world's first spawn point (on the spawn
-room of the spawn zone) instead of the stand-in spawn. With two threads on
-a 4-core machine the 225 columns of a join on a fresh server are out in
-about 8 s (the client is ready for gameplay after about 2 s); afterwards
-they come from the cache. Fluids, tints and environments are not sent from
-the generator yet.
+500 MB) that make whole columns (32 × 32 × 320) into the caches, each
+column once: per section its block data (blocks, fillers, rotations), its
+fluids (`SetFluids.data`: the fluid ids paletted as block arrays are, then
+whether levels follow and one nibble per block, even indices low) and its
+environments (`SetChunkEnvironments.environments`: mode 0 and the id for a
+section with one; else mode 1 and per column, z * 32 + x, the number of
+runs less one, each run's top row but the last, then each run's id as a
+varint), and per column its tints (`SetColumn.tintmap`: the colours, then
+a 10-bit index per column, low bits first). Ids are the indices of the
+registries the server sends. A made column is also kept with the world
+(`terrain/v2-SEED-HASH/CX.CZ.bin`, the hash of the block, fluid and
+environment registries: those bytes, compressed; about 16 KB a column), so
+it is made once in the world's life; the version is raised when the
+generator's output changes. A join and the start-up warm-up ask for their
+whole area at once and the threads share it out. A new player appears at
+the world's first spawn point (on the spawn room of the spawn zone).
+
+Compared with the official server's own world for seed 1796049298795 (a
+join of each, the same spawn point to the bit): of the 1202 sections and
+149 columns both sent, environments, heightmaps and tints are all equal;
+blocks differ in 36 cells, each a block spawner the official server
+resolves into its block (a chest) when the chunk comes in, which Aerie
+does not do yet; fluids differ only where the official world's water and
+lava had already flowed (levels 2 to 7 next to their sources), as Aerie
+does not run fluids yet. On a fresh server the 225 columns of a join are
+out in about 14 s with three threads on 4 cores (the client is ready for
+gameplay after about 2 s); after a restart they are read back in about
+10 ms.
 
 The spawn teleport waits for the gameplay flag of `ClientReady`; the list
 update of spec 27 comes with it, and right after it `BuilderToolsEnabledTools`
