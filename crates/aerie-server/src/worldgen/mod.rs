@@ -12,6 +12,7 @@ pub mod capture;
 pub mod caves;
 pub mod climate;
 pub mod finish;
+pub mod fx;
 pub mod java;
 pub mod load;
 pub mod noise;
@@ -36,7 +37,7 @@ pub struct World {
     pub wg: std::sync::Arc<Generator>,
     pub seeded: std::sync::Arc<Seeded>,
     pub prefabs: std::sync::Arc<prefabs::Store>,
-    columns: HashMap<(i32, i32), Column>,
+    columns: fx::FxMap<(i32, i32), Column>,
     /// The unique prefabs, once found (shared by the forks).
     uniques: std::sync::Arc<std::sync::OnceLock<Vec<uniques::Placed>>>,
 }
@@ -59,7 +60,7 @@ impl World {
             wg: std::sync::Arc::new(wg),
             seeded: std::sync::Arc::new(seeded),
             prefabs,
-            columns: HashMap::new(),
+            columns: Default::default(),
             uniques: Default::default(),
         })
     }
@@ -71,7 +72,7 @@ impl World {
             wg: self.wg.clone(),
             seeded: self.seeded.clone(),
             prefabs: self.prefabs.clone(),
-            columns: HashMap::new(),
+            columns: Default::default(),
             uniques: self.uniques.clone(),
         }
     }
@@ -413,7 +414,7 @@ pub struct Generated {
 pub struct Lookup<'a> {
     pub wg: &'a Generator,
     pub seeded: &'a Seeded,
-    columns: &'a mut HashMap<(i32, i32), Column>,
+    columns: &'a mut fx::FxMap<(i32, i32), Column>,
 }
 
 impl Lookup<'_> {
@@ -700,6 +701,60 @@ pub fn cli(args: &[String]) -> Result<()> {
                 }
                 w.forget();
             }
+        }
+        Some("bench") => {
+            // bench CAPTURE CX,CZ...: makes the chunks one after another
+            // without writing them; prints the time and a hash of all they
+            // hold (blocks, fluids and environments by name, rotations,
+            // fillers, levels, tints), to compare two builds.
+            let dir = rest
+                .get(1)
+                .ok_or_else(|| anyhow::anyhow!("bench CAPTURE CX,CZ..."))?;
+            let cap = capture::Captured::read(Path::new(dir))?;
+            let info = capture::CapturedInfo::new(&cap);
+            let chunks: Vec<(i32, i32)> = rest[2..]
+                .iter()
+                .map(|a| {
+                    let (x, z) = a.split_once(',').unwrap_or(("0", "0"));
+                    (x.parse().unwrap_or(0), z.parse().unwrap_or(0))
+                })
+                .collect();
+            let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+            let mut eat = |b: &[u8]| {
+                for &x in b {
+                    h = (h ^ x as u64).wrapping_mul(0x0100_0000_01b3);
+                }
+            };
+            let mut names: HashMap<(u8, u16), String> = HashMap::new();
+            let mut gen_time = std::time::Duration::ZERO;
+            for &(cx, cz) in &chunks {
+                let t = std::time::Instant::now();
+                let g = w.generate(cx, cz, &info)?;
+                w.forget();
+                gen_time += t.elapsed();
+                for (i, c) in g.cells.iter().enumerate() {
+                    for (kind, id) in [(0u8, c.block), (1, c.fluid), (2, g.env[i])] {
+                        let n = names.entry((kind, id)).or_insert_with(|| match kind {
+                            0 => blocks::block_name(id),
+                            1 => blocks::fluid_name(id),
+                            _ => blocks::env_name(id),
+                        });
+                        eat(n.as_bytes());
+                        eat(&[0]);
+                    }
+                    eat(&[c.rotation, c.level]);
+                    eat(&c.filler.to_le_bytes());
+                }
+                for t in &g.tints {
+                    eat(&t.to_le_bytes());
+                }
+            }
+            println!(
+                "{} chunks in {:.3} s ({:.1} ms each), hash {h:016x}",
+                chunks.len(),
+                gen_time.as_secs_f64(),
+                gen_time.as_secs_f64() * 1000.0 / chunks.len().max(1) as f64
+            );
         }
         Some("spawners") => {
             // spawners CAPTURE CX0 CZ0 CX1 CZ1: the block-spawner cells the
