@@ -740,6 +740,7 @@ fn column(
     // encoded for the server's lifetime (spec 05).
     let key = generator
         .filter(|_| changes.iter().all(Vec::is_empty))
+        .filter(|_| (0..BUILT_SECTIONS).all(|cy| !light.lit(cx, cy, cz)))
         .map(|g| (g.seed, cx, cz));
     static COLUMNS: std::sync::OnceLock<
         std::sync::Mutex<std::collections::HashMap<(u64, i32, i32), Vec<Out>>>,
@@ -750,7 +751,7 @@ fn column(
     {
         return Ok(out.clone());
     }
-    let out = encode_column(cx, cz, layers, generator, changes, opaque)?;
+    let out = encode_column(cx, cz, layers, generator, changes, opaque, light)?;
     if let Some(k) = key {
         columns.lock().unwrap().insert(k, out.clone());
     }
@@ -764,6 +765,7 @@ fn encode_column(
     generator: Option<&crate::terrain::Generator>,
     changes: Vec<Vec<(usize, usize, usize, i32, i32, i32)>>,
     opaque: &dyn Fn(i32) -> bool,
+    light: &dyn crate::light::Source,
 ) -> Result<Vec<Out>> {
     let mut sections = Vec::new();
     for (cy, changes) in (0..BUILT_SECTIONS).zip(changes) {
@@ -977,7 +979,15 @@ fn built(
 /// cache (spec 05).
 pub fn warm_terrain(generator: &crate::terrain::Generator, opaque: &dyn Fn(i32) -> bool) {
     for (cx, cz) in terrain_area(SPAWN) {
-        if let Err(e) = column(cx, cz, &[], Some(generator), &|_, _, _| Vec::new(), opaque) {
+        if let Err(e) = column(
+            cx,
+            cz,
+            &[],
+            Some(generator),
+            &|_, _, _| Vec::new(),
+            opaque,
+            &crate::light::Dark,
+        ) {
             tracing::warn!("terrain not made ahead: {e}");
             return;
         }
@@ -1684,8 +1694,10 @@ mod tests {
         let opaque = |b: i32| b != 0;
         let none = |_: i32, _: i32, _: i32| Vec::new();
         let bytes = |o: Vec<Out>| o.into_iter().map(|p| p.payload).collect::<Vec<_>>();
-        let first = bytes(column(3, 4, &[], Some(&g), &none, &opaque).unwrap());
-        let again = bytes(column(3, 4, &[], Some(&g), &none, &opaque).unwrap());
+        let first =
+            bytes(column(3, 4, &[], Some(&g), &none, &opaque, &crate::light::Dark).unwrap());
+        let again =
+            bytes(column(3, 4, &[], Some(&g), &none, &opaque, &crate::light::Dark).unwrap());
         assert_eq!(first, again);
         let one = |_: i32, cy: i32, _: i32| {
             if cy == 9 {
@@ -1694,9 +1706,11 @@ mod tests {
                 Vec::new()
             }
         };
-        let changed = bytes(column(3, 4, &[], Some(&g), &one, &opaque).unwrap());
+        let changed =
+            bytes(column(3, 4, &[], Some(&g), &one, &opaque, &crate::light::Dark).unwrap());
         assert_ne!(first, changed);
-        let after = bytes(column(3, 4, &[], Some(&g), &none, &opaque).unwrap());
+        let after =
+            bytes(column(3, 4, &[], Some(&g), &none, &opaque, &crate::light::Dark).unwrap());
         assert_eq!(first, after);
     }
 
