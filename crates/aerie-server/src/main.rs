@@ -556,6 +556,11 @@ async fn main() -> Result<()> {
                 }
             })?;
     }
+    // `--terrain-cache N`: columns of terrain kept in memory (512 by
+    // default; the rest is read back or made again when wanted).
+    if let Some(n) = arg(&args, "--terrain-cache").and_then(|n| n.parse().ok()) {
+        crate::terrain::set_cache_columns(n);
+    }
     // The game's world generator makes the terrain (spec 40), unless
     // `--flat` or `--stand-in-terrain` (Aerie's own hills).
     if !settings.flat && !args.iter().any(|a| a == "--stand-in-terrain") {

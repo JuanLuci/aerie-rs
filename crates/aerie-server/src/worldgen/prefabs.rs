@@ -231,34 +231,157 @@ fn unpack(k: i32) -> (i32, i32) {
     ((k >> 16) as i16 as i32, k as i16 as i32)
 }
 
+/// A prefab file as read: only what is used, numbers as written (so they
+/// read as before: an integer field written as a fraction counts as
+/// missing). Reading into this instead of a JSON tree keeps a large file
+/// from taking several times its size in memory.
+#[derive(serde::Deserialize)]
+struct RawPrefab {
+    version: Option<serde_json::Number>,
+    #[serde(rename = "anchorX")]
+    anchor_x: Option<serde_json::Number>,
+    #[serde(rename = "anchorY")]
+    anchor_y: Option<serde_json::Number>,
+    #[serde(rename = "anchorZ")]
+    anchor_z: Option<serde_json::Number>,
+    #[serde(rename = "blockIdVersion")]
+    block_id_version: Option<serde_json::Number>,
+    #[serde(default)]
+    blocks: Vec<RawBlock>,
+    #[serde(default)]
+    fluids: Vec<RawFluid>,
+    #[serde(default)]
+    entities: Vec<RawEntity>,
+}
+
+#[derive(serde::Deserialize)]
+struct RawBlock {
+    x: Option<serde_json::Number>,
+    y: Option<serde_json::Number>,
+    z: Option<serde_json::Number>,
+    name: Option<String>,
+    rotation: Option<serde_json::Number>,
+    filler: Option<serde_json::Number>,
+    components: Option<RawComponents>,
+}
+
+#[derive(serde::Deserialize)]
+struct RawComponents {
+    #[serde(rename = "Components")]
+    components: Option<RawBlockComponents>,
+}
+
+#[derive(serde::Deserialize)]
+struct RawBlockComponents {
+    #[serde(rename = "BlockSpawner")]
+    block_spawner: Option<RawBlockSpawner>,
+    #[serde(rename = "PrefabSpawner")]
+    prefab_spawner: Option<RawPrefabSpawner>,
+}
+
+#[derive(serde::Deserialize)]
+struct RawBlockSpawner {
+    #[serde(rename = "BlockSpawnerId")]
+    id: Option<String>,
+}
+
+#[derive(serde::Deserialize)]
+struct RawPrefabSpawner {
+    #[serde(rename = "PrefabPath")]
+    path: Option<String>,
+    #[serde(rename = "FitHeightmap")]
+    fit: Option<bool>,
+    #[serde(rename = "InheritHeightCondition")]
+    inherit_height: Option<bool>,
+    #[serde(rename = "PrefabWeights")]
+    weights: Option<RawWeights>,
+}
+
+#[derive(serde::Deserialize)]
+struct RawWeights {
+    #[serde(rename = "Default")]
+    default: Option<serde_json::Number>,
+    #[serde(rename = "Weights")]
+    weights: Option<serde_json::Map<String, Value>>,
+}
+
+#[derive(serde::Deserialize)]
+struct RawFluid {
+    x: Option<serde_json::Number>,
+    y: Option<serde_json::Number>,
+    z: Option<serde_json::Number>,
+    name: Option<String>,
+    level: Option<serde_json::Number>,
+}
+
+#[derive(serde::Deserialize)]
+struct RawEntity {
+    #[serde(rename = "Components")]
+    components: Option<RawEntityComponents>,
+}
+
+#[derive(serde::Deserialize)]
+struct RawEntityComponents {
+    #[serde(rename = "Transform")]
+    transform: Option<RawTransform>,
+}
+
+#[derive(serde::Deserialize)]
+struct RawTransform {
+    #[serde(rename = "Position")]
+    position: Option<RawPosition>,
+}
+
+#[derive(serde::Deserialize)]
+struct RawPosition {
+    #[serde(rename = "X")]
+    x: Option<serde_json::Number>,
+    #[serde(rename = "Z")]
+    z: Option<serde_json::Number>,
+}
+
+fn int(n: &Option<serde_json::Number>, d: i64) -> i64 {
+    n.as_ref().and_then(serde_json::Number::as_i64).unwrap_or(d)
+}
+
+fn float(n: &Option<serde_json::Number>) -> f64 {
+    n.as_ref()
+        .and_then(serde_json::Number::as_f64)
+        .unwrap_or(0.0)
+}
+
 impl Prefab {
-    fn parse(name: &str, v: &Value, migrate: &dyn Fn(&str, i32) -> String) -> Result<Prefab> {
-        let version = v["version"].as_i64().unwrap_or(-1);
+    fn parse(name: &str, v: &RawPrefab, migrate: &dyn Fn(&str, i32) -> String) -> Result<Prefab> {
+        let version = int(&v.version, -1);
         if version != 8 {
             bail!("prefab version {version}");
         }
         let anchor = [
-            v["anchorX"].as_i64().unwrap_or(0) as i32,
-            v["anchorY"].as_i64().unwrap_or(0) as i32,
-            v["anchorZ"].as_i64().unwrap_or(0) as i32,
+            int(&v.anchor_x, 0) as i32,
+            int(&v.anchor_y, 0) as i32,
+            int(&v.anchor_z, 0) as i32,
         ];
-        let id_version = v["blockIdVersion"].as_i64().unwrap_or(8) as i32;
+        let id_version = int(&v.block_id_version, 8) as i32;
         let mut map: HashMap<(i32, i32, i32), Cell> = HashMap::new();
         let mut order = Vec::new();
         let mut columns = IntTable::new();
         let mut spawners: HashMap<(i32, i32, i32), (u8, Child)> = HashMap::new();
         let mut tables: HashMap<(i32, i32, i32), String> = HashMap::new();
-        let pos = |b: &Value| -> [i32; 3] {
+        let pos = |x: &Option<serde_json::Number>,
+                   y: &Option<serde_json::Number>,
+                   z: &Option<serde_json::Number>|
+         -> [i32; 3] {
             [
-                b["x"].as_i64().unwrap_or(0) as i32 - anchor[0],
-                b["y"].as_i64().unwrap_or(0) as i32 - anchor[1],
-                b["z"].as_i64().unwrap_or(0) as i32 - anchor[2],
+                int(x, 0) as i32 - anchor[0],
+                int(y, 0) as i32 - anchor[1],
+                int(z, 0) as i32 - anchor[2],
             ]
         };
-        for b in v["blocks"].as_array().into_iter().flatten() {
-            let p = pos(b);
-            let raw = b["name"]
-                .as_str()
+        for b in &v.blocks {
+            let p = pos(&b.x, &b.y, &b.z);
+            let raw = b
+                .name
+                .as_deref()
                 .ok_or_else(|| anyhow!("block without name"))?;
             if raw.contains('%') {
                 bail!("blocks placed by chance are not supported yet");
@@ -266,37 +389,40 @@ impl Prefab {
             let key = migrate(raw, id_version);
             let cell = Cell {
                 block: block_id(&key),
-                rotation: b["rotation"].as_i64().unwrap_or(0) as u8,
-                filler: b["filler"].as_i64().unwrap_or(0) as u16,
+                rotation: int(&b.rotation, 0) as u8,
+                filler: int(&b.filler, 0) as u16,
                 ..Default::default()
             };
-            if let Some(t) = b
-                .get("components")
-                .and_then(|c| c["Components"].get("BlockSpawner"))
-                .and_then(|s| s["BlockSpawnerId"].as_str())
+            let comps = b.components.as_ref().and_then(|c| c.components.as_ref());
+            if let Some(t) = comps
+                .and_then(|c| c.block_spawner.as_ref())
+                .and_then(|s| s.id.as_deref())
             {
                 tables.insert((p[0], p[1], p[2]), t.to_string());
             }
-            if let Some(s) = b
-                .get("components")
-                .and_then(|c| c["Components"].get("PrefabSpawner"))
-            {
-                let weights = s.get("PrefabWeights").map(|w| {
-                    let list: Vec<(String, f64)> = w["Weights"]
-                        .as_object()
+            if let Some(s) = comps.and_then(|c| c.prefab_spawner.as_ref()) {
+                let weights = s.weights.as_ref().map(|w| {
+                    let list: Vec<(String, f64)> = w
+                        .weights
+                        .as_ref()
                         .map(|o| {
                             o.iter()
                                 .map(|(k, v)| (k.clone(), v.as_f64().unwrap_or(1.0)))
                                 .collect()
                         })
                         .unwrap_or_default();
-                    (w["Default"].as_f64().unwrap_or(1.0).max(0.0), list)
+                    let d = w
+                        .default
+                        .as_ref()
+                        .and_then(serde_json::Number::as_f64)
+                        .unwrap_or(1.0);
+                    (d.max(0.0), list)
                 });
                 let child = Child {
                     at: p,
-                    key: s["PrefabPath"].as_str().unwrap_or_default().to_string(),
-                    fit: s["FitHeightmap"].as_bool().unwrap_or(false),
-                    inherit_height: s["InheritHeightCondition"].as_bool().unwrap_or(true),
+                    key: s.path.clone().unwrap_or_default(),
+                    fit: s.fit.unwrap_or(false),
+                    inherit_height: s.inherit_height.unwrap_or(true),
                     weights: weights.filter(|w| !w.1.is_empty()),
                     turn: Turn(cell.rotation % 4),
                 };
@@ -308,16 +434,16 @@ impl Prefab {
             }
             order.push((p[0], p[1], p[2]));
         }
-        for f in v["fluids"].as_array().into_iter().flatten() {
-            let p = pos(f);
+        for f in &v.fluids {
+            let p = pos(&f.x, &f.y, &f.z);
             let k = (p[0], p[1], p[2]);
             columns.insert(pack(k.0, k.2));
             let e = map.entry(k).or_insert_with(|| {
                 order.push(k);
                 Cell::default()
             });
-            e.fluid = fluid_id(f["name"].as_str().unwrap_or("Empty"));
-            e.level = f["level"].as_i64().unwrap_or(0) as u8;
+            e.fluid = fluid_id(f.name.as_deref().unwrap_or("Empty"));
+            e.level = int(&f.level, 0) as u8;
         }
         let cells: Vec<(i32, i32, i32, Cell)> =
             order.iter().map(|k| (k.0, k.1, k.2, map[k])).collect();
@@ -329,12 +455,15 @@ impl Prefab {
             built.insert(k);
         }
         let mut entity_cols = IntTable::new();
-        for e in v["entities"].as_array().into_iter().flatten() {
-            let pos = &e["Components"]["Transform"]["Position"];
-            let ex =
-                super::java::floor(pos["X"].as_f64().unwrap_or(0.0) - anchor[0] as f64) & 0xFFFF;
-            let ez =
-                super::java::floor(pos["Z"].as_f64().unwrap_or(0.0) - anchor[2] as f64) & 0xFFFF;
+        for e in &v.entities {
+            let pos = e
+                .components
+                .as_ref()
+                .and_then(|c| c.transform.as_ref())
+                .and_then(|t| t.position.as_ref());
+            let (px, pz) = pos.map_or((0.0, 0.0), |p| (float(&p.x), float(&p.z)));
+            let ex = super::java::floor(px - anchor[0] as f64) & 0xFFFF;
+            let ez = super::java::floor(pz - anchor[2] as f64) & 0xFFFF;
             entity_cols.insert(pack(ex, ez));
         }
         let mut entity_only = Vec::new();
@@ -395,6 +524,49 @@ impl Prefab {
     }
 }
 
+/// The cells of read prefabs kept at most (about 40 MB).
+const LOADED_CELLS: usize = 2_000_000;
+
+/// Read prefabs with their last use.
+#[derive(Default)]
+struct Loaded {
+    by_path: HashMap<String, (Arc<Prefab>, u64)>,
+    cells: usize,
+    clock: u64,
+}
+
+impl Loaded {
+    fn get(&mut self, path: &str) -> Option<Arc<Prefab>> {
+        self.clock += 1;
+        let clock = self.clock;
+        self.by_path.get_mut(path).map(|e| {
+            e.1 = clock;
+            e.0.clone()
+        })
+    }
+
+    fn insert(&mut self, path: &str, p: Arc<Prefab>) {
+        self.clock += 1;
+        self.cells += p.cells.len();
+        if let Some(old) = self.by_path.insert(path.to_string(), (p, self.clock)) {
+            self.cells -= old.0.cells.len();
+        }
+        while self.cells > LOADED_CELLS && self.by_path.len() > 1 {
+            let Some(k) = self
+                .by_path
+                .iter()
+                .min_by_key(|(_, e)| e.1)
+                .map(|(k, _)| k.clone())
+            else {
+                break;
+            };
+            if let Some(e) = self.by_path.remove(&k) {
+                self.cells -= e.0.cells.len();
+            }
+        }
+    }
+}
+
 /// The prefab files of the assets, read on demand.
 pub struct Store {
     zip: Mutex<zip::ZipArchive<std::io::BufReader<std::fs::File>>>,
@@ -402,7 +574,10 @@ pub struct Store {
     tree: HashMap<String, Vec<(String, bool)>>,
     files: HashMap<String, usize>,
     migrations: HashMap<i32, HashMap<String, String>>,
-    loaded: Mutex<HashMap<String, Arc<Prefab>>>,
+    /// Prefabs read, by path, with when each was last used: beyond a budget
+    /// of cells the least recently used go (they are read again when
+    /// wanted; a prefab in use stays alive through its `Arc`).
+    loaded: Mutex<Loaded>,
     /// Horizontal bounds with spawned prefabs, by path.
     spreads: Mutex<HashMap<String, [i32; 4]>>,
 }
@@ -470,7 +645,7 @@ impl Store {
             tree,
             files,
             migrations,
-            loaded: Mutex::new(HashMap::new()),
+            loaded: Mutex::new(Loaded::default()),
             spreads: Mutex::new(HashMap::new()),
         })
     }
@@ -520,7 +695,7 @@ impl Store {
     /// The prefab at a path from [`Store::resolve`].
     pub fn get(&self, path: &str) -> Result<Arc<Prefab>> {
         if let Some(p) = self.loaded.lock().unwrap().get(path) {
-            return Ok(p.clone());
+            return Ok(p);
         }
         let idx = *self
             .files
@@ -532,16 +707,14 @@ impl Store {
             .unwrap()
             .by_index(idx)?
             .read_to_string(&mut s)?;
-        let v: Value = serde_json::from_str(s.trim_start_matches('\u{feff}'))
+        let v: RawPrefab = serde_json::from_str(s.trim_start_matches('\u{feff}'))
             .with_context(|| path.to_string())?;
+        drop(s);
         let p = Arc::new(
             Prefab::parse(path, &v, &|n, ver| self.migrate(n, ver))
                 .with_context(|| path.to_string())?,
         );
-        self.loaded
-            .lock()
-            .unwrap()
-            .insert(path.to_string(), p.clone());
+        self.loaded.lock().unwrap().insert(path, p.clone());
         Ok(p)
     }
 }

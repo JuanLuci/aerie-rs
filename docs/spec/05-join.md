@@ -175,7 +175,7 @@ generator's output changes. A join and the start-up warm-up ask for their
 whole area at once and the threads share it out. A new player appears at
 the world's first spawn point (on the spawn room of the spawn zone). The world reads a
 generated cell's rotation and filler from the generator (a door or any
-block bigger than a cell in a prefab is whole), keeping the last 64 sections
+block bigger than a cell in a prefab is whole), keeping the last 16 sections
 it decoded per thread.
 
 Compared with the official server's own world for seed 1796049298795 (a

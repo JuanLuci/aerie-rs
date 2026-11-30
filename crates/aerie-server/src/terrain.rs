@@ -15,13 +15,81 @@ use crate::chunk::{SIZE, Section, index};
 /// Sections a column of the built world has (320 blocks).
 pub const SECTIONS: i32 = 10;
 
-/// Generated sections by (seed, cx, cy, cz), kept for the server's
-/// lifetime.
-type Sections = Mutex<HashMap<(u64, i32, i32, i32), Cached>>;
+/// Columns of made terrain kept in memory at most (`--terrain-cache`):
+/// beyond it the least recently used column goes (its sections and
+/// extras); the game's generator reads it back from the world's files when
+/// it is wanted again, the stand-in makes it again.
+static CACHE_COLUMNS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(512);
+
+/// Sets how many columns of terrain are kept in memory (at least 64).
+pub fn set_cache_columns(n: usize) {
+    CACHE_COLUMNS.store(n.max(64), std::sync::atomic::Ordering::Relaxed);
+}
+
+/// Made sections by (seed, cx, cy, cz), and when each column was last used.
+#[derive(Default)]
+struct Store {
+    sections: HashMap<(u64, i32, i32, i32), Cached>,
+    used: HashMap<(u64, i32, i32), u64>,
+    clock: u64,
+}
+
+impl Store {
+    fn touch(&mut self, column: (u64, i32, i32)) {
+        self.clock += 1;
+        self.used.insert(column, self.clock);
+    }
+
+    fn get(&mut self, k: (u64, i32, i32, i32)) -> Option<&Cached> {
+        if !self.sections.contains_key(&k) {
+            return None;
+        }
+        self.touch((k.0, k.1, k.3));
+        self.sections.get(&k)
+    }
+
+    fn insert(&mut self, k: (u64, i32, i32, i32), c: Cached) {
+        self.sections.insert(k, c);
+        self.touch((k.0, k.1, k.3));
+        self.evict();
+    }
+
+    /// Drops the least recently used columns beyond the limit.
+    fn evict(&mut self) {
+        self.evict_to(CACHE_COLUMNS.load(std::sync::atomic::Ordering::Relaxed));
+    }
+
+    fn evict_to(&mut self, cap: usize) {
+        while self.used.len() > cap {
+            let Some((&k, _)) = self.used.iter().min_by_key(|(_, t)| **t) else {
+                break;
+            };
+            self.used.remove(&k);
+            self.sections.retain(|s, _| (s.0, s.1, s.3) != k);
+            extras_map().lock().unwrap().remove(&k);
+        }
+    }
+}
+
+type Sections = Mutex<Store>;
 
 fn sections() -> &'static Sections {
     static CACHE: OnceLock<Sections> = OnceLock::new();
     CACHE.get_or_init(Default::default)
+}
+
+/// Whether column (cx, cz) of this seed's terrain is in memory.
+pub fn resident(seed: u64, cx: i32, cz: i32) -> bool {
+    sections()
+        .lock()
+        .unwrap()
+        .used
+        .contains_key(&(seed, cx, cz))
+}
+
+/// How many columns of terrain are kept in memory at most.
+pub fn cache_columns() -> usize {
+    CACHE_COLUMNS.load(std::sync::atomic::Ordering::Relaxed)
 }
 
 /// What a column of the game's generator carries besides its blocks, as
@@ -224,15 +292,14 @@ impl Real {
                                 Some(column)
                             });
                         if let Some((data, extras)) = made {
-                            let mut cache = self::sections().lock().unwrap();
-                            for (y, d) in data.into_iter().enumerate() {
-                                cache.insert((seed, cx, y as i32, cz), Cached::Encoded(d));
-                            }
-                            drop(cache);
                             extras_map()
                                 .lock()
                                 .unwrap()
                                 .insert((seed, cx, cz), Arc::new(extras));
+                            let mut cache = self::sections().lock().unwrap();
+                            for (y, d) in data.into_iter().enumerate() {
+                                cache.insert((seed, cx, y as i32, cz), Cached::Encoded(d));
+                            }
                         }
                         making.0.lock().unwrap().remove(&(cx, cz));
                         making.1.notify_all();
@@ -251,11 +318,7 @@ impl Real {
 
     /// Asks for column (cx, cz) unless it is made or being made.
     fn want(&self, cx: i32, cz: i32) {
-        if sections()
-            .lock()
-            .unwrap()
-            .contains_key(&(self.seed, cx, 0, cz))
-        {
+        if resident(self.seed, cx, cz) {
             return;
         }
         let mut making = self.making.0.lock().unwrap();
@@ -266,10 +329,7 @@ impl Real {
 
     /// Whether column (cx, cz) is made (in the caches).
     pub fn ready(&self, cx: i32, cz: i32) -> bool {
-        sections()
-            .lock()
-            .unwrap()
-            .contains_key(&(self.seed, cx, 0, cz))
+        resident(self.seed, cx, cz)
     }
 
     /// Asks for these columns at once (the generator threads share them
@@ -645,8 +705,8 @@ impl Generator {
                 return hit.1;
             }
             let sec = Arc::new(self.section(key.1, key.2, key.3));
-            // The last 64 sections read (about 25 MB a thread at most).
-            if d.len() == 64 {
+            // The last 16 sections read (about 6 MB a thread at most).
+            if d.len() == 16 {
                 d.remove(0);
             }
             d.push((key, sec.clone()));
@@ -659,21 +719,22 @@ impl Generator {
     pub fn section(&self, cx: i32, cy: i32, cz: i32) -> Section {
         let cache = sections();
         let key = (self.seed, cx, cy, cz);
-        if let Some(c) = cache.lock().unwrap().get(&key) {
+        if let Some(c) = cache.lock().unwrap().get(key) {
             return unpack(c);
         }
         if let Some(r) = real() {
             if !(0..SECTIONS).contains(&cy) {
                 return Section::default();
             }
-            // The generator makes whole columns into the cache.
-            r.column(cx, cz);
-            return cache
-                .lock()
-                .unwrap()
-                .get(&key)
-                .map(unpack)
-                .unwrap_or_default();
+            // The generator makes whole columns into the cache (or reads
+            // them back); one could go again before it is read here.
+            for _ in 0..3 {
+                r.column(cx, cz);
+                if let Some(c) = cache.lock().unwrap().get(key) {
+                    return unpack(c);
+                }
+            }
+            return Section::default();
         }
         let s = self.make_section(cx, cy, cz);
         cache.lock().unwrap().insert(key, pack(&s));
@@ -857,6 +918,23 @@ mod tests {
         assert_eq!(back.1.envs, column.1.envs);
         assert_eq!(back.1.tint, column.1.tint);
         assert_eq!(unpack(&Cached::Encoded(back.0[2].clone())), s);
+    }
+
+    /// Beyond the limit the least recently used column goes, all its
+    /// sections with it; reading a column makes it recent.
+    #[test]
+    fn the_least_recently_used_column_goes() {
+        let mut st = Store::default();
+        for (cx, cy) in [(0, 0), (0, 1), (1, 0), (2, 0)] {
+            st.sections.insert((9, cx, cy, 0), Cached::Uniform(cx));
+            st.touch((9, cx, 0));
+        }
+        assert!(st.get((9, 0, 1, 0)).is_some());
+        st.evict_to(2);
+        assert!(st.sections.contains_key(&(9, 0, 0, 0)) && st.sections.contains_key(&(9, 0, 1, 0)));
+        assert!(!st.sections.contains_key(&(9, 1, 0, 0)));
+        assert!(st.sections.contains_key(&(9, 2, 0, 0)));
+        assert_eq!(st.used.len(), 2);
     }
 
     #[test]
