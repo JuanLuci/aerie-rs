@@ -274,14 +274,14 @@ impl Flee {
         let mut find = self.find.take().unwrap();
         let r = 'r: {
             let Some(t) = cx.target else {
-                find.reset_nav();
+                find.set_nav(cx.walk, crate::walk::nav::ABORTED);
                 find.was_steering = false;
                 break 'r false;
             };
             find.see_target(t);
             cx.walk.relaxed = self.constraints;
             if waypoint_d2(cx.walk.position, t) >= self.stop * self.stop {
-                find.reset_nav();
+                find.set_nav(cx.walk, crate::walk::nav::AT_GOAL);
                 find.was_steering = false;
                 break 'r false;
             }
@@ -527,20 +527,20 @@ impl Seek {
     fn compute(&mut self, cx: &mut Cx, dt: f64, out: &mut Steering) -> bool {
         out.clear();
         let Some(target) = cx.target else {
-            self.find.reset_nav();
+            self.find.set_nav(cx.walk, crate::walk::nav::ABORTED);
             self.find.was_steering = false;
             return false;
         };
         let me = cx.walk.position;
         if self.p.abort > 0.0 && waypoint_d2(me, target) >= self.p.abort * self.p.abort {
-            self.find.reset_nav();
+            self.find.set_nav(cx.walk, crate::walk::nav::ABORTED);
             self.find.was_steering = false;
             return false;
         }
         self.find.see_target(target);
         cx.walk.relaxed = self.p.constraints;
         if self.p.goal_reached(me, target) {
-            self.find.reset_nav();
+            self.find.set_nav(cx.walk, crate::walk::nav::AT_GOAL);
             self.find.was_steering = false;
             return false;
         }
@@ -715,12 +715,12 @@ pub fn build(v: &Value, unsupported: &mut Vec<String>) -> Motion {
 impl Motion {
     pub fn activate(&mut self, cx: &mut Cx) {
         match self {
-            Motion::Seek(s) => s.find.activate(),
+            Motion::Seek(s) => s.find.activate(cx.walk),
             Motion::Flee(f) => {
                 f.hold_left = 0.0;
                 f.blocked = false;
                 if let Some(find) = &mut f.find {
-                    find.activate();
+                    find.activate(cx.walk);
                 }
             }
             Motion::Sequence(s) => {
