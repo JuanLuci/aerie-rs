@@ -63,6 +63,8 @@ pub struct Pattern {
     pub max_size: i32,
     exclusion: i32,
     base: Vec<BaseCheck>,
+    /// The environment of the cells its prefabs reach (from the entry).
+    env: Option<u16>,
 }
 
 /// An entry's prefabs once their keys are resolved.
@@ -193,6 +195,7 @@ impl Pattern {
             max_size: n.f64_or("MaxSize", 5.0)? as i32,
             exclusion: n.f64_or("ExclusionRadius", 0.0)? as i32,
             base,
+            env: None,
         })
     }
 
@@ -296,11 +299,12 @@ impl Entry {
             .get("Prefab")?
             .ok_or_else(|| anyhow!("a prefab entry needs Prefab"))?;
         let keys = read_keys(n, &prefab)?;
-        let pattern = Pattern::read(
+        let mut pattern = Pattern::read(
             seed,
             &n.get("Pattern")?
                 .ok_or_else(|| anyhow!("a prefab entry needs a Pattern"))?,
         )?;
+        pattern.env = super::blocks::read_env(n)?;
         Ok(Entry {
             keys,
             pattern,
@@ -755,6 +759,7 @@ impl Lookup<'_> {
             } else {
                 None
             },
+            env: p.env,
         };
         let failed = std::cell::RefCell::new(None);
         let lk = std::cell::RefCell::new(&mut *self);
