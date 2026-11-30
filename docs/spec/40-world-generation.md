@@ -216,7 +216,9 @@ grow its own children with one less depth (or `ChildrenLimit`). Shapes:
 - a pipe or a cylinder: a segment of a length along the direction, with a
   radius at each end and in the middle (a child inherits its parent's end
   radius unless told not to); pipes have round ends, cylinders flat ones;
-- an ellipsoid of three radii.
+- an ellipsoid of three radii;
+- a prefab (`PREFAB`: rooms and corridors of dungeons, mineshafts,
+  shallow and deep caves), described below.
 
 The radius is scaled at each height by the type's `HeightRadiusFactor`.
 A range that is a single value takes no random draw; a picked list with one
@@ -238,6 +240,39 @@ the filling.
 
 Cave writes have their own priorities: fillings replace everything but
 cave prefabs, cave covers replace cave fillings.
+
+### Prefab-shaped nodes
+
+A `PREFAB` node names prefab keys (`Prefab`, a key or a list: their files
+in order, all equally likely) and a block `Mask`. Making the shape draws
+the file (always a draw). The entry node then draws its turn among the
+four. A child takes the turn its entry gives (`Rotation`: a quarter turn
+as `ROTATION_90` or `90`, or a list to draw from; one value takes no
+draw; none means unturned) plus its parent's turn when the parent is a
+prefab too. The node stands at its origin, and its end is its origin.
+
+A prefab parent changes how its children start:
+
+- a child's `Offset` turns with the parent's turn (for every shape);
+- a child's `Anchor` turns around the middle of a cell (0.5, 0.5, 0.5)
+  with the parent's turn, then picks the point at those fractions of the
+  parent's box, each coordinate floored plus 0.5;
+- a child's yaw starts from the parent's yaw (`YawMode` `NODE`, the
+  default), that plus the turn's yaw (`SUM`) or the turn's yaw alone
+  (`PREFAB`), the turns' yaws being 0, −90°, −180° and −270°; `YawAdd`
+  and `YawSet` apply after.
+
+The node's box: horizontally the prefab's with everything it may spawn,
+both corners turned, moved by the origin (floored low, rounded up high);
+vertically the prefab's own lowest and highest rows over the origin.
+Carving pastes the prefab at the origin floored: priority 8, the node's
+mask, no ground following, its spawners' random sequence seeded by a
+hash of the bits of the origin's x and z. A prefab node fills nothing,
+places no covers and takes no cell for its children's prefab checks. For
+prefabs placed inside it, its floor and ceiling in a column are the
+lowest and highest rows of the prefab column found by turning the
+column's offset from the origin (truncated) by the node's turn, relative
+to the prefab's anchor (not to the world).
 
 ### Prefabs inside caves
 
@@ -470,10 +505,9 @@ differences.
 
 In the order they will be done, each compared block for block:
 
-1. The rest of the caves: those built from prefab pieces (most of the
-   shallow, deep and volcanic caves, dungeons, mineshafts), distorted
-   shapes, biome masks and entries in another zone's folder (these types are
-   skipped for now, about 94 of 229), and the prefabs those caves place.
+1. The rest of the caves: biome masks on cave types (the 6 Firelands
+   sewer types, skipped for now) and on cave prefabs (no asset uses
+   them); distorted shapes (no asset uses them).
 2. Prefab placement: blocks placed by chance (no prefab uses them yet);
    the prefab-piece caves.
 3. Water and other fluids (after caves and prefabs: they fill what is
@@ -578,3 +612,12 @@ prefabs and the surface and unique prefabs: every cell equal; 12 more
 random chunks too. The plateau and geyser caves place no prefab on the
 official server either (450 and 526 chunks around 50 and 60 such caves:
 no change), and none in Aerie over 24,000 and 32,000 blocks across.
+
+Prefab-shaped nodes (same seeds): with them, child turns and yaw modes,
+223 of the 229 cave types are built (the 88 more: dungeon, mineshaft,
+shallow, deep and volcanic caves, the goblin lairs). 230 chunks at
+random (110 within 12,000 blocks of the origin, 120 within 16,000, about
+a third per seed), each after block population, the 223 cave types with
+their prefabs and the surface and unique prefabs: every cell equal. In
+200 of them the new types changed 95,366 columns of 116 chunks, and
+prefabs inside caves 16,218 columns.

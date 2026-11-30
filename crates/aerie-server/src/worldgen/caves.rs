@@ -108,11 +108,35 @@ enum ShapeKind {
         rounded: bool,
     },
     Ellipsoid,
+    /// A prefab pasted whole.
+    Prefab,
     Unsupported,
+}
+
+/// The prefabs of a prefab-shaped node.
+struct PrefabShape {
+    keys: Vec<String>,
+    /// The files the keys name, in order, once resolved.
+    paths: OnceCell<Vec<String>>,
+    mask: Option<BlockMask>,
+}
+
+impl PrefabShape {
+    fn paths(&self, store: &Store) -> Result<&Vec<String>> {
+        if let Some(p) = self.paths.get() {
+            return Ok(p);
+        }
+        let list: Vec<String> = self.keys.iter().flat_map(|k| store.resolve(k)).collect();
+        if list.is_empty() {
+            bail!("no prefab found for {:?}", self.keys);
+        }
+        Ok(self.paths.get_or_init(|| list))
+    }
 }
 
 struct ShapeGen {
     kind: ShapeKind,
+    prefab: Option<PrefabShape>,
     radius: Range,
     radius_xyz: [Range; 3],
     middle: Option<Range>,
@@ -121,7 +145,7 @@ struct ShapeGen {
 }
 
 /// A cave node's shape in the world.
-#[derive(Clone, Debug)]
+#[derive(Clone)]
 enum Shape {
     Line {
         o: [f64; 3],
@@ -143,11 +167,57 @@ enum Shape {
         low: [i32; 3],
         high: [i32; 3],
     },
+    /// A prefab: its anchor at `o`, turned.
+    Prefab {
+        o: [f64; 3],
+        path: String,
+        prefab: std::rc::Rc<super::prefabs::Prefab>,
+        turn: Turn,
+        low: [i32; 3],
+        high: [i32; 3],
+    },
+}
+
+/// A position turned around the vertical axis by quarter turns (as
+/// prefab blocks turn).
+fn turn_xz(t: Turn, v: [f64; 3]) -> [f64; 3] {
+    let (x, z) = (v[0], v[2]);
+    match t.0 & 3 {
+        0 => [x, v[1], z],
+        1 => [z, v[1], -x],
+        2 => [-x, v[1], -z],
+        _ => [-z, v[1], x],
+    }
+}
+
+/// The yaw (radians) of a quarter turn.
+fn turn_yaw(t: Turn) -> f32 {
+    match t.0 & 3 {
+        0 => 0.0,
+        1 => (-std::f64::consts::PI / 2.0) as f32,
+        2 => (-std::f64::consts::PI) as f32,
+        _ => (-std::f64::consts::PI * 3.0 / 2.0) as f32,
+    }
+}
+
+/// The first and last row a prefab column holds (relative to the
+/// anchor), for the column at (x, z) once turned by `t`: the column the
+/// unturned prefab has at `t` applied to (x, z).
+fn prefab_column(p: &super::prefabs::Prefab, t: Turn, x: i32, z: i32) -> Option<(i32, i32)> {
+    let (qx, qz) = (t.x(x, z), t.z(x, z));
+    let mut r: Option<(i32, i32)> = None;
+    for &(cx, cy, cz, _) in &p.cells {
+        if cx == qx && cz == qz {
+            r = Some(r.map_or((cy, cy), |(a, b)| (a.min(cy), b.max(cy))));
+        }
+    }
+    r
 }
 
 impl Shape {
     fn end(&self) -> [f64; 3] {
         match self {
+            Shape::Prefab { o, .. } => *o,
             Shape::Line { o, v } | Shape::Tube { o, v, .. } => {
                 [o[0] + v[0], o[1] + v[1], o[2] + v[2]]
             }
@@ -158,9 +228,9 @@ impl Shape {
     fn bounds(&self) -> Option<([i32; 3], [i32; 3])> {
         match self {
             Shape::Line { .. } => None,
-            Shape::Tube { low, high, .. } | Shape::Ellipsoid { low, high, .. } => {
-                Some((*low, *high))
-            }
+            Shape::Tube { low, high, .. }
+            | Shape::Ellipsoid { low, high, .. }
+            | Shape::Prefab { low, high, .. } => Some((*low, *high)),
         }
     }
 
@@ -175,6 +245,11 @@ impl Shape {
     /// A point given as fractions of the shape (where children attach).
     fn anchor(&self, a: [f64; 3]) -> [f64; 3] {
         match self {
+            Shape::Prefab { low, high, .. } => {
+                let f =
+                    |i: usize| floor((high[i] - low[i]) as f64 * a[i] + low[i] as f64) as f64 + 0.5;
+                [f(0), f(1), f(2)]
+            }
             Shape::Line { o, v } => [o[0] + v[0] * a[0], o[1] + v[1] * a[0], o[2] + v[2] * a[0]],
             Shape::Tube {
                 o, v, r1, r2, rm, ..
@@ -198,7 +273,7 @@ impl Shape {
 
     fn replaces(&self, t: &CaveType, seed: i32, x: f64, z: f64, y: i32) -> bool {
         match self {
-            Shape::Line { .. } => false,
+            Shape::Line { .. } | Shape::Prefab { .. } => false,
             Shape::Tube {
                 o,
                 v,
@@ -248,6 +323,10 @@ impl Shape {
     fn floor_at(&self, t: &CaveType, seed: i32, x: f64, z: f64) -> i32 {
         match self {
             Shape::Line { .. } => -1,
+            Shape::Prefab {
+                o, prefab, turn, ..
+            } => prefab_column(prefab, *turn, (x - o[0]) as i32, (z - o[2]) as i32)
+                .map_or(-1, |c| c.0),
             Shape::Tube { low, high, .. } => (low[1]..high[1])
                 .find(|&y| self.replaces(t, seed, x, z, y))
                 .map_or(-1, |y| y - 1),
@@ -270,6 +349,12 @@ impl Shape {
     fn ceiling_at(&self, t: &CaveType, seed: i32, x: f64, z: f64) -> i32 {
         let (high, stop) = match self {
             Shape::Line { .. } => return -1,
+            Shape::Prefab {
+                o, prefab, turn, ..
+            } => {
+                return prefab_column(prefab, *turn, (x - o[0]) as i32, (z - o[2]) as i32)
+                    .map_or(-1, |c| c.1);
+            }
             Shape::Tube { low, high, .. } => (high[1], low[1] as f64),
             Shape::Ellipsoid { o, high, .. } => (high[1], o[1]),
         };
@@ -330,6 +415,30 @@ struct ChildEntry {
     pitch: Orient,
     yaw: Orient,
     chance: f64,
+    /// Turns a prefab child may take (on top of a prefab parent's).
+    turns: Vec<Turn>,
+    yaw_mode: YawMode,
+}
+
+/// How a child's yaw starts from a prefab parent's turn.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum YawMode {
+    /// The parent's yaw.
+    Node,
+    /// The parent's yaw plus its turn's.
+    Sum,
+    /// The parent's turn's yaw.
+    Prefab,
+}
+
+impl YawMode {
+    fn combine(self, parent: f32, turn: Option<Turn>) -> f32 {
+        match (self, turn) {
+            (YawMode::Sum, Some(t)) => parent + turn_yaw(t),
+            (YawMode::Prefab, Some(t)) => turn_yaw(t),
+            _ => parent,
+        }
+    }
 }
 
 struct CoverEntry {
@@ -712,6 +821,7 @@ impl Loader<'_> {
                 "CYLINDER" => ShapeKind::Tube { rounded: false },
                 "ELLIPSOID" => ShapeKind::Ellipsoid,
                 "EMPTY_LINE" => ShapeKind::Line,
+                "PREFAB" => ShapeKind::Prefab,
                 _ => ShapeKind::Unsupported,
             },
         };
@@ -732,8 +842,29 @@ impl Loader<'_> {
                 r("Radius", (5.0, 5.0))
             }
         };
+        let prefab = if kind == ShapeKind::Prefab {
+            let p = n.req("Prefab")?;
+            let keys = match &p.v {
+                Value::Array(a) => a
+                    .iter()
+                    .map(|k| k.as_str().unwrap_or_default().to_string())
+                    .collect(),
+                v => vec![v.as_str().unwrap_or_default().to_string()],
+            };
+            Some(PrefabShape {
+                keys,
+                paths: OnceCell::new(),
+                mask: match n.get("Mask")? {
+                    Some(m) if !m.v.is_null() => Some(BlockMask::read(&m)?),
+                    _ => None,
+                },
+            })
+        } else {
+            None
+        };
         let shape = ShapeGen {
             kind,
+            prefab,
             radius_xyz: if kind == ShapeKind::Ellipsoid {
                 [axis("RadiusX")?, axis("RadiusY")?, axis("RadiusZ")?]
             } else {
@@ -880,9 +1011,31 @@ impl Loader<'_> {
                 Ok(Orient::Keep)
             }
         };
-        if e.has("Rotation") && e.req("Rotation")?.v != Value::String("ROTATION_0".into()) {
-            self.supported = false;
-        }
+        let turn = |v: &Value| -> Result<Turn> {
+            // Numbers are read as their text (90 -> "90").
+            let s = match v {
+                Value::Number(n) => n.to_string(),
+                v => v.as_str().unwrap_or_default().to_string(),
+            };
+            Turn::parse(&if s.starts_with("ROTATION_") {
+                s.to_string()
+            } else {
+                format!("ROTATION_{s}")
+            })
+        };
+        let turns = match e.get("Rotation")? {
+            None => vec![Turn(0)],
+            Some(r) => match &r.v {
+                Value::Array(a) => a.iter().map(turn).collect::<Result<_>>()?,
+                v => vec![turn(v)?],
+            },
+        };
+        let yaw_mode = match e.str_or("YawMode", "NODE")?.as_str() {
+            "NODE" => YawMode::Node,
+            "SUM" => YawMode::Sum,
+            "PREFAB" => YawMode::Prefab,
+            m => bail!("bad yaw mode {m}"),
+        };
         Ok(ChildEntry {
             types,
             anchor: vec3("Anchor")?,
@@ -900,6 +1053,8 @@ impl Loader<'_> {
             pitch: orient("PitchAdd", "PitchSet")?,
             yaw: orient("YawAdd", "YawSet")?,
             chance: e.f64_or("Chance", 1.0)?,
+            turns,
+            yaw_mode,
         })
     }
 }
@@ -1150,11 +1305,61 @@ impl CaveType {
         origin: [f64; 3],
         yaw: f32,
         pitch: f32,
-    ) -> Shape {
+        store: &Store,
+    ) -> Result<Shape> {
         let g = &nt.shape;
-        let offset = child.map_or([0.0; 3], |c| c.offset);
+        // A prefab parent turns its children's offsets with it.
+        let parent_turn = parent.and_then(|p| match &p.shape {
+            Shape::Prefab { turn, .. } => Some(*turn),
+            _ => None,
+        });
+        let mut offset = child.map_or([0.0; 3], |c| c.offset);
+        if let Some(t) = parent_turn {
+            offset = turn_xz(t, offset);
+        }
         let with = |o: [f64; 3]| [o[0] + offset[0], o[1] + offset[1], o[2] + offset[2]];
-        match g.kind {
+        Ok(match g.kind {
+            ShapeKind::Prefab => {
+                let ps = g.prefab.as_ref().unwrap();
+                let paths = ps.paths(store)?;
+                let path = paths[r.next_int(paths.len() as i32) as usize].clone();
+                let (o, turn) = match child {
+                    None => (origin, Turn(r.next_int(4) as u8)),
+                    Some(c) => {
+                        let mut t = if c.turns.len() == 1 {
+                            c.turns[0]
+                        } else {
+                            c.turns[r.next_int(c.turns.len() as i32) as usize]
+                        };
+                        if let Some(pt) = parent_turn {
+                            t = t.add(pt);
+                        }
+                        (with(origin), t)
+                    }
+                };
+                let prefab = store.get(&path)?;
+                let sp = store.spread(&path)?;
+                let (ax, az) = (turn.x(sp[0], sp[1]), turn.z(sp[0], sp[1]));
+                let (bx, bz) = (turn.x(sp[2], sp[3]), turn.z(sp[2], sp[3]));
+                let low = [
+                    floor(o[0] + ax.min(bx) as f64),
+                    floor(o[1] + prefab.min[1] as f64),
+                    floor(o[2] + az.min(bz) as f64),
+                ];
+                let high = [
+                    ceil(o[0] + ax.max(bx) as f64),
+                    ceil(o[1] + prefab.max[1] as f64),
+                    ceil(o[2] + az.max(bz) as f64),
+                ];
+                Shape::Prefab {
+                    o,
+                    path,
+                    prefab,
+                    turn,
+                    low,
+                    high,
+                }
+            }
             ShapeKind::Line | ShapeKind::Unsupported => {
                 let l = g.length.value(r.next_double());
                 Shape::Line {
@@ -1225,7 +1430,7 @@ impl CaveType {
                     high,
                 }
             }
-        }
+        })
     }
 
     /// Grows the cave whose entry point is (x, z), from ground height `y`.
@@ -1252,7 +1457,7 @@ impl CaveType {
         let yaw = self.yaw.get(&mut r);
         let pitch = self.pitch.get(&mut r);
         let so = r.next_i32();
-        let shape = self.shape(nt, &mut r, None, None, origin, yaw, pitch);
+        let shape = self.shape(nt, &mut r, None, None, origin, yaw, pitch, store)?;
         let node = CaveNode::new(self.entry, shape, seed.wrapping_add(so), yaw, pitch);
         let idx = cave.add(node);
         self.grow_from(seed, &mut cave, idx, depth, &mut r, store)?;
@@ -1375,10 +1580,26 @@ impl CaveType {
                     return Ok(());
                 }
                 let p = &cave.nodes[parent];
+                let parent_turn = match &p.shape {
+                    Shape::Prefab { turn, .. } => Some(*turn),
+                    _ => None,
+                };
                 let origin = if ce.anchor == [0.0; 3] {
                     p.shape.end()
                 } else {
-                    p.shape.anchor(ce.anchor)
+                    // A turned prefab parent turns the anchor around the
+                    // middle of its cell box.
+                    let a = match parent_turn {
+                        Some(t) if t.0 != 0 => {
+                            let v = turn_xz(
+                                t,
+                                [ce.anchor[0] - 0.5, ce.anchor[1] - 0.5, ce.anchor[2] - 0.5],
+                            );
+                            [v[0] + 0.5, v[1] + 0.5, v[2] + 0.5]
+                        }
+                        _ => ce.anchor,
+                    };
+                    p.shape.anchor(a)
                 };
                 let ti = pick(&ce.types, r);
                 let nt = &self.nodes[ti];
@@ -1387,7 +1608,7 @@ impl CaveType {
                 if !height_ok(&nt.height, seed, ox, oy, oz) {
                     continue;
                 }
-                let yaw = ce.yaw.apply(p.yaw, r);
+                let yaw = ce.yaw.apply(ce.yaw_mode.combine(p.yaw, parent_turn), r);
                 let pitch = ce.pitch.apply(p.pitch, r);
                 let hash = r.next_i32();
                 let shape = self.shape(
@@ -1398,7 +1619,8 @@ impl CaveType {
                     origin,
                     yaw,
                     pitch,
-                );
+                    store,
+                )?;
                 let (ex, ey, ez) = at(shape.end());
                 if !height_ok(&nt.height, seed, ex, ey, ez) {
                     continue;
@@ -1465,6 +1687,29 @@ impl Cave {
         };
         for &i in list {
             let n = &self.nodes[i];
+            if let Shape::Prefab {
+                o, prefab, turn, ..
+            } = &n.shape
+            {
+                // A prefab node is pasted whole: no fill, no covers.
+                let ps = t.nodes[n.node].shape.prefab.as_ref().unwrap();
+                let mask = ps
+                    .mask
+                    .as_ref()
+                    .map(|m| move |cur: Cell, next: Cell| m.replaces(cur, next));
+                let how = Paste {
+                    at: [floor(o[0]), floor(o[1]), floor(o[2])],
+                    turn: *turn,
+                    priority: 8,
+                    fit: false,
+                    mask: mask.as_ref().map(|m| m as &dyn Fn(Cell, Cell) -> bool),
+                    seed: java::mix2(o[0].to_bits() as i64, o[2].to_bits() as i64)
+                        .wrapping_mul(1406794441),
+                    spawn: None,
+                };
+                paste(store, prefab, &how, cx, cz, out, &mut |_, _| 0)?;
+                continue;
+            }
             let mut r = Lcg::new(seed.wrapping_add(n.seed_offset) as i64);
             carve_node(t, n, seed, cx, cz, out, info, &mut r);
         }
