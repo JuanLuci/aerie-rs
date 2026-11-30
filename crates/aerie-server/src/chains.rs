@@ -233,9 +233,10 @@ pub enum Kind {
         percent: bool,
         ability_cost: bool,
     },
-    /// An entity effect on the entity that runs the chain (other targets:
-    /// not yet): applied (for a duration, or the effect's own when 0),
-    /// tested, cleared.
+    /// An entity effect on the entity that runs the chain (`user`) or on
+    /// its target entity: applied (for a duration, or the effect's own
+    /// when 0), tested, cleared. Without a target entity a step on the
+    /// target does nothing (a test passes).
     ApplyEffect {
         effect: i32,
         duration: f32,
@@ -708,16 +709,16 @@ impl Book {
                     .get("Duration")
                     .and_then(|v| v.as_f64())
                     .unwrap_or(0.0) as f32,
-                user: s.entity_target == p::InteractionTarget::USER,
+                user: s.entity_target != p::InteractionTarget::TARGET,
             },
             I::EffectConditionInteraction(s) if ty == "EffectCondition" => Kind::EffectCondition {
                 effects: s.entity_effects.clone(),
                 all: s.r#match == p::Match::ALL,
-                user: s.entity_target == p::InteractionTarget::USER,
+                user: s.entity_target != p::InteractionTarget::TARGET,
             },
             I::ClearEntityEffectInteraction(s) if ty == "ClearEntityEffect" => Kind::ClearEffect {
                 effect: s.effect_id,
-                user: s.entity_target == p::InteractionTarget::USER,
+                user: s.entity_target != p::InteractionTarget::TARGET,
             },
             I::ChangeStatInteraction(s) if ty == "ChangeStat" => Kind::ChangeStat {
                 stats: s.stat_modifiers.clone().unwrap_or_default(),
@@ -1107,7 +1108,9 @@ pub struct Ctx {
     pub target_raw: Option<Pos>,
     pub target_entity: Option<i32>,
     pub target_slot: Option<i32>,
-    pub hit_location: Option<[f32; 3]>,
+    /// Where the target entity was hit (the client's, or a server-side
+    /// selector's own, more precise).
+    pub hit_location: Option<[f64; 3]>,
     pub hit_detail: Option<String>,
     /// An inventory move that waits for the chain's slot change.
     pub moved: Option<Move>,
@@ -1212,10 +1215,12 @@ pub trait Host {
         percent: bool,
         behaviour: p::ChangeStatBehaviour,
     );
-    /// An effect is put on the entity (`None`: for the effect's own time).
-    fn apply_effect(&mut self, effect: i32, duration: Option<f32>);
-    fn has_effect(&self, effect: i32) -> bool;
-    fn clear_effect(&mut self, effect: i32);
+    /// An effect is put on an entity: `on` another one (the chain's
+    /// target), else the one running the chain; `duration` `None`: for the
+    /// effect's own time.
+    fn apply_effect(&mut self, on: Option<i32>, effect: i32, duration: Option<f32>);
+    fn has_effect(&self, on: Option<i32>, effect: i32) -> bool;
+    fn clear_effect(&mut self, on: Option<i32>, effect: i32);
     /// A stat's value, minimum and maximum.
     fn stat(&self, index: i32) -> Option<(f32, f32, f32)>;
     /// The inventory move a slot change was waiting for is made now, and
@@ -2357,7 +2362,7 @@ impl Manager {
         if data.target_slot != NONE {
             ctx.target_slot = Some(data.target_slot);
         }
-        ctx.hit_location = data.hit_location;
+        ctx.hit_location = data.hit_location.map(|h| h.map(f64::from));
         ctx.hit_detail = data.hit_detail.clone();
         let mut chain = Chain::new(ty, ctx, data, root_index);
         chain.id = index;
@@ -2739,7 +2744,7 @@ impl Manager {
             data.entity_id = t;
         }
         if let Some(h) = ctx.hit_location {
-            data.hit_location = Some(h);
+            data.hit_location = Some(h.map(|v| v as f32));
         }
         if let Some(h) = &ctx.hit_detail {
             data.hit_detail = Some(h.clone());
@@ -3122,15 +3127,25 @@ impl Manager {
                 user,
             } => {
                 if first {
+                    let duration = (*duration > 0.0).then_some(*duration);
                     if *user {
-                        host.apply_effect(*effect, (*duration > 0.0).then_some(*duration));
+                        host.apply_effect(None, *effect, duration);
+                    } else if let Some(t) = chain.ctx.target_entity {
+                        host.apply_effect(Some(t), *effect, duration);
                     }
                     tail(chain);
                 }
             }
             Kind::EffectCondition { effects, all, user } => {
                 if first {
-                    if *user && effects.iter().any(|&i| host.has_effect(i) != *all) {
+                    let on = if *user {
+                        Some(None)
+                    } else {
+                        chain.ctx.target_entity.map(Some)
+                    };
+                    if let Some(on) = on
+                        && effects.iter().any(|&i| host.has_effect(on, i) != *all)
+                    {
                         set(chain, St::FAILED);
                     }
                     tail(chain);
@@ -3139,7 +3154,9 @@ impl Manager {
             Kind::ClearEffect { effect, user } => {
                 if first {
                     if *user {
-                        host.clear_effect(*effect);
+                        host.clear_effect(None, *effect);
+                    } else if let Some(t) = chain.ctx.target_entity {
+                        host.clear_effect(Some(t), *effect);
                     }
                     tail(chain);
                 }
@@ -3417,7 +3434,7 @@ impl Manager {
         for (id, at, root) in on_entities {
             let mut ctx = chain.ctx.clone();
             ctx.target_entity = Some(id);
-            ctx.hit_location = Some([at[0] as f32, at[1] as f32, at[2] as f32]);
+            ctx.hit_location = Some(at);
             ctx.target_block = None;
             ctx.target_raw = None;
             Self::fork(chain, e, chain.ty, ctx, root, false, Some(fresh()));
@@ -3668,7 +3685,7 @@ mod tests {
     struct Creature {
         bodies: Vec<Body>,
         /// (tick, target) of each damage step.
-        hits: Vec<(u32, Option<i32>, Option<[f32; 3]>)>,
+        hits: Vec<(u32, Option<i32>, Option<[f64; 3]>)>,
         tick: u32,
     }
 
@@ -3760,11 +3777,11 @@ mod tests {
             false
         }
         fn change_stats(&mut self, _s: &[(i32, f32)], _percent: bool, _b: p::ChangeStatBehaviour) {}
-        fn apply_effect(&mut self, _effect: i32, _duration: Option<f32>) {}
-        fn has_effect(&self, _effect: i32) -> bool {
+        fn apply_effect(&mut self, _on: Option<i32>, _effect: i32, _duration: Option<f32>) {}
+        fn has_effect(&self, _on: Option<i32>, _effect: i32) -> bool {
             false
         }
-        fn clear_effect(&mut self, _effect: i32) {}
+        fn clear_effect(&mut self, _on: Option<i32>, _effect: i32) {}
         fn stat(&self, _index: i32) -> Option<(f32, f32, f32)> {
             None
         }

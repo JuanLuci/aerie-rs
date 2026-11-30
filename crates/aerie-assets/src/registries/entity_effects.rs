@@ -160,7 +160,9 @@ pub fn effect(ctx: &Ctx, id: &str, a: &Value) -> Result<EntityEffect> {
 
 /// What the server needs of an effect and the packet does not carry: one
 /// line per effect, `index<TAB>{RemovalBehavior, Invulnerable,
-/// RawStatModifiers: [[stat, multiplicative, amount]], ApplyConditions}`.
+/// RawStatModifiers: [[stat, multiplicative, amount]], ApplyConditions,
+/// DamageResistance, OutgoingDamage, KnockbackMultiplier}` (the last from
+/// its `ApplicationEffects`).
 pub fn server_table(ctx: &Ctx) -> Result<String> {
     let store = ctx.store(PATH)?;
     let order = ctx.order(PATH, &[])?;
@@ -170,10 +172,23 @@ pub fn server_table(ctx: &Ctx) -> Result<String> {
         let i = idx.get(&k.to_lowercase()).copied().unwrap_or(n as i32);
         let a = store.resolved(k, "EntityEffect");
         let mut o = serde_json::Map::new();
-        for f in ["RemovalBehavior", "Invulnerable", "ApplyConditions"] {
+        for f in [
+            "RemovalBehavior",
+            "Invulnerable",
+            "ApplyConditions",
+            "DamageResistance",
+            "OutgoingDamage",
+        ] {
             if let Some(v) = a.get(f) {
                 o.insert(f.to_owned(), v.clone());
             }
+        }
+        if let Some(m) = a
+            .obj("ApplicationEffects")
+            .and_then(|x| x.get("KnockbackMultiplier"))
+            .filter(|m| m.is_number())
+        {
+            o.insert("KnockbackMultiplier".to_owned(), m.clone());
         }
         let mut raw = Vec::new();
         for (stat, list) in a

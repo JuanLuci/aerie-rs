@@ -16,6 +16,7 @@ use crate::messages::Msg;
 
 mod admin;
 mod diagram;
+mod hit;
 mod hurt;
 mod npc_chains;
 mod npcs;
@@ -175,6 +176,12 @@ struct Entry {
     /// left hand), and an update waiting for the next tick.
     equipment: Option<(Vec<String>, String, String)>,
     equipment_pending: Option<proto::ComponentUpdate>,
+    /// Its armor changed without a change of what it wears (a hit wore
+    /// it): it is shown again all the same (spec 17).
+    equipment_outdated: bool,
+    /// A hit wore its armor this tick: the armor goes out next tick
+    /// (spec 39).
+    armor_worn: bool,
     sprinting: bool,
     gliding: bool,
     /// Creative settings from `SyncPlayerPreferences`: reach and no
@@ -554,6 +561,11 @@ struct Inner {
     npc_falls: Vec<(i32, i32)>,
     /// What players' deaths dropped, waiting for the world to be unlocked.
     death_drops: Vec<(Vec<Stack>, [f64; 3])>,
+    /// Knockbacks entities took, applied at the damage stage (spec 39).
+    pushes: BTreeMap<i32, crate::damage::Pushed>,
+    /// Component updates only one viewer gets this tick: (viewer, entity,
+    /// update), e.g. the damage numbers of its hits.
+    only_for: Vec<(i32, i32, proto::ComponentUpdate)>,
 }
 
 impl Hub {
@@ -1013,21 +1025,28 @@ impl Hub {
 
     /// An item just broke: the chat line and the sound its owner gets.
     fn tell_broken(&self, player: i32, st: &Stack, out: &mut Outgoing) {
-        {
-            if let Ok(p) = Msg::key("server.general.repair.itemBroken")
-                .msg("itemName", Msg::key(&self.book.item_name(&st.item)))
-                .color("#ff5555")
-                .packet()
-            {
-                out.to.push((player, p));
-            }
-            let s = self.book.sound("SFX_Item_Break");
-            if s > 0
-                && let Ok(p) = sound_2d_packet(s)
-            {
-                out.to.push((player, p));
-            }
+        for p in self.broken_notice(st) {
+            out.to.push((player, p));
         }
+    }
+
+    /// What a player is told when an item of its breaks: a line, a sound.
+    fn broken_notice(&self, st: &Stack) -> Vec<Packet> {
+        let mut v = Vec::new();
+        if let Ok(p) = Msg::key("server.general.repair.itemBroken")
+            .msg("itemName", Msg::key(&self.book.item_name(&st.item)))
+            .color("#ff5555")
+            .packet()
+        {
+            v.push(p);
+        }
+        let s = self.book.sound("SFX_Item_Break");
+        if s > 0
+            && let Ok(p) = sound_2d_packet(s)
+        {
+            v.push(p);
+        }
+        v
     }
 
     /// The centre of a block (its hitbox's centre).
@@ -1584,7 +1603,7 @@ impl Hub {
                         .flatten(),
                 ),
             );
-            if e.equipment.as_ref() != Some(&now) {
+            if std::mem::take(&mut e.equipment_outdated) || e.equipment.as_ref() != Some(&now) {
                 let first = e.equipment.is_none();
                 e.equipment = Some(now.clone());
                 let u = proto::ComponentUpdate::EquipmentUpdate(Box::new(proto::EquipmentUpdate {
@@ -2040,6 +2059,8 @@ impl Hub {
                     last_held: (None, None),
                     equipment: None,
                     equipment_pending: None,
+                    equipment_outdated: false,
+                    armor_worn: false,
                     sprinting: false,
                     gliding: false,
                     creative_distance: 10,
@@ -7849,38 +7870,19 @@ impl crate::chains::Host for ChainHost<'_> {
         }
     }
 
-    fn apply_effect(&mut self, effect: i32, duration: Option<f32>) {
-        let (book, types) = (&self.hub.effects, &self.hub.stat_types);
-        let Some(e) = self.g.players.get_mut(&self.pid) else {
-            return;
-        };
-        let who = StatWho {
-            creative: e.creative,
-            sprinting: e.sprinting,
-            gliding: e.gliding,
-            alive: e.life.dead.is_none(),
-            since_damage: e.life.since_damage,
-        };
-        let ok = book
-            .get(effect)
-            .is_some_and(|x| e.stats.met(types, &who, &x.conditions));
-        if e.effects.add(book, effect, duration, ok) {
-            e.mods_dirty = true;
-        }
+    fn apply_effect(&mut self, on: Option<i32>, effect: i32, duration: Option<f32>) {
+        self.hub
+            .effect_on(self.g, on.unwrap_or(self.pid), effect, duration);
     }
 
-    fn has_effect(&self, effect: i32) -> bool {
-        self.player().is_some_and(|e| e.effects.has(effect))
+    fn has_effect(&self, on: Option<i32>, effect: i32) -> bool {
+        self.hub
+            .has_effect_on(self.g, on.unwrap_or(self.pid), effect)
     }
 
-    fn clear_effect(&mut self, effect: i32) {
-        let Some(how) = self.hub.effects.get(effect).map(|x| x.removal) else {
-            return;
-        };
-        if let Some(e) = self.g.players.get_mut(&self.pid) {
-            e.effects.remove(effect, how);
-            e.mods_dirty = true;
-        }
+    fn clear_effect(&mut self, on: Option<i32>, effect: i32) {
+        self.hub
+            .clear_effect_on(self.g, on.unwrap_or(self.pid), effect);
     }
 
     fn stat(&self, index: i32) -> Option<(f32, f32, f32)> {
@@ -8406,6 +8408,7 @@ impl Hub {
         let dt = dt * self.time_scale();
         self.world_step(|hub, g, ground, out| {
             hub.time_step(g, dt, out);
+            hub.worn_armor_step(g);
             hub.send_player_updates(g, out);
             g.in_tick = true;
             // Effects tick before the chains that may add new ones; their
@@ -8452,6 +8455,7 @@ impl Hub {
                 self.effects_tick_player(e, dt);
             }
         }
+        self.npc_effects_step(g, dt);
     }
 
     fn effects_tick_player(&self, e: &mut Entry, dt: f32) {
@@ -9261,6 +9265,7 @@ impl Hub {
             out.all.push(p);
         }
         let stat_updates = std::mem::take(&mut g.stat_updates);
+        let only_for = std::mem::take(&mut g.only_for);
         let marker_gone = std::mem::take(&mut g.marker_gone);
         let moves = std::mem::take(&mut g.moves);
         // Who is in view, from where everything was a tick ago (spec 33).
@@ -9317,6 +9322,10 @@ impl Hub {
             }
             // A marker joins the next update of its player (spec 30).
             let mut held: Option<(i32, proto::ComponentUpdate)> = None;
+            // A player's changes of the tick go out in one update, its
+            // stats ahead of its effects (as the official tracker sends
+            // them); `grouped`: where each player's update is in `mine`.
+            let mut grouped: BTreeMap<i32, usize> = BTreeMap::new();
             for (pid, audience, u) in &stat_updates {
                 let sees = match audience {
                     Audience::Own => *pid == viewer,
@@ -9354,6 +9363,26 @@ impl Hub {
                         );
                     }
                 }
+                if let Some(list) = grouped
+                    .get(pid)
+                    .and_then(|&i| mine.get_mut(i))
+                    .and_then(|u| u.updates.as_mut())
+                {
+                    for c in parts {
+                        let stats = matches!(c, proto::ComponentUpdate::EntityStatsUpdate(_));
+                        let at = list
+                            .iter()
+                            .position(|x| {
+                                stats && matches!(x, proto::ComponentUpdate::EntityEffectsUpdate(_))
+                            })
+                            .unwrap_or(list.len());
+                        list.insert(at, c);
+                    }
+                    continue;
+                }
+                if tracked.contains(pid) && in_sight.contains(pid) {
+                    grouped.insert(*pid, mine.len());
+                }
                 keep(
                     &mut mine,
                     proto::EntityUpdate {
@@ -9372,6 +9401,21 @@ impl Hub {
                         updates: Some(vec![m]),
                     },
                 );
+            }
+            // What only this viewer gets: joined to the entity's update
+            // when it has one.
+            for (_, entity, c) in only_for.iter().filter(|o| o.0 == viewer) {
+                if !tracked.contains(entity) || !in_sight.contains(entity) {
+                    continue;
+                }
+                match mine.iter_mut().rev().find(|u| u.network_id == *entity) {
+                    Some(u) => u.updates.get_or_insert_with(Vec::new).push(c.clone()),
+                    None => mine.push(proto::EntityUpdate {
+                        network_id: *entity,
+                        removed: None,
+                        updates: Some(vec![c.clone()]),
+                    }),
+                }
             }
             for pid in &marker_gone {
                 keep(

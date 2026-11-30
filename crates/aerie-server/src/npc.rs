@@ -456,6 +456,8 @@ pub struct Npc {
     pub last_damage: Option<crate::damage::Hurt>,
     /// Dead: seconds until its corpse is removed.
     pub corpse: Option<f32>,
+    /// The entity effects on it (spec 19).
+    pub effects: crate::effects::Controller,
 }
 
 impl Npc {
@@ -515,7 +517,7 @@ impl Npc {
         u.push(C::EntityStatsUpdate(Box::new(
             self.stats.init(types, false),
         )));
-        u.push(C::EntityEffectsUpdate(Box::default()));
+        u.push(C::EntityEffectsUpdate(Box::new(self.effects.init())));
         u.push(C::TransformUpdate(Box::new(proto::TransformUpdate {
             transform: proto::ModelTransform {
                 position: Some(proto::Position {

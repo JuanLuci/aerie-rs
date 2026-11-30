@@ -44,14 +44,104 @@ A hit goes through three stages, all at once, while the world runs:
    gameplay configuration names one for the cause (`Fall` gives
    `Damage_Fall`): its intensity is the hit's share of the health range,
    through the effect's points. The time of the hit is kept (health
-   regeneration waits for "no damage taken"). With an entity as source:
-   the world sound and particles of the hit, at the hit location; the
-   attacker's held tool loses 1 durability when the cause wears things;
-   a random armor piece of the target loses 3; a target player gets a
-   `DamageInfo` (where the attacker is, the amount, the cause); an
-   attacking player gets the number over the target (a combat text
-   component update of the target, only for that player) and a reticle
-   event (`OnHit`, or `OnKill` when the hit killed).
+   regeneration waits for "no damage taken"). With an entity as source,
+   see "Hit effects" below.
+
+### Hit effects
+
+What a melee hit (a damage entity step of a chain, a player's or a
+creature's) does besides the health it takes, as the official server sends
+it. The step's `DamageEffects` (inherited field by field from its parent
+step; its `Knockback` is taken whole, its fields never inherit) carry the
+world particles and model particles, a world sound, a sound for the player
+hit, a view distance (75 unless set), a knockback and a camera effect. The
+local sound is the client's own.
+
+Before the hits, the attacker's armor adds to the damage: per piece, the
+`DamageEnhancement` of each of the step's causes and the
+`DamageClassEnhancement` of the step's class (the calculator's `Class`)
+add a flat amount (additive) or to a factor that starts at 1 (the rest);
+each hit becomes `(amount + added) × factor` (never below 0). A player's
+broken weapon deals `1 − Weapon` broken penalty of its physical damage.
+The knockback is worked out once, from where both stand:
+
+- `Directional` (the default type): the unit vector from the target to the
+  attacker (along the attacker's look when they stand within 10⁻⁴ of each
+  other), plus `(RelativeX, 0, RelativeZ)` turned by the attacker's head
+  yaw; times `Force` across, `VelocityY` up.
+- `Point`: from a point offset from the attacker (`OffsetX`, `OffsetZ`,
+  whole blocks, turned by its yaw) to the target, as a unit vector, turned
+  by `RotateY` degrees; times `Force` across, `VelocityY` up.
+- `Force`: `Direction` (unit length) turned by the attacker's yaw, times
+  `Force`.
+
+It is multiplied by the target's active effects' `KnockbackMultiplier`
+(their product) and by 1 plus the attacker's armor `KnockbackEnhancements`
+of the step's causes; each hit that lands then takes the target's armor
+`KnockbackResistances` of its cause off it (`× max(0, 1 − sum)`). A hit
+refused by spawn protection or because players may not fight each other
+cancels the knockback; one refused because the target is invulnerable
+does not.
+
+The first hit of the step carries its effects. For each hit that lands, in
+this order:
+
+1. Its world particles, at the hit location (the target's position when
+   the step has none): each turned to face the attacker (the yaw of the
+   attacker's position seen from the hit, from the game's table arctangent),
+   moved by its position offset turned the same way, turned further by its
+   rotation offset (degrees), its scale and colour; no rotation is sent
+   when all three angles are 0. They go to every player within the view
+   distance of the hit, except the attacker (whose client shows its own).
+   Then its model particles, on the target, to the same players.
+2. Its world sound, at the hit location, in the SFX category, to the
+   players within the sound's range except the attacker, and except a
+   player hit that has a sound of its own; that one gets its sound as a
+   local player sound (with the world sound as its world part).
+3. The hurt animation (above).
+4. With a cause that wears things, one of the target player's armor pieces
+   that is not broken, at random, loses its `DurabilityLossOnHit`. The
+   armor section goes out to the player at the start of the next tick
+   (its stat modifiers are put again then), and its equipment to those who
+   see it the tick after, as for any armor change, though only the
+   durability changed.
+5. The attacker player's held weapon loses its `DurabilityLossOnHit` (only
+   a weapon), once per hit with a cause that wears things.
+6. A target player gets a `DamageInfo`: where the attacker stands, the
+   amount, the cause (its id and own text colour).
+7. An attacking player gets a reticle event (`OnHit`, or `OnKill` when the
+   hit killed) and, for a hit that took more than nothing, the number
+   over the target: a combat text update of the target only that player
+   gets, the whole part of the amount, the cause's text colour (its own or
+   the nearest parent's), the angle of the hit seen from the attacker's
+   yaw (degrees, from the hit location; 0 without one).
+8. The target player's camera shake: the step's camera effect, else its
+   cause's.
+9. Death, when health ran out.
+
+The knockback is applied at the end of the tick's systems: a player gets a
+`ChangeVelocity` (add or set, the step's velocity configuration). Without
+a velocity configuration its horizontal part is first scaled by 25 (what
+clients expect of the old knockback). A knockback with a duration is sent
+again each tick (scaled again each time) until its time is up. A creature
+takes it as a velocity instruction of its motion.
+
+The step's on-hit chain then runs; the usual one (`DamageEntityParent`)
+puts `Red_Flash` (0.2 s, extended by a new hit) on the target and clears
+the health and stamina regeneration potions from it: effect steps that
+name the `Target` act on the chain's target entity, a player or a
+creature. The effect goes out with the target's stats of the tick, in the
+same entity update (stats first), and leaves six ticks later.
+
+Resistances (filter stage): a piece adds, for each cause it names, its
+flat amounts, its percentages and its base resistance; a broken piece (when
+item penalties apply: not for creative players) keeps `1 − Weapon` broken
+penalty of what its cause gathered so far. The target's effects'
+`DamageResistance` add their flat and percent amounts. The hit's cause
+takes `max(0, amount − flat) × max(0, 1 − percent)`, then its parent's
+entry likewise, as long as there is one. The attacker's effects'
+`OutgoingDamage` for the cause or a parent then give
+`max(0, (amount + flat) × (1 + percent))`.
 
 ### Causes the server starts itself
 
@@ -152,17 +242,30 @@ player who still carries a broken item is told
   entity hit it, the cause, the health it took, the world tick). A dead
   creature (`Npc::corpse` set) no longer thinks.
 - Hits from interaction chains: a damage entity step of a player's chain
-  (the client's fork for the entity it hit) deals its calculator's base
-  damage per cause (times the run time for a per-second calculator, give
-  or take its random part) to the chain's target entity.
+  (the client's fork for the entity it hit) or a creature's deals its
+  calculator's base damage per cause (times the run time for a per-second
+  calculator, give or take its random part) to the chain's target entity.
+- `world/hit.rs`: what a melee hit does besides the health (above, "Hit
+  effects"): particles, sounds, the hit indicator, reticle events, combat
+  text, armor and weapon wear, the knockback (`Inner::pushes`, sent at the
+  tick's damage stage), effects put on, tested on and cleared from another
+  entity (a creature's effects tick and go out with its stats), the
+  resistances. `damage::HitEffects` reads a step's `DamageEffects`,
+  `damage::Knockback` works out the velocity. Tables: the effects table
+  carries `KnockbackMultiplier`, `DamageResistance` and `OutgoingDamage`;
+  the gathering table `A` lines (armor wear and knockback resistances and
+  enhancements) and `X weapon`; the stats table `E` lines (camera effects'
+  shakes) and `T` lines (the reticle events' tag indexes).
 
 ## Not done yet
 
-- Armor and effect resistances, wielding (blocking), the attacker's
-  outgoing damage effects, knockback, armor wear on hit, sequential hit
-  modifiers and stats on hit, the broken weapon penalty.
-- Sounds, particles, the combat text, `DamageInfo` and reticle events of
-  entity hits; creatures hitting players (no creature attacks yet).
+- Wielding (blocking) and its stamina, sequential hit modifiers and stats
+  on hit (`EntityStatsOnHit`), angled and targeted damage (their own
+  calculators, effects and branches), elemental conversion and damage
+  attributes.
+- Knockback on creatures (their motion takes no velocity instructions
+  yet); armor of creatures wears, invisibly, on the official server, not
+  here.
 - The void, drowning, suffocation; creatures' falls.
 - A creature's own corpse time and death particles (the defaults are
   used), its death interaction, its drop list; the role's rule on who may
@@ -197,7 +300,27 @@ time), `damage.py` outputs identical:
   inventory after the respawn.
 
 Left: the page key (Aerie's own) and where the respawn teleport goes and
-faces (each world's spawn). Not compared: hits on creatures and melee (the
-probe has no step that hits an entity and there is no recording of one).
+faces (each world's spawn).
+
+Hit effects: a black wolf (`/npc spawn Wolf_Black` where the probe stands,
+then the probe 1.5 blocks further +z) biting the probe, in adventure mode,
+bare and wearing an iron chest piece, two to three bites, on both servers.
+Per bite, same packets in the same order within the tick: the impact
+particles at the hit location (turned towards the wolf), the impact sound
+there, the hurt animation, the `DamageInfo` (the wolf's position, the
+amount, `Physical`), the on-hit chain's steps, the `ChangeVelocity` (add,
+no configuration, `(0, 0, −25)` with the wolf straight −z), then one
+entity update with the health change and `Red_Flash` (0.2 s), which
+leaves six ticks later. Armored: the amount reduced by the armor's 9 %,
+the chest piece worn from 100 to 99.5 and sent at the start of the next
+tick with the armor stat modifier put again, the equipment the tick after.
+Differing only where the creatures differ: the hit locations come from the
+selector sweep, and the official wolf moves between bites.
+
+Not compared: player hits (the probe has no step that hits an entity), so
+the combat text, reticle events, weapon wear and the attacker-side armor
+rules; creatures hit by creatures; knockback types other than
+`Directional`, camera effects named by a step, player sounds, model
+particles (no creature attack of the tests has them).
 The test at y 120 first went through blocks on the official world, where
 breathing (not done in Aerie) took oxygen: the script falls from y 200.

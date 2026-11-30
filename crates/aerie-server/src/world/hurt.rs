@@ -10,7 +10,7 @@ use crate::damage::{self, Damage, Death, LossMode, Source};
 use crate::messages::Msg;
 
 const KILL_FEED_MESSAGE: u32 = 213;
-const CAMERA_SHAKE_EFFECT: u32 = 281;
+pub(super) const CAMERA_SHAKE_EFFECT: u32 = 281;
 
 /// Packets made while the world is locked, sent once it is not.
 type Sends = Vec<(i32, Packet)>;
@@ -265,7 +265,7 @@ impl Hub {
         if g.players.contains_key(&target) {
             self.hurt_player(g, target, d, sends)
         } else if g.npcs.contains_key(&target) {
-            self.hurt_npc(g, target, d)
+            self.hurt_npc(g, target, d, sends)
         } else {
             None
         }
@@ -276,6 +276,7 @@ impl Hub {
             matches!(d.source, Source::Entity(a) if g.players.contains_key(&a));
         let h = self.stat_types.index("Health")?;
         let book = &self.stat_types.damage;
+        let filtered = self.filtered(g, pid, &d);
         let e = g.players.get_mut(&pid)?;
         // What keeps a player from harm: being dead, creative (or an
         // effect) making it invulnerable, a fresh spawn; another player's
@@ -288,7 +289,7 @@ impl Hub {
         {
             return None;
         }
-        let amount = damage::rounded(d.amount);
+        let amount = damage::rounded(filtered);
         let after = e.stats.add(
             &self.stat_types,
             h,
@@ -298,29 +299,20 @@ impl Hub {
         e.life.since_damage = Some(0.0);
         let min = e.stats.min(h).unwrap_or(0.0);
         let cause = book.cause(&d.cause);
+        let states = e.movement.clone();
+        // In the official order: what everyone sees and hears of it, the
+        // hurt animation, the wear of its armor, what the players involved
+        // are told, the camera shake; then the death.
+        self.hit_show(g, pid, &d, sends);
         if amount > 0.0 {
-            let ids = damage::animation_ids(&cause.animation, "Hurt", &e.movement);
+            let ids = damage::animation_ids(&cause.animation, "Hurt", &states);
             self.animate(g, pid, &ids, sends);
         }
-        // A camera shake for the share of its health the hit took.
-        if let Some(s) = book.shake(&d.cause)
-            && let Some(e) = g.players.get(&pid)
-        {
-            let range = e.stats.max(h).unwrap_or(0.0) - min;
-            if range > 0.0 {
-                let share = (amount / range).clamp(0.0, 1.0);
-                if let Ok(p) = packet(
-                    CAMERA_SHAKE_EFFECT,
-                    &proto::CameraShakeEffect {
-                        camera_shake_id: s.index,
-                        intensity: s.intensity(share),
-                        mode: s.mode,
-                    },
-                ) {
-                    sends.push((pid, p));
-                }
-            }
+        if cause.durability_loss {
+            self.hit_wears_armor(g, pid, sends);
         }
+        self.hit_reports(g, pid, &d, amount, after <= min, sends);
+        self.hit_shake(g, pid, &d, amount, sends);
         if after <= min {
             self.player_dies(g, pid, d, sends);
         }
@@ -526,7 +518,7 @@ impl Hub {
 
     /// A hit on a creature: its health, the hurt animation, what its
     /// behaviour can sense, and its death when nothing is left.
-    fn hurt_npc(&self, g: &mut Inner, nid: i32, d: Damage) -> Option<f32> {
+    fn hurt_npc(&self, g: &mut Inner, nid: i32, d: Damage, sends: &mut Sends) -> Option<f32> {
         let h = self.stat_types.index("Health")?;
         let book = &self.stat_types.damage;
         let tick = g.tick;
@@ -539,11 +531,12 @@ impl Hub {
             },
             _ => None,
         };
+        let filtered = self.filtered(g, nid, &d);
         let c = g.npcs.get_mut(&nid)?;
-        if c.corpse.is_some() || c.role.invulnerable {
+        if c.corpse.is_some() || c.role.invulnerable || c.effects.invulnerable {
             return None;
         }
-        let amount = damage::rounded(d.amount);
+        let amount = damage::rounded(filtered);
         let after = c.stats.add(
             &self.stat_types,
             h,
@@ -568,6 +561,7 @@ impl Hub {
         let states = proto::MovementStates::default();
         let dies = after <= min;
         let model = c.model.clone();
+        self.hit_show(g, nid, &d, sends);
         if amount > 0.0
             && let Some(a) = damage::first_bound(
                 Some(&model),
@@ -581,11 +575,13 @@ impl Hub {
                 slot: proto::AnimationSlot(1),
             });
         }
+        self.hit_reports(g, nid, &d, amount, dies, sends);
         if dies {
             if let Some(c) = g.npcs.get_mut(&nid) {
                 c.stats
                     .set(&self.stat_types, h, 0.0, crate::stats::Predictable::None);
                 c.corpse = Some(damage::CORPSE_TIME);
+                c.effects.clear(&self.effects);
             }
             if let Some(a) = damage::first_bound(
                 Some(&model),
@@ -610,8 +606,15 @@ impl Hub {
         let mut sends = Sends::new();
         // Creatures' landings of this tick.
         for (nid, d) in std::mem::take(&mut g.npc_falls) {
-            self.hurt_npc(g, nid, Damage::new(Source::None, "Fall", d as f32));
+            self.hurt_npc(
+                g,
+                nid,
+                Damage::new(Source::None, "Fall", d as f32),
+                &mut sends,
+            );
         }
+        // Knockbacks of the tick's hits.
+        self.pushes_step(g, dt, &mut sends);
         let h = self.stat_types.index("Health");
         let ids: Vec<i32> = g.players.keys().copied().collect();
         for pid in ids {
@@ -711,10 +714,12 @@ impl Hub {
     /// A damage entity step hits its chain's target entity (spec 39): one
     /// hit per cause of the step's calculator (its base damage, times the
     /// run time for a per-second one, give or take its random part), from
-    /// the entity running the chain (a player or a creature); a player's
-    /// hit that lands wears its held tool when its cause wears things.
-    /// False when the target cannot be hit at all: none, the attacker
-    /// itself, gone, dead, or invulnerable.
+    /// the entity running the chain (a player or a creature). The first
+    /// hit carries the step's effects (particles, sound, camera effect);
+    /// the target takes the step's knockback unless the hit was refused
+    /// outright; each hit that lands with a cause that wears things wears
+    /// a player's held weapon. False when the target cannot be hit at all:
+    /// none, the attacker itself, gone, dead, or invulnerable.
     pub(super) fn melee(
         &self,
         g: &mut Inner,
@@ -755,8 +760,60 @@ impl Hub {
         } else {
             0.0
         };
+        // What the attacker's armor adds to the step's damage and
+        // knockback.
+        let causes: Vec<&str> = base.keys().map(String::as_str).collect();
+        let class = calc
+            .get("Class")
+            .and_then(serde_json::Value::as_str)
+            .unwrap_or("Unknown");
+        let attacker_armor = self.worn(g, pid);
+        let enhanced: Vec<&proto::ItemArmor> = attacker_armor
+            .iter()
+            .filter_map(|(i, _)| self.book.item_stats(i)?.armor_damage.as_deref())
+            .collect();
+        let (add, factor) = damage::enhancement(&enhanced, &causes, class);
+        let push_more = 1.0
+            + attacker_armor
+                .iter()
+                .filter_map(|(i, _)| self.gather.armor_knockback(i))
+                .flat_map(|k| causes.iter().filter_map(|c| k.enhance.get(*c)))
+                .sum::<f64>();
+        // A broken weapon in a player's hand deals less physical damage.
+        let broken_weapon = g.players.get(&pid).is_some_and(|e| {
+            !e.creative
+                && e.inv
+                    .get(crate::inventory::HOTBAR, e.hotbar_slot)
+                    .is_some_and(|st| st.broken())
+        });
+        let fx = v
+            .get("Effects")
+            .filter(|x| x.is_object())
+            .map(|x| std::sync::Arc::new(damage::HitEffects::parse(x)));
+        let hit = self.standing(g, pid).map(|(from, yaw)| damage::Hit {
+            from,
+            yaw,
+            at: ctx.hit_location,
+            effects: fx.clone(),
+        });
+        // The knockback is worked out before the hits, from where both
+        // stand, times what the target's effects make of it.
+        let knockback = fx.as_ref().and_then(|f| f.knockback.as_ref());
+        let mut push = match (knockback, &hit, self.standing(g, target)) {
+            (Some(k), Some(hit), Some((target_at, _))) => {
+                let m = match (g.players.get(&target), g.npcs.get(&target)) {
+                    (Some(e), _) => e.effects.knockback(&self.effects),
+                    (None, Some(c)) => c.effects.knockback(&self.effects),
+                    _ => 1.0,
+                };
+                Some(super::hit::pushed(k, hit, target_at, m * push_more))
+            }
+            _ => None,
+        };
+        let target_armor = self.worn(g, target);
         let mut sends = Sends::new();
-        let mut wear = false;
+        let mut wears = 0;
+        let mut first = true;
         for (cause, amount) in base {
             let Some(mut a) = amount.as_f64().map(|x| x as f32) else {
                 continue;
@@ -765,25 +822,56 @@ impl Hub {
                 a *= run_time;
             }
             a += a * random;
-            let d = Damage::new(Source::Entity(pid), cause, a);
-            if self.hurt(g, target, d, &mut sends).is_some()
-                && self.stat_types.damage.cause(cause).durability_loss
+            if broken_weapon && cause == "Physical" {
+                a *= (1.0 - self.gather.broken_weapon_penalty) as f32;
+            }
+            a = (a + add) * factor.max(0.0);
+            let mut d = Damage::new(Source::Entity(pid), cause, a);
+            if let Some(mut h) = hit.clone() {
+                if !std::mem::take(&mut first) {
+                    h.effects = None;
+                }
+                d.hit = Some(Box::new(h));
+            }
+            if self.hurt(g, target, d, &mut sends).is_none() {
+                continue;
+            }
+            if self.stat_types.damage.cause(cause).durability_loss {
+                wears += 1;
+            }
+            // The target's armor takes some of the knockback.
+            let resist: f64 = target_armor
+                .iter()
+                .filter_map(|(i, _)| self.gather.armor_knockback(i))
+                .filter_map(|k| k.resist.get(cause))
+                .sum();
+            if let Some(p) = push.as_mut()
+                && resist != 0.0
             {
-                wear = true;
+                let keep = (1.0 - resist).max(0.0);
+                p.velocity = p.velocity.map(|x| x * keep);
             }
         }
-        if wear
+        if let Some(p) = push
+            && !self.refuses_knockback(g, target, pid)
+        {
+            self.push(g, target, p);
+        }
+        // The weapon that dealt it wears, once per hit that wears things.
+        if wears > 0
             && let Some(e) = g.players.get_mut(&pid)
             && !e.creative
             && let Some(st) = e.inv.get(crate::inventory::HOTBAR, e.hotbar_slot)
             && !st.unbreakable()
+            && !st.broken()
+            && let Some(loss) = self.gather.weapon_wear(&st.item)
         {
-            let worn = st.worn(-1.0);
+            let worn = st.worn(-loss * wears as f64);
             let slot = e.hotbar_slot;
             e.inv
                 .set(crate::inventory::HOTBAR, slot, Some(worn.clone()));
             e.inv_dirty.insert(crate::inventory::HOTBAR);
-            if worn.broken() && !st.broken() {
+            if worn.broken() {
                 self.tell_broken(pid, &st, out);
             }
         }
@@ -791,16 +879,32 @@ impl Hub {
         true
     }
 
-    /// The stat changes of creatures, for those who see them (shared
-    /// stats only).
+    /// Whether a hit's knockback is cancelled with its damage: a player
+    /// still protected after spawning, or one hit by another player while
+    /// players may not fight each other.
+    fn refuses_knockback(&self, g: &Inner, target: i32, attacker: i32) -> bool {
+        g.players
+            .get(&target)
+            .is_some_and(|e| e.life.protected_for > 0.0 || g.players.contains_key(&attacker))
+    }
+
+    /// The stat and effect changes of creatures, for those who see them
+    /// (shared stats only), in one update each.
     pub(super) fn npc_stat_updates(&self, g: &mut Inner, updates: &mut Vec<proto::EntityUpdate>) {
         for (nid, c) in g.npcs.iter_mut() {
+            let mut parts = Vec::new();
             let (_, others) = c.stats.take_updates();
             if let Some(u) = others {
+                parts.push(proto::ComponentUpdate::EntityStatsUpdate(Box::new(u)));
+            }
+            if let Some(u) = c.effects.take_changes() {
+                parts.push(proto::ComponentUpdate::EntityEffectsUpdate(Box::new(u)));
+            }
+            if !parts.is_empty() {
                 updates.push(proto::EntityUpdate {
                     network_id: *nid,
                     removed: None,
-                    updates: Some(vec![proto::ComponentUpdate::EntityStatsUpdate(Box::new(u))]),
+                    updates: Some(parts),
                 });
             }
         }
@@ -829,6 +933,7 @@ fn voice_config() -> Packet {
 mod tests {
     use super::*;
     use crate::world::id;
+    use aerie_protocol::wire::Wire;
 
     const TABLE: &str = concat!(
         "S 0 Unknown 0 0 0 0 0 0\n",
@@ -904,21 +1009,20 @@ mod tests {
         assert_eq!(health(&hub, a), 100.0);
     }
 
-    #[test]
-    fn a_hit_on_a_creature_is_recorded_and_kills_it() {
-        let (hub, a, _rx) = hub();
+    /// A creature that does nothing by itself, standing `at`.
+    fn creature(at: [f64; 3]) -> crate::npc::Npc {
         let types = crate::stats::Types::parse(TABLE);
         let sets = ["Hurt", "Death"]
             .iter()
             .map(|k| (k.to_string(), proto::AnimationSet::default()))
             .collect();
-        let npc = crate::npc::Npc {
+        crate::npc::Npc {
             role: crate::npc::Role {
                 key: "Pig".into(),
                 ..Default::default()
             },
             uuid: uuid::Uuid::from_u128(9),
-            position: [0.0, 70.0, 0.0],
+            position: at,
             body: proto::Direction::default(),
             look: proto::Direction::default(),
             model: proto::Model {
@@ -936,7 +1040,14 @@ mod tests {
             ai: None,
             last_damage: None,
             corpse: None,
-        };
+            effects: Default::default(),
+        }
+    }
+
+    #[test]
+    fn a_hit_on_a_creature_is_recorded_and_kills_it() {
+        let (hub, a, _rx) = hub();
+        let npc = creature([0.0, 70.0, 0.0]);
         let pig = 5000;
         let mut g = hub.inner.lock().unwrap();
         g.npcs.insert(pig, npc);
@@ -967,6 +1078,58 @@ mod tests {
         let mut out = super::super::Outgoing::default();
         hub.hurt_step(&mut g, 2.0, &mut out);
         assert!(!g.npcs.contains_key(&pig));
+    }
+
+    #[test]
+    fn a_creature_s_hit_shows_reports_and_knocks_back() {
+        let (hub, a, _rx) = hub();
+        let mut g = hub.inner.lock().unwrap();
+        g.players.get_mut(&a).unwrap().position = Some(proto::Position {
+            x: 0.0,
+            y: 70.0,
+            z: 2.0,
+        });
+        let wolf = 5000;
+        g.npcs.insert(wolf, creature([0.0, 70.0, 0.0]));
+        let ctx = crate::chains::Ctx {
+            target_entity: Some(a),
+            hit_location: Some([0.0, 71.0, 1.7]),
+            ..Default::default()
+        };
+        let step = serde_json::json!({
+            "Calculator": {"BaseDamage": {"Physical": 10}},
+            "RunTime": 0.0,
+            "Effects": {"Knockback": {"Force": 1}, "WorldParticles": [{"SystemId": "Spark"}]},
+        });
+        let mut out = super::super::Outgoing::default();
+        assert!(hub.melee(&mut g, wolf, &step, &ctx, &mut out));
+        assert_eq!(g.players.get(&a).unwrap().stats.get(1), Some(90.0));
+        // Its particles, then where the hit came from.
+        let got: Vec<u32> = out
+            .to
+            .iter()
+            .filter(|(p, _)| *p == a)
+            .map(|(_, (i, _))| *i)
+            .collect();
+        assert_eq!(got, vec![id::SPAWN_PARTICLE_SYSTEM, 112]);
+        let (_, (_, info)) = &out.to[1];
+        let (info, _) = proto::DamageInfo::decode(info, 0).unwrap();
+        assert_eq!(info.damage_amount, 10.0);
+        assert_eq!(info.damage_source_position.map(|p| p.z), Some(0.0));
+        // The knockback goes out at the damage stage: towards the wolf,
+        // scaled for the client, once.
+        let mut out = super::super::Outgoing::default();
+        hub.hurt_step(&mut g, 1.0 / 30.0, &mut out);
+        let (_, (i, v)) = out.to.iter().find(|(p, _)| *p == a).unwrap();
+        assert_eq!(*i, 163);
+        let (v, _) = proto::ChangeVelocity::decode(v, 0).unwrap();
+        assert_eq!((v.x, v.y, v.z), (0.0, 0.0, -damage::KNOCKBACK_SCALE as f32));
+        assert!(g.pushes.is_empty());
+        // A player still protected takes neither.
+        g.players.get_mut(&a).unwrap().life.protected_for = 1.0;
+        let mut out = super::super::Outgoing::default();
+        hub.melee(&mut g, wolf, &step, &ctx, &mut out);
+        assert!(out.to.is_empty() && g.pushes.is_empty());
     }
 
     #[test]

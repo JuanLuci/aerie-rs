@@ -277,6 +277,8 @@ pub struct Rules {
     /// Hitbox index → its boxes (min, max).
     boxes: HashMap<i32, Vec<[f32; 6]>>,
     sound_distance: HashMap<i32, f32>,
+    /// Sound events by name.
+    sound_ids: HashMap<String, i32>,
     templates: HashMap<String, crate::connected::Template>,
     rule_sets: HashMap<String, proto::ConnectedBlockRuleSetAsset>,
     lists: HashMap<String, Value>,
@@ -370,6 +372,9 @@ impl Rules {
                     if let Ok((m, _)) = proto::UpdateSoundEvents::decode(payload, 0) {
                         for (i, s) in m.sound_events.into_iter().flatten() {
                             r.sound_distance.insert(i, s.max_distance);
+                            if let Some(name) = s.id {
+                                r.sound_ids.insert(name, i);
+                            }
                         }
                     }
                 }
@@ -668,6 +673,11 @@ impl Rules {
 
     pub fn sound_distance(&self, index: i32) -> f32 {
         self.sound_distance.get(&index).copied().unwrap_or(0.0)
+    }
+
+    /// The index of the sound event called `name` (0: none).
+    pub fn sound_index(&self, name: &str) -> i32 {
+        self.sound_ids.get(name).copied().unwrap_or(0)
     }
 
     /// The block's rules for a rotation (requirements with `Rotate` turn,
