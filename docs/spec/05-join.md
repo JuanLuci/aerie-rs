@@ -155,10 +155,10 @@ player's packets instead of 1.4 s, with the same bytes.
 The terrain comes from the game's world generator (spec 40) when the
 server starts with `Assets.zip` (not `--flat`, not `--stand-in-terrain`):
 the same world as the official server's for the seed (`--seed`, its low 32
-bits). The generator keeps state that cannot be shared, so it runs on
-threads of its own (`--worldgen-threads`; by default one fewer than the
-machine's cores, at least one; each keeps its own copy for now, about
-500 MB) that make whole columns (32 × 32 × 320) into the caches, each
+bits). The generator runs on threads of its own (`--worldgen-threads`; by default
+one fewer than the machine's cores, at least one) that share one copy of
+it (about 150 MB): each thread keeps only the columns it is working out.
+They make whole columns (32 × 32 × 320) into the caches, each
 column once: per section its block data (blocks, fillers, rotations), its
 fluids (`SetFluids.data`: the fluid ids paletted as block arrays are, then
 whether levels follow and one nibble per block, even indices low) and its
@@ -183,7 +183,7 @@ resolves into its block (a chest) when the chunk comes in, which Aerie
 does not do yet; fluids differ only where the official world's water and
 lava had already flowed (levels 2 to 7 next to their sources), as Aerie
 does not run fluids yet. On a fresh server the 225 columns of a join are
-out in about 14 s with three threads on 4 cores (the client is ready for
+out in about 4.6 s with three threads on 4 cores (the client is ready for
 gameplay after about 2 s); after a restart they are read back in about
 10 ms.
 

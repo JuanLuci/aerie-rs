@@ -10,8 +10,8 @@
 //! it with the node's filling (air, ore...), under the type's block mask,
 //! and puts the node's covers on the floors and ceilings it made.
 
-use std::cell::OnceCell;
 use std::collections::HashMap;
+use std::sync::OnceLock;
 
 use anyhow::{Result, anyhow, bail};
 use serde_json::Value;
@@ -121,7 +121,7 @@ enum ShapeKind {
 struct PrefabShape {
     keys: Vec<String>,
     /// The files the keys name, in order, once resolved.
-    paths: OnceCell<Vec<String>>,
+    paths: OnceLock<Vec<String>>,
     mask: Option<BlockMask>,
 }
 
@@ -175,7 +175,7 @@ enum Shape {
     Prefab {
         o: [f64; 3],
         path: String,
-        prefab: std::rc::Rc<super::prefabs::Prefab>,
+        prefab: std::sync::Arc<super::prefabs::Prefab>,
         turn: Turn,
         low: [i32; 3],
         high: [i32; 3],
@@ -472,7 +472,7 @@ struct PrefabEntry {
     /// (key, weight given in the file)
     keys: Vec<(String, Option<f64>)>,
     /// (path, weight) and their sum, once resolved.
-    list: OnceCell<(Vec<(String, f64)>, f64)>,
+    list: OnceLock<(Vec<(String, f64)>, f64)>,
     turns: Vec<Turn>,
     placement: Placement,
     mask: Option<BlockMask>,
@@ -521,7 +521,7 @@ impl PrefabEntry {
         };
         Ok(PrefabEntry {
             keys,
-            list: OnceCell::new(),
+            list: OnceLock::new(),
             turns,
             placement,
             mask: match c.get("Mask")? {
@@ -600,36 +600,24 @@ fn height_ok(c: &Option<Curve>, seed: i32, x: i32, y: i32, z: i32) -> bool {
 /// puts there.
 pub struct BlockMask {
     default: MaskRule,
-    /// Rules by what is put (name, fluid).
-    specific: Vec<((String, u16), MaskRule)>,
+    /// Rules by what is put (block, fluid); one rule shared by every block
+    /// its entry names.
+    specific: Vec<((u16, u16), std::sync::Arc<MaskRule>)>,
 }
 
+/// A mask names exact block types (the state variants of a block are other
+/// blocks to it): block names are kept as their interned numbers, equal
+/// exactly when the names are.
 struct MaskRule {
     match_empty: bool,
-    /// (blocks or any, replace); blocks as (name, fluid).
-    entries: Vec<(Option<Vec<(String, u16)>>, bool)>,
-}
-
-/// Whether `block` is the block named `name`. A mask names exact block
-/// types: the state variants of a block (`*NAME_State_Definitions_...`)
-/// are other blocks to it.
-fn same_block(block: u16, name: &str) -> bool {
-    super::blocks::block_name(block) == name
+    /// (block and fluid, or any; replace).
+    entries: Vec<(Option<(u16, u16)>, bool)>,
 }
 
 impl MaskRule {
     fn replaces(&self, block: u16, fluid: u16) -> bool {
-        for (blocks, replace) in &self.entries {
-            if blocks.as_ref().is_none_or(|b| {
-                b.iter().any(|(n, f)| {
-                    *f == fluid
-                        && (if n.is_empty() {
-                            block == 0
-                        } else {
-                            same_block(block, n)
-                        })
-                })
-            }) {
+        for (what, replace) in &self.entries {
+            if what.is_none_or(|(b, f)| f == fluid && b == block) {
                 return *replace;
             }
         }
@@ -638,20 +626,14 @@ impl MaskRule {
 
     fn read(arr: &[Value]) -> Result<MaskRule> {
         let n = arr.len();
-        let mut slots: Vec<Option<(Option<Vec<(String, u16)>>, bool)>> = vec![None; n];
+        let mut slots: Vec<Option<(Option<(u16, u16)>, bool)>> = vec![None; n];
         let (mut head, mut tail) = (0, n);
         for e in arr {
             match e {
                 Value::Object(o) => {
                     let replace = o.get("Replace").and_then(Value::as_bool).unwrap_or(true);
                     let c = parse_cells(e)?.into_iter().next().unwrap_or_default();
-                    let base = if c.block == 0 {
-                        String::new()
-                    } else {
-                        super::blocks::block_name(c.block)
-                    };
-                    let list = vec![(base, c.fluid)];
-                    slots[head] = Some((Some(list), replace));
+                    slots[head] = Some((Some((c.block, c.fluid)), replace));
                     head += 1;
                 }
                 Value::String(s) => {
@@ -668,8 +650,8 @@ impl MaskRule {
                         slots[n - 1] = Some((None, replace));
                         tail -= 1;
                     } else {
-                        let list = vec![(name.to_string(), 0)];
-                        slots[head] = Some((Some(list), replace));
+                        let block = super::blocks::block_id(name);
+                        slots[head] = Some((Some((block, 0)), replace));
                         head += 1;
                     }
                 }
@@ -695,12 +677,9 @@ impl BlockMask {
         if let Some(sp) = m.get("Specific")? {
             for s in sp.array()? {
                 let s = Node::new(m.src, &s)?;
-                let rule_v = s.req("Rule")?.array()?;
+                let rule = std::sync::Arc::new(MaskRule::read(&s.req("Rule")?.array()?)?);
                 for c in parse_cells(&s.req("Block")?.v)? {
-                    specific.push((
-                        (super::blocks::block_name(c.block), c.fluid),
-                        MaskRule::read(&rule_v)?,
-                    ));
+                    specific.push(((c.block, c.fluid), rule.clone()));
                 }
             }
         }
@@ -720,7 +699,7 @@ impl BlockMask {
     pub fn replaces(&self, cur: Cell, next: Cell) -> bool {
         self.specific
             .iter()
-            .find(|((n, f), _)| *f == next.fluid && same_block(next.block, n))
+            .find(|((b, f), _)| *f == next.fluid && *b == next.block)
             .map_or(&self.default, |(_, r)| r)
             .replaces(cur.block, cur.fluid)
     }
@@ -931,7 +910,7 @@ impl Loader<'_> {
             };
             Some(PrefabShape {
                 keys,
-                paths: OnceCell::new(),
+                paths: OnceLock::new(),
                 mask: match n.get("Mask")? {
                     Some(m) if !m.v.is_null() => Some(BlockMask::read(&m)?),
                     _ => None,
@@ -2026,14 +2005,14 @@ pub type GrownCave = ((i32, i32), usize, PlacedPrefabs);
 pub struct Caves {
     /// Per zone, its cave types.
     pub zones: Vec<Vec<CaveType>>,
-    grown: HashMap<(usize, usize, i32, i32), Cave>,
+    grown: std::sync::Mutex<HashMap<(usize, usize, i32, i32), std::sync::Arc<Cave>>>,
 }
 
 impl Caves {
     pub fn new(zones: Vec<Vec<CaveType>>) -> Self {
         Caves {
             zones,
-            grown: HashMap::new(),
+            grown: Default::default(),
         }
     }
 
@@ -2085,7 +2064,7 @@ impl Caves {
     /// ground height.
     #[allow(clippy::too_many_arguments)]
     pub fn carve(
-        &mut self,
+        &self,
         seed: i32,
         cx: i32,
         cz: i32,
@@ -2123,12 +2102,18 @@ impl Caves {
                             continue;
                         }
                     }
+                    // Grown caves are kept (shared by the threads): growing
+                    // one is the same whoever does it.
                     let key = (zi, ti, x, z);
-                    if !self.grown.contains_key(&key) {
-                        let cave = t.grow(seed, x, h, z, store, biome)?;
-                        self.grown.insert(key, cave);
-                    }
-                    self.grown[&key].carve(t, seed, cx, cz, out, info, store)?;
+                    let known = self.grown.lock().unwrap().get(&key).cloned();
+                    let cave = match known {
+                        Some(c) => c,
+                        None => {
+                            let c = std::sync::Arc::new(t.grow(seed, x, h, z, store, biome)?);
+                            self.grown.lock().unwrap().entry(key).or_insert(c).clone()
+                        }
+                    };
+                    cave.carve(t, seed, cx, cz, out, info, store)?;
                 }
             }
         }

@@ -93,8 +93,8 @@ fn fnv(parts: &[&[u8]]) -> u64 {
 }
 
 impl Real {
-    /// Opens the world generator from `Assets.zip` for the seed on
-    /// `threads` threads of their own (each with its own copy) and makes it
+    /// Opens the world generator from `Assets.zip` for the seed, works it on
+    /// `threads` threads of their own (sharing one copy) and makes it
     /// the world's terrain. `registries`: the setup registries the server
     /// sends (block types, fluids and environments give the ids); made
     /// columns are kept in `world`.
@@ -166,17 +166,22 @@ impl Real {
         if let Some(d) = &store {
             std::fs::create_dir_all(d)?;
         }
+        // One generator for every thread: each works on a fork of it (with
+        // columns of its own).
+        let mut base = crate::worldgen::World::open(&assets, seed as i64)?;
+        let spawn = base
+            .spawn_points()?
+            .first()
+            .map_or(([16.5, 140.0, 16.5], 0.0), |s| (s.at, s.yaw));
         let (tx, rx) = mpsc::channel::<(i32, i32)>();
         let rx = Arc::new(Mutex::new(rx));
         let making: Arc<Making> = Arc::default();
-        let (ready_tx, ready_rx) = mpsc::channel();
         for n in 0..threads.max(1) {
-            let (assets, ids, block_types, rx, ready_tx, making, store, tables) = (
-                assets.clone(),
+            let (mut w, ids, block_types, rx, making, store, tables) = (
+                base.fork(),
                 ids.clone(),
                 block_types.clone(),
                 rx.clone(),
-                ready_tx.clone(),
                 making.clone(),
                 store.clone(),
                 tables.clone(),
@@ -184,22 +189,6 @@ impl Real {
             std::thread::Builder::new()
                 .name(format!("worldgen-{n}"))
                 .spawn(move || {
-                    let opened =
-                        crate::worldgen::World::open(&assets, seed as i64).and_then(|mut w| {
-                            let spawn = w
-                                .spawn_points()?
-                                .first()
-                                .map_or(([16.5, 140.0, 16.5], 0.0), |s| (s.at, s.yaw));
-                            Ok((w, spawn))
-                        });
-                    let (mut w, spawn) = match opened {
-                        Ok(x) => x,
-                        Err(e) => {
-                            let _ = ready_tx.send(Err(e));
-                            return;
-                        }
-                    };
-                    let _ = ready_tx.send(Ok(spawn));
                     let info = crate::worldgen::capture::CapturedInfo::from_registry(&block_types);
                     let mut map = Mapper::default();
                     let file =
@@ -250,12 +239,7 @@ impl Real {
                     }
                 })?;
         }
-        drop(ready_tx);
-        let mut spawn = None;
-        for _ in 0..threads.max(1) {
-            spawn = Some(ready_rx.recv()??);
-        }
-        let spawn = spawn.expect("one thread at least");
+        drop(base);
         let _ = REAL.set(Arc::new(Real {
             requests: Mutex::new(tx),
             seed,
