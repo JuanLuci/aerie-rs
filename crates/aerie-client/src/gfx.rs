@@ -266,7 +266,20 @@ struct Globals {
 #[derive(Clone, Copy, Pod, Zeroable)]
 pub struct UiVertex {
     pub pos: [f32; 2],
+    /// Where in the UI atlas (`ui::atlas`) the coverage comes from.
+    pub uv: [f32; 2],
     pub color: [f32; 4],
+}
+
+impl UiVertex {
+    /// A point of a flat shape: the solid block of the atlas.
+    pub fn flat(pos: [f32; 2], color: [f32; 4]) -> Self {
+        Self {
+            pos,
+            uv: crate::ui::atlas::WHITE_UV,
+            color,
+        }
+    }
 }
 
 struct GpuMesh {
@@ -280,6 +293,11 @@ struct GpuMesh {
 pub struct Renderer {
     pipeline: wgpu::RenderPipeline,
     ui_pipeline: wgpu::RenderPipeline,
+    /// The UI atlas: its texture, the group it is bound in and the version
+    /// of the pixels that went up.
+    ui_tex: wgpu::Texture,
+    ui_bind: wgpu::BindGroup,
+    ui_version: u64,
     layout: wgpu::BindGroupLayout,
     globals: wgpu::Buffer,
     sampler: wgpu::Sampler,
@@ -339,6 +357,67 @@ impl Renderer {
             bind_group_layouts: &[Some(&layout)],
             immediate_size: 0,
         });
+        let ui_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("ui atlas"),
+            entries: &[
+                wgpu::BindGroupLayoutEntry {
+                    binding: 0,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Texture {
+                        sample_type: wgpu::TextureSampleType::Float { filterable: true },
+                        view_dimension: wgpu::TextureViewDimension::D2,
+                        multisampled: false,
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 1,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
+                    count: None,
+                },
+            ],
+        });
+        let ui_pl = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: None,
+            bind_group_layouts: &[Some(&layout), Some(&ui_layout)],
+            immediate_size: 0,
+        });
+        let ui_tex = device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("ui atlas"),
+            size: wgpu::Extent3d {
+                width: crate::ui::atlas::SIZE,
+                height: crate::ui::atlas::SIZE,
+                depth_or_array_layers: 1,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: wgpu::TextureFormat::R8Unorm,
+            usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+            view_formats: &[],
+        });
+        let ui_sampler = device.create_sampler(&wgpu::SamplerDescriptor {
+            mag_filter: wgpu::FilterMode::Linear,
+            min_filter: wgpu::FilterMode::Linear,
+            ..Default::default()
+        });
+        let ui_bind = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("ui atlas"),
+            layout: &ui_layout,
+            entries: &[
+                wgpu::BindGroupEntry {
+                    binding: 0,
+                    resource: wgpu::BindingResource::TextureView(
+                        &ui_tex.create_view(&Default::default()),
+                    ),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 1,
+                    resource: wgpu::BindingResource::Sampler(&ui_sampler),
+                },
+            ],
+        });
         let attrs = wgpu::vertex_attr_array![
             0 => Float32x3, 1 => Float32x2, 2 => Uint32, 3 => Unorm8x4
         ];
@@ -376,10 +455,10 @@ impl Renderer {
             multiview_mask: None,
             cache: None,
         });
-        let ui_attrs = wgpu::vertex_attr_array![0 => Float32x2, 1 => Float32x4];
+        let ui_attrs = wgpu::vertex_attr_array![0 => Float32x2, 1 => Float32x2, 2 => Float32x4];
         let ui_pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
             label: Some("controls"),
-            layout: Some(&pl),
+            layout: Some(&ui_pl),
             vertex: wgpu::VertexState {
                 module: &module,
                 entry_point: Some("ui_vs"),
@@ -432,6 +511,9 @@ impl Renderer {
         Self {
             pipeline,
             ui_pipeline,
+            ui_tex,
+            ui_bind,
+            ui_version: u64::MAX,
             layout,
             globals,
             sampler,
@@ -584,6 +666,26 @@ impl Renderer {
         };
         queue.write_buffer(&self.globals, 0, bytemuck::bytes_of(&g));
         let ui = &ui[..ui.len().min(UI_MAX as usize)];
+        // New glyphs and corners since the last frame go up first.
+        crate::ui::with_atlas(|version, px| {
+            if version != self.ui_version {
+                queue.write_texture(
+                    self.ui_tex.as_image_copy(),
+                    px,
+                    wgpu::TexelCopyBufferLayout {
+                        offset: 0,
+                        bytes_per_row: Some(crate::ui::atlas::SIZE),
+                        rows_per_image: Some(crate::ui::atlas::SIZE),
+                    },
+                    wgpu::Extent3d {
+                        width: crate::ui::atlas::SIZE,
+                        height: crate::ui::atlas::SIZE,
+                        depth_or_array_layers: 1,
+                    },
+                );
+                self.ui_version = version;
+            }
+        });
         if !ui.is_empty() {
             queue.write_buffer(&self.ui_buf, 0, bytemuck::cast_slice(ui));
         }
@@ -646,6 +748,7 @@ impl Renderer {
             // The controls and the menus, with or without terrain under them.
             if !ui.is_empty() {
                 pass.set_pipeline(&self.ui_pipeline);
+                pass.set_bind_group(1, &self.ui_bind, &[]);
                 pass.set_vertex_buffer(0, self.ui_buf.slice(..));
                 pass.draw(0..ui.len() as u32, 0..1);
             }

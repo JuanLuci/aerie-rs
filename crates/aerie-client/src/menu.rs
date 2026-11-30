@@ -1,21 +1,13 @@
-//! The screens before the game: sign in, download, choose a server. Plain
-//! text and boxes (`text.rs`); the real launcher comes later.
+//! The screens before the game: sign in, download, choose a server, and the
+//! failure screen, laid out with the UI toolkit (`ui/`).
 
 use std::time::{Duration, Instant};
 
 use crate::gfx::UiVertex;
 use crate::platform;
 use crate::setup::Setup;
-use crate::text::{Canvas, LINE, Rect, text_width, wrap};
-
-const WHITE: [f32; 4] = [1.0, 1.0, 1.0, 1.0];
-const DIM: [f32; 4] = [0.8, 0.85, 0.95, 1.0];
-const GOLD: [f32; 4] = [1.0, 0.85, 0.4, 1.0];
-const RED: [f32; 4] = [1.0, 0.55, 0.5, 1.0];
-const PANEL: [f32; 4] = [0.0, 0.01, 0.04, 0.82];
-const BUTTON: [f32; 4] = [0.2, 0.3, 0.5, 0.95];
-const KEY: [f32; 4] = [0.15, 0.2, 0.32, 0.92];
-const FIELD: [f32; 4] = [0.0, 0.0, 0.0, 0.7];
+use crate::ui::theme::{Color, control, radius, size, space};
+use crate::ui::{Face, Look, Rect, Style, Ui};
 
 /// The port of an address typed without one.
 pub const DEFAULT_PORT: u16 = 5540;
@@ -209,57 +201,61 @@ impl Menu {
         self.note = Some((text.into(), Instant::now() + Duration::from_secs(4)));
     }
 
+    /// Puts text in the address field (a system keyboard, a paste): what an
+    /// address cannot hold is dropped.
+    #[allow(dead_code)] // the system keyboard (#117) feeds text in here
+    pub fn insert_text(&mut self, text: &str) {
+        for c in text.chars() {
+            self.type_char(c);
+        }
+    }
+
+    /// Lays out and draws the screen for a window of `size` pixels, and
+    /// remembers what a tap lands on.
     pub fn draw(&mut self, size: (f32, f32)) -> Vec<UiVertex> {
-        let mut c = Canvas::new(size);
-        self.hits.clear();
-        c.rect(
-            Rect {
-                x: 0.0,
-                y: 0.0,
-                w: size.0,
-                h: size.1,
-            },
-            PANEL,
-        );
-        let u = (size.1 / 200.0).round().max(2.0);
-        let m = u * 8.0;
-        let mut y = m;
-        let cx = size.0 / 2.0;
-        c.text_centered(cx, y, u * 2.0, "Aerie", WHITE);
-        y += LINE * u * 2.5;
-        let cols = (((size.0 - 2.0 * m) / (6.0 * u)) as usize).max(10);
+        let mut ui: Ui<Hit> = Ui::new(size, false);
+        ui.backdrop();
+        let (x0, cw) = ui.column();
+        let cx = x0 + cw / 2.0;
+        let (_, h) = ui.size_dp();
+        let mut y = space::XL;
+        // A short screen (a phone with the keyboard up) gets a smaller name.
+        let name = if h < 400.0 {
+            size::HEADING
+        } else {
+            size::DISPLAY
+        };
+        let st = Style::new(Face::SemiBold, name, ui.c.ink);
+        ui.text_centered(cx, y, st, "Aerie");
+        y += ui.line_h(st) + space::M;
         match self.screen {
-            Screen::SignIn => self.sign_in(&mut c, u, y, cols),
-            Screen::Download => self.download(&mut c, u, y, cols),
-            Screen::Server => self.server(&mut c, u, y, m),
-            Screen::Failed => self.failed(&mut c, u, y, cols),
+            Screen::SignIn => self.sign_in(&mut ui, y),
+            Screen::Download => self.download(&mut ui, y),
+            Screen::Server => self.server(&mut ui, y),
+            Screen::Failed => self.failed(&mut ui, y),
         }
-        c.verts
+        let (verts, hits) = ui.finish();
+        self.hits = hits;
+        verts
     }
 
-    /// A heading in larger type, wrapped to the screen; the y below it.
-    fn heading(c: &mut Canvas, u: f32, y: f32, text: &str) -> f32 {
-        let scale = u * 1.5;
-        let cols = (((c.size.0 - 16.0 * u) / (6.0 * scale)) as usize).max(8);
-        let mut y = y;
-        for l in wrap(text, cols) {
-            c.text_centered(c.size.0 / 2.0, y, scale, &l, WHITE);
-            y += LINE * scale;
-        }
-        y + LINE * u * 0.8
+    /// A heading, wrapped to the column; the y below it.
+    fn heading(ui: &mut Ui<Hit>, y: f32, text: &str) -> f32 {
+        let (x0, cw) = ui.column();
+        let st = Style::new(Face::SemiBold, size::HEADING, ui.c.ink);
+        ui.paragraph(x0 + cw / 2.0, y, cw, st, text) + space::M
     }
 
-    fn lines(c: &mut Canvas, u: f32, mut y: f32, text: &str, cols: usize, color: [f32; 4]) -> f32 {
-        for l in wrap(text, cols) {
-            c.text_centered(c.size.0 / 2.0, y, u, &l, color);
-            y += LINE * u;
-        }
-        y
+    fn lines(ui: &mut Ui<Hit>, y: f32, text: &str, size: f32, color: Color) -> f32 {
+        let (x0, cw) = ui.column();
+        let st = Style::new(Face::Regular, size, color);
+        ui.paragraph(x0 + cw / 2.0, y, cw, st, text)
     }
 
-    fn sign_in(&mut self, c: &mut Canvas, u: f32, mut y: f32, cols: usize) {
-        let cx = c.size.0 / 2.0;
-        y = Self::heading(c, u, y, "Sign in with your Hytale account");
+    fn sign_in(&mut self, ui: &mut Ui<Hit>, mut y: f32) {
+        let (x0, cw) = ui.column();
+        let cx = x0 + cw / 2.0;
+        y = Self::heading(ui, y, "Sign in with your Hytale account");
         let Some(SignIn {
             code,
             link,
@@ -274,99 +270,123 @@ impl Menu {
             } else {
                 &self.status
             };
-            Self::lines(c, u, y, t, cols, if self.retrying { GOLD } else { DIM });
+            let color = if self.retrying {
+                ui.c.warn
+            } else {
+                ui.c.ink_soft
+            };
+            Self::lines(ui, y, t, size::BODY, color);
             return;
         };
-        y = Self::lines(c, u, y, "Open this page and type the code:", cols, DIM);
-        y = Self::lines(c, u, y + u, &link, cols, GOLD);
-        y += u * 2.0;
-        let big = u * 3.0;
-        c.text_centered(cx, y, big, &code, WHITE);
-        y += LINE * big + u * 3.0;
+        y = Self::lines(
+            ui,
+            y,
+            "Open this page and type the code:",
+            size::BODY,
+            ui.c.ink_soft,
+        );
+        y = Self::lines(ui, y + space::XS, &link, size::BODY, ui.c.accent);
+        y += space::M;
+        // The code, big, on a plate.
+        let big = Style::new(Face::Mono, size::DISPLAY, ui.c.ink);
+        let (bw, bh) = (
+            ui.measure(big, &code) + 2.0 * space::XL,
+            ui.line_h(big) + space::L,
+        );
+        let plate = Rect::new(cx - bw / 2.0, y, bw, bh);
+        ui.rounded(plate, radius::CONTROL, ui.c.plate_soft);
+        ui.border(plate, radius::CONTROL, 1.0, ui.c.rule);
+        ui.text_centered(cx, y + space::L / 2.0, big, &code);
+        y += bh + space::L;
         // Big buttons: the page opens with the code filled in.
-        let mut buttons = vec![("Open sign-in page", Hit::OpenLink)];
+        let mut buttons = vec![("Open sign-in page", Hit::OpenLink, Look::Primary)];
         if self.can_copy {
-            buttons.push(("Copy code", Hit::CopyCode));
+            buttons.push(("Copy code", Hit::CopyCode, Look::Secondary));
         }
-        let (scale, bh, pad, gap) = (u * 1.4, u * 22.0, u * 8.0, u * 6.0);
+        let label = Style::new(Face::SemiBold, size::LABEL, ui.c.ink);
         let widths: Vec<f32> = buttons
             .iter()
-            .map(|(t, _)| text_width(t, scale) + 2.0 * pad)
+            .map(|(t, _, _)| (ui.measure(label, t) + 2.0 * space::XL).max(140.0))
             .collect();
+        let gap = space::M;
         let total = widths.iter().sum::<f32>() + gap * (buttons.len() - 1) as f32;
-        let mut x = (cx - total / 2.0).max(u * 2.0);
-        for ((label, hit), w) in buttons.into_iter().zip(widths) {
-            let rect = Rect { x, y, w, h: bh };
-            c.rect(rect, BUTTON);
-            c.text_centered(
-                cx_of(rect),
-                y + (bh - 7.0 * scale) / 2.0,
-                scale,
-                label,
-                WHITE,
-            );
-            self.hits.push((rect, hit));
-            x += w + gap;
+        if total <= cw {
+            let mut x = cx - total / 2.0;
+            for ((text, hit, look), w) in buttons.into_iter().zip(widths) {
+                ui.button(
+                    Rect::new(x, y, w, control::BUTTON),
+                    text,
+                    look,
+                    size::LABEL,
+                    hit,
+                );
+                x += w + gap;
+            }
+            y += control::BUTTON;
+        } else {
+            // Narrow: one under the other, as wide as the column.
+            for (text, hit, look) in buttons {
+                ui.button(
+                    Rect::new(x0, y, cw, control::BUTTON),
+                    text,
+                    look,
+                    size::LABEL,
+                    hit,
+                );
+                y += control::BUTTON + gap;
+            }
+            y -= gap;
         }
-        y += bh + u * 4.0;
+        y += space::M;
         if let Some((text, until)) = &self.note
             && Instant::now() < *until
         {
-            y = Self::lines(c, u, y, text, cols, GOLD);
+            y = Self::lines(ui, y, text, size::BODY, ui.c.warn);
         }
         let dots = ".".repeat((self.opened.elapsed().as_secs() % 3 + 1) as usize);
-        let waiting = if self.retrying {
-            "Connection lost, retrying...".to_owned()
+        let (waiting, color) = if self.retrying {
+            ("Connection lost, retrying...".to_owned(), ui.c.warn)
         } else {
-            format!("Waiting for you to sign in{dots}")
+            (format!("Waiting for you to sign in{dots}"), ui.c.ink_soft)
         };
-        y = Self::lines(
-            c,
-            u,
-            y,
-            &waiting,
-            cols,
-            if self.retrying { GOLD } else { DIM },
-        );
+        y = Self::lines(ui, y, &waiting, size::BODY, color);
         Self::lines(
-            c,
-            u,
-            y + u,
+            ui,
+            y + space::XS,
             &format!("The code works for {minutes} minutes."),
-            cols,
-            DIM,
+            size::CAPTION,
+            ui.c.muted,
         );
     }
 
-    fn download(&mut self, c: &mut Canvas, u: f32, mut y: f32, cols: usize) {
-        let cx = c.size.0 / 2.0;
+    fn download(&mut self, ui: &mut Ui<Hit>, mut y: f32) {
+        let (x0, cw) = ui.column();
         if let Some(name) = &self.user {
-            y = Self::lines(c, u, y, &format!("Signed in as {name}"), cols, DIM);
-            y += u * 3.0;
+            y = Self::lines(
+                ui,
+                y,
+                &format!("Signed in as {name}"),
+                size::BODY,
+                ui.c.ink_soft,
+            );
+            y += space::M;
         }
         let title = if self.unpacking {
             "Unpacking the game files..."
         } else {
             "Downloading the game files"
         };
-        y = Self::heading(c, u, y, title);
+        y = Self::heading(ui, y, title);
         if self.unpacking {
             return;
         }
-        let w = (c.size.0 * 0.7).min(120.0 * u);
-        let bar = Rect {
-            x: cx - w / 2.0,
-            y,
-            w,
-            h: u * 8.0,
-        };
-        c.rect(bar, FIELD);
+        let w = cw.min(480.0);
         let frac = match self.total {
             Some(t) if t > 0 => (self.done as f32 / t as f32).clamp(0.0, 1.0),
             _ => 0.0,
         };
-        c.rect(Rect { w: w * frac, ..bar }, [0.35, 0.75, 0.4, 1.0]);
-        y += u * 12.0;
+        ui.bar(Rect::new(x0 + (cw - w) / 2.0, y, w, control::BAR), frac);
+        y += control::BAR + space::L;
         let mb = self.done as f64 / 1e6;
         let rate = self
             .began
@@ -381,185 +401,116 @@ impl Menu {
             (None, _) if self.done > 0 => format!("{mb:.0} MB"),
             _ => self.status.clone(),
         };
-        y = Self::lines(c, u, y, &line, cols, WHITE);
+        y = Self::lines(ui, y, &line, size::BODY, ui.c.ink);
         if self.retrying {
             y = Self::lines(
-                c,
-                u,
-                y + u * 2.0,
+                ui,
+                y + space::M,
                 "Connection lost, retrying...",
-                cols,
-                GOLD,
+                size::BODY,
+                ui.c.warn,
             );
         }
         Self::lines(
-            c,
-            u,
-            y + u * 6.0,
+            ui,
+            y + space::XL,
             "This happens once. If it stops, open the app again: it continues where it left off.",
-            cols,
-            DIM,
+            size::CAPTION,
+            ui.c.muted,
         );
     }
 
-    fn server(&mut self, c: &mut Canvas, u: f32, mut y: f32, m: f32) {
-        let w = c.size.0;
-        let cx = w / 2.0;
-        y = Self::heading(c, u, y, "Choose a server");
+    fn server(&mut self, ui: &mut Ui<Hit>, mut y: f32) {
+        let (x0, cw) = ui.column();
+        y = Self::heading(ui, y, "Choose a server");
         // The field and the Join button side by side.
-        let bh = u * 14.0;
-        let join_w = u * 40.0;
-        let field_w = (w - 2.0 * m - join_w - m / 2.0).min(u * 220.0);
-        let total = field_w + m / 2.0 + join_w;
-        let x0 = cx - total / 2.0;
-        let field = Rect {
-            x: x0,
-            y,
-            w: field_w,
-            h: bh,
-        };
-        c.rect(field, FIELD);
-        let shown = if self.address.is_empty() {
-            c.text(
-                field.x + u * 3.0,
-                y + (bh - 7.0 * u) / 2.0,
-                u,
-                "host:port",
-                [0.5, 0.55, 0.65, 1.0],
-            );
-            0.0
-        } else {
-            // The end of a long address stays visible.
-            let max = ((field_w - u * 6.0) / (6.0 * u)) as usize;
-            let skip = self.address.chars().count().saturating_sub(max);
-            let t: String = self.address.chars().skip(skip).collect();
-            c.text(field.x + u * 3.0, y + (bh - 7.0 * u) / 2.0, u, &t, WHITE);
-            text_width(&t, u) + u
-        };
-        if (self.opened.elapsed().as_millis() / 500) % 2 == 0 {
-            c.rect(
-                Rect {
-                    x: field.x + u * 3.0 + shown,
-                    y: y + u * 2.0,
-                    w: u,
-                    h: bh - u * 4.0,
-                },
-                WHITE,
-            );
-        }
-        let join = Rect {
-            x: x0 + field_w + m / 2.0,
-            y,
-            w: join_w,
-            h: bh,
-        };
-        let ready = !self.address.trim().is_empty();
-        c.rect(join, if ready { [0.25, 0.55, 0.3, 1.0] } else { KEY });
-        c.text_centered(
-            join.x + join.w / 2.0,
-            y + (bh - 7.0 * u) / 2.0,
-            u * 1.2,
-            "Join",
-            if ready { WHITE } else { DIM },
+        let join_w = 96.0;
+        let field_w = cw - join_w - space::S;
+        let caret = (self.opened.elapsed().as_millis() / 500) % 2 == 0;
+        ui.field(
+            Rect::new(x0, y, field_w, control::FIELD),
+            &self.address,
+            "host:port",
+            caret,
         );
-        self.hits.push((join, Hit::Join));
-        y += bh + u * 3.0;
-        let cols = (((w - 2.0 * m) / (6.0 * u)) as usize).max(10);
+        let ready = !self.address.trim().is_empty();
+        ui.button(
+            Rect::new(x0 + field_w + space::S, y, join_w, control::FIELD),
+            "Join",
+            if ready { Look::Primary } else { Look::Dim },
+            size::LABEL,
+            Hit::Join,
+        );
+        y += control::FIELD + space::M;
         if let Some(e) = self.error.clone() {
-            y = Self::lines(c, u, y, &e, cols, RED);
+            y = Self::lines(ui, y, &e, size::BODY, ui.c.danger);
         } else if !self.touch {
             y = Self::lines(
-                c,
-                u,
+                ui,
                 y,
                 &format!(
                     "Type the address and press Enter. Without a port, {DEFAULT_PORT} is used."
                 ),
-                cols,
-                DIM,
+                size::CAPTION,
+                ui.c.muted,
             );
         }
         if self.touch {
-            self.keys(c, u, y + u * 2.0, m);
+            self.keys(ui, y + space::S);
         }
     }
 
     /// Letters, digits and the few signs an address has, as touch keys.
-    fn keys(&mut self, c: &mut Canvas, u: f32, y: f32, m: f32) {
+    fn keys(&mut self, ui: &mut Ui<Hit>, y: f32) {
         let rows: [&str; 4] = ["1234567890", "qwertyuiop", "asdfghjkl-", "zxcvbnm.:_"];
-        let (w, h) = c.size;
-        let gap = u * 1.5;
-        let kw = ((w - 2.0 * m) / 10.0 - gap).min(u * 30.0);
-        let kh = ((h - y - m) / 5.0 - gap).clamp(u * 8.0, u * 22.0);
-        let x0 = (w - 10.0 * (kw + gap) + gap) / 2.0;
+        let (x0, cw) = ui.column();
+        let (_, h) = ui.size_dp();
+        let gap = space::XS + 2.0;
+        let kw = (cw - 9.0 * gap) / 10.0;
+        let kh = ((h - y - space::L) / 5.0 - gap).clamp(30.0, control::KEY + 8.0);
         for (r, row) in rows.iter().enumerate() {
             for (i, ch) in row.chars().enumerate() {
-                let rect = Rect {
-                    x: x0 + i as f32 * (kw + gap),
-                    y: y + r as f32 * (kh + gap),
-                    w: kw,
-                    h: kh,
-                };
-                c.rect(rect, KEY);
-                c.text_centered(
-                    rect.x + kw / 2.0,
-                    rect.y + (kh - 7.0 * u * 1.2) / 2.0,
-                    u * 1.2,
-                    &ch.to_string(),
-                    WHITE,
+                let rect = Rect::new(
+                    x0 + i as f32 * (kw + gap),
+                    y + r as f32 * (kh + gap),
+                    kw,
+                    kh,
                 );
-                self.hits.push((rect, Hit::Key(ch)));
+                ui.button(
+                    rect,
+                    &ch.to_string(),
+                    Look::Secondary,
+                    size::LABEL,
+                    Hit::Key(ch),
+                );
             }
         }
         let r = y + 4.0 * (kh + gap);
+        let bw = (cw - gap) / 2.0;
         for (i, (label, hit)) in [("Clear", Hit::Clear), ("Delete", Hit::Delete)]
             .into_iter()
             .enumerate()
         {
-            let rect = Rect {
-                x: x0 + i as f32 * (kw * 2.5 + gap),
-                y: r,
-                w: kw * 2.5,
-                h: kh,
-            };
-            c.rect(rect, BUTTON);
-            c.text_centered(
-                rect.x + rect.w / 2.0,
-                rect.y + (kh - 7.0 * u) / 2.0,
-                u,
-                label,
-                WHITE,
-            );
-            self.hits.push((rect, hit));
+            let rect = Rect::new(x0 + i as f32 * (bw + gap), r, bw, kh);
+            ui.button(rect, label, Look::Secondary, size::BODY, hit);
         }
     }
 
-    fn failed(&mut self, c: &mut Canvas, u: f32, mut y: f32, cols: usize) {
-        let cx = c.size.0 / 2.0;
-        y = Self::heading(c, u, y, "Something went wrong");
+    fn failed(&mut self, ui: &mut Ui<Hit>, mut y: f32) {
+        let (x0, cw) = ui.column();
+        let cx = x0 + cw / 2.0;
+        y = Self::heading(ui, y, "Something went wrong");
         let why = self.error.clone().unwrap_or_default();
-        y = Self::lines(c, u, y, &why, cols, RED);
-        let (bw, bh) = (u * 80.0, u * 14.0);
-        let rect = Rect {
-            x: cx - bw / 2.0,
-            y: y + u * 8.0,
-            w: bw,
-            h: bh,
-        };
-        c.rect(rect, BUTTON);
-        c.text_centered(
-            cx,
-            rect.y + (bh - 7.0 * u * 1.2) / 2.0,
-            u * 1.2,
+        y = Self::lines(ui, y, &why, size::BODY, ui.c.danger);
+        let bw = 200.0;
+        ui.button(
+            Rect::new(cx - bw / 2.0, y + space::XL, bw, control::BUTTON),
             "Try again",
-            WHITE,
+            Look::Primary,
+            size::LABEL,
+            Hit::Retry,
         );
-        self.hits.push((rect, Hit::Retry));
     }
-}
-
-fn cx_of(r: Rect) -> f32 {
-    r.x + r.w / 2.0
 }
 
 /// `host` or `host:port` as the connection wants it: the default port added

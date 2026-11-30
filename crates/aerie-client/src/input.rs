@@ -176,7 +176,7 @@ impl Controls {
         let radius = size.1 * 0.14;
         let push = |out: &mut Vec<UiVertex>, pts: &[(f32, f32)], color: [f32; 4]| {
             for &p in pts {
-                out.push(UiVertex { pos: ndc(p), color });
+                out.push(UiVertex::flat(ndc(p), color));
             }
         };
         let (bw, bh) = (size.1 * 0.16, size.1 * 0.16);
