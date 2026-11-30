@@ -2850,7 +2850,7 @@ mod tests {
     impl World for Log {
         fn play_animation(&mut self, slot: &str, a: Option<&str>) {
             let now = a.map(str::to_owned);
-            if slot != "Action" && self.1.get(slot) == Some(&now) {
+            if slot != "Action" && self.1.get(slot).cloned().unwrap_or(None) == now {
                 return;
             }
             self.1.insert(slot.to_owned(), now);
