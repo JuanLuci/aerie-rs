@@ -21,6 +21,8 @@ in `LICENSES/MIT-Horizon.txt`.
 | `packaging/android/java/.../StartupRecovery.java` | `android/java/io/github/juanluci/aerie/StartupRecovery.java` | the "start did not reach the first frame" marker file; rewritten as a counter without the original's performance-session file |
 | `crates/horizon-client/src/android.rs`, `android_lib.rs` | `src/android.rs`, `src/platform.rs` | the shape of the natives (keyboard height, insets, text edits, action, keys) and the JNI calls to the activity; rewritten for the `jni` 0.22 API and Aerie's own types |
 | `crates/horizon-client-render/src/gfx.rs` | `src/gfx.rs` | the rule that PowerVR Rogue GPUs use OpenGL ES before Vulkan on Android, and the idea of trying one backend after another until a device opens; rewritten for wgpu's current API |
+| `crates/horizon-client/src/ui_theme.rs` | `src/ui/` | the design only, no code: an immediate-mode `Ui` laid out in dp, one pass that draws and records the hit rectangles, a glyph cache per face and size and rounded-corner masks packed in a shelf atlas (rewritten on Aerie's own pipeline; the snapshot's draws through that project's HUD atlas) |
+| `crates/horizon-theme/src/lib.rs` | `src/ui/theme.rs` | the dark palette's colour values, the spacing scale and the radii, trimmed; type sizes and control heights are Aerie's own |
 | `crates/horizon-client-render/src/gfx.rs` | `src/gfx.rs` (`first_present_mode`) | Fifo as the first present mode, never Mailbox, after a Mali driver stalled for seconds in a Mailbox present; one function, rewritten with a test |
 | `crates/horizon-client/src/android.rs` (`main`, `finish_and_exit`) | `src/device.rs` (`begin`, `first_start`, `finish_and_exit`), `src/lib.rs` | the guard against making winit's event loop twice in one process: a second start ends the process, and the end of a run finishes the activity and ends the process; the Java call became the NDK's `ANativeActivity_finish` |
 | `crates/horizon-client/src/android.rs` (`frame_hint`, `FrameHints`) | `src/device.rs` (`frame_hint`) | the performance hint session (ADPF) of the render thread and the frame rate vote on the window, looked up in `libandroid.so` at run time; the display's maximum rate (a Java call there) is not used, and the cap is an option of the client |
@@ -30,8 +32,17 @@ in `LICENSES/MIT-Horizon.txt`.
 | `crates/horizon-client-render/src/gfx/timing.rs` | `src/gputime.rs` | the ring of timestamp slots read back a few frames late and the rule that a device without timestamps gives no times; rewritten around the timestamp writes of the one world pass (the stand-in marker passes were left out) |
 | `crates/horizon-client-render/src/dynamic_resolution.rs` | `src/dynres.rs` | the resolution scale that follows the median GPU time of a window of frames toward a target frame rate, between a floor and 100 percent, with its tests; the shader-pack wording was changed |
 | `crates/horizon-client-render/src/mipmap.rs` (idea only) | `src/mips.rs` | only the idea of keeping a cutout's alpha-test coverage in every mip level and averaging colour in linear light; that file follows another game's engine code, so nothing of it was copied and the code here is written from the published technique and tiles of the Aerie atlas |
+| `crates/horizon-client-render/src/logging.rs` | `src/diag/logfile.rs` | the writer thread with a flush handshake, the per-site flood limit, the kept recent lines for reports and the console hook; the log4j line layout and the dated `.gz` archives (they follow another game's logging set-up) were left out, size-based rotation into numbered files is new |
+| `crates/horizon-client-render/src/crash.rs` | `src/diag/crash.rs` | the panic hook shape, the payload and message helpers, the backtrace-to-lines reader (`stack_lines`, `short_path`) and the system details; the report layout of another game's crash reports, its server and worker-thread cases, the watchdog and memory-limit reports were left out, the report layout is new |
+| `crates/horizon-system/src/scrub.rs` | `src/diag/scrub.rs` | the e-mail, IP and UUID matchers and the user-folder and user-name rules; the secret terms, the account-file rule, the token, bearer and `key=value` rules and the link rule (the client's own `setup::scrub`) are new |
+| `crates/horizon-client/src/native_tombstone.rs` | `src/diag/tombstone.rs` | the summary of an Android native crash tombstone, nearly as it is |
+| `crates/horizon-client/src/diagnostics/exit_reports.rs` | `src/diag/exits.rs` | the `getHistoricalProcessExitReasons` call sequence, the per-exit fields, the trace stream read and the reason names; rewritten for the `jni` 0.22 API with text output in place of JSON |
+| `crates/horizon-client/src/diagnostics.rs` | `src/diag/mod.rs` | the idea of a session record with a phase and a clean-exit mark, read at the next start; rewritten as plain text files and a history of how earlier runs ended (the ZIP export, the heartbeat thread and the redaction by regex were not used) |
+| `crates/horizon-client-render/src/system_stats.rs` | `src/diag/stats.rs` | the `/proc` field reader and memory note, the thermal zone sorting and the fastest-core finder; the sampler thread, the platform probes and the device tiers were left out |
 
 Rule: nothing is taken from another game's own code. The snapshot is a client for another game, and much of it is that game's code ported to Rust (its renderer, light engine, models, mesher, protocol and the like); none of that is used here, even where it would fit. Only device and infrastructure code is reused (packaging, the Android process, drivers and GPU workarounds, hints to the system), and each such file is listed above.
+
+Not taken from the snapshot's files of that project that follow another game's code: the layouts of its crash reports and log files (`crash.rs` and `logging.rs` follow that game's own formats). Only the generic parts above were used.
 
 Everything else in `src/` is written for Aerie. In particular the touch controls (`src/input.rs`)
 and the perf counter are new: the snapshot's versions are tied to that project's controller
@@ -40,8 +51,16 @@ state and settings, and were not used.
 None of the snapshot's patched third-party crates (`third_party/`) is used: the client builds on
 the crates.io releases of `winit`, `wgpu` and `android-activity`.
 
+## Fonts (SIL Open Font License 1.1)
+
+`assets/fonts/Geist-Regular.ttf`, `Geist-SemiBold.ttf` and `GeistMono-Regular.ttf` are the Geist and
+Geist Mono faces, Copyright 2024 The Geist Project Authors (https://github.com/vercel/geist-font),
+copied unchanged from the same snapshot (`crates/horizon-theme/fonts/`). The licence text is in
+`LICENSES/OFL-Geist.txt` (and next to the fonts). The fonts are bundled in the client and never sold
+by themselves.
+
 ## Crates
 
-The client depends on crates from crates.io (wgpu, winit, quinn, rustls, image, glam, bytemuck,
+The client depends on crates from crates.io (wgpu, winit, quinn, rustls, image, glam, bytemuck, ab_glyph,
 and others, see `Cargo.lock`). They are not copied into the repository and keep their own
 licences (MIT, Apache-2.0 and similar).

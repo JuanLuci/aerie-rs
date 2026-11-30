@@ -324,6 +324,7 @@ fn demo_menu(name: &str) -> Result<Menu> {
         "server" | "keys" => {
             m.apply(Setup::Ready);
             m.address = "play.example.org:5540".into();
+            m.cursor = m.address.len();
             m.touch = name == "keys";
         }
         "failed" => m.apply(Setup::Failed(

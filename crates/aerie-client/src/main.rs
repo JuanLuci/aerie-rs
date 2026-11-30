@@ -3,10 +3,6 @@
 
 #[cfg(not(target_os = "android"))]
 fn main() {
-    env_logger::Builder::from_env(
-        env_logger::Env::default().default_filter_or("aerie_client=info"),
-    )
-    .init();
     let cfg = match aerie_client::Config::parse(std::env::args().skip(1)) {
         Ok(c) => c,
         Err(e) => {
