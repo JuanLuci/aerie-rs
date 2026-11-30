@@ -72,6 +72,8 @@ pub struct Book {
     use_npc: Option<i32>,
     /// Behaviour trees by role (lowercase key).
     brains: HashMap<String, Value>,
+    /// Attitude groups: role (or `$player`, `$self`) → attitude.
+    attitudes: HashMap<String, HashMap<String, crate::sense::Attitude>>,
 }
 
 fn f6(v: &Value) -> Option<[f64; 6]> {
@@ -111,6 +113,17 @@ impl Book {
             let mut p = l.splitn(3, ' ');
             match (p.next(), p.next(), p.next()) {
                 (Some("X"), Some("use"), Some(i)) => b.use_npc = i.trim().parse().ok(),
+                (Some("A"), Some(key), Some(j)) => {
+                    if let Ok(Value::Object(m)) = serde_json::from_str::<Value>(j) {
+                        let map = m
+                            .iter()
+                            .filter_map(|(r, a)| {
+                                Some((r.clone(), crate::sense::Attitude::parse(a.as_str()?)?))
+                            })
+                            .collect();
+                        b.attitudes.insert(key.to_owned(), map);
+                    }
+                }
                 (Some("B"), Some(key), Some(j)) => {
                     if let Ok(v) = serde_json::from_str::<Value>(j) {
                         b.brains.insert(key.to_lowercase(), v);
@@ -218,6 +231,23 @@ impl Book {
     /// A role by name (any letter case).
     pub fn role(&self, name: &str) -> Option<&Role> {
         self.roles.get(&name.to_lowercase())
+    }
+
+    /// The attitude an attitude group has towards a player (`role` None)
+    /// or an NPC of `role` (`own` being the asking NPC's role).
+    pub fn attitude(
+        &self,
+        group: &str,
+        role: Option<&str>,
+        own: &str,
+    ) -> Option<crate::sense::Attitude> {
+        let map = self.attitudes.get(group)?;
+        let key = match role {
+            None => "$player",
+            Some(r) if r == own => "$self",
+            Some(r) => r,
+        };
+        map.get(key).copied()
     }
 
     /// A role's behaviour tree.

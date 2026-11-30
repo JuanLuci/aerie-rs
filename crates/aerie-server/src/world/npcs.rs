@@ -319,6 +319,7 @@ impl Hub {
             role: c.role.key.clone(),
             played: Vec::new(),
             eye_players: self.eye_height,
+            book: &self.npc_book,
         };
         ai.brain.sense(dt, &seer);
         if c.new_for > 0.0 {
@@ -519,6 +520,7 @@ struct Seer<'a, 'b> {
     role: String,
     played: Vec<(String, Option<String>)>,
     eye_players: f64,
+    book: &'a crate::npc::Book,
 }
 
 impl Seer<'_, '_> {
@@ -598,5 +600,13 @@ impl crate::brain::World for Seer<'_, '_> {
     }
     fn line_of_sight(&self, from: [f64; 3], to: [f64; 3]) -> bool {
         crate::sense::line_of_sight(self.live, from, to)
+    }
+    fn attitude(
+        &self,
+        group: Option<&str>,
+        target: &crate::sense::Seen,
+    ) -> Option<crate::sense::Attitude> {
+        self.book
+            .attitude(group?, target.role.as_deref(), &self.role)
     }
 }
