@@ -54,6 +54,8 @@ pub struct Pose {
 pub struct Options {
     pub server: SocketAddr,
     pub name: String,
+    /// The player's id (the signed-in account's; a new one each time without).
+    pub uuid: Option<Uuid>,
     pub view_radius: i32,
 }
 
@@ -225,7 +227,7 @@ async fn session(opts: Options, pose: Arc<Mutex<Pose>>, ev: mpsc::Sender<Event>)
     .write_frame(&mut wire)?;
     let _ = out_tx.send(wire);
 
-    let uuid = Uuid::new_v4();
+    let uuid = opts.uuid.unwrap_or_else(Uuid::new_v4);
     let mut dec = FrameDecoder::new(false);
     let mut buf = vec![0u8; 256 * 1024];
     let mut mover_started = false;

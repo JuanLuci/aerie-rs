@@ -11,6 +11,7 @@ mod diag;
 mod dynres;
 mod gfx;
 mod gputime;
+mod host;
 mod input;
 mod jobs;
 mod menu;
