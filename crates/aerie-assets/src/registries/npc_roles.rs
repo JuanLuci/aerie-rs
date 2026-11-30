@@ -480,6 +480,117 @@ fn model_facts(ctx: &Ctx, key: &str) -> Result<Option<Value>> {
     })))
 }
 
+/// NPC groups (sets of roles, `$player` and `$self` included) and
+/// attitude groups (an attitude per NPC group).
+pub const GROUPS: &str = "NPC/Groups";
+pub const ATTITUDES: &str = "NPC/Attitude/Roles";
+
+fn glob(p: &str, s: &str) -> bool {
+    fn go(p: &[u8], s: &[u8]) -> bool {
+        match (p.first(), s.first()) {
+            (None, None) => true,
+            (Some(b'*'), _) => go(&p[1..], s) || (!s.is_empty() && go(p, &s[1..])),
+            (Some(b'?'), Some(_)) => go(&p[1..], &s[1..]),
+            (Some(a), Some(b)) if a == b => go(&p[1..], &s[1..]),
+            _ => false,
+        }
+    }
+    go(p.as_bytes(), s.as_bytes())
+}
+
+/// The roles of an NPC group: included groups, minus excluded groups,
+/// plus included roles (glob patterns), minus excluded roles.
+fn group_roles(
+    key: &str,
+    groups: &BTreeMap<String, Value>,
+    tags: &[String],
+    done: &mut BTreeMap<String, BTreeSet<String>>,
+    path: &mut Vec<String>,
+) -> BTreeSet<String> {
+    if let Some(s) = done.get(key) {
+        return s.clone();
+    }
+    let mut set = BTreeSet::new();
+    let Some(g) = groups.get(key) else {
+        return set;
+    };
+    if path.iter().any(|p| p == key) {
+        return set;
+    }
+    path.push(key.to_owned());
+    let list = |k: &str| -> Vec<String> {
+        g.get(k)
+            .and_then(Value::as_array)
+            .into_iter()
+            .flatten()
+            .filter_map(|x| x.as_str().map(str::to_owned))
+            .collect()
+    };
+    for n in list("IncludeGroups") {
+        set.extend(group_roles(&n, groups, tags, done, path));
+    }
+    for n in list("ExcludeGroups") {
+        for r in group_roles(&n, groups, tags, done, path) {
+            set.remove(&r);
+        }
+    }
+    let matching = |pat: &str| -> Vec<String> {
+        if pat.contains('*') || pat.contains('?') {
+            tags.iter().filter(|t| glob(pat, t)).cloned().collect()
+        } else {
+            tags.iter().filter(|t| *t == pat).cloned().collect()
+        }
+    };
+    for p in list("IncludeRoles") {
+        set.extend(matching(&p));
+    }
+    for p in list("ExcludeRoles") {
+        for r in matching(&p) {
+            set.remove(&r);
+        }
+    }
+    path.pop();
+    done.insert(key.to_owned(), set.clone());
+    set
+}
+
+/// Each attitude group as `A <group> {"role": "Attitude", …}` lines; roles
+/// named `$player` and `$self` stand for players and the NPC's own role.
+fn attitude_lines(ctx: &Ctx, roles: &BTreeMap<String, Value>) -> String {
+    let (Ok(groups), Ok(atts)) = (ctx.file_store(GROUPS), ctx.file_store(ATTITUDES)) else {
+        return String::new();
+    };
+    let mut tags: Vec<String> = vec!["$player".into(), "$self".into()];
+    tags.extend(roles.keys().cloned());
+    let mut done = BTreeMap::new();
+    let mut out = String::new();
+    // Each NPC group's members, for group filters.
+    for key in groups.own.keys() {
+        let set = group_roles(key, &groups.own, &tags, &mut done, &mut Vec::new());
+        out += &format!(
+            "G {key} {}\n",
+            serde_json::to_string(&set).unwrap_or_default()
+        );
+    }
+    for (key, a) in &atts.own {
+        let mut map = serde_json::Map::new();
+        // In the official order: later attitudes win.
+        for att in ["Ignore", "Hostile", "Neutral", "Friendly", "Revered"] {
+            let names = a
+                .get("Groups")
+                .and_then(|g| g.get(att))
+                .and_then(Value::as_array);
+            for n in names.into_iter().flatten().filter_map(Value::as_str) {
+                for r in group_roles(n, &groups.own, &tags, &mut done, &mut Vec::new()) {
+                    map.insert(r, Value::String(att.into()));
+                }
+            }
+        }
+        out += &format!("A {key} {}\n", Value::Object(map));
+    }
+    out
+}
+
 /// The roles and models, as text lines; and the models as packed packets.
 pub fn build(ctx: &Ctx) -> Result<(String, Vec<u8>)> {
     let roles = ctx.file_store(ROLES)?;
@@ -492,6 +603,7 @@ pub fn build(ctx: &Ctx) -> Result<(String, Vec<u8>)> {
     if let Some(i) = use_npc {
         out += &format!("X use {i}\n");
     }
+    out += &attitude_lines(ctx, &roles.own);
     let mut used: BTreeSet<String> = BTreeSet::new();
     for key in roles.own.keys() {
         let Some((j, model)) = read(&roles.own, key, &ui) else {
@@ -499,6 +611,14 @@ pub fn build(ctx: &Ctx) -> Result<(String, Vec<u8>)> {
         };
         used.insert(model);
         out += &format!("R {key} {j}\n");
+        // The behaviour tree as the brain reads it (references inlined,
+        // states resolved).
+        if let Some((tree, _)) = super::npc_brain::expand_role(&roles.own, key) {
+            out += &format!(
+                "B {key} {}\n",
+                serde_json::to_string(&tree).unwrap_or_default()
+            );
+        }
     }
     let mut blob = Vec::new();
     for m in used {
@@ -569,5 +689,43 @@ mod tests {
         assert_eq!(j["ui"], json!([0, 1]));
         // The template itself cannot be spawned.
         assert!(read(&m, "Template", &ui).is_none());
+    }
+}
+
+#[cfg(test)]
+mod attitude_tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn groups_include_exclude_and_globs() {
+        let mut groups = BTreeMap::new();
+        groups.insert(
+            "Birds".to_string(),
+            json!({"IncludeRoles": ["Crow", "Owl_*"]}),
+        );
+        groups.insert("Player".to_string(), json!({"IncludeRoles": ["$player"]}));
+        groups.insert("Flyers".to_string(), json!({"IncludeGroups": ["Birds"], "ExcludeRoles": ["Owl_Snow"], "IncludeRoles": ["Bat"]}));
+        let tags: Vec<String> = [
+            "$player",
+            "$self",
+            "Crow",
+            "Owl_Brown",
+            "Owl_Snow",
+            "Bat",
+            "Pig",
+        ]
+        .iter()
+        .map(|s| s.to_string())
+        .collect();
+        let mut done = BTreeMap::new();
+        let f = group_roles("Flyers", &groups, &tags, &mut done, &mut Vec::new());
+        assert_eq!(
+            f.into_iter().collect::<Vec<_>>(),
+            vec!["Bat", "Crow", "Owl_Brown"]
+        );
+        let p = group_roles("Player", &groups, &tags, &mut done, &mut Vec::new());
+        assert!(p.contains("$player"));
+        assert!(glob("Owl_*", "Owl_Snow") && !glob("Owl_?", "Owl_Snow"));
     }
 }

@@ -9,6 +9,7 @@
 pub mod chm;
 pub mod contained;
 pub mod ctx;
+pub mod npc_expr;
 pub mod pack;
 pub mod registries;
 pub mod schema;
