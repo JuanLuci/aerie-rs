@@ -17,6 +17,7 @@ pub mod noise;
 pub mod placement;
 pub mod prefabs;
 pub mod simplex;
+pub mod uniques;
 pub mod zones;
 
 use std::collections::HashMap;
@@ -32,6 +33,8 @@ pub struct World {
     pub seeded: Seeded,
     pub prefabs: std::rc::Rc<prefabs::Store>,
     columns: HashMap<(i32, i32), Column>,
+    /// The unique prefabs, once found.
+    uniques: Option<Vec<uniques::Placed>>,
 }
 
 impl World {
@@ -52,6 +55,7 @@ impl World {
             seeded,
             prefabs,
             columns: HashMap::new(),
+            uniques: None,
         })
     }
 
@@ -94,9 +98,37 @@ impl World {
     ) -> Result<blocks::Chunk> {
         let mut out = self.chunk_caves(cx, cz, info, only)?;
         let store = self.prefabs.clone();
-        self.lookup()
-            .surface_prefabs(&store, cx, cz, &mut out, &[])?;
+        let placed = self.unique_prefabs()?;
+        let near: Vec<placement::Exclusion> = placed
+            .iter()
+            .map(|p| placement::Exclusion {
+                x: p.at[0],
+                z: p.at[2],
+                priority: p.priority,
+            })
+            .collect();
+        let mut lk = self.lookup();
+        lk.surface_prefabs(&store, cx, cz, &mut out, &near)?;
+        lk.paste_uniques(&store, &placed, cx, cz, &mut out)?;
         Ok(out)
+    }
+
+    /// The unique prefabs of the world (found once).
+    pub fn unique_prefabs(&mut self) -> Result<Vec<uniques::Placed>> {
+        if let Some(u) = &self.uniques {
+            return Ok(u.clone());
+        }
+        let store = self.prefabs.clone();
+        let u = self.lookup().unique_prefabs(&store)?;
+        self.uniques = Some(u.clone());
+        Ok(u)
+    }
+
+    /// Where players spawn: the spawn points the unique prefabs give, in
+    /// the order the seed shuffles them.
+    pub fn spawn_points(&mut self) -> Result<Vec<uniques::Spawn>> {
+        let placed = self.unique_prefabs()?;
+        Ok(uniques::spawn_points(&self.wg, self.seed(), &placed))
     }
 
     pub fn zone_name(&self, c: &Column) -> &str {
@@ -499,6 +531,24 @@ pub fn cli(args: &[String]) -> Result<()> {
                     println!("{l}");
                 }
                 w.forget();
+            }
+        }
+        Some("uniques") => {
+            // The unique prefabs and the spawn points.
+            for p in w.unique_prefabs()? {
+                println!(
+                    "unique {} at {} {} {} turn {} prefab {} bounds {:?}",
+                    p.name, p.at[0], p.at[1], p.at[2], p.turn.0, p.path, p.bounds
+                );
+            }
+            for s in w.spawn_points()? {
+                println!(
+                    "spawn {:x} {:x} {:x} yaw {:x}",
+                    s.at[0].to_bits(),
+                    s.at[1].to_bits(),
+                    s.at[2].to_bits(),
+                    s.yaw.to_bits()
+                );
             }
         }
         Some("prefabs") => {

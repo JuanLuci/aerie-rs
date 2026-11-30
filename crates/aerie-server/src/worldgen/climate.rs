@@ -548,6 +548,7 @@ impl Climate {
     pub fn place_uniques(&self, seed: i32) -> Vec<(usize, (i32, i32))> {
         let mut placed: Vec<Option<(i32, i32)>> = vec![None; self.uniques.len()];
         let mut by_name: std::collections::HashMap<&str, (i32, i32)> = Default::default();
+        let mut order = Vec::new();
         for _ in 0..10 {
             if by_name.len() >= self.uniques.len() {
                 break;
@@ -566,13 +567,13 @@ impl Climate {
                 };
                 let p = self.search(seed, o.0 + e.origin.0, o.1 + e.origin.1, e);
                 placed[i] = Some(p);
+                order.push(i);
                 by_name.insert(&e.zone, p);
             }
         }
-        placed
+        order
             .into_iter()
-            .enumerate()
-            .filter_map(|(i, p)| p.map(|p| (i, p)))
+            .filter_map(|i| Some((i, placed[i]?)))
             .collect()
     }
 
