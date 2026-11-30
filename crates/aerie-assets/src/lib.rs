@@ -21,6 +21,10 @@ pub mod values;
 /// server's start-up cache is keyed by it.
 pub const CODE_HASH: &str = env!("AERIE_ASSETS_CODE_HASH");
 
+/// The world generator's fixed tables (`worldgen.tsv` from `tools/gen.py`),
+/// empty when the generated tables predate them (spec 40).
+pub const WORLDGEN_TABLES: &str = include_str!(concat!(env!("OUT_DIR"), "/worldgen.tsv"));
+
 use thiserror::Error;
 
 pub type Result<T> = std::result::Result<T, Error>;

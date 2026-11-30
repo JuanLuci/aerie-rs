@@ -65,6 +65,7 @@ mod visibility;
 mod walk;
 mod windows;
 mod world;
+mod worldgen;
 mod worldtime;
 
 use std::{net::SocketAddr, path::PathBuf, sync::Arc};
@@ -94,6 +95,9 @@ async fn main() -> Result<()> {
         .parse()
         .context("--bind")?;
 
+    if args.first().map(String::as_str) == Some("worldgen") {
+        return worldgen::cli(&args[1..]);
+    }
     if args.first().map(String::as_str) == Some("proxy") {
         let upstream: SocketAddr = arg(&args, "--upstream")
             .context("proxy needs --upstream")?

@@ -14,6 +14,8 @@ Writes into DIR (default `gen/` at the repository root, which git ignores):
   (`tools/schema_extract.py`);
 - `assets.json`: the asset formats, condensed from the schemas the server
   writes with `--generate-asset-schema` (`tools/asset_schema_extract.py`).
+- `worldgen.tsv`: the fixed tables of the world generator's cell noise
+  (`tools/worldgen_tables.py`).
 
 What it needs:
 
@@ -43,6 +45,8 @@ from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
 ROOT = HERE.parent
+sys.path.insert(0, str(HERE))
+import worldgen_tables  # noqa: E402
 
 VINEFLOWER = "1.12.0"
 VINEFLOWER_URL = (
@@ -276,6 +280,8 @@ def main():
             check=True,
         )
         protocol_schema(raw, out / "protocol.json", server_jar.name)
+        n = worldgen_tables.write(server_jar, out)
+        print(f"worldgen.tsv: {n} numbers")
         schemas = asset_schemas(java, server_jar, assets, work)
         subprocess.run(
             [sys.executable, "-I", str(HERE / "asset_schema_extract.py"), str(schemas), str(out / "assets.json")],
