@@ -2,6 +2,7 @@
 //! coordinates, as `SetChunk` carries them (spec 08).
 
 use std::collections::{HashMap, HashSet};
+use std::sync::Arc;
 
 use anyhow::{Result, bail};
 
@@ -14,9 +15,10 @@ pub fn index(x: i32, y: i32, z: i32) -> usize {
 }
 
 /// One section's block ids; `None` is a section of air. Fillers and
-/// rotations are not read yet.
+/// rotations are not read yet. The ids are shared (copied on write), so a
+/// mesh worker can read the section while the world goes on.
 pub struct Section {
-    pub blocks: Option<Vec<u16>>,
+    pub blocks: Option<Arc<Vec<u16>>>,
 }
 
 impl Section {
@@ -29,7 +31,7 @@ impl Section {
         let blocks = unpalette(data, &mut p)?;
         // Fillers and rotations follow: not used yet.
         Ok(Self {
-            blocks: Some(blocks),
+            blocks: Some(Arc::new(blocks)),
         })
     }
 }
@@ -95,7 +97,8 @@ impl World {
     pub fn set_block(&mut self, x: i32, y: i32, z: i32, id: u16) -> Option<(i32, i32, i32)> {
         let ((sx, lx), (sy, ly), (sz, lz)) = (split(x), split(y), split(z));
         let s = self.sections.get_mut(&(sx, sy, sz))?;
-        s.blocks.get_or_insert_with(|| vec![0; VOLUME])[index(lx, ly, lz)] = id;
+        Arc::make_mut(s.blocks.get_or_insert_with(|| Arc::new(vec![0; VOLUME])))
+            [index(lx, ly, lz)] = id;
         Some((sx, sy, sz))
     }
 

@@ -16,6 +16,7 @@ in `LICENSES/MIT-Horizon.txt`.
 | `packaging/android/res/values/themes.xml` | `android/res/values/themes.xml` | the black full-screen window theme (renamed) |
 | `packaging/android/build_apk.py` | `android/build-apk.py` | the build steps (cargo ndk, aapt2 compile and link, the library added to the APK, zipalign, apksigner with a debug key) and the 16 KB page linker flag; condensed and rewritten for a one-library app |
 | `crates/horizon-client-render/src/gfx.rs` | `src/gfx.rs` | the rule that PowerVR Rogue GPUs use OpenGL ES before Vulkan on Android, and the idea of trying one backend after another until a device opens; rewritten for wgpu's current API |
+| `crates/horizon-threads/src/jobs.rs` | `src/jobs.rs` | the shared worker pool (sources ranked by class then key, per-worker state, idle release, panics contained); the heap census tags, the allocator release calls, the thread priority hints and the guest stack were removed, the worker count is from `available_parallelism` (`AERIE_JOB_THREADS` overrides it); the mesh source that uses it (`src/meshjobs.rs`) is new |
 
 Everything else in `src/` is written for Aerie. In particular the touch controls (`src/input.rs`)
 and the perf counter are new: the snapshot's versions are tied to that project's controller
