@@ -93,6 +93,7 @@ window's slots are the section `windowN` (N is the window id, usually 1).
 | `chat TEXT` | a chat line (commands too: `chat /time set noon`) |
 | `cmd TEXT` | a chat line, then waits up to 5 s for the server's reply |
 | `goto X Y Z` | a movement to that position |
+| `approach [DIST]` | a movement to `DIST` blocks (1.5 by default) from the nearest creature, on the probe's side of it, at its height |
 | `look YAW PITCH` | where the player looks (radians; body follows the yaw) |
 | `slot N` | the active hotbar slot |
 | `use X Y Z [FACE]` | a `Use` interaction on the block, as a client sends it: the held item's use root fails over to the block's use root. Both roots come from the registries this server sent; the block must be known (the step waits up to 5 s for its section). `FACE`: `up`, `down`, `north` (default), `south`, `east`, `west` |

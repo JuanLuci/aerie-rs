@@ -350,8 +350,8 @@ impl Hub {
     }
 
     /// The knockbacks of the tick (its damage stage): a player is told its
-    /// new velocity, once or each tick for the knockback's duration.
-    /// Creatures are not moved by knockback yet.
+    /// new velocity, a creature's body takes it, once or each tick for the
+    /// knockback's duration.
     pub(super) fn pushes_step(&self, g: &mut Inner, dt: f32, sends: &mut Sends) {
         let ids: Vec<i32> = g.pushes.keys().copied().collect();
         for id in ids {
@@ -381,6 +381,22 @@ impl Hub {
                 )
             {
                 sends.push((id, pk));
+            }
+            if let Some(ai) = g.npcs.get_mut(&id).and_then(|c| c.ai.as_mut()) {
+                let linear = proto::VelocityThresholdStyle::from_name("Linear");
+                let r = p.config.as_ref().map(|c| crate::walk::Resistance {
+                    ground: c.ground_resistance,
+                    ground_max: c.ground_resistance_max,
+                    air: c.air_resistance,
+                    air_max: c.air_resistance_max,
+                    threshold: c.threshold,
+                    squared: Some(c.style) != linear,
+                });
+                if p.set {
+                    ai.walk.set_velocity(p.velocity, r);
+                } else {
+                    ai.walk.add_velocity(p.velocity, r);
+                }
             }
             if p.duration > 0.0 {
                 p.timer += dt;

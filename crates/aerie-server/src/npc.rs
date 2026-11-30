@@ -69,6 +69,9 @@ pub struct Facts {
     pub hitbox: Option<[f64; 6]>,
     pub details: Vec<(String, Vec<([f64; 3], Option<[f64; 6]>)>)>,
     pub sets: Vec<(String, Vec<Choice>)>,
+    /// The model's physics: mass and drag coefficient.
+    pub mass: f64,
+    pub drag: f64,
 }
 
 #[derive(Default)]
@@ -261,6 +264,8 @@ impl Book {
                             hitbox: f6(&v["box"]),
                             details,
                             sets,
+                            mass: v["mass"].as_f64().unwrap_or(68.0),
+                            drag: v["drag"].as_f64().unwrap_or(0.5),
                         },
                     );
                 }
@@ -354,6 +359,14 @@ impl Book {
 
     /// The role's model at a scale, with its random attachments picked by
     /// `pick` (given the weights of a set, the index chosen).
+    /// A model's mass and drag coefficient at a scale.
+    pub fn physics(&self, model: &str, scale: f32) -> (f64, f64) {
+        let s = scale as f64;
+        self.facts
+            .get(&model.to_lowercase())
+            .map_or((68.0 * s, 0.5 * s), |f| (f.mass * s, f.drag * s))
+    }
+
     pub fn model(
         &self,
         role: &Role,
