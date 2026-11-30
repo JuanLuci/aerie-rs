@@ -577,13 +577,7 @@ impl Generator {
     /// The block at (x, y, z) of the world.
     pub fn block(&self, x: i32, y: i32, z: i32) -> i32 {
         if real().is_some() {
-            let s = SIZE as i32;
-            let sec = self.section(x.div_euclid(s), y.div_euclid(s), z.div_euclid(s));
-            return sec.blocks[index(
-                x.rem_euclid(s) as usize,
-                y.rem_euclid(s) as usize,
-                z.rem_euclid(s) as usize,
-            )];
+            return self.cell(x, y, z).0;
         }
         let p = &self.palette;
         let h = self.height(x, z);
@@ -620,6 +614,45 @@ impl Generator {
             }
         }
         0
+    }
+
+    /// The block, rotation and filler at (x, y, z) of the world (the stand-in
+    /// terrain has neither rotations nor fillers). Recently read sections of
+    /// the game's generator are kept decoded per thread.
+    pub fn cell(&self, x: i32, y: i32, z: i32) -> (i32, i32, i32) {
+        if real().is_none() {
+            return (self.block(x, y, z), 0, 0);
+        }
+        if !(0..SECTIONS * SIZE as i32).contains(&y) {
+            return (0, 0, 0);
+        }
+        let s = SIZE as i32;
+        let key = (self.seed, x.div_euclid(s), y.div_euclid(s), z.div_euclid(s));
+        let i = index(
+            x.rem_euclid(s) as usize,
+            y.rem_euclid(s) as usize,
+            z.rem_euclid(s) as usize,
+        );
+        thread_local! {
+            static DECODED: std::cell::RefCell<Vec<((u64, i32, i32, i32), Arc<Section>)>> =
+                const { std::cell::RefCell::new(Vec::new()) };
+        }
+        let sec = DECODED.with(|d| {
+            let mut d = d.borrow_mut();
+            if let Some(pos) = d.iter().position(|(k, _)| *k == key) {
+                let hit = d.remove(pos);
+                d.push(hit.clone());
+                return hit.1;
+            }
+            let sec = Arc::new(self.section(key.1, key.2, key.3));
+            // The last 64 sections read (about 25 MB a thread at most).
+            if d.len() == 64 {
+                d.remove(0);
+            }
+            d.push((key, sec.clone()));
+            sec
+        });
+        (sec.blocks[i], sec.rotations[i], sec.fillers[i])
     }
 
     /// Section (cx, cy, cz).

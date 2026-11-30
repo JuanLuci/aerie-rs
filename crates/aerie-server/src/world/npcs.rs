@@ -736,7 +736,7 @@ impl crate::collision::World for Live<'_> {
         Some(crate::collision::Cell {
             id,
             rot,
-            filler: self.view.g.fillers.get(&(x, y, z)).copied().unwrap_or(0),
+            filler: self.view.g.filler_at((x, y, z)),
             ..Default::default()
         })
     }

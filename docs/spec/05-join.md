@@ -173,7 +173,10 @@ environment registries: those bytes, compressed; about 16 KB a column), so
 it is made once in the world's life; the version is raised when the
 generator's output changes. A join and the start-up warm-up ask for their
 whole area at once and the threads share it out. A new player appears at
-the world's first spawn point (on the spawn room of the spawn zone).
+the world's first spawn point (on the spawn room of the spawn zone). The world reads a
+generated cell's rotation and filler from the generator (a door or any
+block bigger than a cell in a prefab is whole), keeping the last 64 sections
+it decoded per thread.
 
 Compared with the official server's own world for seed 1796049298795 (a
 join of each, the same spawn point to the bit): of the 1202 sections and
