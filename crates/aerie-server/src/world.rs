@@ -566,6 +566,9 @@ struct Inner {
     /// Component updates only one viewer gets this tick: (viewer, entity,
     /// update), e.g. the damage numbers of its hits.
     only_for: Vec<(i32, i32, proto::ComponentUpdate)>,
+    /// Packets creatures' behaviour sends this tick (to, packet), e.g.
+    /// their particles.
+    npc_sends: Vec<(i32, Packet)>,
 }
 
 impl Hub {
@@ -9210,6 +9213,7 @@ impl Hub {
             g.flights.insert(fid, f);
         }
         self.npcs_step(g, ground, dt, &mut updates);
+        out.to.extend(std::mem::take(&mut g.npc_sends));
         self.npc_stat_updates(g, &mut updates);
         // What clients see of the falling blocks.
         let falling_moved = std::mem::take(&mut g.falling_moved);

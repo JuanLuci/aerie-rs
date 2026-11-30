@@ -645,7 +645,11 @@ impl Hub {
         for (nid, at) in gone {
             // Out of the world: whoever saw it is told at the tick's
             // entity updates.
-            g.npcs.remove(&nid);
+            if let Some(mut c) = g.npcs.remove(&nid)
+                && let Some(ai) = c.ai.as_mut()
+            {
+                super::npcs::leave_flock(g, nid, ai);
+            }
             if let Ok(p) = packet(
                 super::id::SPAWN_PARTICLE_SYSTEM,
                 &proto::SpawnParticleSystem {

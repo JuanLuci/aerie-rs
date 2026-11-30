@@ -12,7 +12,7 @@ use crate::damage::{self, Damage, Hit, Pushed, Source};
 const DAMAGE_INFO: u32 = 112;
 const RETICLE_EVENT: u32 = 113;
 const CHANGE_VELOCITY: u32 = 163;
-const SPAWN_MODEL_PARTICLES: u32 = 165;
+pub(super) const SPAWN_MODEL_PARTICLES: u32 = 165;
 const PLAY_SOUND_LOCAL_PLAYER: u32 = 362;
 
 type Sends = Vec<(i32, Packet)>;
