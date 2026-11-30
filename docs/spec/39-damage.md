@@ -179,4 +179,14 @@ The probe script `tools/diff/damage.txt` (a hit by command, a fall, a
 killing blow by command, a respawn) and `tools/diff/damage.py`, which lists
 the messages, animations, camera shakes, kill feed, death screen, page
 closes, voice settings, teleports and the probe's own stat updates of a
-run. See the pull request for the runs and what still differs.
+run, in order.
+
+- `/kill` then `/player respawn` (one run on an official server): the
+  same death animation, kill feed, death screen commands and binding,
+  voice settings, reply, health set to 0, then the same reply, teleport,
+  page close, voice settings and health reset. Left: the page key, and
+  where the teleport goes (each world's spawn).
+- Not compared yet: `/damage` (that run used `/damage 5`, which names a
+  player), the fall, a death that loses items, hits on creatures (the
+  probe has no step that hits an entity and there is no recording of
+  one). The shared official server was down while this was written.
