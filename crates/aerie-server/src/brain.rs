@@ -1933,6 +1933,30 @@ mod tests {
     }
     impl Env for Flat {}
 
+    /// Stone below y 64 plus the given solid blocks.
+    struct Blocks(std::collections::HashSet<(i32, i32, i32)>);
+    impl crate::collision::World for Blocks {
+        fn cell(&self, x: i32, y: i32, z: i32) -> Option<Cell> {
+            Some(Cell {
+                id: (y < 64 || self.0.contains(&(x, y, z))) as i32,
+                ..Cell::default()
+            })
+        }
+        fn column_loaded(&self, _: i32, _: i32) -> bool {
+            true
+        }
+        fn block(&self, id: i32) -> BlockFacts {
+            Flat.block(id)
+        }
+        fn fluid(&self, id: i32) -> FluidFacts {
+            Flat.fluid(id)
+        }
+        fn boxes(&self, _: i32, _: i32) -> Boxes {
+            Boxes::unit()
+        }
+    }
+    impl Env for Blocks {}
+
     /// A simple repeatable sequence of numbers in [0, 1).
     struct Seq(u64);
     impl Rng for Seq {
@@ -2232,7 +2256,20 @@ mod tests {
             .and_then(Value::as_f64)
             .unwrap_or(1.5) as f32;
         let dt = 1.0f32 / 30.0 + 1e-6;
-        let env = Flat;
+        let env = Blocks(
+            case.get("blocks")
+                .and_then(Value::as_array)
+                .into_iter()
+                .flatten()
+                .map(|b| {
+                    (
+                        b[0].as_i64().unwrap() as i32,
+                        b[1].as_i64().unwrap() as i32,
+                        b[2].as_i64().unwrap() as i32,
+                    )
+                })
+                .collect(),
+        );
         let deg = (std::f64::consts::PI / 180.0) as f32 as f64;
         let params = match case.get("params") {
             Some(c) => {

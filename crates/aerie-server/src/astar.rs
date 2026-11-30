@@ -262,6 +262,7 @@ pub struct AStar {
     pub iterations: usize,
     constraints: u8,
     dirs: Option<Directions>,
+    ndirs: usize,
 }
 
 impl Clone for AStar {
@@ -337,7 +338,7 @@ impl AStar {
     }
 
     fn blank(&self, position: [f64; 3], index: i64) -> Node {
-        let k = self.dirs.as_ref().map_or(0, |d| d.dirs.len());
+        let k = self.ndirs;
         Node {
             position,
             travel: 0.0,
@@ -409,7 +410,9 @@ impl AStar {
             2.0 * b[2] - 1023.25,
         ];
         if self.dirs.is_none() {
-            self.dirs = Some(directions(self.diagonal));
+            let d = directions(self.diagonal);
+            self.ndirs = d.dirs.len();
+            self.dirs = Some(d);
         }
         // Walking: y is projected (the probe stays on the ground).
         let first = [b[0] + 0.5, start[1], b[2] + 0.5];
@@ -505,11 +508,13 @@ impl AStar {
                             continue;
                         }
                         if self.diagonal {
+                            // As the official search: the successor checked is the one
+                            // opposite the step direction itself, not the normal.
                             let nd = dirs.normal[d];
                             let n = dirs.dirs[nd];
                             let di = Self::offset_index(half_index, n[0] as i64, n[2] as i64);
                             if let Some(dn) = self.visited.get(di)
-                                && self.nodes[dn].successors[dirs.inverse[nd]] != Succ::None
+                                && self.nodes[dn].successors[dirs.inverse[d]] != Succ::None
                             {
                                 continue 'dirs;
                             }
