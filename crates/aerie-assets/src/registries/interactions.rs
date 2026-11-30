@@ -1575,6 +1575,8 @@ pub fn server_table(ctx: &Ctx) -> Result<String> {
         "MaxForkPositionViolations",
         "DamageCalculator",
         "DamageEffects",
+        "Selector",
+        "MaxTargets",
     ];
     let store = ctx.store(PATH)?;
     let order = ctx.order(PATH, BUILTIN)?;
@@ -1611,6 +1613,16 @@ pub fn server_table(ctx: &Ctx) -> Result<String> {
             .and_then(|e| e.get("WaitForAnimationToFinish"))
         {
             fields.insert("WaitForAnimationToFinish".to_owned(), w.clone());
+        }
+        // A select step's block root (clients are not told of it).
+        if a.get("HitBlock").is_some() {
+            let r = Refs {
+                ctx,
+                store: &store,
+                key: k,
+                keys: Vec::new(),
+            };
+            fields.insert("HitBlockRoot".to_owned(), r.root(&a, "HitBlock")?.into());
         }
         out += &format!("{i}\t{ty}\t{}\n", Value::Object(fields));
     }

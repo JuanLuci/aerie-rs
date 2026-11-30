@@ -34,6 +34,7 @@ mod find;
 mod gamemode;
 mod gameplay;
 mod gather;
+mod hitzone;
 mod inventory;
 mod items;
 mod join;

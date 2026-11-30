@@ -6,6 +6,7 @@ use aerie_protocol::proto;
 
 use super::{Ground, Hub, Inner, Outgoing, View, id, packet, unpack_filler};
 use crate::chains::{Ctx, Move, Pos};
+use crate::hitzone::{Aabb, Body, Cell, Pose, Scene};
 
 /// What a creature's chain steps reach of the world.
 struct NpcHost<'a> {
@@ -19,6 +20,172 @@ struct NpcHost<'a> {
 impl NpcHost<'_> {
     fn npc(&self) -> Option<&crate::npc::Npc> {
         self.g.npcs.get(&self.nid)
+    }
+
+    fn view(&self) -> View<'_> {
+        View {
+            g: self.g,
+            ground: self.ground,
+            hub_rules: &self.hub.rules,
+        }
+    }
+
+    /// A player as hit volumes see it: its model's box, grown or shrunk
+    /// by the offset of its stance.
+    fn player_body(&self, id: i32, e: &super::Entry) -> Option<Body> {
+        if !e.in_world {
+            return None;
+        }
+        let p = e.position.as_ref()?;
+        let model = e.view.as_ref().and_then(|v| {
+            v.updates.iter().flatten().find_map(|c| match c {
+                proto::ComponentUpdate::ModelUpdate(m) => m.model.as_ref(),
+                _ => None,
+            })
+        });
+        let hitbox = model.and_then(|m| {
+            let scale = if m.scale > 0.0 { m.scale } else { 1.0 };
+            let mut b = m
+                .asset_id
+                .as_deref()
+                .and_then(|a| self.hub.npc_book.hitbox(a, scale))
+                .or_else(|| {
+                    m.hitbox.as_ref().map(|h| {
+                        [h.min_x, h.min_y, h.min_z, h.max_x, h.max_y, h.max_z].map(|v| v as f64)
+                    })
+                })?;
+            let s = &e.movement;
+            if s.crouching || s.forced_crouching || s.sliding {
+                b[4] += m.crouch_offset as f64;
+            } else if s.sitting {
+                b[4] += m.sitting_offset as f64;
+            } else if s.sleeping {
+                b[4] += m.sleeping_offset as f64;
+            }
+            Some(b)
+        });
+        Some(Body {
+            id,
+            at: [p.x, p.y, p.z],
+            hitbox,
+            player: true,
+            invulnerable: e.creative,
+            dead: e.life.dead.is_some(),
+            attackable: true,
+        })
+    }
+
+    fn npc_body(&self, id: i32, c: &crate::npc::Npc) -> Body {
+        let m = &c.model;
+        let scale = if m.scale > 0.0 { m.scale } else { 1.0 };
+        let hitbox = self.hub.npc_book.hitbox(&c.role.model, scale).or_else(|| {
+            m.hitbox
+                .as_ref()
+                .map(|h| [h.min_x, h.min_y, h.min_z, h.max_x, h.max_y, h.max_z].map(|v| v as f64))
+        });
+        Body {
+            id,
+            at: c.position,
+            hitbox,
+            player: false,
+            invulnerable: c.role.invulnerable,
+            dead: c.corpse.is_some(),
+            attackable: true,
+        }
+    }
+}
+
+/// The world as a creature's hit volumes see it.
+impl Scene for NpcHost<'_> {
+    fn pose(&self) -> Pose {
+        let Some(c) = self.npc() else {
+            return Pose {
+                id: self.nid,
+                ..Default::default()
+            };
+        };
+        let crouching = c.ai.as_ref().is_some_and(|a| a.states.crouching);
+        Pose {
+            id: self.nid,
+            at: c.position,
+            eye: c.model.eye_height
+                + if crouching {
+                    c.model.crouch_offset
+                } else {
+                    0.0
+                },
+            yaw: c.look.yaw,
+            pitch: c.look.pitch,
+        }
+    }
+
+    fn bodies_near(&self, center: [f64; 3], range: f64) -> Vec<Body> {
+        let near = |at: [f64; 3]| {
+            let d = [at[0] - center[0], at[1] - center[1], at[2] - center[2]];
+            d[0] * d[0] + d[1] * d[1] + d[2] * d[2] < range * range
+        };
+        let mut out: Vec<Body> = self
+            .g
+            .players
+            .iter()
+            .filter_map(|(id, e)| self.player_body(*id, e))
+            .filter(|b| near(b.at))
+            .collect();
+        out.extend(
+            self.g
+                .npcs
+                .iter()
+                .filter(|(_, c)| near(c.position))
+                .map(|(id, c)| self.npc_body(*id, c)),
+        );
+        out
+    }
+
+    fn bodies_in(&self, min: [f64; 3], max: [f64; 3]) -> Vec<Body> {
+        let inside = |at: [f64; 3]| (0..3).all(|i| at[i] >= min[i] && at[i] <= max[i]);
+        let mut out: Vec<Body> = self
+            .g
+            .npcs
+            .iter()
+            .filter(|(_, c)| inside(c.position))
+            .map(|(id, c)| self.npc_body(*id, c))
+            .collect();
+        out.extend(
+            self.g
+                .players
+                .iter()
+                .filter_map(|(id, e)| self.player_body(*id, e))
+                .filter(|b| inside(b.at)),
+        );
+        out
+    }
+
+    fn cell(&self, x: i32, y: i32, z: i32) -> Option<Cell> {
+        use crate::support::World;
+        if !(0..crate::support::WORLD_HEIGHT).contains(&y) {
+            return None;
+        }
+        let (id, rot) = self.view().block(x, y, z);
+        let f = unpack_filler(self.g.fillers.get(&(x, y, z)).copied().unwrap_or(0));
+        Some(Cell {
+            id,
+            rot,
+            filler: f,
+            fluid: 0,
+        })
+    }
+
+    fn solid(&self, id: i32) -> Option<bool> {
+        self.hub
+            .rules
+            .block(id)
+            .filter(|b| !b.unknown)
+            .map(|b| b.solid)
+    }
+
+    fn hit_boxes(&self, id: i32, rot: i32) -> Option<Vec<Aabb>> {
+        self.solid(id)?;
+        self.hub.rules.hit_boxes(id, rot)
     }
 }
 
@@ -112,6 +279,12 @@ impl crate::chains::Host for NpcHost<'_> {
         false
     }
 
+    /// A creature's damage step hits its chain's target, the creature
+    /// being the attacker.
+    fn damage_entity(&mut self, damage: &serde_json::Value, ctx: &Ctx) -> bool {
+        self.hub.melee(self.g, self.nid, damage, ctx, self.out)
+    }
+
     /// No client to tell.
     fn cancel(&mut self, _chain: i32, _fork: Option<proto::ForkedChainId>) {}
 
@@ -146,6 +319,10 @@ impl crate::chains::Host for NpcHost<'_> {
     }
 
     fn move_item(&mut self, _m: &Move) {}
+
+    fn scene(&self) -> Option<&dyn Scene> {
+        Some(self)
+    }
 
     /// The players within the step's view distance of the creature.
     fn play(&mut self, p: proto::PlayInteractionFor, view_distance: f64, _owner_too: bool) {

@@ -7674,8 +7674,8 @@ impl crate::chains::Host for ChainHost<'_> {
             .use_door(self.g, self.ground, self.out, self.pid, pos, horizontal)
     }
 
-    fn damage_entity(&mut self, damage: &serde_json::Value, ctx: &crate::chains::Ctx) {
-        self.hub.melee(self.g, self.pid, damage, ctx, self.out);
+    fn damage_entity(&mut self, damage: &serde_json::Value, ctx: &crate::chains::Ctx) -> bool {
+        self.hub.melee(self.g, self.pid, damage, ctx, self.out)
     }
 
     fn other(&mut self, ty: &str, ctx: &crate::chains::Ctx) -> bool {
