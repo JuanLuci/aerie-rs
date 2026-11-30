@@ -307,6 +307,78 @@ impl Hub {
         }
     }
 
+    /// A creature's SpawnParticles: on its model (its feet plus the offset
+    /// turned by its yaw decide who sees them), or a world particle at
+    /// `at` (Sensor), to the players within the action's range.
+    fn npc_particles(
+        &self,
+        g: &mut Inner,
+        id: i32,
+        c: &Npc,
+        p: &crate::brain::Particles,
+        at: [f64; 3],
+    ) {
+        let from = if p.sensor {
+            at
+        } else {
+            let o = crate::damage::turn_y(p.offset, c.body.yaw as f64);
+            [
+                c.position[0] + o[0],
+                c.position[1] + o[1],
+                c.position[2] + o[2],
+            ]
+        };
+        let r2 = p.range * p.range;
+        let who: Vec<i32> = g
+            .players
+            .iter()
+            .filter(|(_, e)| e.in_world)
+            .filter_map(|(&v, e)| {
+                let q = e.position.as_ref()?;
+                (super::dist2([q.x, q.y, q.z], from) <= r2).then_some(v)
+            })
+            .collect();
+        let pk = if p.sensor {
+            super::packet(
+                super::id::SPAWN_PARTICLE_SYSTEM,
+                &proto::SpawnParticleSystem {
+                    particle_system_id: Some(p.system.clone()),
+                    position: Some(proto::Position {
+                        x: at[0],
+                        y: at[1],
+                        z: at[2],
+                    }),
+                    rotation: None,
+                    scale: p.scale,
+                    color: None,
+                    max_duration: 0.0,
+                },
+            )
+        } else {
+            let mut m = serde_json::json!({
+                "SystemId": p.system,
+                "Scale": p.scale,
+                "PositionOffset": {"X": p.offset[0], "Y": p.offset[1], "Z": p.offset[2]},
+                "DetachedFromModel": p.detached,
+            });
+            if let Some(n) = &p.node {
+                m["TargetNodeName"] = n.clone().into();
+            }
+            super::packet(
+                super::hit::SPAWN_MODEL_PARTICLES,
+                &proto::SpawnModelParticles {
+                    entity_id: id,
+                    model_particles: Some(vec![aerie_assets::registries::model_particles::one(&m)]),
+                },
+            )
+        };
+        if let Ok(pk) = pk {
+            for v in who {
+                g.npc_sends.push((v, pk.clone()));
+            }
+        }
+    }
+
     /// A creature starts an attack: a chain of its own of the attack's
     /// root (else its weapon's root of that type), with its role's
     /// interaction variables. Without such a root nothing starts.
@@ -391,6 +463,7 @@ impl Hub {
             book: &self.npc_book,
             chains: &self.chains,
             stat_types: &self.stat_types,
+            own_stats: &c.stats,
             flock: ai.flock,
             leash: ai.leash,
             new_leash: None,
@@ -409,6 +482,9 @@ impl Hub {
                     )
             }),
             attack: None,
+            stat_sets: Vec::new(),
+            leave: false,
+            particles: Vec::new(),
         };
         ai.brain.sense(dt, &seer);
         // While still new only the behaviour waits: the body still moves
@@ -469,6 +545,9 @@ impl Hub {
         }
         let played = std::mem::take(&mut seer.played);
         let joins = std::mem::take(&mut seer.joins);
+        let leave = seer.leave;
+        let stat_sets = std::mem::take(&mut seer.stat_sets);
+        let particles = std::mem::take(&mut seer.particles);
         let beacons = std::mem::take(&mut seer.beacons);
         let taken = std::mem::take(&mut seer.taken);
         let attack = seer.attack.take();
@@ -478,6 +557,19 @@ impl Hub {
         }
         for t in joins {
             join_flock(g, id, ai, t as i32);
+        }
+        if leave {
+            leave_flock(g, id, ai);
+        }
+        for (name, value, add) in stat_sets {
+            if let Some(i) = self.stat_types.index(&name) {
+                let p = crate::stats::Predictable::None;
+                if add {
+                    c.stats.add(&self.stat_types, i, value, p);
+                } else {
+                    c.stats.set(&self.stat_types, i, value, p);
+                }
+            }
         }
         for it in taken {
             if g.items.remove(&it).is_some() {
@@ -505,15 +597,30 @@ impl Hub {
         if ai.attacking && !ai.chains.has_chains() {
             ai.attacking = false;
         }
+        // Its animations and particles go out as its actions run, before
+        // the tick's entity updates: animations to whoever already sees
+        // it.
         for (slot, anim) in played {
-            if ai.play(&slot, anim.as_deref()) {
-                g.npc_anims.push(proto::PlayAnimation {
-                    entity_id: id,
-                    item_animations_id: None,
-                    animation_id: anim,
-                    slot: proto::AnimationSlot(slot_index(&slot)),
-                });
+            if ai.play(&slot, anim.as_deref())
+                && let Ok(pk) = super::packet(
+                    super::id::PLAY_ANIMATION,
+                    &proto::PlayAnimation {
+                        entity_id: id,
+                        item_animations_id: None,
+                        animation_id: anim,
+                        slot: proto::AnimationSlot(slot_index(&slot)),
+                    },
+                )
+            {
+                for (&v, e) in &g.players {
+                    if e.tracked.contains(&id) {
+                        g.npc_sends.push((v, pk.clone()));
+                    }
+                }
             }
+        }
+        for (p, at) in particles {
+            self.npc_particles(g, id, c, &p, at);
         }
         c.position = to;
         c.body = proto::Direction {
@@ -679,6 +786,8 @@ struct Seer<'a, 'b> {
     chains: &'a crate::chains::Book,
     /// Stat types, to read entities' stats by name.
     stat_types: &'a crate::stats::Types,
+    /// Its own stats (it is out of the creature map while it thinks).
+    own_stats: &'b crate::stats::StatMap,
     flock: Option<u32>,
     leash: [f64; 3],
     new_leash: Option<([f64; 3], (f32, f32))>,
@@ -698,6 +807,12 @@ struct Seer<'a, 'b> {
     /// An attack the brain started: (root, type, charge time, pause,
     /// friendly damage).
     attack: Option<(Option<String>, String, f64, f64, bool)>,
+    /// Stats its behaviour set: (name, value, add).
+    stat_sets: Vec<(String, f32, bool)>,
+    /// Its behaviour left its flock.
+    leave: bool,
+    /// Particles its behaviour spawned, and where (Sensor particles).
+    particles: Vec<(crate::brain::Particles, [f64; 3])>,
 }
 
 impl Seer<'_, '_> {
@@ -916,11 +1031,27 @@ impl crate::brain::World for Seer<'_, '_> {
     fn eval_scope(&self) -> (bool, f32) {
         self.eval_scope
     }
+    fn id(&self) -> u64 {
+        self.me as u64
+    }
+    fn has_stat(&self, name: &str) -> bool {
+        self.stat(self.me as u64, name).is_some()
+    }
+    fn set_stat(&mut self, name: &str, value: f32, add: bool) {
+        self.stat_sets.push((name.to_owned(), value, add));
+    }
+    fn leave_flock(&mut self) {
+        self.leave = true;
+    }
+    fn spawn_particles(&mut self, p: &crate::brain::Particles, at: [f64; 3]) {
+        self.particles.push((p.clone(), at));
+    }
     fn stat(&self, id: u64, name: &str) -> Option<(f32, f32, f32)> {
         let i = self.stat_types.index(name)?;
         let id = id as i32;
         let s = match self.g.players.get(&id) {
             Some(e) => &e.stats,
+            None if id == self.me => self.own_stats,
             None => &self.g.npcs.get(&id)?.stats,
         };
         Some((s.get(i)?, s.min(i)?, s.max(i)?))
@@ -932,6 +1063,46 @@ impl crate::brain::World for Seer<'_, '_> {
     ) -> Option<crate::sense::Attitude> {
         self.book
             .attitude(group?, target.role.as_deref(), &self.role)
+    }
+}
+
+/// A creature (`me`, with behaviour `ai`, out of the creature map while it
+/// thinks) leaves its flock. A flock left with fewer than two members is
+/// dissolved (its members leave it); one whose leader left is led by its
+/// first member that can lead, and dissolved when none can.
+pub(super) fn leave_flock(g: &mut Inner, me: i32, ai: &mut crate::npc_ai::Ai) {
+    let Some(id) = ai.flock.take() else {
+        return;
+    };
+    let Some(f) = g.npc_flocks.get_mut(&id) else {
+        return;
+    };
+    f.members.retain(|&m| m != me);
+    let (members, leader) = (f.members.clone(), f.leader);
+    let dissolve = if members.len() < 2 {
+        true
+    } else if leader == Some(me) {
+        let next = members.iter().copied().find(|m| {
+            g.players.contains_key(m)
+                || g.npcs
+                    .get(m)
+                    .and_then(|c| c.ai.as_ref())
+                    .is_some_and(|a| a.can_lead)
+        });
+        if let Some(f) = g.npc_flocks.get_mut(&id) {
+            f.leader = next;
+        }
+        next.is_none()
+    } else {
+        false
+    };
+    tracing::debug!("flock {id}: {me} left (dissolved {dissolve})");
+    if dissolve && let Some(f) = g.npc_flocks.remove(&id) {
+        for m in f.members {
+            if let Some(a) = g.npcs.get_mut(&m).and_then(|c| c.ai.as_mut()) {
+                a.flock = None;
+            }
+        }
     }
 }
 

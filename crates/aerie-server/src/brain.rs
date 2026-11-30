@@ -180,6 +180,21 @@ pub trait World {
         let _ = (id, name);
         None
     }
+    /// The NPC's own entity id.
+    fn id(&self) -> u64 {
+        0
+    }
+    /// Whether the NPC has a stat of that name.
+    fn has_stat(&self, _name: &str) -> bool {
+        false
+    }
+    /// Sets (or adds to) one of the NPC's stats.
+    fn set_stat(&mut self, _name: &str, _value: f32, _add: bool) {}
+    /// Takes the NPC out of its flock.
+    fn leave_flock(&mut self) {}
+    /// Spawns particles: on the NPC's model, or (`Sensor` particles) as a
+    /// world particle at `at`.
+    fn spawn_particles(&mut self, _p: &Particles, _at: [f64; 3]) {}
     /// Whether nothing opaque lies between two points.
     fn line_of_sight(&self, _from: [f64; 3], _to: [f64; 3]) -> bool {
         true
@@ -315,6 +330,8 @@ pub struct States {
     pub default_npc_attitude: Option<Attitude>,
     /// Instruction resets waiting for the next tick (names; empty = all).
     pending_reset: Vec<Vec<String>>,
+    /// Delayed particles: (seconds left, particles, position).
+    pending_particles: Vec<(f64, Particles, [f64; 3])>,
 }
 
 impl States {
@@ -521,6 +538,8 @@ enum SensorKind {
     },
     SelfSensor {
         flock: Option<String>,
+        /// Its other filters, applied to the NPC itself.
+        filters: Vec<Filter>,
     },
     Leash {
         range: f64,
@@ -703,6 +722,18 @@ enum ActionKind {
         current: Option<usize>,
     },
     JoinFlock,
+    LeaveFlock,
+    /// Sets (or adds to) one of the NPC's stats.
+    SetStat {
+        stat: String,
+        value: f32,
+        add: bool,
+    },
+    SpawnParticles {
+        particles: Particles,
+        /// The optional `Delay` range (seconds).
+        delay: [f64; 2],
+    },
     /// Takes the sensed dropped item (or, hoovering, the nearest matching
     /// one) within range, then waits its delay.
     PickUp {
@@ -719,6 +750,22 @@ enum ActionKind {
         leader_only: bool,
     },
     Unsupported(String),
+}
+
+/// Particles a SpawnParticles action spawns.
+#[derive(Clone, Debug)]
+pub struct Particles {
+    pub system: String,
+    /// Players within this distance see them.
+    pub range: f64,
+    pub scale: f32,
+    /// From the NPC's feet, turned by its yaw (Self), or added to the
+    /// sensed position (Sensor).
+    pub offset: [f64; 3],
+    pub node: Option<String>,
+    pub detached: bool,
+    /// At the sensed position (a world particle) instead of on the model.
+    pub sensor: bool,
 }
 
 /// A random delay (the `Delay` range of an action).
@@ -1064,11 +1111,13 @@ impl Builder<'_> {
             }
             "Self" => {
                 let mut flock = None;
+                let mut filters = Vec::new();
                 for f in v
                     .get("Filters")
                     .and_then(Value::as_array)
                     .into_iter()
                     .flatten()
+                    .filter(|f| f.get("Enabled").and_then(Value::as_bool) != Some(false))
                 {
                     match f.get("Type").and_then(Value::as_str) {
                         Some("Flock") => {
@@ -1079,12 +1128,10 @@ impl Builder<'_> {
                                     .to_owned(),
                             )
                         }
-                        other => {
-                            self.note("filter", other.unwrap_or(""));
-                        }
+                        _ => filters.push(Filter::build(f, self.unsupported)),
                     }
                 }
-                SensorKind::SelfSensor { flock }
+                SensorKind::SelfSensor { flock, filters }
             }
             "HasHostileTargetMemory" => SensorKind::HasHostileMemory,
             "IsBackingAway" => SensorKind::BackingAway,
@@ -1287,6 +1334,46 @@ impl Builder<'_> {
                 b(v, "Atomic", false),
             )),
             "JoinFlock" => ActionKind::JoinFlock,
+            "LeaveFlock" => ActionKind::LeaveFlock,
+            "SetStat" => ActionKind::SetStat {
+                stat: v
+                    .get("Stat")
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .to_owned(),
+                value: v.get("Value").and_then(Value::as_f64).unwrap_or(0.0) as f32,
+                add: b(v, "Add", false),
+            },
+            "SpawnParticles" => {
+                let o = v.get("Offset").and_then(Value::as_array);
+                let at = |i: usize| {
+                    o.and_then(|a| a.get(i))
+                        .and_then(Value::as_f64)
+                        .unwrap_or(0.0)
+                };
+                ActionKind::SpawnParticles {
+                    particles: Particles {
+                        system: v
+                            .get("ParticleSystem")
+                            .and_then(Value::as_str)
+                            .unwrap_or("")
+                            .to_owned(),
+                        range: v.get("Range").and_then(Value::as_f64).unwrap_or(75.0),
+                        scale: v.get("Scale").and_then(Value::as_f64).unwrap_or(1.0) as f32,
+                        offset: [at(0), at(1), at(2)],
+                        node: v
+                            .get("TargetNodeName")
+                            .and_then(Value::as_str)
+                            .map(str::to_owned),
+                        detached: b(v, "IsDetachedFromModel", false),
+                        sensor: v
+                            .get("PositionSource")
+                            .and_then(Value::as_str)
+                            .is_some_and(|x| x.eq_ignore_ascii_case("Sensor")),
+                    },
+                    delay: range(v.get("Delay"), [0.0, 0.0]),
+                }
+            }
             "PickUpItem" => {
                 let storage = v
                     .get("StorageTarget")
@@ -2215,16 +2302,24 @@ impl Sensor {
                 // never matches.
                 *check_day && !*check_year && r.world.day_time_within(*min, *max, *scaled)
             }
-            SensorKind::SelfSensor { flock } => {
-                let ok = base
-                    && match flock.as_deref() {
+            SensorKind::SelfSensor { flock, filters } => {
+                let ok =
+                    base && match flock.as_deref() {
                         None => true,
                         Some("Leader") => r.world.flock() == Some(true),
                         Some("Follower") => r.world.flock() == Some(false),
                         Some("NotMember") => r.world.flock().is_none(),
                         Some("Member") => r.world.flock().is_some(),
                         _ => true,
-                    };
+                    } && (filters.is_empty() || {
+                        let me = Seen {
+                            id: r.world.id(),
+                            position: r.world.position(),
+                            rotation: r.world.rotation(),
+                            ..Seen::default()
+                        };
+                        passes(filters, r, &me)
+                    });
                 self.info.position = ok.then(|| r.world.position());
                 ok
             }
@@ -2614,6 +2709,8 @@ impl Action {
                 }
                 !available.is_empty()
             }
+            ActionKind::SetStat { stat, .. } => base && r.world.has_stat(stat),
+            ActionKind::LeaveFlock => base && r.world.flock().is_some(),
             ActionKind::JoinFlock
             | ActionKind::StorePosition(_)
             | ActionKind::OverrideAttitude { .. }
@@ -2889,6 +2986,29 @@ impl Action {
             ActionKind::JoinFlock => {
                 if let Some(t) = r.info.as_ref().and_then(|i| i.target) {
                     r.world.join_flock(t);
+                }
+            }
+            ActionKind::LeaveFlock => r.world.leave_flock(),
+            ActionKind::SetStat { stat, value, add } => r.world.set_stat(stat, *value, *add),
+            ActionKind::SpawnParticles { particles, delay } => {
+                let at = if particles.sensor {
+                    // Nothing without a sensed position (the action still
+                    // ran).
+                    let Some(p) = r.info.as_ref().and_then(|i| i.position) else {
+                        return true;
+                    };
+                    let o = particles.offset;
+                    [p[0] + o[0], p[1] + o[1], p[2] + o[2]]
+                } else {
+                    [0.0; 3]
+                };
+                if delay[1] > 0.0 {
+                    let left = delay[0] + r.rng.next() * (delay[1] - delay[0]);
+                    r.states
+                        .pending_particles
+                        .push((left, particles.clone(), at));
+                } else {
+                    r.world.spawn_particles(particles, at);
                 }
             }
             ActionKind::Sequence(l) => return l.execute(r),
@@ -3263,7 +3383,18 @@ impl Brain {
                 }
             }
         }
-        // Deferred actions (instruction resets) run before the behaviour.
+        // Deferred actions (delayed particles, instruction resets) run
+        // before the behaviour.
+        let mut pending = std::mem::take(&mut self.states.pending_particles);
+        pending.retain_mut(|(left, p, at)| {
+            *left -= dt;
+            if *left > 0.0 {
+                return true;
+            }
+            world.spawn_particles(p, *at);
+            false
+        });
+        self.states.pending_particles = pending;
         for names in std::mem::take(&mut self.states.pending_reset) {
             for n in &mut self.nodes {
                 if names.is_empty() || n.name.as_ref().is_some_and(|x| names.contains(x)) {
@@ -3676,6 +3807,79 @@ mod tests {
         assert_eq!(log.0, vec!["Status:Laydown"]);
         step(&mut brain, &mut log, &mut walk);
         assert!(matches!(brain.body_motion(), Some(Body::Nothing)));
+    }
+
+    /// SetStat runs only on a stat the NPC has, LeaveFlock only in a flock;
+    /// SpawnParticles fires on the model at once, and a delayed Sensor one
+    /// at the sensed position plus its offset when its delay has passed.
+    #[test]
+    fn stats_flocks_and_particles() {
+        #[derive(Default)]
+        struct W(Vec<String>, bool);
+        impl World for W {
+            fn has_stat(&self, name: &str) -> bool {
+                name == "Health"
+            }
+            fn set_stat(&mut self, name: &str, value: f32, add: bool) {
+                self.0.push(format!("stat {name} {value} {add}"));
+            }
+            fn flock(&self) -> Option<bool> {
+                self.1.then_some(true)
+            }
+            fn leave_flock(&mut self) {
+                self.1 = false;
+                self.0.push("leave".into());
+            }
+            fn spawn_particles(&mut self, p: &Particles, at: [f64; 3]) {
+                self.0.push(format!("{} {} {:?}", p.system, p.sensor, at));
+            }
+            fn position(&self) -> [f64; 3] {
+                [1.0, 2.0, 3.0]
+            }
+        }
+        let role = json!({"Instructions": [
+            {"Sensor": {"Type": "Self"}, "Continue": true, "Actions": [
+                {"Type": "SetStat", "Stat": "Mana", "Value": 1, "Once": true},
+                {"Type": "SetStat", "Stat": "Health", "Value": 5, "Add": true, "Once": true},
+                {"Type": "LeaveFlock", "Once": true},
+                {"Type": "SpawnParticles", "ParticleSystem": "A", "Offset": [0, 2, 0], "Once": true},
+                {"Type": "SpawnParticles", "ParticleSystem": "B", "Offset": [0, 1, 0],
+                 "PositionSource": "Sensor", "Delay": [0.1, 0.1], "Once": true}]},
+            {"Sensor": {"Type": "Any"}, "BodyMotion": {"Type": "Nothing"}}]});
+        let mut rng = Fixed(0.0);
+        let mut brain = Brain::build(&role, &mut rng);
+        assert!(brain.unsupported.is_empty(), "{:?}", brain.unsupported);
+        let mut w = W(Vec::new(), true);
+        let env = Flat;
+        let mut walk = Walk::new(Params::default(), PIG, 0.5, [0.0; 3], 0.0);
+        for _ in 0..5 {
+            let (mut body, mut head) = (Steering::default(), Steering::default());
+            let mut cx = Cx {
+                walk: &mut walk,
+                env: &env,
+                leash: [0.0; 3],
+                speed_mult: 1.0,
+                target: None,
+                rng: &mut rng,
+            };
+            brain.tick(1.0 / 30.0, &mut w, &mut cx, &mut body, &mut head);
+            w.0.push("-".into());
+        }
+        assert_eq!(
+            w.0,
+            vec![
+                "stat Health 5 true",
+                "leave",
+                "A false [0.0, 0.0, 0.0]",
+                "-",
+                "-",
+                "-",
+                // 0.1 s less three ticks leaves a sliver: the fourth.
+                "-",
+                "B true [1.0, 3.0, 3.0]",
+                "-",
+            ]
+        );
     }
 
     /// A beacon message is sensed once (consumed) and marks its target;
