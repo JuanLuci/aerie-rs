@@ -18,6 +18,7 @@ use anyhow::{Context, Result, anyhow, bail};
 use serde_json::Value;
 
 use super::blocks::{Cell, Chunk, block_id, fluid_id};
+use super::java::Lcg;
 use super::zones::HEIGHT;
 
 pub const PREFAB_DIR: &str = "Server/Prefabs/";
@@ -77,8 +78,139 @@ pub struct Prefab {
     pub cells: Vec<(i32, i32, i32, Cell)>,
     pub min: [i32; 3],
     pub max: [i32; 3],
-    /// Holds blocks that spawn other prefabs (not pasted yet).
-    pub spawns: bool,
+    /// Prefabs spawned by blocks of this one, in the official order.
+    pub children: Vec<Child>,
+}
+
+/// A block that spawns another prefab where it stands.
+#[derive(Clone, Debug)]
+pub struct Child {
+    pub at: [i32; 3],
+    pub key: String,
+    pub fit: bool,
+    pub inherit_height: bool,
+    /// (default weight, weights by name); `None`: pick evenly.
+    pub weights: Option<(f64, Vec<(String, f64)>)>,
+    pub turn: Turn,
+}
+
+/// The iteration order of an insert-only open-addressing hash table of
+/// integer keys as the official server's collections library builds it
+/// (golden-ratio mixing, linear probing, load factor 0.75, grown to the
+/// next power of two, iterated from the last slot down, key 0 first).
+pub struct IntTable {
+    keys: Vec<i32>,
+    has_zero: bool,
+    size: usize,
+    n: usize,
+    max_fill: usize,
+}
+
+fn table_size(expected: usize) -> usize {
+    let s = ((expected as f64 / 0.75).ceil() as usize).next_power_of_two();
+    s.max(2)
+}
+
+fn mix(x: i32) -> i32 {
+    let h = x.wrapping_mul(-1640531527);
+    h ^ ((h as u32) >> 16) as i32
+}
+
+impl IntTable {
+    pub fn new() -> Self {
+        let n = table_size(16);
+        IntTable {
+            keys: vec![0; n + 1],
+            has_zero: false,
+            size: 0,
+            n,
+            max_fill: ((n as f64 * 0.75).ceil() as usize).min(n - 1),
+        }
+    }
+
+    /// Adds a key (no effect when present).
+    pub fn insert(&mut self, k: i32) {
+        if k == 0 {
+            if self.has_zero {
+                return;
+            }
+            self.has_zero = true;
+        } else {
+            let mask = self.n - 1;
+            let mut pos = mix(k) as u32 as usize & mask;
+            loop {
+                let c = self.keys[pos];
+                if c == 0 {
+                    break;
+                }
+                if c == k {
+                    return;
+                }
+                pos = (pos + 1) & mask;
+            }
+            self.keys[pos] = k;
+        }
+        let before = self.size;
+        self.size += 1;
+        if before >= self.max_fill {
+            self.rehash(table_size(self.size + 1));
+        }
+    }
+
+    fn rehash(&mut self, new_n: usize) {
+        let mask = new_n - 1;
+        let mut new_keys = vec![0; new_n + 1];
+        let real = if self.has_zero {
+            self.size - 1
+        } else {
+            self.size
+        };
+        let mut i = self.n;
+        for _ in 0..real {
+            loop {
+                i -= 1;
+                if self.keys[i] != 0 {
+                    break;
+                }
+            }
+            let mut pos = mix(self.keys[i]) as u32 as usize & mask;
+            while new_keys[pos] != 0 {
+                pos = (pos + 1) & mask;
+            }
+            new_keys[pos] = self.keys[i];
+        }
+        self.n = new_n;
+        self.keys = new_keys;
+        self.max_fill = ((new_n as f64 * 0.75).ceil() as usize).min(new_n - 1);
+    }
+
+    /// The keys in iteration order.
+    pub fn order(&self) -> Vec<i32> {
+        let mut out = Vec::with_capacity(self.size);
+        if self.has_zero {
+            out.push(0);
+        }
+        for pos in (0..self.n).rev() {
+            if self.keys[pos] != 0 {
+                out.push(self.keys[pos]);
+            }
+        }
+        out
+    }
+}
+
+impl Default for IntTable {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+fn pack(x: i32, z: i32) -> i32 {
+    (x << 16) | (z & 0xFFFF)
+}
+
+fn unpack(k: i32) -> (i32, i32) {
+    ((k >> 16) as i16 as i32, k as i16 as i32)
 }
 
 impl Prefab {
@@ -95,7 +227,8 @@ impl Prefab {
         let id_version = v["blockIdVersion"].as_i64().unwrap_or(8) as i32;
         let mut map: HashMap<(i32, i32, i32), Cell> = HashMap::new();
         let mut order = Vec::new();
-        let mut spawns = false;
+        let mut columns = IntTable::new();
+        let mut spawners: HashMap<(i32, i32, i32), (u8, Child)> = HashMap::new();
         let pos = |b: &Value| -> [i32; 3] {
             [
                 b["x"].as_i64().unwrap_or(0) as i32 - anchor[0],
@@ -117,11 +250,32 @@ impl Prefab {
                 rotation: b["rotation"].as_i64().unwrap_or(0) as u8,
                 fluid: 0,
             };
-            if b.get("components")
-                .is_some_and(|c| c.to_string().contains("PrefabSpawner"))
+            if let Some(s) = b
+                .get("components")
+                .and_then(|c| c["Components"].get("PrefabSpawner"))
             {
-                spawns = true;
+                let weights = s.get("PrefabWeights").map(|w| {
+                    let list: Vec<(String, f64)> = w["Weights"]
+                        .as_object()
+                        .map(|o| {
+                            o.iter()
+                                .map(|(k, v)| (k.clone(), v.as_f64().unwrap_or(1.0)))
+                                .collect()
+                        })
+                        .unwrap_or_default();
+                    (w["Default"].as_f64().unwrap_or(1.0).max(0.0), list)
+                });
+                let child = Child {
+                    at: p,
+                    key: s["PrefabPath"].as_str().unwrap_or_default().to_string(),
+                    fit: s["FitHeightmap"].as_bool().unwrap_or(false),
+                    inherit_height: s["InheritHeightCondition"].as_bool().unwrap_or(true),
+                    weights: weights.filter(|w| !w.1.is_empty()),
+                    turn: Turn(cell.rotation % 4),
+                };
+                spawners.insert((p[0], p[1], p[2]), (cell.rotation, child));
             }
+            columns.insert(pack(p[0], p[2]));
             if map.insert((p[0], p[1], p[2]), cell).is_some() {
                 bail!("two blocks in one cell");
             }
@@ -130,6 +284,7 @@ impl Prefab {
         for f in v["fluids"].as_array().into_iter().flatten() {
             let p = pos(f);
             let k = (p[0], p[1], p[2]);
+            columns.insert(pack(k.0, k.2));
             let e = map.entry(k).or_insert_with(|| {
                 order.push(k);
                 Cell::default()
@@ -138,6 +293,40 @@ impl Prefab {
         }
         let cells: Vec<(i32, i32, i32, Cell)> =
             order.iter().map(|k| (k.0, k.1, k.2, map[k])).collect();
+        // The builder's columns: those of the blocks in the order of the
+        // first table, then those holding only entities.
+        let mut built = IntTable::new();
+        let col_order = columns.order();
+        for &k in &col_order {
+            built.insert(k);
+        }
+        let mut entity_cols = IntTable::new();
+        for e in v["entities"].as_array().into_iter().flatten() {
+            let pos = &e["Components"]["Transform"]["Position"];
+            let ex =
+                super::java::floor(pos["X"].as_f64().unwrap_or(0.0) - anchor[0] as f64) & 0xFFFF;
+            let ez =
+                super::java::floor(pos["Z"].as_f64().unwrap_or(0.0) - anchor[2] as f64) & 0xFFFF;
+            entity_cols.insert(pack(ex, ez));
+        }
+        for k in entity_cols.order() {
+            if !col_order.contains(&k) {
+                built.insert(k);
+            }
+        }
+        let mut children = Vec::new();
+        if !spawners.is_empty() {
+            for k in built.order() {
+                let (x, z) = unpack(k);
+                let mut ys: Vec<&(u8, Child)> = spawners
+                    .iter()
+                    .filter(|(p, _)| p.0 == x && p.2 == z)
+                    .map(|(_, c)| c)
+                    .collect();
+                ys.sort_by_key(|c| c.1.at[1]);
+                children.extend(ys.into_iter().map(|c| c.1.clone()));
+            }
+        }
         let (mut min, mut max) = ([i32::MAX; 3], [i32::MIN; 3]);
         for c in &cells {
             for (i, v) in [c.0, c.1, c.2].into_iter().enumerate() {
@@ -153,7 +342,7 @@ impl Prefab {
             cells,
             min,
             max,
-            spawns,
+            children,
         })
     }
 }
@@ -314,54 +503,171 @@ pub struct Paste<'a> {
     pub fit: bool,
     /// Whether a cell may be replaced: (current, what goes there).
     pub mask: Option<&'a dyn Fn(Cell, Cell) -> bool>,
+    /// Seeds the draws that pick spawned prefabs.
+    pub seed: i64,
 }
 
-/// Pastes the part of `p` that falls in chunk (cx, cz). `height` gives the
-/// ground height of a column.
+struct State<'a, 'b> {
+    store: &'a Store,
+    how: &'a Paste<'a>,
+    chunk: (i32, i32),
+    out: &'a mut Chunk,
+    height: &'b mut dyn FnMut(i32, i32) -> i32,
+    rng: Lcg,
+    world: [i32; 3],
+    turn: Turn,
+    fit: bool,
+    origin_h: i32,
+    depth: u32,
+}
+
+/// Pastes the part of `p` that falls in chunk (cx, cz), then the prefabs
+/// its spawner blocks name, recursively (at most 10 deep). `height` gives
+/// the ground height of a column.
 pub fn paste(
+    store: &Store,
     p: &Prefab,
     how: &Paste,
     cx: i32,
     cz: i32,
     out: &mut Chunk,
     height: &mut dyn FnMut(i32, i32) -> i32,
-) {
-    let mut origin = how.at;
-    if how.fit {
-        origin[1] = height(origin[0], origin[2]);
+) -> Result<()> {
+    let mut s = State {
+        store,
+        how,
+        chunk: (cx, cz),
+        out,
+        height,
+        rng: Lcg::new(how.seed),
+        world: how.at,
+        turn: how.turn,
+        fit: how.fit,
+        origin_h: 0,
+        depth: 0,
+    };
+    s.place(p)
+}
+
+impl State<'_, '_> {
+    fn local(&self) -> (i32, i32) {
+        (
+            self.world[0] - self.chunk.0 * 32,
+            self.world[2] - self.chunk.1 * 32,
+        )
     }
-    let (lx0, lz0) = (origin[0] - cx * 32, origin[2] - cz * 32);
-    let mut offsets: HashMap<(i32, i32), i32> = HashMap::new();
-    for &(x, y, z, cell) in &p.cells {
-        let rx = how.turn.x(x, z);
-        let rz = how.turn.z(x, z);
-        let (bx, bz) = (rx + lx0, rz + lz0);
-        if !(0..32).contains(&bx) || !(0..32).contains(&bz) {
-            continue;
+
+    fn place(&mut self, p: &Prefab) -> Result<()> {
+        if self.fit {
+            self.origin_h = (self.height)(self.world[0], self.world[2]);
+            self.world[1] = self.origin_h;
         }
-        let off = if how.fit {
-            *offsets
-                .entry((rx, rz))
-                .or_insert_with(|| height(origin[0] + rx, origin[2] + rz) - origin[1])
-        } else {
-            0
-        };
-        let by = y + origin[1] + off;
-        if !(0..HEIGHT as i32).contains(&by) {
-            continue;
-        }
-        let (ux, uz) = (bx as usize, bz as usize);
-        let put = Cell {
-            rotation: how.turn.block(cell.rotation),
-            ..cell
-        };
-        if let Some(m) = how.mask {
-            if !m(out.get(ux, by, uz), put) {
+        let (lx0, lz0) = self.local();
+        let mut offsets: HashMap<(i32, i32), i32> = HashMap::new();
+        for &(x, y, z, cell) in &p.cells {
+            let rx = self.turn.x(x, z);
+            let rz = self.turn.z(x, z);
+            let (bx, bz) = (rx + lx0, rz + lz0);
+            if !(0..32).contains(&bx) || !(0..32).contains(&bz) {
                 continue;
             }
+            let off = if self.fit {
+                let (w, h0) = (self.world, self.origin_h);
+                let height = &mut self.height;
+                *offsets
+                    .entry((rx, rz))
+                    .or_insert_with(|| height(w[0] + rx, w[2] + rz) - h0)
+            } else {
+                0
+            };
+            let by = y + self.world[1] + off;
+            if !(0..HEIGHT as i32).contains(&by) {
+                continue;
+            }
+            let (ux, uz) = (bx as usize, bz as usize);
+            let put = Cell {
+                rotation: self.turn.block(cell.rotation),
+                ..cell
+            };
+            if let Some(m) = self.how.mask {
+                if !m(self.out.get(ux, by, uz), put) {
+                    continue;
+                }
+            }
+            self.out.set_block(ux, by, uz, self.how.priority, put);
+            self.out.set_fluid(ux, by, uz, self.how.priority, put.fluid);
         }
-        out.set_block(ux, by, uz, how.priority, put);
-        out.set_fluid(ux, by, uz, how.priority, put.fluid);
+        for c in &p.children {
+            if self.depth >= 10 {
+                continue;
+            }
+            let x = self.turn.x(c.at[0], c.at[2]);
+            let z = self.turn.z(c.at[0], c.at[2]);
+            let saved = (self.world, self.turn, self.fit, self.origin_h);
+            self.depth += 1;
+            let r = self.child(x, c.at[1], z, c);
+            self.depth -= 1;
+            (self.world, self.turn, self.fit, self.origin_h) = saved;
+            r?;
+        }
+        Ok(())
+    }
+
+    fn child(&mut self, x: i32, y: i32, z: i32, c: &Child) -> Result<()> {
+        let parent_fit = self.fit;
+        self.world = [self.world[0] + x, self.world[1] + y, self.world[2] + z];
+        self.fit = c.fit;
+        self.turn = self.turn.add(c.turn);
+        if parent_fit {
+            let off = (self.height)(self.world[0], self.world[2]) - self.origin_h;
+            self.world[1] += off;
+        }
+        let (lx, lz) = self.local();
+        if (0..HEIGHT as i32).contains(&self.world[1])
+            && (0..32).contains(&lx)
+            && (0..32).contains(&lz)
+        {
+            self.out.set_block(
+                lx as usize,
+                self.world[1],
+                lz as usize,
+                self.how.priority,
+                Cell::default(),
+            );
+        }
+        let paths = self.store.resolve(&c.key);
+        if paths.is_empty() {
+            return Ok(());
+        }
+        let pick = if paths.len() == 1 {
+            0
+        } else {
+            let weighted = c.weights.as_ref().and_then(|(default, list)| {
+                let v = self.rng.next_double();
+                let start = c.key.strip_suffix('*').map(str::len);
+                let mut sum = 0.0;
+                let mut cum = Vec::new();
+                for p in &paths {
+                    let name = match start {
+                        Some(s) => p[s.min(p.len())..].replace('/', "."),
+                        None => c.key.clone(),
+                    };
+                    sum += list
+                        .iter()
+                        .find(|(n, _)| *n == name)
+                        .map_or(*default, |e| e.1);
+                    cum.push(sum);
+                }
+                let wv = v.min(0.99999) * sum;
+                cum.iter().position(|&w| wv <= w)
+            });
+            match weighted {
+                Some(i) => i,
+                None => self.rng.next_int(paths.len() as i32) as usize,
+            }
+        };
+        let p = self.store.get(&paths[pick])?;
+        self.place(&p)
     }
 }
 
@@ -378,5 +684,22 @@ mod tests {
         assert_eq!(Turn(1).block(3), 0);
         assert_eq!(Turn(1).block(16 + 4 + 1), 16 + 4 + 2);
         assert_eq!(Turn(3).add(Turn(2)), Turn(1));
+    }
+
+    #[test]
+    fn table_order_survives_growth() {
+        let mut t = IntTable::new();
+        for k in [5, 0, -3, 77, 5] {
+            t.insert(k);
+        }
+        let o = t.order();
+        assert_eq!(o[0], 0);
+        assert_eq!(o.len(), 4);
+        for k in 1..100 {
+            t.insert(pack(k, -k));
+        }
+        let o = t.order();
+        assert_eq!(o.len(), 103);
+        assert_eq!(unpack(pack(-7, 9)), (-7, 9));
     }
 }
