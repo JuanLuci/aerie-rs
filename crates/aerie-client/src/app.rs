@@ -436,6 +436,7 @@ pub fn run_window(cfg: Config, event_loop: EventLoop<()>) -> Result<()> {
         cursor: (0.0, 0.0),
         frames: 0,
         fps_at: Instant::now(),
+        worst: 0.0,
         last: Instant::now(),
         grabbed: false,
         error: None,
@@ -465,6 +466,8 @@ struct App {
     cursor: (f32, f32),
     frames: u32,
     fps_at: Instant,
+    /// The longest frame since the last report, in milliseconds.
+    worst: f32,
     last: Instant,
     grabbed: bool,
     error: Option<anyhow::Error>,
@@ -538,6 +541,7 @@ impl App {
         };
         let now = Instant::now();
         let dt = (now - self.last).as_secs_f32().min(0.25);
+        self.worst = self.worst.max(dt * 1000.0);
         self.last = now;
         let size = window.inner_size();
         let fsize = (size.width as f32, size.height as f32);
@@ -618,7 +622,8 @@ impl App {
                 let fps = self.frames as f32 / self.fps_at.elapsed().as_secs_f32();
                 let p = s.controls.pos;
                 let text = format!(
-                    "{fps:.0} fps, {} sections drawn of {}, at {:.0} {:.0} {:.0}",
+                    "{fps:.0} fps (worst frame {:.0} ms), {} sections drawn of {}, at {:.0} {:.0} {:.0}",
+                    self.worst,
                     r.drawn,
                     r.mesh_count(),
                     p[0],
@@ -629,6 +634,7 @@ impl App {
                 window.set_title(&format!("Aerie - {text}"));
             }
             self.frames = 0;
+            self.worst = 0.0;
             self.fps_at = Instant::now();
         }
     }
