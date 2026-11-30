@@ -169,6 +169,12 @@ pub trait World {
     fn head_pitch(&self) -> f32 {
         0.0
     }
+    /// What an Eval expression reads: whether the NPC's movement is
+    /// obstructed (`blocked`) and its health as a fraction of its range
+    /// (`health`, 0 to 1).
+    fn eval_scope(&self) -> (bool, f32) {
+        (false, 0.0)
+    }
     /// An entity's stat by name: value, minimum, maximum.
     fn stat(&self, id: u64, name: &str) -> Option<(f32, f32, f32)> {
         let _ = (id, name);
@@ -558,6 +564,9 @@ enum SensorKind {
     HasHostileMemory,
     /// Whether it is backing away from a target.
     BackingAway,
+    /// A boolean expression over the NPC's sensor scope (an expression
+    /// that does not parse never matches).
+    Eval(Option<aerie_assets::npc_expr::Expr>),
     /// How many entities (players when the groups allow them, NPCs in the
     /// included and none of the excluded groups) are within a distance
     /// range: within the count range.
@@ -1079,6 +1088,11 @@ impl Builder<'_> {
             }
             "HasHostileTargetMemory" => SensorKind::HasHostileMemory,
             "IsBackingAway" => SensorKind::BackingAway,
+            "Eval" => SensorKind::Eval(
+                v.get("Expression")
+                    .and_then(Value::as_str)
+                    .and_then(|e| aerie_assets::npc_expr::parse(e).ok()),
+            ),
             "Count" => {
                 let list = |k: &str| -> Vec<String> {
                     v.get(k)
@@ -2382,6 +2396,24 @@ impl Sensor {
                 r.states.flags.get(name).copied().unwrap_or(false) == *value
             }
             SensorKind::BackingAway => base && r.world.backing_away(),
+            SensorKind::Eval(expr) => {
+                use aerie_assets::npc_expr::Value as V;
+                struct NoRandom;
+                impl aerie_assets::npc_expr::Random for NoRandom {
+                    fn next(&mut self) -> f64 {
+                        0.0
+                    }
+                }
+                let Some(e) = expr else { return false };
+                if !base {
+                    return false;
+                }
+                let (blocked, health) = r.world.eval_scope();
+                let mut scope = aerie_assets::npc_expr::Scope::new();
+                scope.insert("blocked".into(), V::Bool(blocked));
+                scope.insert("health".into(), V::Num(health as f64));
+                matches!(e.eval(&scope, &mut NoRandom), Ok(V::Bool(true)))
+            }
             SensorKind::Count {
                 count,
                 range,
@@ -4255,6 +4287,7 @@ mod tests {
             player: [f64; 3],
             player_eye: f64,
             nav: (u8, f64, f64),
+            obstructed: bool,
             /// Ticks the harness pretends an attack chain runs.
             attacking: u32,
             /// Head pitch and yaw (from the walk).
@@ -4265,6 +4298,9 @@ mod tests {
         impl World for One {
             fn play_animation(&mut self, slot: &str, a: Option<&str>) {
                 self.log.play_animation(slot, a);
+            }
+            fn eval_scope(&self) -> (bool, f32) {
+                (self.obstructed, 1.0)
             }
             fn nav(&self) -> (u8, f64, f64) {
                 self.nav
@@ -4336,6 +4372,7 @@ mod tests {
             player: v3(&case["player"]),
             player_eye: case["player_eye"].as_f64().unwrap(),
             nav: (crate::walk::nav::INIT, 0.0, 0.0),
+            obstructed: false,
             attacking: 0,
             head: (0.0, 0.0),
             player_head: (0.0, 0.0),
@@ -4433,6 +4470,7 @@ mod tests {
             walk.steer(&env, &mut body, &mut head, dt as f64);
             w.npc = walk.position;
             w.nav = (walk.nav, walk.nav_throttle, walk.nav_delta2);
+            w.obstructed = walk.obstructed;
             w.head = (walk.head[0], walk.head[1]);
             w.attacking = w.attacking.saturating_sub(1);
             lock -= dt;

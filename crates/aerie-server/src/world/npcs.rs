@@ -399,6 +399,14 @@ impl Hub {
             executing: ai.attacking || ai.attack_pause > 0.0,
             backing_away: ai.walk.backing_away,
             nav: (ai.walk.nav, ai.walk.nav_throttle, ai.walk.nav_delta2),
+            eval_scope: (ai.walk.obstructed, {
+                let h = self.stat_types.index("Health");
+                h.and_then(|i| Some((c.stats.get(i)?, c.stats.min(i)?, c.stats.max(i)?)))
+                    .map_or(
+                        0.0,
+                        |(v, lo, hi)| if lo == hi { 0.0 } else { (v - lo) / (hi - lo) },
+                    )
+            }),
             attack: None,
         };
         ai.brain.sense(dt, &seer);
@@ -684,6 +692,8 @@ struct Seer<'a, 'b> {
     backing_away: bool,
     /// Its path finder's state (from its walk).
     nav: (u8, f64, f64),
+    /// Its walk's obstruction and its health fraction.
+    eval_scope: (bool, f32),
     /// An attack the brain started: (root, type, charge time, pause,
     /// friendly damage).
     attack: Option<(Option<String>, String, f64, f64, bool)>,
@@ -901,6 +911,9 @@ impl crate::brain::World for Seer<'_, '_> {
     }
     fn head_pitch(&self) -> f32 {
         self.head_pitch
+    }
+    fn eval_scope(&self) -> (bool, f32) {
+        self.eval_scope
     }
     fn stat(&self, id: u64, name: &str) -> Option<(f32, f32, f32)> {
         let i = self.stat_types.index(name)?;
