@@ -32,7 +32,176 @@ pub enum Motion {
     Timer(Timer),
     Wander(Wander),
     Seek(Box<Seek>),
+    Flee(Box<Flee>),
     Unsupported(String),
+}
+
+/// Flee (move away): run from the sensed target in a direction held for a
+/// while (with jitter, more of it when close), until the stop distance.
+/// Ported: the direct steering; the path finder is still to come.
+#[derive(Clone, Debug)]
+pub struct Flee {
+    stop: f64,
+    slowdown: f64,
+    falloff: f64,
+    hold: [f64; 2],
+    sector: f32,
+    jitter: f32,
+    erratic_d2: f64,
+    erratic_jitter: f32,
+    erratic_mult: f64,
+    relative_speed: f64,
+    use_steering: bool,
+    use_pathfinder: bool,
+    constraints: u8,
+    direction: f32,
+    hold_left: f64,
+    blocked: bool,
+    was_steering: bool,
+}
+
+impl Flee {
+    fn new(v: &Value) -> Flee {
+        let f = |k: &str, d: f64| v.get(k).and_then(Value::as_f64).unwrap_or(d);
+        let b = |k: &str, d: bool| v.get(k).and_then(Value::as_bool).unwrap_or(d);
+        let rad = |deg: f64| (deg * std::f64::consts::PI / 180.0) as f32;
+        let jitter = rad(f("DirectionJitter", 45.0));
+        let erratic = f("ErraticDistance", 4.0);
+        Flee {
+            stop: f("StopDistance", 10.0),
+            slowdown: f("SlowDownDistance", 8.0),
+            falloff: f("Falloff", 3.0),
+            hold: range(v.get("HoldDirectionTimeRange"), [2.0, 5.0]),
+            sector: rad(f("ChangeDirectionViewSector", 230.0)),
+            jitter,
+            erratic_d2: erratic * erratic,
+            erratic_jitter: (jitter + rad(f("ErraticExtraJitter", 45.0)))
+                .clamp(0.0, std::f32::consts::PI),
+            erratic_mult: f("ErraticChangeDurationMultiplier", 0.5),
+            relative_speed: f("RelativeSpeed", 1.0),
+            use_steering: b("UseSteering", true),
+            use_pathfinder: b("UsePathfinder", true),
+            constraints: legacy_constraints(v, true),
+            direction: 0.0,
+            hold_left: 0.0,
+            blocked: false,
+            was_steering: false,
+        }
+    }
+
+    fn compute(&mut self, cx: &mut Cx, dt: f64, out: &mut Steering) -> bool {
+        out.clear();
+        let mult = cx.speed_mult as f64;
+        if mult == 0.0 {
+            return true;
+        }
+        self.hold_left -= dt * mult;
+        let Some(t) = cx.target else {
+            self.was_steering = false;
+            return false;
+        };
+        let me = cx.walk.position;
+        cx.walk.relaxed = self.constraints;
+        if waypoint_d2(me, t) >= self.stop * self.stop {
+            self.was_steering = false;
+            return false;
+        }
+        if self.use_steering {
+            if !cx.walk.obstructed && self.steer(cx, me, t, out) {
+                for c in &mut out.translation {
+                    *c *= self.relative_speed;
+                }
+                self.was_steering = true;
+                return true;
+            }
+            if !self.use_pathfinder {
+                self.was_steering = false;
+                return false;
+            }
+        }
+        // The path finder is not ported yet.
+        self.was_steering = false;
+        false
+    }
+
+    fn steer(&mut self, cx: &mut Cx, me: [f64; 3], t: [f64; 3], out: &mut Steering) -> bool {
+        if in_view_sector(me[0], me[2], cx.walk.yaw, self.sector, t[0], t[2]) {
+            self.hold_left = 0.0;
+        }
+        if self.hold_left <= 0.0 || self.blocked {
+            let d2 = (me[0] - t[0]).powi(2) + (me[1] - t[1]).powi(2) + (me[2] - t[2]).powi(2);
+            let erratic = d2 < self.erratic_d2;
+            let j = if erratic {
+                self.erratic_jitter
+            } else {
+                self.jitter
+            };
+            let r = cx.rng.next() as f32;
+            self.direction = trig::heading_from(me[0] - t[0], me[2] - t[2]) + (-j + r * 2.0 * j);
+            self.hold_left = self.hold[0] + cx.rng.next() * (self.hold[1] - self.hold[0]);
+            if erratic {
+                self.hold_left *= self.erratic_mult;
+            }
+            let dir = [
+                trig::heading_x(self.direction) as f64 * self.stop,
+                0.0,
+                trig::heading_z(self.direction) as f64 * self.stop,
+            ];
+            let mut pm = ProbeMove::new(me, dir, self.constraints);
+            let moved = cx.walk.probe(cx.env, &mut pm);
+            self.blocked = moved < 1.0e-5;
+            if !self.blocked && pm.edge_blocked {
+                self.hold_left = 0.0;
+            }
+        }
+        if self.blocked {
+            return false;
+        }
+        // Evade, adhering to the flee direction.
+        let d = [me[0] - t[0], 0.0, me[2] - t[2]];
+        let d2 = d[0] * d[0] + d[2] * d[2];
+        if d2 >= self.stop * self.stop {
+            out.clear();
+            return false;
+        }
+        out.clear_rotation();
+        let h = [
+            trig::heading_x(self.direction) as f64,
+            0.0,
+            trig::heading_z(self.direction) as f64,
+        ];
+        let len = (h[0] * h[0] + h[2] * h[2]).sqrt();
+        let delta = self.stop - self.slowdown;
+        let scale = if d2 >= 1.0e-6 && d2 >= self.slowdown * self.slowdown && delta != 0.0 {
+            ((self.stop - d2.sqrt()) / delta).powf(1.0 / self.falloff)
+        } else {
+            1.0
+        };
+        out.set_translation([h[0] / len * scale, 0.0, h[2] / len * scale]);
+        true
+    }
+}
+
+/// Whether (x, z) lies in the view sector of `cone` radians around
+/// `heading` seen from the viewer.
+fn in_view_sector(xv: f64, zv: f64, heading: f32, cone: f32, x: f64, z: f64) -> bool {
+    let pi = std::f32::consts::PI;
+    if cone > pi {
+        return !in_view_sector(xv, zv, heading + pi, 2.0 * pi - cone, x, z);
+    }
+    let (x, z) = (x - xv, z - zv);
+    if x * x + z * z <= 1.0e-6 {
+        return true;
+    }
+    let mut a = trig::heading_from(x, z) - heading;
+    while a < -pi {
+        a += 2.0 * pi;
+    }
+    while a > pi {
+        a -= 2.0 * pi;
+    }
+    a *= 2.0;
+    -cone <= a && a <= cone
 }
 
 /// Seek: go to the sensed target (spec 41). Ported: the direct steering
@@ -287,6 +456,7 @@ pub fn build(v: &Value, unsupported: &mut Vec<String>) -> Motion {
         }),
         "Wander" | "WanderInCircle" => Motion::Wander(Wander::new(v, ty == "WanderInCircle")),
         "Seek" => Motion::Seek(Box::new(Seek::new(v))),
+        "Flee" => Motion::Flee(Box::new(Flee::new(v))),
         other => {
             let s = format!("body motion {other}");
             if !unsupported.contains(&s) {
@@ -300,6 +470,12 @@ pub fn build(v: &Value, unsupported: &mut Vec<String>) -> Motion {
 impl Motion {
     pub fn activate(&mut self, cx: &mut Cx) {
         match self {
+            Motion::Seek(s) => s.was_steering = false,
+            Motion::Flee(f) => {
+                f.hold_left = 0.0;
+                f.blocked = false;
+                f.was_steering = false;
+            }
             Motion::Sequence(s) => {
                 if s.restart_on_activate {
                     s.deactivate(cx);
@@ -349,6 +525,7 @@ impl Motion {
             }
             Motion::Wander(w) => w.compute(cx, dt, out),
             Motion::Seek(s) => s.compute(cx, out),
+            Motion::Flee(f) => f.compute(cx, dt, out),
             Motion::Unsupported(_) => {
                 out.clear();
                 false
