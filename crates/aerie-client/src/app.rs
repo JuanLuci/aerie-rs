@@ -57,6 +57,9 @@ impl Session {
             .next()
             .ok_or_else(|| anyhow!("no address for {}", cfg.server))?;
         let mut controls = Controls::new();
+        // The touch settings and the button art (icons from Assets.zip, read
+        // before the blocks take the pack).
+        controls.setup_touch(&data_dir(cfg), assets.as_ref());
         if let Some((p, yaw, pitch)) = cfg.at {
             controls.pos = p;
             controls.yaw = yaw;
@@ -286,10 +289,72 @@ fn demo_menu(name: &str) -> Result<Menu> {
     Ok(m)
 }
 
+/// The touch controls for `--screenshot --screen touch[-dpad|-held|-popup|-settings]`,
+/// drawn with the art the app's folder and Assets.zip give (`--dp`: the density).
+fn demo_touch(
+    name: &str,
+    cfg: &Config,
+    data: &Path,
+    size: (f32, f32),
+) -> Result<Vec<crate::gfx::UiVertex>> {
+    use crate::touch::{ButtonArt, Control, Mode, popup::Panel};
+    let pack = open_assets(cfg, data);
+    let mut c = Controls::new();
+    c.setup_touch(data, pack.as_ref());
+    c.touch_seen = true;
+    let dp = cfg.dp.unwrap_or(2.625);
+    c.wait_for_buttons(Duration::from_secs(60));
+    match name {
+        "touch" | "touch-held" | "touch-dpad" => {
+            if c.touch.settings.button_art == ButtonArt::Ask {
+                c.touch.settings.button_art = ButtonArt::Game;
+            }
+            if name == "touch-dpad" {
+                c.touch.settings.mode = Mode::Dpad;
+            }
+        }
+        "touch-popup" => c.open_panel(Panel::Consent),
+        "touch-settings" => c.open_panel(Panel::Settings),
+        other => anyhow::bail!("no screen named {other}"),
+    }
+    c.update(0.0, size, dp);
+    if name != "touch" {
+        // Fingers on the stick (forward and right) and on the up button.
+        let px = |p: [f32; 2]| (p[0] * size.0, p[1] * size.1);
+        let home = c.touch.placement(Control::Move);
+        let side = c.touch.side(home);
+        let pushed = [
+            home.center[0] + side * 0.3 / size.0,
+            home.center[1] - side * 0.3 / size.1,
+        ];
+        c.touch(0, 1, px(home.center), size);
+        c.touch(1, 1, px(pushed), size);
+        c.touch(0, 2, px(c.touch.placement(Control::Up).center), size);
+    }
+    log::info!("touch controls drawn with {:?}", c.art_style());
+    Ok(c.ui(size))
+}
+
 /// `--screenshot`: no window, one frame.
 pub fn screenshot(cfg: &Config) -> Result<()> {
     let shot = cfg.shot.as_ref().unwrap();
     let data = data_dir(cfg);
+    if let Some(name) = cfg.screen.as_ref().filter(|n| n.starts_with("touch")) {
+        let size = (shot.size.0 as f32, shot.size.1 as f32);
+        let ui = demo_touch(name, cfg, &data, size)?;
+        let g = Gfx::headless()?;
+        let mut r = Renderer::new(&g.device, wgpu::TextureFormat::Rgba8UnormSrgb);
+        let eye = glam::Vec3::new(0.0, 100.0, 0.0);
+        let px = render_to_pixels(&g, &mut r, shot.size, eye, 0.0, -0.3, &ui)?;
+        image::save_buffer(
+            &shot.file,
+            &px,
+            shot.size.0,
+            shot.size.1,
+            image::ColorType::Rgba8,
+        )?;
+        return Ok(());
+    }
     if let Some(name) = &cfg.screen {
         let mut menu = demo_menu(name)?;
         let g = Gfx::headless()?;
@@ -447,7 +512,7 @@ impl App {
             }
             Action::OpenLink(link) => {
                 if let Err(e) = platform::open_link(&link) {
-                    log::warn!("could not open the sign-in page: {e}");
+                    log::warn!("could not open {link}: {e}");
                     let why: String = e.chars().take(120).collect();
                     self.menu.say(format!(
                         "Could not open the browser ({why}): open the page above by hand."
@@ -512,15 +577,11 @@ impl App {
         }
         let (eye, yaw, pitch, ui) = match self.session.as_mut() {
             Some(s) => {
-                s.controls.update(dt, fsize);
+                s.controls.update(dt, fsize, window.scale_factor() as f32);
                 s.publish_pose();
                 s.mesh_for(Duration::from_millis(6));
-                (
-                    s.controls.eye(),
-                    s.controls.yaw,
-                    s.controls.pitch,
-                    s.controls.ui(fsize),
-                )
+                let ui = s.controls.ui(fsize);
+                (s.controls.eye(), s.controls.yaw, s.controls.pitch, ui)
             }
             None => (
                 glam::Vec3::new(0.0, 100.0, 0.0),
@@ -670,8 +731,14 @@ impl ApplicationHandler for App {
                 state: ElementState::Pressed,
                 ..
             } => {
-                if self.session.is_some() {
-                    self.grab(true);
+                if let Some(s) = self.session.as_mut() {
+                    // A panel over the controls takes the click.
+                    let (taken, link) = s.controls.click(self.cursor);
+                    if let Some(link) = link {
+                        self.act(Action::OpenLink(link));
+                    } else if !taken {
+                        self.grab(true);
+                    }
                 } else if let Some(a) = self.menu.press(self.cursor) {
                     self.act(a);
                 }
@@ -699,8 +766,10 @@ impl ApplicationHandler for App {
                 let at = (t.location.x as f32, t.location.y as f32);
                 match self.session.as_mut() {
                     Some(s) => {
-                        s.controls
-                            .touch(phase, t.id, at, (size.width as f32, size.height as f32));
+                        let size = (size.width as f32, size.height as f32);
+                        if let Some(link) = s.controls.touch(phase, t.id, at, size) {
+                            self.act(Action::OpenLink(link));
+                        }
                     }
                     None if phase == 0 => {
                         self.menu.touch = true;

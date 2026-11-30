@@ -12,6 +12,7 @@ mod mesh;
 mod net;
 mod platform;
 mod setup;
+mod touch;
 mod ui;
 mod world;
 

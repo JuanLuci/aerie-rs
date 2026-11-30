@@ -269,6 +269,7 @@ pub struct UiVertex {
 
 impl UiVertex {
     /// A point of a flat shape: the solid block of the atlas.
+    #[allow(dead_code)]
     pub fn flat(pos: [f32; 2], color: [f32; 4]) -> Self {
         Self {
             pos,
@@ -294,6 +295,9 @@ pub struct Renderer {
     ui_tex: wgpu::Texture,
     ui_bind: wgpu::BindGroup,
     ui_version: u64,
+    /// The touch controls' pictures and the version that went up.
+    icon_tex: wgpu::Texture,
+    icon_version: u64,
     layout: wgpu::BindGroupLayout,
     globals: wgpu::Buffer,
     sampler: wgpu::Sampler,
@@ -372,6 +376,17 @@ impl Renderer {
                     ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
                     count: None,
                 },
+                // The touch controls' pictures (touch::art).
+                wgpu::BindGroupLayoutEntry {
+                    binding: 2,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Texture {
+                        sample_type: wgpu::TextureSampleType::Float { filterable: true },
+                        view_dimension: wgpu::TextureViewDimension::D2,
+                        multisampled: false,
+                    },
+                    count: None,
+                },
             ],
         });
         let ui_pl = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
@@ -393,6 +408,20 @@ impl Renderer {
             usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
             view_formats: &[],
         });
+        let icon_tex = device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("touch icons"),
+            size: wgpu::Extent3d {
+                width: crate::touch::art::SIZE,
+                height: crate::touch::art::SIZE,
+                depth_or_array_layers: 1,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: wgpu::TextureFormat::Rgba8UnormSrgb,
+            usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+            view_formats: &[],
+        });
         let ui_sampler = device.create_sampler(&wgpu::SamplerDescriptor {
             mag_filter: wgpu::FilterMode::Linear,
             min_filter: wgpu::FilterMode::Linear,
@@ -411,6 +440,12 @@ impl Renderer {
                 wgpu::BindGroupEntry {
                     binding: 1,
                     resource: wgpu::BindingResource::Sampler(&ui_sampler),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 2,
+                    resource: wgpu::BindingResource::TextureView(
+                        &icon_tex.create_view(&Default::default()),
+                    ),
                 },
             ],
         });
@@ -510,6 +545,8 @@ impl Renderer {
             ui_tex,
             ui_bind,
             ui_version: u64::MAX,
+            icon_tex,
+            icon_version: u64::MAX,
             layout,
             globals,
             sampler,
@@ -680,6 +717,26 @@ impl Renderer {
                     },
                 );
                 self.ui_version = version;
+            }
+        });
+        crate::touch::art::with_sheet(|version, px| {
+            if version != self.icon_version {
+                let size = crate::touch::art::SIZE;
+                queue.write_texture(
+                    self.icon_tex.as_image_copy(),
+                    px,
+                    wgpu::TexelCopyBufferLayout {
+                        offset: 0,
+                        bytes_per_row: Some(size * 4),
+                        rows_per_image: Some(size),
+                    },
+                    wgpu::Extent3d {
+                        width: size,
+                        height: size,
+                        depth_or_array_layers: 1,
+                    },
+                );
+                self.icon_version = version;
             }
         });
         if !ui.is_empty() {
