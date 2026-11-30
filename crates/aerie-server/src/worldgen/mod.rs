@@ -213,6 +213,16 @@ impl World {
             };
             let mut height =
                 |x: i32, z: i32| -> i32 { cell.borrow_mut().height(x, z).unwrap_or(0) };
+            let mut biome = |x: i32, z: i32| -> i32 {
+                let mut w = cell.borrow_mut();
+                match w.column(x, z) {
+                    Ok(c) => w.wg.biome(&c).id,
+                    Err(e) => {
+                        *failed.borrow_mut() = Some(e);
+                        -1
+                    }
+                }
+            };
             let filter = |zi: usize, ti: usize| {
                 only.is_none_or(|o| o.iter().any(|s| *s == format!("{}#{ti}", names[zi])))
             };
@@ -225,6 +235,7 @@ impl World {
                 &mut zone_at,
                 &mut height,
                 &filter,
+                &mut biome,
                 &store,
             );
         }
@@ -570,6 +581,10 @@ pub fn cli(args: &[String]) -> Result<()> {
                         .map_or(usize::MAX, |c| c.zone)
                 };
                 let mut height = |x: i32, z: i32| cell.borrow_mut().height(x, z).unwrap_or(0);
+                let mut biome = |x: i32, z: i32| {
+                    let mut w = cell.borrow_mut();
+                    w.column(x, z).map_or(-1, |c| w.wg.biome(&c).id)
+                };
                 caves.prefabs_in(
                     seed,
                     zi,
@@ -578,12 +593,13 @@ pub fn cli(args: &[String]) -> Result<()> {
                     (n[2], n[3]),
                     &mut zone_at,
                     &mut height,
+                    &mut biome,
                     &store,
                 )
             };
             *w.wg.caves.borrow_mut() = Some(caves);
-            for ((x, z), list) in r? {
-                println!("cave {x} {z} prefabs {}", list.len());
+            for ((x, z), nodes, list) in r? {
+                println!("cave {x} {z} nodes {nodes} prefabs {}", list.len());
                 for (path, turn, at) in list {
                     println!("  {path} turn {turn} at {} {} {}", at[0], at[1], at[2]);
                 }

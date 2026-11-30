@@ -653,10 +653,10 @@ impl Generator {
         }
         let mut names = super::caves::Names::default();
         let mut caves = Vec::new();
-        for z in &zones {
+        for (zi, z) in zones.iter().enumerate() {
             let s = zones_seed.append_str(&format!(".Zone-{}", z.name));
             caves.push(
-                super::caves::read_zone(src, s, &z.name, &mut names)
+                super::caves::read_zone(src, s, &zones, zi, &mut names)
                     .with_context(|| format!("caves of {}", z.name))?,
             );
         }

@@ -241,6 +241,26 @@ the filling.
 Cave writes have their own priorities: fillings replace everything but
 cave prefabs, cave covers replace cave fillings.
 
+### Biome masks of cave types
+
+A cave type's `BiomeMask` limits it by the biome under its nodes:
+`Generate` and `Populate` are lists of biome rules (`Zone.Name#Type`,
+each part optional, as for unique prefabs; `*` is every biome of that
+zone only; a missing or empty list allows every biome), and `Terminate`
+(false). A biome gives three bits: grow (in `Generate`), carve (in
+`Populate`) and go on (unless `Terminate`). Without a mask every bit is
+set and no biome is looked up.
+
+The bits are read for the biome under the floored x and z of the entry
+point (before any draw), and of the end of every node once its shape is
+made (after its height rule). The cave does not start where the entry
+point may not grow; the entry node is dropped (and nothing grows from it)
+where its end may not grow. A child whose end may not grow is dropped
+and, unless it may go on, ends the repeats of its child entry (the next
+entry is still tried). A node that may grow but not carve (for the entry
+node: at its start or its end) is neither carved nor given prefabs, but
+its children still grow from it.
+
 ### Prefab-shaped nodes
 
 A `PREFAB` node names prefab keys (`Prefab`, a key or a list: their files
@@ -495,8 +515,8 @@ passes through, what needs support); `surface` prints chunks after the
 caves (only the listed `zone#index` types, if given), the biomes'
 surface prefabs and the unique prefabs; `uniques` lists the unique
 prefabs and the spawn points; `caveprefabs` lists the caves of one type
-whose entry points fall in a rectangle, with the prefabs their nodes
-place; `captured` prints a captured chunk the
+whose entry points fall in a rectangle, with how many nodes they carve
+and the prefabs their nodes place; `captured` prints a captured chunk the
 same way; `compare` counts equal and different cells
 over every complete chunk of a capture and lists the most frequent
 differences.
@@ -505,9 +525,8 @@ differences.
 
 In the order they will be done, each compared block for block:
 
-1. The rest of the caves: biome masks on cave types (the 6 Firelands
-   sewer types, skipped for now) and on cave prefabs (no asset uses
-   them); distorted shapes (no asset uses them).
+1. The rest of the caves: biome masks on cave prefabs and distorted
+   shapes (no asset uses either; a type with the first is skipped).
 2. Prefab placement: blocks placed by chance (no prefab uses them yet);
    the prefab-piece caves.
 3. Water and other fluids (after caves and prefabs: they fill what is
@@ -621,3 +640,13 @@ a third per seed), each after block population, the 223 cave types with
 their prefabs and the surface and unique prefabs: every cell equal. In
 200 of them the new types changed 95,366 columns of 116 chunks, and
 prefabs inside caves 16,218 columns.
+
+Biome masks (seed 12345): with them all 229 cave types are built. 138
+chunks around 48 caves of the six sewer types that use one (6 grown and
+2 stopped by the mask per type, at random among those within 16,000
+blocks), each after block population and all 229 types with their
+prefabs: every cell equal; the six types changed 80,166 columns of 106
+of these chunks. After the surface and unique prefabs too, 136 chunks
+are equal; the other two differ in 2 and 3 cells where the official
+server has a wooden block of a surface prefab that Aerie does not place
+(also with no caves at all: a surface prefab matter, not a cave one).

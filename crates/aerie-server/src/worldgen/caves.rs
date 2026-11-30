@@ -724,8 +724,82 @@ impl BlockMask {
     }
 }
 
+/// Where a cave may grow, by the biome under a node's start or end: bits
+/// 1 (grow there), 2 (carve and place prefabs there) and 4 (keep trying
+/// the next children when it may not grow).
+struct BiomeFlags {
+    /// Biome ids where it grows (`None`: everywhere).
+    generate: Option<Vec<i32>>,
+    /// Biome ids where it is carved (`None`: everywhere).
+    populate: Option<Vec<i32>>,
+    /// The bits before the two lists: 4, or 0 with `Terminate`.
+    default: i32,
+}
+
+impl BiomeFlags {
+    fn eval(&self, id: i32) -> i32 {
+        let mut out = self.default;
+        if self.generate.as_ref().is_none_or(|g| g.contains(&id)) {
+            out |= 1;
+        }
+        if self.populate.as_ref().is_none_or(|p| p.contains(&id)) {
+            out |= 2;
+        }
+        out
+    }
+
+    fn read(n: &Node, zones: &[super::zones::Zone], zi: usize) -> Result<Option<BiomeFlags>> {
+        let list = |k: &str| -> Result<Option<Vec<i32>>> {
+            let Some(v) = n.get(k)? else {
+                return Ok(None);
+            };
+            let Value::Array(a) = &v.v else {
+                return Ok(None);
+            };
+            let mut ids = Vec::new();
+            for r in a {
+                let rule = super::uniques::BiomeRule::parse(r.as_str().unwrap_or_default())?;
+                let zone = match &rule.zone {
+                    Some(name) => zones
+                        .iter()
+                        .find(|z| z.name == *name)
+                        .ok_or_else(|| anyhow!("no zone {name}"))?,
+                    None => &zones[zi],
+                };
+                let mut found = false;
+                for (i, b) in zone.biomes.iter().enumerate() {
+                    if rule.tile.is_some_and(|t| t != (i < zone.tiles)) {
+                        continue;
+                    }
+                    if rule.name == "*" || b.name == rule.name {
+                        found = true;
+                        ids.push(b.id);
+                    }
+                }
+                if !found {
+                    bail!("no biome {} in {}", rule.name, zone.name);
+                }
+            }
+            // An empty list allows everything.
+            Ok((!ids.is_empty()).then_some(ids))
+        };
+        let generate = list("Generate")?;
+        let populate = list("Populate")?;
+        if generate.is_none() && populate.is_none() {
+            return Ok(None);
+        }
+        let terminate = n.raw("Terminate").as_bool().unwrap_or(false);
+        Ok(Some(BiomeFlags {
+            generate,
+            populate,
+            default: if terminate { 0 } else { 4 },
+        }))
+    }
+}
+
 pub struct CaveType {
     pub name: String,
+    biome_mask: Option<BiomeFlags>,
     nodes: Vec<NodeType>,
     entry: usize,
     yaw: FRange,
@@ -1100,9 +1174,11 @@ fn read_cover(seed: SeedPath, n: &Node) -> Result<CoverEntry> {
 pub fn read_zone(
     src: &Source,
     zone_seed: SeedPath,
-    zone: &str,
+    zones: &[super::zones::Zone],
+    zi: usize,
     names: &mut Names,
 ) -> Result<Vec<CaveType>> {
+    let zone = zones[zi].name.as_str();
     let dir = format!("Zones/{zone}/Cave/");
     let path = format!("{dir}Caves.json");
     if !src.exists(&path) {
@@ -1116,13 +1192,14 @@ pub fn read_zone(
         let name = t.req("Name")?.as_str()?.to_string();
         let tseed = seed.append_str(&format!("-\"{name}\"")).append(SALT_TYPE);
         out.push(
-            read_type(src, tseed, &dir, &name, &t, names)
+            read_type(src, tseed, &dir, &name, &t, names, zones, zi)
                 .map_err(|e| anyhow!("cave type {name}: {e:#}"))?,
         );
     }
     Ok(out)
 }
 
+#[allow(clippy::too_many_arguments)]
 fn read_type(
     src: &Source,
     seed: SeedPath,
@@ -1130,6 +1207,8 @@ fn read_type(
     name: &str,
     t: &Node,
     names: &mut Names,
+    zones: &[super::zones::Zone],
+    zi: usize,
 ) -> Result<CaveType> {
     let points = PointGen::read(seed, &t.req("EntryPoints")?)?;
     let mut l = Loader {
@@ -1162,9 +1241,10 @@ fn read_type(
     let pitch = FRange::read(t.get("Pitch")?.as_ref(), (-15.0, -15.0), true)?;
     let depth = FRange::read(t.get("Depth")?.as_ref(), (80.0, 80.0), false)?;
     let factors = Curve::read(seed, &t.req("HeightRadiusFactor")?)?;
-    if t.has("BiomeMask") {
-        l.supported = false;
-    }
+    let biome_mask = match t.get("BiomeMask")? {
+        Some(m) => BiomeFlags::read(&m, zones, zi)?,
+        None => None,
+    };
     let mask = match t.get("BlockMask")? {
         None => BlockMask::allow(),
         Some(m) => BlockMask::read(&m)?,
@@ -1207,6 +1287,7 @@ fn read_type(
     }
     Ok(CaveType {
         name: name.to_string(),
+        biome_mask,
         nodes,
         entry,
         yaw,
@@ -1433,8 +1514,26 @@ impl CaveType {
         })
     }
 
-    /// Grows the cave whose entry point is (x, z), from ground height `y`.
-    pub fn grow(&self, seed: i32, x: i32, y: i32, z: i32, store: &Store) -> Result<Cave> {
+    /// The biome mask's bits for the biome under a point (all when the
+    /// type has no mask).
+    fn flags(&self, biome: &mut dyn FnMut(i32, i32) -> i32, p: [f64; 3]) -> i32 {
+        match &self.biome_mask {
+            None => 7,
+            Some(m) => m.eval(biome(floor(p[0]), floor(p[2]))),
+        }
+    }
+
+    /// Grows the cave whose entry point is (x, z), from ground height `y`;
+    /// `biome` gives the biome id of a column.
+    pub fn grow(
+        &self,
+        seed: i32,
+        x: i32,
+        y: i32,
+        z: i32,
+        store: &Store,
+        biome: &mut dyn FnMut(i32, i32) -> i32,
+    ) -> Result<Cave> {
         let off = java::mix(java::mix4(seed as i64, x as i64, y as i64, z as i64)) as i32;
         let mut r = Lcg::new(off as i64);
         let oy = match &self.fixed_entry {
@@ -1452,15 +1551,27 @@ impl CaveType {
             by_chunk: HashMap::new(),
         };
         let origin = [x as f64, oy as f64, z as f64];
+        let start = self.flags(biome, origin);
+        if start & 1 == 0 {
+            cave.compile(self);
+            return Ok(cave);
+        }
         let depth = floor(self.depth.get(&mut r) as f64);
         let nt = &self.nodes[self.entry];
         let yaw = self.yaw.get(&mut r);
         let pitch = self.pitch.get(&mut r);
         let so = r.next_i32();
         let shape = self.shape(nt, &mut r, None, None, origin, yaw, pitch, store)?;
-        let node = CaveNode::new(self.entry, shape, seed.wrapping_add(so), yaw, pitch);
-        let idx = cave.add(node);
-        self.grow_from(seed, &mut cave, idx, depth, &mut r, store)?;
+        let end = self.flags(biome, shape.end());
+        if end & 1 != 0 {
+            let mut node = CaveNode::new(self.entry, shape, seed.wrapping_add(so), yaw, pitch);
+            // A node the mask does not let populate still leads on.
+            if start & end & 2 == 0 {
+                node.bounds = None;
+            }
+            let idx = cave.add(node);
+            self.grow_from(seed, &mut cave, idx, depth, &mut r, store, biome)?;
+        }
         cave.compile(self);
         Ok(cave)
     }
@@ -1544,6 +1655,7 @@ impl CaveType {
         Ok(())
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn grow_from(
         &self,
         seed: i32,
@@ -1552,6 +1664,7 @@ impl CaveType {
         depth: i32,
         r: &mut Lcg,
         store: &Store,
+        biome: &mut dyn FnMut(i32, i32) -> i32,
     ) -> Result<()> {
         if depth <= 0 {
             return Ok(());
@@ -1625,7 +1738,18 @@ impl CaveType {
                 if !height_ok(&nt.height, seed, ex, ey, ez) {
                     continue;
                 }
+                let flags = self.flags(biome, shape.end());
+                if flags & 1 == 0 {
+                    if flags & 4 == 0 {
+                        // No more repeats of this child entry.
+                        break;
+                    }
+                    continue;
+                }
                 let mut node = CaveNode::new(ti, shape, hash, yaw, pitch);
+                if flags & 2 == 0 {
+                    node.bounds = None;
+                }
                 if node.bounds.is_some() {
                     self.place_prefabs(seed, &cave.nodes[parent].shape, &mut node, store)?;
                 }
@@ -1637,7 +1761,7 @@ impl CaveType {
                         next = lim;
                     }
                 }
-                self.grow_from(seed, cave, idx, next, r, store)?;
+                self.grow_from(seed, cave, idx, next, r, store, biome)?;
                 made += 1;
             }
         }
@@ -1879,6 +2003,10 @@ fn pick_part(parts: &[(Cell, i32, f64)], r: &mut Lcg) -> (Cell, i32) {
 /// The prefabs a grown cave placed: (path, quarter turns, position).
 pub type PlacedPrefabs = Vec<(String, u8, [i32; 3])>;
 
+/// A grown cave as listed: its entry point, how many nodes are carved,
+/// and the prefabs it placed.
+pub type GrownCave = ((i32, i32), usize, PlacedPrefabs);
+
 /// The cave types of all zones, and the caves grown so far.
 pub struct Caves {
     /// Per zone, its cave types.
@@ -1896,7 +2024,8 @@ impl Caves {
 
     /// The caves of type `ti` of zone `zi` whose entry points fall in a
     /// rectangle (that pass the zone, mask and height rules): their entry
-    /// point and the prefabs their nodes placed, as (path, turn, position).
+    /// point, how many nodes are carved, and the prefabs their nodes
+    /// placed, as (path, turn, position).
     #[allow(clippy::too_many_arguments)]
     pub fn prefabs_in(
         &self,
@@ -1907,8 +2036,9 @@ impl Caves {
         high: (f64, f64),
         zone_at: &mut dyn FnMut(i32, i32) -> usize,
         height: &mut dyn FnMut(i32, i32) -> i32,
+        biome: &mut dyn FnMut(i32, i32) -> i32,
         store: &Store,
-    ) -> Result<Vec<((i32, i32), PlacedPrefabs)>> {
+    ) -> Result<Vec<GrownCave>> {
         let t = &self.zones[zi][ti];
         let mut points = Vec::new();
         t.points
@@ -1923,13 +2053,14 @@ impl Caves {
             if t.height.is_some() && !height_ok(&t.height, seed.wrapping_add(-173220171), x, h, z) {
                 continue;
             }
-            let cave = t.grow(seed, x, h, z, store)?;
+            let cave = t.grow(seed, x, h, z, store, biome)?;
             let list = cave
                 .nodes
                 .iter()
                 .flat_map(|n| n.prefabs.iter().map(|p| (p.path.clone(), p.turn.0, p.at)))
                 .collect();
-            out.push(((x, z), list));
+            let carved = cave.nodes.iter().filter(|n| n.bounds.is_some()).count();
+            out.push(((x, z), carved, list));
         }
         Ok(out)
     }
@@ -1948,6 +2079,7 @@ impl Caves {
         zone_at: &mut dyn FnMut(i32, i32) -> usize,
         height: &mut dyn FnMut(i32, i32) -> i32,
         only: &dyn Fn(usize, usize) -> bool,
+        biome: &mut dyn FnMut(i32, i32) -> i32,
         store: &Store,
     ) -> Result<()> {
         for zi in 0..self.zones.len() {
@@ -1978,7 +2110,7 @@ impl Caves {
                     }
                     let key = (zi, ti, x, z);
                     if !self.grown.contains_key(&key) {
-                        let cave = t.grow(seed, x, h, z, store)?;
+                        let cave = t.grow(seed, x, h, z, store, biome)?;
                         self.grown.insert(key, cave);
                     }
                     self.grown[&key].carve(t, seed, cx, cz, out, info, store)?;
@@ -2007,6 +2139,7 @@ mod tests {
         };
         let t = CaveType {
             name: String::new(),
+            biome_mask: None,
             nodes: vec![],
             entry: 0,
             yaw: FRange {
