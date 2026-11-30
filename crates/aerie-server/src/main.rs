@@ -50,6 +50,7 @@ mod playerlist;
 mod probe;
 mod processing;
 mod proxy;
+mod sense;
 mod stats;
 mod support;
 mod teleport;

@@ -13,6 +13,7 @@ use std::collections::HashMap;
 
 use serde_json::Value;
 
+use crate::sense::{Cache, Filter, Seen};
 use crate::walk::Steering;
 
 /// A state reference: the role's (main, sub, any sub) or a component's
@@ -81,6 +82,21 @@ pub trait World {
     /// Whether the NPC is in a flock, and leads it.
     fn flock(&self) -> Option<bool> {
         None
+    }
+    /// The players (or NPCs) within `radius` of the NPC, itself excluded.
+    fn near(&self, _radius: f64, _players: bool) -> Vec<Seen> {
+        Vec::new()
+    }
+    /// An entity by id, if it still exists.
+    fn entity(&self, _id: u64) -> Option<Seen> {
+        None
+    }
+    /// The NPC's own role and eye height.
+    fn role(&self) -> String {
+        String::new()
+    }
+    fn eye_height(&self) -> f64 {
+        0.0
     }
 }
 
@@ -180,6 +196,8 @@ pub struct States {
     pub timers: HashMap<String, Timer>,
     /// Named flags (unset is false).
     pub flags: HashMap<String, bool>,
+    /// Marked entities by target slot.
+    pub marked: HashMap<String, u64>,
     /// Instruction resets waiting for the next tick (names; empty = all).
     pending_reset: Vec<Vec<String>>,
 }
@@ -211,6 +229,8 @@ pub struct Transitions {
 #[derive(Clone, Debug, Default)]
 pub struct Info {
     pub position: Option<[f64; 3]>,
+    /// The entity the position is of.
+    pub target: Option<u64>,
 }
 
 #[derive(Clone, Debug)]
@@ -256,6 +276,15 @@ enum SensorKind {
     Flag {
         name: String,
         value: bool,
+    },
+    /// Mob / Player: the nearest entity the filters accept.
+    Entity(Box<EntitySensor>),
+    /// The entity in a target slot, if within range and accepted.
+    Target {
+        slot: String,
+        range: f64,
+        auto_unlock: bool,
+        filters: Vec<Filter>,
     },
     /// A sensor type not supported yet: never matches.
     Unsupported(String),
@@ -354,6 +383,10 @@ pub type Body = crate::motions::Motion;
 
 #[derive(Clone, Debug)]
 pub enum Head {
+    /// Look at the sensed target's eyes.
+    Watch {
+        relative_turn_speed: f64,
+    },
     Unsupported(String),
 }
 
@@ -395,6 +428,24 @@ pub struct Brain {
     last_head: Option<usize>,
     /// Component types the tree uses that are not supported yet.
     pub unsupported: Vec<String>,
+    /// Who is near (refreshed by `sense`).
+    pub cache: Cache,
+}
+
+#[derive(Clone, Debug)]
+pub struct EntitySensor {
+    min: f64,
+    range: f64,
+    players: bool,
+    npcs: bool,
+    exclude_own: bool,
+    lock: bool,
+    slot: String,
+    auto_unlock: bool,
+    only_locked: bool,
+    ignored: Option<String>,
+    include_dead: bool,
+    filters: Vec<Filter>,
 }
 
 // ---- building ---------------------------------------------------------------
@@ -430,6 +481,16 @@ impl Builder<'_> {
         s
     }
 
+    fn filters(&mut self, v: &Value) -> Vec<Filter> {
+        v.get("Filters")
+            .and_then(Value::as_array)
+            .into_iter()
+            .flatten()
+            .filter(|f| f.get("Enabled").and_then(Value::as_bool) != Some(false))
+            .map(|f| Filter::build(f, self.unsupported))
+            .collect()
+    }
+
     fn sensor(&mut self, v: Option<&Value>) -> Sensor {
         let Some(v) = v.filter(|v| v.is_object()) else {
             return Sensor {
@@ -460,6 +521,41 @@ impl Builder<'_> {
             "State" => match v.get("State").and_then(state_ref) {
                 Some(s) => SensorKind::State(s),
                 None => SensorKind::Unsupported(self.note("sensor", "State (bad state)")),
+            },
+            "Mob" | "Player" => {
+                let filters = self.filters(v);
+                let players = ty == "Player" || b(v, "GetPlayers", false);
+                SensorKind::Entity(Box::new(EntitySensor {
+                    min: v.get("MinRange").and_then(Value::as_f64).unwrap_or(0.0),
+                    range: v.get("Range").and_then(Value::as_f64).unwrap_or(0.0),
+                    players,
+                    npcs: ty == "Mob" && b(v, "GetNPCs", true),
+                    exclude_own: ty == "Mob" && b(v, "ExcludeOwnType", true),
+                    lock: b(v, "LockOnTarget", false),
+                    slot: v
+                        .get("LockedTargetSlot")
+                        .and_then(Value::as_str)
+                        .unwrap_or("LockedTarget")
+                        .to_owned(),
+                    auto_unlock: b(v, "AutoUnlockTarget", false),
+                    only_locked: b(v, "OnlyLockedTarget", false),
+                    ignored: v
+                        .get("IgnoredTargetSlot")
+                        .and_then(Value::as_str)
+                        .map(str::to_owned),
+                    include_dead: false,
+                    filters,
+                }))
+            }
+            "Target" => SensorKind::Target {
+                slot: v
+                    .get("TargetSlot")
+                    .and_then(Value::as_str)
+                    .unwrap_or("LockedTarget")
+                    .to_owned(),
+                range: v.get("Range").and_then(Value::as_f64).unwrap_or(f64::MAX),
+                auto_unlock: b(v, "AutoUnlockTarget", false),
+                filters: self.filters(v),
             },
             "Flag" => SensorKind::Flag {
                 name: v
@@ -700,7 +796,15 @@ impl Builder<'_> {
     fn head(&mut self, v: Option<&Value>) -> Option<Head> {
         let v = v.filter(|v| v.is_object())?;
         let ty = v.get("Type").and_then(Value::as_str).unwrap_or("");
-        Some(Head::Unsupported(self.note("head motion", ty)))
+        Some(match ty {
+            "Watch" => Head::Watch {
+                relative_turn_speed: v
+                    .get("RelativeTurnSpeed")
+                    .and_then(Value::as_f64)
+                    .unwrap_or(1.0),
+            },
+            _ => Head::Unsupported(self.note("head motion", ty)),
+        })
     }
 
     fn node(&mut self, v: &Value) -> usize {
@@ -856,7 +960,15 @@ impl Brain {
             last_body: None,
             last_head: None,
             unsupported,
+            cache: Cache::new(rng.next()),
         };
+        let mut need = Vec::new();
+        for n in &brain.nodes {
+            n.sensor.entity_ranges(&mut need);
+        }
+        for (players, range) in need {
+            brain.cache.require(players, range);
+        }
         brain.collect_locals(role);
         brain.register(rng);
         brain
@@ -953,13 +1065,91 @@ fn main_states(role: &Value) -> Vec<String> {
 
 struct Run<'a> {
     states: &'a mut States,
+    cache: &'a Cache,
     world: &'a mut dyn World,
     rng: &'a mut dyn Rng,
     dt: f64,
     node: usize,
 }
 
+/// The nearest entity an entity sensor accepts (its locked target first).
+fn sense_entity(e: &EntitySensor, r: &mut Run) -> Option<u64> {
+    let me = r.world.position();
+    let own = r.world.role();
+    let accept = |t: &Seen| -> bool {
+        (e.include_dead || !t.dead)
+            && !(e.exclude_own && t.role.as_deref() == Some(own.as_str()))
+            && e.filters.iter().all(|f| f.passes(t))
+    };
+    if e.ignored.as_deref() != Some(e.slot.as_str())
+        && let Some(&id) = r.states.marked.get(e.slot.as_str())
+    {
+        let ok = r.world.entity(id).filter(|t| {
+            let d2 = crate::sense::dist2(me, t.position);
+            (if t.player { e.players } else { e.npcs })
+                && d2 >= e.min * e.min
+                && d2 <= e.range * e.range
+                && accept(t)
+        });
+        if ok.is_some() {
+            return Some(id);
+        }
+        if e.auto_unlock {
+            r.states.marked.remove(e.slot.as_str());
+        }
+    }
+    if e.only_locked {
+        return None;
+    }
+    let ignored = e
+        .ignored
+        .as_ref()
+        .and_then(|s| r.states.marked.get(s.as_str()))
+        .copied();
+    let mut find = |players: bool| {
+        r.cache.closest(players, e.min, e.range, |id| {
+            Some(id) != ignored && r.world.entity(id).is_some_and(|t| accept(&t))
+        })
+    };
+    let player = if e.players { find(true) } else { None };
+    let npc = if e.npcs { find(false) } else { None };
+    let target = match (player, npc) {
+        (Some(p), Some(n)) => {
+            let d = |id: u64| {
+                r.world
+                    .entity(id)
+                    .map_or(f64::MAX, |t| crate::sense::dist2(me, t.position))
+            };
+            if d(p) <= d(n) { Some(p) } else { Some(n) }
+        }
+        (p, n) => p.or(n),
+    };
+    if let Some(t) = target
+        && e.lock
+    {
+        r.states.marked.insert(e.slot.clone(), t);
+    }
+    target
+}
+
 impl Sensor {
+    /// The search ranges the entity sensors in this sensor need.
+    fn entity_ranges(&self, out: &mut Vec<(bool, f64)>) {
+        match &self.kind {
+            SensorKind::Entity(e) => {
+                if e.players {
+                    out.push((true, e.range));
+                }
+                if e.npcs {
+                    out.push((false, e.range));
+                }
+            }
+            SensorKind::Not(s) => s.entity_ranges(out),
+            SensorKind::And(l) | SensorKind::Or(l) => l.iter().for_each(|s| s.entity_ranges(out)),
+            _ => {}
+        }
+    }
+
     fn matches(&mut self, r: &mut Run) -> bool {
         let base = !self.once || !self.triggered;
         match &mut self.kind {
@@ -1068,6 +1258,45 @@ impl Sensor {
                             _ => t.state == 0,
                         };
                         in_state && between(t.value)
+                    }
+                }
+            }
+            SensorKind::Entity(e) => {
+                let found = base.then(|| sense_entity(e, r)).flatten();
+                self.info.target = found;
+                self.info.position = found.and_then(|id| r.world.entity(id)).map(|s| s.position);
+                found.is_some()
+            }
+            SensorKind::Target {
+                slot,
+                range,
+                auto_unlock,
+                filters,
+            } => {
+                self.info.target = None;
+                self.info.position = None;
+                if !base {
+                    return false;
+                }
+                let Some(&id) = r.states.marked.get(slot.as_str()) else {
+                    return false;
+                };
+                let me = r.world.position();
+                let ok = r.world.entity(id).filter(|t| {
+                    (*range == f64::MAX || crate::sense::dist2(me, t.position) <= *range * *range)
+                        && filters.iter().all(|f| f.passes(t))
+                });
+                match ok {
+                    Some(t) if !t.dead => {
+                        self.info.target = Some(id);
+                        self.info.position = Some(t.position);
+                        true
+                    }
+                    _ => {
+                        if *auto_unlock {
+                            r.states.marked.remove(slot.as_str());
+                        }
+                        false
                     }
                 }
             }
@@ -1510,7 +1739,7 @@ impl Brain {
         world: &mut dyn World,
         cx: &mut crate::motions::Cx,
         body: &mut Steering,
-        _head: &mut Steering,
+        head: &mut Steering,
     ) {
         let rng: &mut dyn Rng = &mut *cx.rng;
         if self.states.need_clear_once {
@@ -1535,8 +1764,10 @@ impl Brain {
             }
         }
         let mut states = std::mem::take(&mut self.states);
+        let cache = std::mem::take(&mut self.cache);
         let mut r = Run {
             states: &mut states,
+            cache: &cache,
             world,
             rng,
             dt,
@@ -1604,6 +1835,49 @@ impl Brain {
         {
             m.compute(cx, dt, body);
         }
+        self.cache = cache;
+        if let Some(n) = self.next_head
+            && let Some(h) = &self.nodes[n].head
+        {
+            match h {
+                Head::Watch {
+                    relative_turn_speed,
+                } => {
+                    let info = &self.nodes[n].sensor.info;
+                    match info.position {
+                        Some(p) => {
+                            let eye = info
+                                .target
+                                .and_then(|id| world.entity(id))
+                                .map_or(0.0, |t| t.eye_height);
+                            let me = world.position();
+                            let (x, y, z) = (
+                                p[0] - me[0],
+                                p[1] + eye - (me[1] + world.eye_height()),
+                                p[2] - me[2],
+                            );
+                            head.clear_translation();
+                            head.set_yaw(crate::trig::normalize_turn(crate::trig::heading_from(
+                                x, z,
+                            )));
+                            head.set_pitch(crate::trig::pitch_from(x, y, z));
+                            head.relative_turn_speed = *relative_turn_speed;
+                            head.has_relative_turn_speed = true;
+                        }
+                        None => head.clear(),
+                    }
+                }
+                Head::Unsupported(_) => {}
+            }
+        }
+    }
+
+    /// Refreshes who the NPC sees (every tick, also while its behaviour is
+    /// still locked after spawning).
+    pub fn sense(&mut self, dt: f32, world: &dyn World) {
+        let at = world.position();
+        self.cache
+            .tick(dt, at, &|radius, players| world.near(radius, players));
     }
 
     /// Whether any action is waiting out a delay.
@@ -1869,6 +2143,126 @@ mod tests {
             if lock <= 0.0 {
                 locked = false;
             }
+        }
+    }
+
+    /// One NPC and one player moving by steps (`BRAIN_CASE`: role, NPC and
+    /// player positions, eye heights, the player's moves by tick, cache
+    /// phase). Prints, per tick from the spawn tick, the head's yaw and
+    /// pitch and the animations played.
+    #[test]
+    #[ignore]
+    fn replay_watch() {
+        let Ok(f) = std::env::var("BRAIN_CASE") else {
+            return;
+        };
+        let case: Value = serde_json::from_str(&std::fs::read_to_string(f).unwrap()).unwrap();
+        let role: Value =
+            serde_json::from_str(&std::fs::read_to_string(case["role"].as_str().unwrap()).unwrap())
+                .unwrap();
+        let v3 = |v: &Value| {
+            [
+                v[0].as_f64().unwrap(),
+                v[1].as_f64().unwrap(),
+                v[2].as_f64().unwrap(),
+            ]
+        };
+        struct One {
+            log: Log,
+            npc: [f64; 3],
+            eye: f64,
+            player: [f64; 3],
+            player_eye: f64,
+        }
+        impl World for One {
+            fn play_animation(&mut self, slot: &str, a: Option<&str>) {
+                self.log.play_animation(slot, a);
+            }
+            fn position(&self) -> [f64; 3] {
+                self.npc
+            }
+            fn eye_height(&self) -> f64 {
+                self.eye
+            }
+            fn near(&self, radius: f64, players: bool) -> Vec<Seen> {
+                let p = self.entity(1).unwrap();
+                if players && crate::sense::dist2(p.position, self.npc) <= radius * radius {
+                    vec![p]
+                } else {
+                    Vec::new()
+                }
+            }
+            fn entity(&self, id: u64) -> Option<Seen> {
+                (id == 1).then(|| Seen {
+                    id: 1,
+                    position: self.player,
+                    player: true,
+                    eye_height: self.player_eye,
+                    ..Seen::default()
+                })
+            }
+        }
+        let mut w = One {
+            log: Log::default(),
+            npc: v3(&case["npc"]),
+            eye: case["npc_eye"].as_f64().unwrap(),
+            player: v3(&case["player"]),
+            player_eye: case["player_eye"].as_f64().unwrap(),
+        };
+        let mut rng = Fixed(case["phase"].as_f64().unwrap_or(0.0));
+        let mut brain = Brain::build(&role, &mut rng);
+        for u in &brain.unsupported {
+            println!("unsupported: {u}");
+        }
+        let moves: Vec<(i64, [f64; 3])> = case["moves"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|m| (m[0].as_i64().unwrap(), v3(&m[1])))
+            .collect();
+        let ticks = case["ticks"].as_i64().unwrap();
+        let mut lock = role
+            .get("SpawnLockTime")
+            .and_then(Value::as_f64)
+            .unwrap_or(1.5) as f32;
+        let dt = 1.0f32 / 30.0 + 1e-6;
+        let env = Flat;
+        let mut walk = Walk::new(Params::default(), PIG, 0.5, w.npc, 0.0);
+        walk.read_ground(&env);
+        // Per-tick dt fitted to the official turns (real time per tick).
+        let dts: HashMap<i64, f32> = case
+            .get("dts")
+            .and_then(Value::as_object)
+            .into_iter()
+            .flatten()
+            .map(|(k, v)| (k.parse().unwrap(), v.as_f64().unwrap() as f32))
+            .collect();
+        for tick in 0..ticks {
+            let dt = dts.get(&tick).copied().unwrap_or(dt);
+            // The cache refreshes before the players' moves of the tick land.
+            brain.sense(dt, &w);
+            for (t, at) in &moves {
+                if *t == tick {
+                    w.player = *at;
+                }
+            }
+            let (mut body, mut head) = (Steering::default(), Steering::default());
+            if lock <= 0.0 {
+                let mut cx = Cx {
+                    walk: &mut walk,
+                    env: &env,
+                    leash: w.npc,
+                    speed_mult: 1.0,
+                    rng: &mut rng,
+                };
+                brain.tick(dt as f64, &mut w, &mut cx, &mut body, &mut head);
+            }
+            walk.steer(&env, &mut body, &mut head, dt as f64);
+            lock -= dt;
+            for a in w.log.0.drain(..) {
+                println!("{tick} anim {a}");
+            }
+            println!("{tick} look {} {} {}", walk.head[1], walk.head[0], walk.yaw);
         }
     }
 }

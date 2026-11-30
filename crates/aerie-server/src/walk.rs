@@ -209,6 +209,9 @@ pub struct Params {
     pub epsilon_speed: f64,
     pub epsilon_angle: f32,
     pub max_head_rotation_speed: f32,
+    /// The role's head pitch range (radians), used before the model's; roles
+    /// set ±89° unless they turn the override off.
+    pub head_pitch_range: Option<[f32; 2]>,
     pub fast_threshold: f64,
     pub fast_threshold_range: f64,
     pub breathes_in_air: bool,
@@ -253,6 +256,7 @@ impl Default for Params {
             epsilon_speed: 1.0e-5,
             epsilon_angle: deg * 3.0,
             max_head_rotation_speed: 360.0 * deg,
+            head_pitch_range: Some(role_head_pitch_range([-89.0, 89.0])),
             fast_threshold: 0.7,
             fast_threshold_range: 0.15,
             breathes_in_air: true,
@@ -451,6 +455,13 @@ fn plane2(p: [f64; 3], q: [f64; 3]) -> f64 {
 
 fn plane(p: [f64; 3], q: [f64; 3]) -> f64 {
     plane2(p, q).sqrt()
+}
+
+/// A role's head pitch range in degrees, in radians as the official server
+/// converts it.
+pub fn role_head_pitch_range(deg: [f64; 2]) -> [f32; 2] {
+    let k = (std::f64::consts::PI / 180.0) as f32 as f64;
+    [(deg[0] * k) as f32, (deg[1] * k) as f32]
 }
 
 /// A heading along (x, z), `def` when (x, z) is about zero.
@@ -1774,7 +1785,11 @@ impl Walk {
         if steered {
             let offset = trig::wrap_angle(head.pitch - self.pitch);
             let quarter = std::f64::consts::FRAC_PI_4 as f32;
-            let [lo, hi] = w.head_ranges().1.unwrap_or([-quarter, quarter]);
+            let [lo, hi] = self
+                .p
+                .head_pitch_range
+                .or(w.head_ranges().1)
+                .unwrap_or([-quarter, quarter]);
             if offset > hi {
                 head.set_pitch(trig::wrap_angle(self.pitch + hi));
             } else if offset < lo {
