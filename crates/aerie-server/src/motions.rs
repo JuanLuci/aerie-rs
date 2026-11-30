@@ -33,7 +33,184 @@ pub enum Motion {
     Wander(Wander),
     Seek(Box<Seek>),
     Flee(Box<Flee>),
+    MaintainDistance(Box<MaintainDistance>),
     Unsupported(String),
+}
+
+/// MaintainDistance: keep the sensed target within a distance range —
+/// approach it when farther than the range (plus a threshold), back away
+/// when nearer, and strafe around it from time to time.
+#[derive(Clone, Debug)]
+pub struct MaintainDistance {
+    desired: [f64; 2],
+    target_factor: f64,
+    move_threshold: f64,
+    threshold2: [f64; 2],
+    min_threshold: f64,
+    relative_forwards: f64,
+    relative_backwards: f64,
+    slowdown_threshold: f64,
+    strafe_duration: [f64; 2],
+    strafe_frequency: [f64; 2],
+    target2: f64,
+    approaching: bool,
+    moving_away: bool,
+    strafe_direction: i32,
+    strafe_delay: f64,
+    pause_strafing: bool,
+    seek: crate::npc_path::Pursue,
+}
+
+impl MaintainDistance {
+    fn new(v: &Value) -> MaintainDistance {
+        let desired = range(v.get("DesiredDistanceRange"), [0.0, 0.0]);
+        let move_threshold = f(v, "MoveThreshold", 1.0);
+        let min = (desired[0] - move_threshold).max(0.0);
+        let max = desired[1] + move_threshold;
+        MaintainDistance {
+            desired,
+            target_factor: f(v, "TargetDistanceFactor", 0.5),
+            move_threshold,
+            threshold2: [min * min, max * max],
+            min_threshold: min,
+            relative_forwards: f(v, "RelativeForwardsSpeed", 1.0),
+            relative_backwards: f(v, "RelativeBackwardsSpeed", 1.0),
+            slowdown_threshold: f(v, "MoveTowardsSlowdownThreshold", 2.0),
+            strafe_duration: range(v.get("StrafingDurationRange"), [0.0, 0.0]),
+            strafe_frequency: range(v.get("StrafingFrequencyRange"), [2.0, 2.0]),
+            target2: 0.0,
+            approaching: false,
+            moving_away: false,
+            strafe_direction: 1,
+            strafe_delay: 0.0,
+            pause_strafing: false,
+            seek: crate::npc_path::Pursue::default(),
+        }
+    }
+
+    fn lerp(&self, t: f64) -> f64 {
+        self.desired[0] + (self.desired[1] - self.desired[0]) * t
+    }
+
+    fn compute(&mut self, cx: &mut Cx, dt: f64, out: &mut Steering) -> bool {
+        out.clear();
+        let Some(target) = cx.target else {
+            return false;
+        };
+        let me = cx.walk.position;
+        let d2 =
+            (me[0] - target[0]).powi(2) + (me[1] - target[1]).powi(2) + (me[2] - target[2]).powi(2);
+        let select = [1.0, 0.0, 1.0];
+        if d2 > self.threshold2[1] || (self.approaching && d2 > self.target2) {
+            if !self.approaching {
+                let t = self.lerp(1.0 - self.target_factor);
+                self.target2 = t * t;
+                self.seek.set_distances(t + self.slowdown_threshold, t);
+                self.approaching = true;
+                self.moving_away = false;
+                cx.walk.backing_away = false;
+            }
+            self.seek.target = target;
+            self.seek.compute(me, select, out);
+            scale(out, self.relative_forwards);
+        } else if d2 < self.threshold2[0] || (self.moving_away && d2 < self.target2) {
+            if !self.moving_away {
+                let t = self.lerp(self.target_factor);
+                self.target2 = t * t;
+                self.moving_away = true;
+                self.approaching = false;
+                cx.walk.backing_away = true;
+            }
+            evade(me, target, select, out);
+            scale(out, self.relative_backwards);
+        } else if self.approaching || self.moving_away {
+            self.approaching = false;
+            self.moving_away = false;
+        }
+        let mut yaw =
+            trig::normalize_turn(trig::heading_from(target[0] - me[0], target[2] - me[2]));
+        if self.strafe_duration[1] > 0.0 {
+            if self.strafe_delay > 0.0 {
+                self.strafe_delay -= dt;
+            } else if self.pause_strafing {
+                self.strafe_delay =
+                    rand_range(cx.rng, self.strafe_duration[0], self.strafe_duration[1]);
+                self.strafe_direction = if cx.rng.next() < 0.5 { 1 } else { -1 };
+                self.pause_strafing = false;
+            } else {
+                self.strafe_delay =
+                    rand_range(cx.rng, self.strafe_frequency[0], self.strafe_frequency[1]);
+                self.pause_strafing = true;
+            }
+            if !self.pause_strafing {
+                let dir = self.strafe_direction as f64;
+                let quarter = std::f32::consts::FRAC_PI_4;
+                let angle;
+                if !out.has_translation {
+                    // Sideways to the target.
+                    let mut t = [target[0] - me[0], 0.0, target[2] - me[2]];
+                    let l = (t[0] * t[0] + t[2] * t[2]).sqrt();
+                    t = [t[0] / l, 0.0, t[2] / l];
+                    out.set_translation([t[2] * dir, 0.0, t[0] * -dir]);
+                    scale(out, self.relative_forwards);
+                    angle = self.strafe_direction as f32 * quarter;
+                } else {
+                    angle = self.strafe_direction as f32
+                        * if self.moving_away { -quarter } else { quarter };
+                    let (s, c) = (angle as f64).sin_cos();
+                    let t = out.translation;
+                    out.translation = [t[0] * c + t[2] * s, t[1], -t[0] * s + t[2] * c];
+                }
+                cx.walk.backing_away = true;
+                if !cx.walk.obstructed {
+                    yaw += angle;
+                }
+            }
+        }
+        out.set_yaw(yaw);
+        false
+    }
+}
+
+/// Scales a steering's translation.
+fn scale(out: &mut Steering, k: f64) {
+    for t in &mut out.translation {
+        *t *= k;
+    }
+}
+
+/// The evade force with its default distances (slows from 20, stops at
+/// 25 blocks; falloff 3): away from the target.
+fn evade(me: [f64; 3], target: [f64; 3], select: [f64; 3], out: &mut Steering) {
+    let (slowdown, stop, falloff) = (20.0f64, 25.0f64, 3.0f64);
+    let t = [
+        me[0] * select[0] - target[0] * select[0],
+        me[1] * select[1] - target[1] * select[1],
+        me[2] * select[2] - target[2] * select[2],
+    ];
+    out.set_translation(t);
+    let d2 = t[0] * t[0] + t[1] * t[1] + t[2] * t[2];
+    if d2 >= stop * stop {
+        out.clear();
+        return;
+    }
+    out.clear_rotation();
+    if d2 < 1.0e-6 {
+        // The direction hint (heading 0).
+        out.set_translation([
+            trig::heading_x(0.0) as f64,
+            0.0,
+            trig::heading_z(0.0) as f64,
+        ]);
+        return;
+    }
+    let l = d2.sqrt();
+    let k = if d2 >= slowdown * slowdown {
+        ((stop - l) / (stop - slowdown)).powf(1.0 / falloff) / l
+    } else {
+        1.0 / l
+    };
+    out.translation = [t[0] * k, t[1] * k, t[2] * k];
 }
 
 /// Flee (move away): run from the sensed target in a direction held for a
@@ -524,6 +701,7 @@ pub fn build(v: &Value, unsupported: &mut Vec<String>) -> Motion {
         "Wander" | "WanderInCircle" => Motion::Wander(Wander::new(v, ty == "WanderInCircle")),
         "Seek" => Motion::Seek(Box::new(Seek::new(v))),
         "Flee" => Motion::Flee(Box::new(Flee::new(v))),
+        "MaintainDistance" => Motion::MaintainDistance(Box::new(MaintainDistance::new(v))),
         other => {
             let s = format!("body motion {other}");
             if !unsupported.contains(&s) {
@@ -575,6 +753,7 @@ impl Motion {
                     find.deactivate();
                 }
             }
+            Motion::MaintainDistance(_) => cx.walk.backing_away = false,
             _ => {}
         }
     }
@@ -601,6 +780,7 @@ impl Motion {
             Motion::Wander(w) => w.compute(cx, dt, out),
             Motion::Seek(s) => s.compute(cx, dt, out),
             Motion::Flee(f) => f.compute(cx, dt, out),
+            Motion::MaintainDistance(m) => m.compute(cx, dt, out),
             Motion::Unsupported(_) => {
                 out.clear();
                 false
