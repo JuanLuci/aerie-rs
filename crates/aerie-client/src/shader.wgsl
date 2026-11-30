@@ -48,21 +48,33 @@ fn fs_main(i: VOut) -> @location(0) vec4<f32> {
     return vec4<f32>(mix(lit, g.fog_color.rgb, f), 1.0);
 }
 
-// The touch controls: flat coloured shapes in clip space.
+// The touch controls and the menus: coloured shapes in clip space, each
+// vertex pointing into the UI atlas (a solid block for flat shapes, glyph
+// and corner coverage for the rest); the colour is multiplied by coverage.
+@group(1) @binding(0) var ui_tex: texture_2d<f32>;
+@group(1) @binding(1) var ui_samp: sampler;
+
 struct UOut {
     @builtin(position) clip: vec4<f32>,
-    @location(0) color: vec4<f32>,
+    @location(0) uv: vec2<f32>,
+    @location(1) color: vec4<f32>,
 };
 
 @vertex
-fn ui_vs(@location(0) pos: vec2<f32>, @location(1) color: vec4<f32>) -> UOut {
+fn ui_vs(
+    @location(0) pos: vec2<f32>,
+    @location(1) uv: vec2<f32>,
+    @location(2) color: vec4<f32>,
+) -> UOut {
     var o: UOut;
     o.clip = vec4<f32>(pos, 0.0, 1.0);
+    o.uv = uv;
     o.color = color;
     return o;
 }
 
 @fragment
 fn ui_fs(i: UOut) -> @location(0) vec4<f32> {
-    return i.color;
+    let cov = textureSample(ui_tex, ui_samp, i.uv).r;
+    return vec4<f32>(i.color.rgb, i.color.a * cov);
 }
