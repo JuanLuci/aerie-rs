@@ -443,7 +443,8 @@ impl KeptColumns {
 
     fn shard(&self, x: i32, z: i32) -> &std::sync::Mutex<[fx::FxMap<(i32, i32), Column>; 2]> {
         // Neighbouring 8x8 blocks of columns share a shard.
-        let h = ((x >> 3) as u32).wrapping_mul(0x9e37_79b1) ^ ((z >> 3) as u32).wrapping_mul(0x85eb_ca6b);
+        let h = ((x >> 3) as u32).wrapping_mul(0x9e37_79b1)
+            ^ ((z >> 3) as u32).wrapping_mul(0x85eb_ca6b);
         &self.shards[(h >> 26) as usize % KEPT_SHARDS]
     }
 

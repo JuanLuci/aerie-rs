@@ -353,7 +353,11 @@ fn float(n: &Option<serde_json::Number>) -> f64 {
 }
 
 impl Prefab {
-    fn parse(name: &str, v: &RawPrefab<'_>, migrate: &dyn Fn(&str, i32) -> String) -> Result<Prefab> {
+    fn parse(
+        name: &str,
+        v: &RawPrefab<'_>,
+        migrate: &dyn Fn(&str, i32) -> String,
+    ) -> Result<Prefab> {
         let version = int(&v.version, -1);
         if version != 8 {
             bail!("prefab version {version}");

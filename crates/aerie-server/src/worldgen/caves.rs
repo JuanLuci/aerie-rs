@@ -2055,18 +2055,20 @@ impl Grown {
     /// Drops the least recently used half of the caves and of the
     /// turned-down points.
     fn trim(&mut self) {
-        let cut = |grown: bool, caves: &super::fx::FxMap<CaveKey, (Option<std::sync::Arc<Cave>>, u64)>| {
-            let mut clocks: Vec<u64> = caves
-                .values()
-                .filter(|e| e.0.is_some() == grown)
-                .map(|e| e.1)
-                .collect();
-            if clocks.is_empty() {
-                return 0;
-            }
-            let mid = clocks.len() / 2;
-            *clocks.select_nth_unstable(mid).1
-        };
+        let cut =
+            |grown: bool,
+             caves: &super::fx::FxMap<CaveKey, (Option<std::sync::Arc<Cave>>, u64)>| {
+                let mut clocks: Vec<u64> = caves
+                    .values()
+                    .filter(|e| e.0.is_some() == grown)
+                    .map(|e| e.1)
+                    .collect();
+                if clocks.is_empty() {
+                    return 0;
+                }
+                let mid = clocks.len() / 2;
+                *clocks.select_nth_unstable(mid).1
+            };
         let (cave_cut, point_cut) = (cut(true, &self.caves), cut(false, &self.caves));
         self.caves.retain(|_, e| {
             if e.0.is_some() {

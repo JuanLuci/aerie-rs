@@ -166,10 +166,7 @@ impl CapturedInfo {
         if let Some(Some(p)) = self.by_id.read().unwrap().get(i) {
             return p.clone();
         }
-        let p = self
-            .by_name
-            .get(&super::blocks::block_name(block))
-            .cloned();
+        let p = self.by_name.get(&super::blocks::block_name(block)).cloned();
         let mut by_id = self.by_id.write().unwrap();
         if by_id.len() <= i {
             by_id.resize(i + 1, None);
