@@ -184,6 +184,11 @@ impl Ctx {
         Ok(keyed.into_iter().map(|(_, k)| k).collect())
     }
 
+    /// Index of an asset tag already given one (never makes a new one).
+    pub fn tag_known(&self, name: &str) -> Option<i32> {
+        self.tags.lock().unwrap().0.get(name).copied()
+    }
+
     /// Index of an asset tag (spec 07, "Tags"): the pinned one, or the next
     /// free index the first time a name is seen.
     pub fn tag(&self, name: &str) -> i32 {

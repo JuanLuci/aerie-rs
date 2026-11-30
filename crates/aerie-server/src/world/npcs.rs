@@ -340,6 +340,7 @@ impl Hub {
             played: Vec::new(),
             eye_players: self.eye_height,
             book: &self.npc_book,
+            chains: &self.chains,
             flock: ai.flock,
             leash: ai.leash,
             new_leash: None,
@@ -599,6 +600,8 @@ struct Seer<'a, 'b> {
     played: Vec<(String, Option<String>)>,
     eye_players: f64,
     book: &'a crate::npc::Book,
+    /// The interaction book, to read running attacks.
+    chains: &'a crate::chains::Book,
     flock: Option<u32>,
     leash: [f64; 3],
     new_leash: Option<([f64; 3], (f32, f32))>,
@@ -625,6 +628,7 @@ impl Seer<'_, '_> {
             eye_height: self.eye_players,
             main_hand: item(crate::inventory::HOTBAR, e.hotbar_slot),
             off_hand: item(crate::inventory::UTILITY, e.utility_slot),
+            combat: e.chains.combat_view(self.chains, &self.book.combat_tags),
             ..Default::default()
         })
     }
