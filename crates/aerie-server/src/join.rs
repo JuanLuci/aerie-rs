@@ -1597,6 +1597,14 @@ async fn in_world(
                         .filter(|c| !columns.contains(c))
                         .collect();
                     todo.sort_by_key(|(x, z)| (x - pcx).pow(2) + (z - pcz).pow(2));
+                    // With the game's generator, columns are asked for and
+                    // only those already made are sent: waiting for one
+                    // here would stop every packet to the client (it gives
+                    // up after a while).
+                    if let Some(r) = crate::terrain::real() {
+                        r.prefetch(&todo);
+                        todo.retain(|&(cx, cz)| r.ready(cx, cz));
+                    }
                     for (cx, cz) in todo.into_iter().take(STREAM_PER_ROUND) {
                         let overlay = |x, y, z| hub.changes_in(x, y, z);
                         for p in column(

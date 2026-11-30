@@ -264,6 +264,14 @@ impl Real {
         }
     }
 
+    /// Whether column (cx, cz) is made (in the caches).
+    pub fn ready(&self, cx: i32, cz: i32) -> bool {
+        sections()
+            .lock()
+            .unwrap()
+            .contains_key(&(self.seed, cx, 0, cz))
+    }
+
     /// Asks for these columns at once (the generator threads share them
     /// out), without waiting.
     pub fn prefetch(&self, columns: &[(i32, i32)]) {
