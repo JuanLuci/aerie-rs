@@ -298,7 +298,14 @@ impl Search {
 
     /// Looks at a cell: fills the probe, `true` when it can collide or
     /// trigger.
-    fn can_collide(&mut self, w: &dyn World, filter: Option<Filter>, x: i32, y: i32, z: i32) -> bool {
+    fn can_collide(
+        &mut self,
+        w: &dyn World,
+        filter: Option<Filter>,
+        x: i32,
+        y: i32,
+        z: i32,
+    ) -> bool {
         let p = &mut self.probe;
         p.x = x;
         p.y = y;
@@ -348,13 +355,25 @@ impl Search {
             p.can_collide = p.material_mask & self.collision_mask != 0 && passes(p, filter);
             return p.can_collide || p.can_trigger;
         }
-        p.material_mask |= if c.fluid == 0 { SOLID } else { SOLID | SUBMERGED | FLUID };
+        p.material_mask |= if c.fluid == 0 {
+            SOLID
+        } else {
+            SOLID | SUBMERGED | FLUID
+        };
         p.can_collide = p.material_mask & self.collision_mask != 0 && passes(p, filter);
         p.can_collide || p.can_trigger
     }
 
     fn contact(&self, m: &Mover, detail: usize) -> Contact {
-        self.contact_with(m.point, m.start, m.end, m.normal, detail, m.touching, m.overlapping)
+        self.contact_with(
+            m.point,
+            m.start,
+            m.end,
+            m.normal,
+            detail,
+            m.touching,
+            m.overlapping,
+        )
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -390,12 +409,24 @@ impl Search {
     }
 
     /// One block met by a long move.
-    fn accept(&mut self, w: &dyn World, filter: Option<Filter>, m: &mut Mover, x: i64, y: i64, z: i64) {
+    fn accept(
+        &mut self,
+        w: &dyn World,
+        filter: Option<Filter>,
+        m: &mut Mover,
+        x: i64,
+        y: i64,
+        z: i64,
+    ) {
         if !self.can_collide(w, filter, x as i32, y as i32, z as i32) {
             return;
         }
         let o = self.probe.offset;
-        let at = [(x + o[0] as i64) as f64, (y + o[1] as i64) as f64, (z + o[2] as i64) as f64];
+        let at = [
+            (x + o[0] as i64) as f64,
+            (y + o[1] as i64) as f64,
+            (z + o[2] as i64) as f64,
+        ];
         let details = self.probe.detail_count();
         let hit = m.collides(self.probe.overall(), at, self.slides, self.overlaps);
         if details <= 1 {
@@ -488,7 +519,15 @@ impl Search {
         far
     }
 
-    fn iterative(&mut self, w: &dyn World, filter: Option<Filter>, c: Aabb, pos: [f64; 3], v: [f64; 3], stop: bool) {
+    fn iterative(
+        &mut self,
+        w: &dyn World,
+        filter: Option<Filter>,
+        c: Aabb,
+        pos: [f64; 3],
+        v: [f64; 3],
+        stop: bool,
+    ) {
         self.probe.reset();
         let mut m = Mover::new(c, pos, v);
         self.no_collision = true;
@@ -514,7 +553,14 @@ impl Search {
         self.probe.reset();
     }
 
-    fn short(&mut self, w: &dyn World, filter: Option<Filter>, c: Aabb, pos: [f64; 3], v: [f64; 3]) {
+    fn short(
+        &mut self,
+        w: &dyn World,
+        filter: Option<Filter>,
+        c: Aabb,
+        pos: [f64; 3],
+        v: [f64; 3],
+    ) {
         self.probe.reset();
         let end = [pos[0] + v[0], pos[1] + v[1], pos[2] + v[2]];
         let mut ev = Static::new(c, end);
@@ -553,10 +599,10 @@ impl Search {
         let touching = ev.code & 7 != 0;
         let overlapping = ev.code == 56;
         if ev.on_ground && self.probe.can_collide {
-            hit = self.probe.facts.is_none()
-                || self.probe.material_mask & self.collision_mask == 0;
+            hit = self.probe.facts.is_none() || self.probe.material_mask & self.collision_mask == 0;
             if !hit {
-                let s = self.contact_with(ev.pos, 0.0, 1.0, ev.normal, detail, touching, overlapping);
+                let s =
+                    self.contact_with(ev.pos, 0.0, 1.0, ev.normal, detail, touching, overlapping);
                 self.slides_found.push(s.clone());
                 if self.probe.can_trigger {
                     self.triggers.push(s);
@@ -884,7 +930,13 @@ impl Static {
         self.on_ground = false;
         self.ceil = false;
         self.normal = [0.0; 3];
-        let side = |a: usize| if at[a] + b[a] < self.pos[a] + self.collider[a] { 1.0 } else { -1.0 };
+        let side = |a: usize| {
+            if at[a] + b[a] < self.pos[a] + self.collider[a] {
+                1.0
+            } else {
+                -1.0
+            }
+        };
         if code & 7 != 0 {
             if code & 2 != 0 {
                 self.normal = [0.0, side(1), 0.0];
@@ -954,7 +1006,14 @@ enum Step {
 /// Walks the cells a box sweeps: its leading corner steps through the grid
 /// and each time it enters a new cell on an axis the face of cells the box
 /// spans on that axis is visited; `Next` after each step may stop it.
-fn box_walk(lo: [f64; 3], hi: [f64; 3], pos: [f64; 3], d: [f64; 3], max: f64, f: &mut dyn FnMut(Step) -> bool) {
+fn box_walk(
+    lo: [f64; 3],
+    hi: [f64; 3],
+    pos: [f64; 3],
+    d: [f64; 3],
+    max: f64,
+    f: &mut dyn FnMut(Step) -> bool,
+) {
     if lo[0] > hi[0] || lo[1] > hi[1] || lo[2] > hi[2] {
         return;
     }
@@ -965,7 +1024,8 @@ fn box_walk(lo: [f64; 3], hi: [f64; 3], pos: [f64; 3], d: [f64; 3], max: f64, f:
     // server does (a face is re-visited first with negative coordinates).
     let mut last = corner.map(|v| v as i64);
     ray_walk(corner, d, max, &mut |b, p| {
-        let t = [0, 1, 2].map(|a| (if sign[a] < 0 { 1.0 - p[a] } else { p[a] } + m[a]).ceil() as i64);
+        let t =
+            [0, 1, 2].map(|a| (if sign[a] < 0 { 1.0 - p[a] } else { p[a] } + m[a]).ceil() as i64);
         if b[0] != last[0] {
             for iy in 0..t[1] {
                 for iz in 0..t[2] {
@@ -1025,7 +1085,8 @@ fn ray_walk(s: [f64; 3], d: [f64; 3], max: f64, f: &mut dyn FnMut([i64; 3], [f64
 
 /// How far along `d` the point at `p` in its cell leaves the cell.
 fn exit(p: [f64; 3], d: [f64; 3]) -> f64 {
-    let inside = |u: f64, v: f64| u >= -RAY_EPS && u <= 1.0 + RAY_EPS && v >= -RAY_EPS && v <= 1.0 + RAY_EPS;
+    let inside =
+        |u: f64, v: f64| u >= -RAY_EPS && u <= 1.0 + RAY_EPS && v >= -RAY_EPS && v <= 1.0 + RAY_EPS;
     let mut far = 0.0;
     // (axis, the two other axes in the order the official checks them)
     for (a, (u, v)) in [(0, (2, 1)), (1, (0, 2)), (2, (0, 1))] {
@@ -1173,7 +1234,10 @@ mod tests {
             }
         }
         let mut s = Search::new();
-        assert_eq!(s.validate(&Void, None, PIG, [0.5, 1.0, 0.5], SOLID, &|_| true), -1);
+        assert_eq!(
+            s.validate(&Void, None, PIG, [0.5, 1.0, 0.5], SOLID, &|_| true),
+            -1
+        );
     }
 
     /// Each crossed cell layer is visited, also for negative coordinates.

@@ -19,8 +19,15 @@ use crate::walk::Steering;
 /// local one.
 #[derive(Clone, Debug, PartialEq)]
 pub enum StateRef {
-    Role { main: String, sub: String, any_sub: bool },
-    Local { component: String, sub: String },
+    Role {
+        main: String,
+        sub: String,
+        any_sub: bool,
+    },
+    Local {
+        component: String,
+        sub: String,
+    },
 }
 
 fn state_ref(v: &Value) -> Option<StateRef> {
@@ -33,7 +40,10 @@ fn state_ref(v: &Value) -> Option<StateRef> {
     Some(StateRef::Role {
         main: v.get("Main")?.as_str()?.to_owned(),
         sub: v.get("Sub")?.as_str()?.to_owned(),
-        any_sub: v.get("DefaultSub").and_then(Value::as_bool).unwrap_or(false),
+        any_sub: v
+            .get("DefaultSub")
+            .and_then(Value::as_bool)
+            .unwrap_or(false),
     })
 }
 
@@ -217,12 +227,30 @@ enum SensorKind {
     Or(Vec<Sensor>),
     State(StateRef),
     /// 0 set, 1 unset, 2 passed.
-    Alarm { name: String, state: u8, clear: bool },
-    Time { min: f64, max: f64, check_day: bool, check_year: bool, scaled: bool },
-    SelfSensor { flock: Option<String> },
-    Leash { range: f64 },
+    Alarm {
+        name: String,
+        state: u8,
+        clear: bool,
+    },
+    Time {
+        min: f64,
+        max: f64,
+        check_day: bool,
+        check_year: bool,
+        scaled: bool,
+    },
+    SelfSensor {
+        flock: Option<String>,
+    },
+    Leash {
+        range: f64,
+    },
     /// state: 0 any, 1 running, 2 paused, 3 stopped.
-    Timer { name: String, state: u8, range: [f64; 2] },
+    Timer {
+        name: String,
+        state: u8,
+        range: [f64; 2],
+    },
     /// A sensor type not supported yet: never matches.
     Unsupported(String),
 }
@@ -238,16 +266,45 @@ pub struct Action {
 #[derive(Clone, Debug)]
 enum ActionKind {
     Nothing,
-    State { to: StateRef, clear_once: bool, clear_head: bool, clear_body: bool },
-    ParentState { main: String, sub: String, clear_head: bool, clear_body: bool },
-    Timeout { delay: Delay, delay_after: bool, action: Option<Box<Action>> },
-    PlayAnimation { slot: String, animation: Option<String> },
+    State {
+        to: StateRef,
+        clear_once: bool,
+        clear_head: bool,
+        clear_body: bool,
+    },
+    ParentState {
+        main: String,
+        sub: String,
+        clear_head: bool,
+        clear_body: bool,
+    },
+    Timeout {
+        delay: Delay,
+        delay_after: bool,
+        action: Option<Box<Action>>,
+    },
+    PlayAnimation {
+        slot: String,
+        animation: Option<String>,
+    },
     /// `None` cancels.
-    SetAlarm { name: String, range: Option<[f64; 2]> },
-    SetLeash { to_current: bool, to_target: bool },
+    SetAlarm {
+        name: String,
+        range: Option<[f64; 2]>,
+    },
+    SetLeash {
+        to_current: bool,
+        to_target: bool,
+    },
     ResetInstructions(Vec<String>),
     Crouch(bool),
-    TimerStart { name: String, start: [f64; 2], restart: [f64; 2], rate: f64, repeating: bool },
+    TimerStart {
+        name: String,
+        start: [f64; 2],
+        restart: [f64; 2],
+        rate: f64,
+        repeating: bool,
+    },
     TimerRestart(String),
     Unsupported(String),
 }
@@ -338,7 +395,9 @@ fn b(v: &Value, k: &str, d: bool) -> bool {
 
 fn range(v: Option<&Value>, d: [f64; 2]) -> [f64; 2] {
     match v {
-        Some(Value::Array(a)) if a.len() == 2 => [a[0].as_f64().unwrap_or(d[0]), a[1].as_f64().unwrap_or(d[1])],
+        Some(Value::Array(a)) if a.len() == 2 => {
+            [a[0].as_f64().unwrap_or(d[0]), a[1].as_f64().unwrap_or(d[1])]
+        }
         Some(x) if x.is_number() => {
             let n = x.as_f64().unwrap_or(d[0]);
             [n, n]
@@ -363,7 +422,12 @@ impl Builder<'_> {
 
     fn sensor(&mut self, v: Option<&Value>) -> Sensor {
         let Some(v) = v.filter(|v| v.is_object()) else {
-            return Sensor { once: false, triggered: false, kind: SensorKind::Any, info: Info::default() };
+            return Sensor {
+                once: false,
+                triggered: false,
+                kind: SensorKind::Any,
+                info: Info::default(),
+            };
         };
         let ty = v.get("Type").and_then(Value::as_str).unwrap_or("");
         let kind = match ty {
@@ -377,14 +441,22 @@ impl Builder<'_> {
                     .flatten()
                     .map(|s| self.sensor(Some(s)))
                     .collect();
-                if ty == "And" { SensorKind::And(list) } else { SensorKind::Or(list) }
+                if ty == "And" {
+                    SensorKind::And(list)
+                } else {
+                    SensorKind::Or(list)
+                }
             }
             "State" => match v.get("State").and_then(state_ref) {
                 Some(s) => SensorKind::State(s),
                 None => SensorKind::Unsupported(self.note("sensor", "State (bad state)")),
             },
             "Alarm" => SensorKind::Alarm {
-                name: v.get("Name").and_then(Value::as_str).unwrap_or("").to_owned(),
+                name: v
+                    .get("Name")
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .to_owned(),
                 state: match v.get("State").and_then(Value::as_str) {
                     Some("Unset") => 1,
                     Some("Passed") => 2,
@@ -404,10 +476,20 @@ impl Builder<'_> {
             }
             "Self" => {
                 let mut flock = None;
-                for f in v.get("Filters").and_then(Value::as_array).into_iter().flatten() {
+                for f in v
+                    .get("Filters")
+                    .and_then(Value::as_array)
+                    .into_iter()
+                    .flatten()
+                {
                     match f.get("Type").and_then(Value::as_str) {
                         Some("Flock") => {
-                            flock = Some(f.get("FlockStatus").and_then(Value::as_str).unwrap_or("Any").to_owned())
+                            flock = Some(
+                                f.get("FlockStatus")
+                                    .and_then(Value::as_str)
+                                    .unwrap_or("Any")
+                                    .to_owned(),
+                            )
                         }
                         other => {
                             self.note("filter", other.unwrap_or(""));
@@ -416,9 +498,15 @@ impl Builder<'_> {
                 }
                 SensorKind::SelfSensor { flock }
             }
-            "Leash" => SensorKind::Leash { range: v.get("Range").and_then(Value::as_f64).unwrap_or(0.0) },
+            "Leash" => SensorKind::Leash {
+                range: v.get("Range").and_then(Value::as_f64).unwrap_or(0.0),
+            },
             "Timer" => SensorKind::Timer {
-                name: v.get("Name").and_then(Value::as_str).unwrap_or("").to_owned(),
+                name: v
+                    .get("Name")
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .to_owned(),
                 state: match v.get("State").and_then(Value::as_str) {
                     Some("Running") => 1,
                     Some("Paused") => 2,
@@ -429,7 +517,12 @@ impl Builder<'_> {
             },
             other => SensorKind::Unsupported(self.note("sensor", other)),
         };
-        Sensor { once: b(v, "Once", false), triggered: false, kind, info: Info::default() }
+        Sensor {
+            once: b(v, "Once", false),
+            triggered: false,
+            kind,
+            info: Info::default(),
+        }
     }
 
     fn action(&mut self, v: &Value) -> Action {
@@ -447,21 +540,43 @@ impl Builder<'_> {
             },
             "ParentState" => match v.get("State") {
                 Some(s) => ActionKind::ParentState {
-                    main: s.get("Main").and_then(Value::as_str).unwrap_or("").to_owned(),
-                    sub: s.get("Sub").and_then(Value::as_str).unwrap_or("Default").to_owned(),
+                    main: s
+                        .get("Main")
+                        .and_then(Value::as_str)
+                        .unwrap_or("")
+                        .to_owned(),
+                    sub: s
+                        .get("Sub")
+                        .and_then(Value::as_str)
+                        .unwrap_or("Default")
+                        .to_owned(),
                     clear_head: b(v, "ClearHeadMotion", true),
                     clear_body: b(v, "ClearBodyMotion", true),
                 },
                 None => ActionKind::Unsupported(self.note("action", "ParentState")),
             },
             "Timeout" => ActionKind::Timeout {
-                delay: Delay { range: range(v.get("Delay"), [1.0, 1.0]), left: 0.0, delaying: false },
+                delay: Delay {
+                    range: range(v.get("Delay"), [1.0, 1.0]),
+                    left: 0.0,
+                    delaying: false,
+                },
                 delay_after: b(v, "DelayAfter", false),
-                action: v.get("Action").filter(|a| a.is_object()).map(|a| Box::new(self.action(a))),
+                action: v
+                    .get("Action")
+                    .filter(|a| a.is_object())
+                    .map(|a| Box::new(self.action(a))),
             },
             "PlayAnimation" => ActionKind::PlayAnimation {
-                slot: v.get("Slot").and_then(Value::as_str).unwrap_or("Status").to_owned(),
-                animation: v.get("Animation").and_then(Value::as_str).map(str::to_owned),
+                slot: v
+                    .get("Slot")
+                    .and_then(Value::as_str)
+                    .unwrap_or("Status")
+                    .to_owned(),
+                animation: v
+                    .get("Animation")
+                    .and_then(Value::as_str)
+                    .map(str::to_owned),
             },
             "SetAlarm" => {
                 let r: Vec<f64> = v
@@ -471,9 +586,16 @@ impl Builder<'_> {
                     .flatten()
                     .filter_map(|x| x.as_str().and_then(duration))
                     .collect();
-                let (lo, hi) = (r.first().copied().unwrap_or(0.0), r.get(1).copied().unwrap_or(0.0));
+                let (lo, hi) = (
+                    r.first().copied().unwrap_or(0.0),
+                    r.get(1).copied().unwrap_or(0.0),
+                );
                 ActionKind::SetAlarm {
-                    name: v.get("Name").and_then(Value::as_str).unwrap_or("").to_owned(),
+                    name: v
+                        .get("Name")
+                        .and_then(Value::as_str)
+                        .unwrap_or("")
+                        .to_owned(),
                     range: (hi != 0.0).then_some([lo, hi]),
                 }
             }
@@ -491,16 +613,30 @@ impl Builder<'_> {
             ),
             "Crouch" => ActionKind::Crouch(b(v, "Crouch", true)),
             "TimerStart" => ActionKind::TimerStart {
-                name: v.get("Name").and_then(Value::as_str).unwrap_or("").to_owned(),
+                name: v
+                    .get("Name")
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .to_owned(),
                 start: range(v.get("StartValueRange"), [0.0, 0.0]),
                 restart: range(v.get("RestartValueRange"), [0.0, 0.0]),
                 rate: v.get("Rate").and_then(Value::as_f64).unwrap_or(1.0),
                 repeating: b(v, "Repeating", false),
             },
-            "TimerRestart" => ActionKind::TimerRestart(v.get("Name").and_then(Value::as_str).unwrap_or("").to_owned()),
+            "TimerRestart" => ActionKind::TimerRestart(
+                v.get("Name")
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .to_owned(),
+            ),
             other => ActionKind::Unsupported(self.note("action", other)),
         };
-        Action { once: b(v, "Once", false), triggered: false, active: false, kind }
+        Action {
+            once: b(v, "Once", false),
+            triggered: false,
+            active: false,
+            kind,
+        }
     }
 
     fn actions(&mut self, v: Option<&Value>, blocking: bool, atomic: bool) -> Actions {
@@ -517,7 +653,12 @@ impl Builder<'_> {
                 .collect(),
             _ => Vec::new(),
         };
-        Actions { list, blocking, atomic, index: 0 }
+        Actions {
+            list,
+            blocking,
+            atomic,
+            index: 0,
+        }
     }
 
     fn body(&mut self, v: Option<&Value>) -> Option<Body> {
@@ -533,12 +674,13 @@ impl Builder<'_> {
 
     fn node(&mut self, v: &Value) -> usize {
         let sensor = self.sensor(v.get("Sensor"));
-        let random = (v.get("Type").and_then(Value::as_str) == Some("Random")).then(|| RandomPick {
-            reset_on_state_change: b(v, "ResetOnStateChange", true),
-            execute_for: range(v.get("ExecuteFor"), [f64::MAX, f64::MAX]),
-            timeout: 0.0,
-            current: None,
-        });
+        let random =
+            (v.get("Type").and_then(Value::as_str) == Some("Random")).then(|| RandomPick {
+                reset_on_state_change: b(v, "ResetOnStateChange", true),
+                execute_for: range(v.get("ExecuteFor"), [f64::MAX, f64::MAX]),
+                timeout: 0.0,
+                current: None,
+            });
         let children: Vec<usize> = v
             .get("Instructions")
             .and_then(Value::as_array)
@@ -551,7 +693,11 @@ impl Builder<'_> {
             (
                 self.body(v.get("BodyMotion")),
                 self.head(v.get("HeadMotion")),
-                self.actions(v.get("Actions"), b(v, "ActionsBlocking", false), b(v, "ActionsAtomic", false)),
+                self.actions(
+                    v.get("Actions"),
+                    b(v, "ActionsBlocking", false),
+                    b(v, "ActionsAtomic", false),
+                ),
             )
         } else {
             (None, None, Actions::default())
@@ -579,7 +725,10 @@ impl Brain {
     /// Builds the brain of an expanded role tree.
     pub fn build(role: &Value, rng: &mut dyn Rng) -> Brain {
         let mut unsupported = Vec::new();
-        let mut bld = Builder { nodes: Vec::new(), unsupported: &mut unsupported };
+        let mut bld = Builder {
+            nodes: Vec::new(),
+            unsupported: &mut unsupported,
+        };
         let children: Vec<usize> = role
             .get("Instructions")
             .and_then(Value::as_array)
@@ -590,7 +739,12 @@ impl Brain {
             .collect();
         let root = Node {
             name: Some("Root".into()),
-            sensor: Sensor { once: false, triggered: false, kind: SensorKind::Any, info: Info::default() },
+            sensor: Sensor {
+                once: false,
+                triggered: false,
+                kind: SensorKind::Any,
+                info: Info::default(),
+            },
             children,
             body: None,
             head: None,
@@ -607,15 +761,28 @@ impl Brain {
         // Transitions.
         let mut t = Transitions::default();
         let all_states = main_states(role);
-        for entry in role.get("StateTransitions").and_then(Value::as_array).into_iter().flatten() {
+        for entry in role
+            .get("StateTransitions")
+            .and_then(Value::as_array)
+            .into_iter()
+            .flatten()
+        {
             let list = bld.actions(entry.get("Actions"), true, false);
             t.actions.push(list);
             let li = t.actions.len() - 1;
-            for edge in entry.get("States").and_then(Value::as_array).into_iter().flatten() {
+            for edge in entry
+                .get("States")
+                .and_then(Value::as_array)
+                .into_iter()
+                .flatten()
+            {
                 let prio = edge.get("Priority").and_then(Value::as_i64).unwrap_or(0);
                 let names = |k: &str| -> Vec<String> {
                     match edge.get(k).and_then(Value::as_array) {
-                        Some(a) if !a.is_empty() => a.iter().filter_map(|x| x.as_str().map(str::to_owned)).collect(),
+                        Some(a) if !a.is_empty() => a
+                            .iter()
+                            .filter_map(|x| x.as_str().map(str::to_owned))
+                            .collect(),
                         _ => all_states.clone(),
                     }
                 };
@@ -637,12 +804,20 @@ impl Brain {
                 }
             }
         }
-        let start = role.get("StartState").and_then(Value::as_str).unwrap_or("start");
+        let start = role
+            .get("StartState")
+            .and_then(Value::as_str)
+            .unwrap_or("start");
         let (main, sub) = start.split_once('.').unwrap_or((start, "Default"));
         let mut brain = Brain {
             nodes: bld.nodes,
             root,
-            states: States { main: main.to_owned(), sub: sub.to_owned(), edges: t.edges.clone(), ..States::default() },
+            states: States {
+                main: main.to_owned(),
+                sub: sub.to_owned(),
+                edges: t.edges.clone(),
+                ..States::default()
+            },
             transitions: t,
             tree_mode_step: None,
             next_body: None,
@@ -662,8 +837,15 @@ impl Brain {
             Value::Object(o) => {
                 if let Some(c) = o.get("$Component") {
                     let id = c.get("Id").and_then(Value::as_str).unwrap_or("").to_owned();
-                    let d = c.get("DefaultState").and_then(Value::as_str).unwrap_or("").to_owned();
-                    let reset = c.get("ResetOnStateChange").and_then(Value::as_bool).unwrap_or(false);
+                    let d = c
+                        .get("DefaultState")
+                        .and_then(Value::as_str)
+                        .unwrap_or("")
+                        .to_owned();
+                    let reset = c
+                        .get("ResetOnStateChange")
+                        .and_then(Value::as_bool)
+                        .unwrap_or(false);
                     self.states.locals.insert(id, (d.clone(), d, reset));
                 }
                 o.values().for_each(|x| self.collect_locals(x));
@@ -689,7 +871,12 @@ impl Brain {
 }
 
 fn register_action(a: &mut Action, rng: &mut dyn Rng) {
-    if let ActionKind::Timeout { delay, delay_after, action } = &mut a.kind {
+    if let ActionKind::Timeout {
+        delay,
+        delay_after,
+        action,
+    } = &mut a.kind
+    {
         if *delay_after {
             delay.clear();
         } else {
@@ -793,7 +980,13 @@ impl Sensor {
                     }
                 }
             }
-            SensorKind::Time { min, max, check_day, check_year, scaled } => {
+            SensorKind::Time {
+                min,
+                max,
+                check_day,
+                check_year,
+                scaled,
+            } => {
                 if !base {
                     return false;
                 }
@@ -888,7 +1081,12 @@ impl Action {
         self.triggered = true;
         match &mut self.kind {
             ActionKind::Nothing | ActionKind::Unsupported(_) => {}
-            ActionKind::State { to, clear_once, clear_head, clear_body } => match to {
+            ActionKind::State {
+                to,
+                clear_once,
+                clear_head,
+                clear_body,
+            } => match to {
                 StateRef::Local { component, sub } => {
                     if let Some(l) = r.states.locals.get_mut(component) {
                         l.0 = sub.clone();
@@ -901,7 +1099,12 @@ impl Action {
                     r.states.set(&m, &s, *clear_once, false);
                 }
             },
-            ActionKind::ParentState { main, sub, clear_head, clear_body } => {
+            ActionKind::ParentState {
+                main,
+                sub,
+                clear_head,
+                clear_body,
+            } => {
                 r.states.clear_head_motion = *clear_head;
                 r.states.clear_body_motion = *clear_body;
                 let (m, s) = (main.clone(), sub.clone());
@@ -923,7 +1126,10 @@ impl Action {
                 });
                 r.states.alarms.insert(name.clone(), at);
             }
-            ActionKind::SetLeash { to_current, to_target } => {
+            ActionKind::SetLeash {
+                to_current,
+                to_target,
+            } => {
                 if *to_current {
                     let (pitch, yaw) = r.world.rotation();
                     let p = r.world.position();
@@ -937,7 +1143,13 @@ impl Action {
                 r.states.pending_reset.push(names.clone());
             }
             ActionKind::Crouch(on) => r.world.set_crouching(*on),
-            ActionKind::TimerStart { name, start, restart, rate, repeating } => {
+            ActionKind::TimerStart {
+                name,
+                start,
+                restart,
+                rate,
+                repeating,
+            } => {
                 let t = r.states.timers.entry(name.clone()).or_default();
                 if !t.initialised {
                     t.value = start[0] + r.rng.next() * (start[1] - start[0]);
@@ -963,7 +1175,12 @@ impl Action {
 
     fn clear_once(&mut self, rng: &mut dyn Rng) {
         self.triggered = false;
-        if let ActionKind::Timeout { delay, delay_after, action } = &mut self.kind {
+        if let ActionKind::Timeout {
+            delay,
+            delay_after,
+            action,
+        } = &mut self.kind
+        {
             if *delay_after {
                 delay.clear();
             } else {
@@ -1052,7 +1269,9 @@ impl Brain {
         r.node = n;
         if self.nodes[n].sensor.matches(r) {
             let node = &self.nodes[n];
-            if !node.tree_mode && !node.continue_after && !node.invert_tree_mode
+            if !node.tree_mode
+                && !node.continue_after
+                && !node.invert_tree_mode
                 && let Some(t) = self.tree_mode_step
                 && self.nodes[t].tree_mode
             {
@@ -1146,7 +1365,8 @@ impl Brain {
                 }
             }
             pick.current = chosen;
-            pick.timeout = pick.execute_for[0] + r.rng.next() * (pick.execute_for[1] - pick.execute_for[0]);
+            pick.timeout =
+                pick.execute_for[0] + r.rng.next() * (pick.execute_for[1] - pick.execute_for[0]);
         }
         self.nodes[n].random = Some(pick.clone());
         if let Some(c) = pick.current
@@ -1184,6 +1404,8 @@ impl Brain {
             cur = 0;
         }
         let li = lists[cur].1;
+        // Delays of transition actions are kept after the tree's nodes.
+        r.node = self.nodes.len() + li;
         let mut acts = std::mem::take(&mut self.transitions.actions[li]);
         let mut done = false;
         if acts.can_execute(r) && acts.execute(r) && acts.completed_run() {
@@ -1216,7 +1438,14 @@ impl Brain {
     /// after a state change, run the transition actions or the tree, pick
     /// the motions, wait out delays. Body and head steering are filled by
     /// the motions (not yet: only `Nothing`, which clears them).
-    pub fn tick(&mut self, dt: f64, world: &mut dyn World, cx: &mut crate::motions::Cx, body: &mut Steering, _head: &mut Steering) {
+    pub fn tick(
+        &mut self,
+        dt: f64,
+        world: &mut dyn World,
+        cx: &mut crate::motions::Cx,
+        body: &mut Steering,
+        _head: &mut Steering,
+    ) {
         let rng: &mut dyn Rng = &mut *cx.rng;
         if self.states.need_clear_once {
             self.states.need_clear_once = false;
@@ -1281,7 +1510,11 @@ impl Brain {
                     false
                 }
             };
-            self.nodes.get_mut(*n).and_then(|x| x.actions.list.get_mut(*i)).is_some_and(busy)
+            let list = match self.nodes.get_mut(*n) {
+                Some(x) => &mut x.actions,
+                None => &mut self.transitions.actions[*n - self.nodes.len()],
+            };
+            list.list.get_mut(*i).is_some_and(busy)
         });
         self.delaying = delaying;
         self.states = states;
@@ -1318,7 +1551,9 @@ impl Brain {
 
     /// Whether any action is waiting out a delay.
     pub fn busy(&self) -> bool {
-        self.nodes.iter().any(|n| n.actions.list.iter().any(Action::is_busy))
+        self.nodes
+            .iter()
+            .any(|n| n.actions.list.iter().any(Action::is_busy))
     }
 }
 
@@ -1337,16 +1572,26 @@ mod tests {
     struct Flat;
     impl crate::collision::World for Flat {
         fn cell(&self, _: i32, y: i32, _: i32) -> Option<Cell> {
-            Some(Cell { id: (y < 64) as i32, ..Cell::default() })
+            Some(Cell {
+                id: (y < 64) as i32,
+                ..Cell::default()
+            })
         }
         fn column_loaded(&self, _: i32, _: i32) -> bool {
             true
         }
         fn block(&self, id: i32) -> BlockFacts {
-            BlockFacts { solid: id == 1, empty: id == 0, ..BlockFacts::default() }
+            BlockFacts {
+                solid: id == 1,
+                empty: id == 0,
+                ..BlockFacts::default()
+            }
         }
         fn fluid(&self, _: i32) -> FluidFacts {
-            FluidFacts { max_level: 8, ..FluidFacts::default() }
+            FluidFacts {
+                max_level: 8,
+                ..FluidFacts::default()
+            }
         }
         fn boxes(&self, _: i32, _: i32) -> Boxes {
             Boxes::unit()
@@ -1410,7 +1655,13 @@ mod tests {
         let mut walk = Walk::new(Params::default(), PIG, 0.5, [0.5, 64.0, 0.5], 0.0);
         let mut ticks = 0;
         let mut step = |brain: &mut Brain, log: &mut Log, walk: &mut Walk| {
-            let mut cx = Cx { walk, env: &env, leash: [0.5, 64.0, 0.5], speed_mult: 1.0, rng: &mut rng };
+            let mut cx = Cx {
+                walk,
+                env: &env,
+                leash: [0.5, 64.0, 0.5],
+                speed_mult: 1.0,
+                rng: &mut rng,
+            };
             brain.tick(dt, log, &mut cx, &mut body, &mut head);
         };
         while brain.states.main == "Idle" {
@@ -1440,7 +1691,13 @@ mod tests {
         let mut brain = Brain::build(&role, &mut rng);
         assert!(brain.unsupported.is_empty(), "{:?}", brain.unsupported);
         let env = Flat;
-        let p = Params { max_horizontal_speed: 4.0, acceleration: 100.0, gravity: 15.0, max_vertical_speed: 15.0, ..Params::default() };
+        let p = Params {
+            max_horizontal_speed: 4.0,
+            acceleration: 100.0,
+            gravity: 15.0,
+            max_vertical_speed: 15.0,
+            ..Params::default()
+        };
         let mut walk = Walk::new(p, PIG, 0.5, [0.5, 64.0, 0.5], 0.0);
         walk.read_ground(&env);
         let mut log = Log::default();
@@ -1450,7 +1707,13 @@ mod tests {
             let (mut body, mut head) = (Steering::default(), Steering::default());
             let before = walk.position;
             {
-                let mut cx = Cx { walk: &mut walk, env: &env, leash: [0.5, 64.0, 0.5], speed_mult: 1.0, rng: &mut rng };
+                let mut cx = Cx {
+                    walk: &mut walk,
+                    env: &env,
+                    leash: [0.5, 64.0, 0.5],
+                    speed_mult: 1.0,
+                    rng: &mut rng,
+                };
                 brain.tick(1.0 / 30.0, &mut log, &mut cx, &mut body, &mut head);
             }
             walk.steer(&env, &mut body, &mut head, 1.0 / 30.0);
@@ -1478,6 +1741,70 @@ mod tests {
         let b = Brain::build(&role, &mut Fixed(0.0));
         for u in &b.unsupported {
             println!("unsupported: {u}");
+        }
+    }
+
+    /// Runs a role for `BRAIN_TICKS` ticks (default 600) from its spawn and
+    /// prints each animation with the tick it was played on (tick 0 is the
+    /// spawn tick). The behaviour is locked for the role's spawn lock time,
+    /// as on the official server.
+    #[test]
+    #[ignore]
+    fn replay_role() {
+        let Ok(f) = std::env::var("BRAIN_ROLE") else {
+            return;
+        };
+        let ticks: usize = std::env::var("BRAIN_TICKS")
+            .ok()
+            .and_then(|t| t.parse().ok())
+            .unwrap_or(600);
+        let role: Value = serde_json::from_str(&std::fs::read_to_string(f).unwrap()).unwrap();
+        let mut rng = Fixed(0.0);
+        let mut brain = Brain::build(&role, &mut rng);
+        for u in &brain.unsupported {
+            println!("unsupported: {u}");
+        }
+        let mut lock = role
+            .get("SpawnLockTime")
+            .and_then(Value::as_f64)
+            .unwrap_or(1.5) as f32;
+        let dt = 1.0f32 / 30.0 + 1e-6;
+        let env = Flat;
+        let mut walk = Walk::new(Params::default(), PIG, 0.5, [0.5, 64.0, 0.5], 0.0);
+        let mut log = Log::default();
+        let mut locked = true;
+        for tick in 0..ticks {
+            if !locked {
+                let (mut body, mut head) = (Steering::default(), Steering::default());
+                let mut cx = Cx {
+                    walk: &mut walk,
+                    env: &env,
+                    leash: [0.5, 64.0, 0.5],
+                    speed_mult: 1.0,
+                    rng: &mut rng,
+                };
+                brain.tick(dt as f64, &mut log, &mut cx, &mut body, &mut head);
+                for a in log.0.drain(..) {
+                    println!("{tick} {a}");
+                }
+                if std::env::var("BRAIN_TRACE").is_ok() {
+                    let timers: Vec<_> = brain
+                        .states
+                        .timers
+                        .iter()
+                        .map(|(k, t)| format!("{k}={:.3}/{}", t.value, t.state))
+                        .collect();
+                    println!(
+                        "{tick} state {}.{} {timers:?}",
+                        brain.states.main, brain.states.sub
+                    );
+                }
+            }
+            // The lock ends in this tick's command buffer: behaviour from the next.
+            lock -= dt;
+            if lock <= 0.0 {
+                locked = false;
+            }
         }
     }
 }

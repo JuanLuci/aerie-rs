@@ -61,7 +61,11 @@ impl Value {
             J::Array(a) if a.is_empty() => Value::Empty,
             J::Array(a) => match &a[0] {
                 J::Number(_) => Value::Nums(a.iter().map(|x| x.as_f64()).collect::<Option<_>>()?),
-                J::String(_) => Value::Strs(a.iter().map(|x| x.as_str().map(str::to_owned)).collect::<Option<_>>()?),
+                J::String(_) => Value::Strs(
+                    a.iter()
+                        .map(|x| x.as_str().map(str::to_owned))
+                        .collect::<Option<_>>()?,
+                ),
                 J::Bool(_) => Value::Bools(a.iter().map(|x| x.as_bool()).collect::<Option<_>>()?),
                 _ => return None,
             },
@@ -106,8 +110,8 @@ enum Tok {
 }
 
 const OPS: [&str; 26] = [
-    "**", ">=", "<=", "!=", "==", "&&", "||", "(", ")", "[", "]", ",", "!", "~", "%", "/", "*", "-", "+",
-    ">", "<", "&", "^", "|", "?", ":",
+    "**", ">=", "<=", "!=", "==", "&&", "||", "(", ")", "[", "]", ",", "!", "~", "%", "/", "*",
+    "-", "+", ">", "<", "&", "^", "|", "?", ":",
 ];
 
 fn lex(s: &str) -> Result<Vec<Tok>, String> {
@@ -247,7 +251,9 @@ impl Parser {
     fn expr(&mut self, min: u8) -> Result<Expr, String> {
         let mut lhs = self.unary()?;
         while let Some(Tok::Op(op)) = self.peek().cloned() {
-            let Some((prec, rtl)) = precedence(op) else { break };
+            let Some((prec, rtl)) = precedence(op) else {
+                break;
+            };
             if prec < min {
                 break;
             }
@@ -332,7 +338,9 @@ impl Expr {
     /// Whether it calls a function whose value changes per evaluation.
     pub fn is_variant(&self) -> bool {
         match self {
-            Expr::Call(n, a) => n == "random" || n == "randomInRange" || a.iter().any(Expr::is_variant),
+            Expr::Call(n, a) => {
+                n == "random" || n == "randomInRange" || a.iter().any(Expr::is_variant)
+            }
             Expr::Unary(_, e) => e.is_variant(),
             Expr::Binary(_, a, b) => a.is_variant() || b.is_variant(),
             Expr::Array(a) => a.iter().any(Expr::is_variant),
@@ -367,7 +375,10 @@ impl Expr {
                 "true" => Bool(true),
                 "false" => Bool(false),
                 "PI" => Num(PI),
-                _ => scope.get(n).cloned().ok_or_else(|| format!("Unknown identifier '{n}'"))?,
+                _ => scope
+                    .get(n)
+                    .cloned()
+                    .ok_or_else(|| format!("Unknown identifier '{n}'"))?,
             },
             Expr::Unary(op, e) => match (*op, e.eval(scope, rnd)?) {
                 ("+", Num(n)) => Num(n),
@@ -398,11 +409,20 @@ impl Expr {
                     ("|", Num(x), Num(y)) => Num(((x as i32) | (y as i32)) as f64),
                     ("&&", Bool(x), Bool(y)) => Bool(x && y),
                     ("||", Bool(x), Bool(y)) => Bool(x || y),
-                    (op, x, y) => return Err(format!("No operator {op} for {:?}, {:?}", x.kind(), y.kind())),
+                    (op, x, y) => {
+                        return Err(format!(
+                            "No operator {op} for {:?}, {:?}",
+                            x.kind(),
+                            y.kind()
+                        ));
+                    }
                 }
             }
             Expr::Call(n, args) => {
-                let a: Vec<Value> = args.iter().map(|e| e.eval(scope, rnd)).collect::<Result<_, _>>()?;
+                let a: Vec<Value> = args
+                    .iter()
+                    .map(|e| e.eval(scope, rnd))
+                    .collect::<Result<_, _>>()?;
                 match (n.as_str(), a.as_slice()) {
                     ("max", [Num(x), Num(y)]) => Num(x.max(*y)),
                     ("min", [Num(x), Num(y)]) => Num(x.min(*y)),
@@ -419,13 +439,48 @@ impl Expr {
                 }
             }
             Expr::Array(items) => {
-                let v: Vec<Value> = items.iter().map(|e| e.eval(scope, rnd)).collect::<Result<_, _>>()?;
+                let v: Vec<Value> = items
+                    .iter()
+                    .map(|e| e.eval(scope, rnd))
+                    .collect::<Result<_, _>>()?;
                 match v.first() {
                     None => Empty,
-                    Some(Num(_)) => Nums(v.into_iter().map(|x| if let Num(n) = x { Ok(n) } else { Err("Mismatching types in array".to_string()) }).collect::<Result<_, _>>()?),
-                    Some(Bool(_)) => Bools(v.into_iter().map(|x| if let Bool(n) = x { Ok(n) } else { Err("Mismatching types in array".to_string()) }).collect::<Result<_, _>>()?),
-                    Some(Str(_)) => Strs(v.into_iter().map(|x| if let Str(Some(n)) = x { Ok(n) } else { Err("Mismatching types in array".to_string()) }).collect::<Result<_, _>>()?),
-                    Some(other) => return Err(format!("Invalid type in array: {:?}", other.kind())),
+                    Some(Num(_)) => Nums(
+                        v.into_iter()
+                            .map(|x| {
+                                if let Num(n) = x {
+                                    Ok(n)
+                                } else {
+                                    Err("Mismatching types in array".to_string())
+                                }
+                            })
+                            .collect::<Result<_, _>>()?,
+                    ),
+                    Some(Bool(_)) => Bools(
+                        v.into_iter()
+                            .map(|x| {
+                                if let Bool(n) = x {
+                                    Ok(n)
+                                } else {
+                                    Err("Mismatching types in array".to_string())
+                                }
+                            })
+                            .collect::<Result<_, _>>()?,
+                    ),
+                    Some(Str(_)) => Strs(
+                        v.into_iter()
+                            .map(|x| {
+                                if let Str(Some(n)) = x {
+                                    Ok(n)
+                                } else {
+                                    Err("Mismatching types in array".to_string())
+                                }
+                            })
+                            .collect::<Result<_, _>>()?,
+                    ),
+                    Some(other) => {
+                        return Err(format!("Invalid type in array: {:?}", other.kind()));
+                    }
                 }
             }
         })

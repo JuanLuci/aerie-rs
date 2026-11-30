@@ -93,7 +93,11 @@ impl Steering {
 
     /// The relative turn speed (1 unless set).
     pub fn turn_speed(&self) -> f64 {
-        if self.has_relative_turn_speed { self.relative_turn_speed } else { 1.0 }
+        if self.has_relative_turn_speed {
+            self.relative_turn_speed
+        } else {
+            1.0
+        }
     }
 
     /// Hints the direction from the translation (or `rotation` when it is
@@ -106,7 +110,11 @@ impl Steering {
         if d[0] * d[0] + d[1] * d[1] + d[2] * d[2] < 0.1 {
             self.hint = rotation;
         } else {
-            self.hint = [trig::pitch_from(d[0], d[1], d[2]), trig::heading_from(d[0], d[2]), rotation[2]];
+            self.hint = [
+                trig::pitch_from(d[0], d[1], d[2]),
+                trig::heading_from(d[0], d[2]),
+                rotation[2],
+            ];
         }
         self.has_hint = true;
     }
@@ -124,7 +132,11 @@ impl Steering {
     }
 
     fn pitch_or_direction(&self) -> f32 {
-        if self.has_pitch { self.pitch } else { self.hint[0] }
+        if self.has_pitch {
+            self.pitch
+        } else {
+            self.hint[0]
+        }
     }
 }
 
@@ -429,7 +441,11 @@ fn normalize(a: [f64; 3], to: f64) -> [f64; 3] {
 
 /// Squared distance on the walk plane (x, z).
 fn plane2(p: [f64; 3], q: [f64; 3]) -> f64 {
-    let d = [(p[0] - q[0]) * SELECT[0], (p[1] - q[1]) * SELECT[1], (p[2] - q[2]) * SELECT[2]];
+    let d = [
+        (p[0] - q[0]) * SELECT[0],
+        (p[1] - q[1]) * SELECT[1],
+        (p[2] - q[2]) * SELECT[2],
+    ];
     dot(d, d)
 }
 
@@ -439,7 +455,11 @@ fn plane(p: [f64; 3], q: [f64; 3]) -> f64 {
 
 /// A heading along (x, z), `def` when (x, z) is about zero.
 fn heading_or(x: f64, z: f64, def: f32) -> f32 {
-    if x * x + z * z < 1.0e-12 { def } else { trig::heading_from(x, z) }
+    if x * x + z * z < 1.0e-12 {
+        def
+    } else {
+        trig::heading_from(x, z)
+    }
 }
 
 /// Velocity under acceleration `a` with drag towards `terminal`.
@@ -452,10 +472,18 @@ fn gravity_drag(v: f64, a: f64, t: f64, terminal: f64) -> f64 {
     let drag = a * (v / terminal).abs().powf(3.0);
     if v < 0.0 {
         let n = v - t * (a - drag);
-        if v < -terminal && n > -terminal { -terminal } else { n }
+        if v < -terminal && n > -terminal {
+            -terminal
+        } else {
+            n
+        }
     } else {
         let n = v - t * (a + drag);
-        if v > terminal && n < terminal { terminal } else { n }
+        if v > terminal && n < terminal {
+            terminal
+        } else {
+            n
+        }
     }
 }
 
@@ -551,7 +579,9 @@ impl Walk {
     }
 
     pub fn maximum_speed(&self) -> f64 {
-        self.p.max_horizontal_speed * self.horizontal_speed_multiplier * self.effect_speed_multiplier
+        self.p.max_horizontal_speed
+            * self.horizontal_speed_multiplier
+            * self.effect_speed_multiplier
     }
 
     fn max_body_rotation_speed(&self) -> f64 {
@@ -579,17 +609,30 @@ impl Walk {
         if bottom - (by as f64) < 1.0e-5 {
             by -= 1;
         }
-        let nudge = |v: f64| if v > 0.0 { v + f64::EPSILON } else { v - f64::EPSILON };
+        let nudge = |v: f64| {
+            if v > 0.0 {
+                v + f64::EPSILON
+            } else {
+                v - f64::EPSILON
+            }
+        };
         let (xp, zp) = (nudge(self.position[0]), nudge(self.position[2]));
-        let (x0, x1) = ((xp + self.hitbox[0]).floor() as i32, (xp + self.hitbox[3]).floor() as i32);
-        let (z0, z1) = ((zp + self.hitbox[2]).floor() as i32, (zp + self.hitbox[5]).floor() as i32);
+        let (x0, x1) = (
+            (xp + self.hitbox[0]).floor() as i32,
+            (xp + self.hitbox[3]).floor() as i32,
+        );
+        let (z0, z1) = (
+            (zp + self.hitbox[2]).floor() as i32,
+            (zp + self.hitbox[5]).floor() as i32,
+        );
         let mut different = !self.footing_valid;
         self.footing_valid = true;
         let mut cells = Vec::new();
         // Chunk by chunk (32 blocks), x outer, as the official scan walks them.
-        let chunks = |a: i32, b: i32| (a.div_euclid(32)..=b.div_euclid(32)).map(move |c| {
-            ((c * 32).max(a), (c * 32 + 31).min(b))
-        });
+        let chunks = |a: i32, b: i32| {
+            (a.div_euclid(32)..=b.div_euclid(32))
+                .map(move |c| ((c * 32).max(a), (c * 32 + 31).min(b)))
+        };
         'scan: for (cx0, cx1) in chunks(x0, x1) {
             for (cz0, cz1) in chunks(z0, z1) {
                 if !w.column_loaded(cx0, cz0) {
@@ -639,10 +682,15 @@ impl Walk {
                 if code == 0 {
                     continue;
                 }
-                let tests: Vec<Aabb> = if boxes.details.len() > 1 { boxes.details.clone() } else { vec![boxes.overall] };
+                let tests: Vec<Aabb> = if boxes.details.len() > 1 {
+                    boxes.details.clone()
+                } else {
+                    vec![boxes.overall]
+                };
                 for b in tests {
                     let code = collision::intersect(self.position, self.hitbox, at, b);
-                    let ground = code & 2 != 0 && at[1] + b[1] - self.position[1] - self.hitbox[1] < 0.0;
+                    let ground =
+                        code & 2 != 0 && at[1] + b[1] - self.position[1] - self.hitbox[1] < 0.0;
                     if ground && code & 40 == 40 {
                         self.below = Some(c.id);
                         self.below_solid = true;
@@ -659,7 +707,11 @@ impl Walk {
         );
         let fluid = w.cell(fx, fy, fz).map_or(0, |c| c.fluid);
         self.in_water = fluid != 0;
-        self.horizontal_speed_multiplier = if self.in_water { w.fluid_speed(fluid) } else { 1.0 };
+        self.horizontal_speed_multiplier = if self.in_water {
+            w.fluid_speed(fluid)
+        } else {
+            1.0
+        };
     }
 
     /// Material (solid?) and fluid where a point is.
@@ -691,7 +743,11 @@ impl Walk {
         };
         let p = [x - bx as f64 + dx, y - by as f64 + dy, z - bz as f64 + dz];
         let inside = |b: &Aabb| (0..3).all(|a| p[a] >= b[a] && p[a] <= b[a + 3]);
-        let hit = if boxes.details.len() > 1 { boxes.details.iter().any(inside) } else { inside(&boxes.overall) };
+        let hit = if boxes.details.len() > 1 {
+            boxes.details.iter().any(inside)
+        } else {
+            inside(&boxes.overall)
+        };
         (hit, fluid)
     }
 
@@ -720,7 +776,9 @@ impl Walk {
 
     /// The box fits at `p` (no solid block overlapped, all cells loaded).
     pub fn valid_position(&mut self, w: &dyn Env, p: [f64; 3]) -> bool {
-        self.result.validate(w, None, self.hitbox, p, collision::SOLID, &loaded) != -1
+        self.result
+            .validate(w, None, self.hitbox, p, collision::SOLID, &loaded)
+            != -1
     }
 
     fn climbable(&self, w: &dyn Env, c: &Contact, constraints: u8) -> bool {
@@ -734,7 +792,11 @@ impl Walk {
     }
 
     fn effective_drop(&self, constraints: u8) -> f64 {
-        if constraints & DROP != 0 { self.p.max_drop_height_relaxed } else { self.p.max_drop_height }
+        if constraints & DROP != 0 {
+            self.p.max_drop_height_relaxed
+        } else {
+            self.p.max_drop_height
+        }
     }
 
     /// Drops collisions with the floor inside the supported stretch.
@@ -757,14 +819,19 @@ impl Walk {
     fn max_move_factor(&mut self, w: &dyn Env, pos: [f64; 3], v: [f64; 3], constraints: u8) -> f64 {
         let mut s = std::mem::take(&mut self.tmp);
         s.find(w, None, self.hitbox, pos, v, true);
-        let c = if v[1] != 0.0 { s.first_collision().cloned() } else { self.discard_ignorable(&mut s, constraints) };
+        let c = if v[1] != 0.0 {
+            s.first_collision().cloned()
+        } else {
+            self.discard_ignorable(&mut s, constraints)
+        };
         self.tmp = s;
         c.map_or(1.0, |c| c.start.clamp(0.0, 1.0))
     }
 
     fn find_drop(&mut self, w: &dyn Env, pos: [f64; 3], max: f64) -> Option<Contact> {
         self.tmp.set_collision_by_material(collision::SOLID);
-        self.tmp.find(w, None, self.hitbox, pos, mul(DOWN, max), true);
+        self.tmp
+            .find(w, None, self.hitbox, pos, mul(DOWN, max), true);
         self.tmp.first_collision().cloned()
     }
 
@@ -773,7 +840,13 @@ impl Walk {
     }
 
     /// Whether dropping from `pos` is refused; `Some(landing)` when free.
-    fn drop_blocked(&mut self, w: &dyn Env, pos: [f64; 3], max: f64, constraints: u8) -> Result<[f64; 3], ()> {
+    fn drop_blocked(
+        &mut self,
+        w: &dyn Env,
+        pos: [f64; 3],
+        max: f64,
+        constraints: u8,
+    ) -> Result<[f64; 3], ()> {
         let Some(first) = self.find_drop(w, pos, max) else {
             return Err(());
         };
@@ -936,7 +1009,8 @@ impl Walk {
         if was_on_ground && self.kind != Kind::Descending && self.kind != Kind::Dropping {
             self.fall_start_height = self.position[1];
             self.fall_speed = 0.0;
-            self.predicted_fall_height = self.drop_distance(w, self.position, self.p.max_drop_height);
+            self.predicted_fall_height =
+                self.drop_distance(w, self.position, self.p.max_drop_height);
             self.total_drop_distance = 0.0;
             self.descend_direction(t);
         }
@@ -956,7 +1030,10 @@ impl Walk {
     }
 
     fn validate_ground(&mut self, w: &dyn Env, drop: f64, constraints: u8) -> bool {
-        if self.drop_blocked(w, self.position, drop, constraints).is_err() {
+        if self
+            .drop_blocked(w, self.position, drop, constraints)
+            .is_err()
+        {
             self.position = self.last_valid;
             self.obstructed = true;
             return true;
@@ -973,10 +1050,18 @@ impl Walk {
 
     fn shorten_slide(&self, t: [f64; 3], end: f64) -> f64 {
         let h = self.hitbox;
-        let hw = [(h[3] - h[0]) * 0.1 * SELECT[0], (h[4] - h[1]) * 0.1 * SELECT[1], (h[5] - h[2]) * 0.1 * SELECT[2]];
+        let hw = [
+            (h[3] - h[0]) * 0.1 * SELECT[0],
+            (h[4] - h[1]) * 0.1 * SELECT[1],
+            (h[5] - h[2]) * 0.1 * SELECT[2],
+        ];
         let margin = hw[0].max(hw[1].max(hw[2])).max(0.05);
         let l = len(t) * end;
-        if l > margin { end * (l - margin) / l } else { 0.0 }
+        if l > margin {
+            end * (l - margin) / l
+        } else {
+            0.0
+        }
     }
 
     fn shorten_between(start: [f64; 3], end: [f64; 3]) -> ([f64; 3], f64) {
@@ -985,7 +1070,14 @@ impl Walk {
             return (end, 0.0);
         }
         let f = (l - 0.05) / l;
-        ([start[0] + (end[0] - start[0]) * f, start[1] + (end[1] - start[1]) * f, start[2] + (end[2] - start[2]) * f], f)
+        (
+            [
+                start[0] + (end[0] - start[0]) * f,
+                start[1] + (end[1] - start[1]) * f,
+                start[2] + (end[2] - start[2]) * f,
+            ],
+            f,
+        )
     }
 
     fn shorten_movement(&mut self, scale: f64) -> f64 {
@@ -998,13 +1090,22 @@ impl Walk {
 
     /// Searches between a valid and an invalid spot for the last valid
     /// one; returns its fraction.
-    fn bisect_with(&mut self, valid: [f64; 3], invalid: [f64; 3], ok: &mut dyn FnMut(&mut Self, [f64; 3]) -> bool) -> ([f64; 3], f64) {
+    fn bisect_with(
+        &mut self,
+        valid: [f64; 3],
+        invalid: [f64; 3],
+        ok: &mut dyn FnMut(&mut Self, [f64; 3]) -> bool,
+    ) -> ([f64; 3], f64) {
         let (mut v, mut iv) = (valid, invalid);
         let (mut vd, mut id) = (0.0, 1.0);
         let (mut vw, mut iw) = (0.1, 0.9);
         while dot(sub(v, iv), sub(v, iv)) > 0.05 * 0.05 {
             let d = vw * vd + iw * id;
-            let r = [vw * v[0] + iw * iv[0], vw * v[1] + iw * iv[1], vw * v[2] + iw * iv[2]];
+            let r = [
+                vw * v[0] + iw * iv[0],
+                vw * v[1] + iw * iv[1],
+                vw * v[2] + iw * iv[2],
+            ];
             if ok(self, r) {
                 vd = d;
                 v = r;
@@ -1025,7 +1126,15 @@ impl Walk {
         self.bisect_with(valid, invalid, &mut |s, p| s.valid_position(w, p))
     }
 
-    fn compute_heading(&mut self, desired: f32, rel: f64, heading: f32, dt: f64, update: bool, stop: bool) -> f32 {
+    fn compute_heading(
+        &mut self,
+        desired: f32,
+        rel: f64,
+        heading: f32,
+        dt: f64,
+        update: bool,
+        stop: bool,
+    ) -> f32 {
         let mut turn = trig::turn_angle(heading, desired) as f64;
         let eps = self.p.epsilon_angle as f64;
         let heading = if turn >= -eps && turn <= eps {
@@ -1048,11 +1157,23 @@ impl Walk {
     }
 
     fn blend_turn(&self, heading: f32, move_heading: f32) -> f32 {
-        let desired = if self.blend_heading.is_nan() { move_heading } else { self.blend_heading as f32 };
+        let desired = if self.blend_heading.is_nan() {
+            move_heading
+        } else {
+            self.blend_heading as f32
+        };
         trig::turn_angle(heading, desired)
     }
 
-    fn blend_heading_with(&self, heading: f32, move_heading: f32, dt: f64, speed: f64, mut turn: f32, rel: f64) -> f32 {
+    fn blend_heading_with(
+        &self,
+        heading: f32,
+        move_heading: f32,
+        dt: f64,
+        speed: f64,
+        mut turn: f32,
+        rel: f64,
+    ) -> f32 {
         let rot = self.max_body_rotation_speed();
         let max = (dt * rot * rel).clamp(0.0, std::f64::consts::FRAC_PI_2 as f32 as f64) as f32;
         if let Some(at) = self.blend_heading_position
@@ -1084,11 +1205,21 @@ impl Walk {
     }
 
     fn checked(t: [f64; 3]) -> [f64; 3] {
-        if !valid_number(t) || dot(t, t) > 1_000_000.0 { [0.0; 3] } else { t }
+        if !valid_number(t) || dot(t, t) > 1_000_000.0 {
+            [0.0; 3]
+        } else {
+            t
+        }
     }
 
     /// The translation wished for `dt` (computeMove).
-    fn compute_move(&mut self, w: &dyn Env, s: &mut Steering, dt: f64, movement_blocked: bool) -> [f64; 3] {
+    fn compute_move(
+        &mut self,
+        w: &dyn Env,
+        s: &mut Steering,
+        dt: f64,
+        movement_blocked: bool,
+    ) -> [f64; 3] {
         self.previous_kind = self.kind;
         self.fully_rotated = true;
         let mut t = [0.0; 3];
@@ -1099,7 +1230,11 @@ impl Walk {
         if !s.has_pitch {
             s.set_pitch(0.0);
         }
-        let max_vertical = if self.in_water { self.p.max_vertical_speed_fluid } else { self.p.max_vertical_speed };
+        let max_vertical = if self.in_water {
+            self.p.max_vertical_speed_fluid
+        } else {
+            self.p.max_vertical_speed
+        };
         let max_horizontal = self.maximum_speed();
         if movement_blocked {
             return t;
@@ -1119,16 +1254,27 @@ impl Walk {
                 let rel = s.turn_speed();
                 if self.jumping {
                     if self.climb_up_distance > 0.0 {
-                        distance *= (self.climb_up_distance * self.climb_up_distance * self.p.jump_force)
-                            .powf(self.p.jump_blending)
-                            .max(1.0);
-                        self.climb_up_distance = Self::climb_move(self.climb_up_direction, self.climb_up_distance, distance, &mut t);
+                        distance *=
+                            (self.climb_up_distance * self.climb_up_distance * self.p.jump_force)
+                                .powf(self.p.jump_blending)
+                                .max(1.0);
+                        self.climb_up_distance = Self::climb_move(
+                            self.climb_up_direction,
+                            self.climb_up_distance,
+                            distance,
+                            &mut t,
+                        );
                     } else if self.jump_drop_height > 0.0 {
                         let diff = self.current_jump_height - self.jump_drop_height;
                         distance *= (diff * diff * self.p.jump_descent_steepness)
                             .powf(self.p.jump_descent_blending)
                             .max(1.0);
-                        self.jump_drop_height = Self::climb_move(self.jump_drop_direction, self.jump_drop_height, distance, &mut t);
+                        self.jump_drop_height = Self::climb_move(
+                            self.jump_drop_direction,
+                            self.jump_drop_height,
+                            distance,
+                            &mut t,
+                        );
                     } else {
                         self.set_kind(Kind::Dropping);
                     }
@@ -1138,7 +1284,10 @@ impl Walk {
                         let pct = if self.climb_up_distance > 0.0 {
                             (above - self.jump_block_height) / above / 2.0
                         } else {
-                            0.5 + (1.0 - self.jump_drop_height / (self.current_jump_height - self.jump_block_height)) / 2.0
+                            0.5 + (1.0
+                                - self.jump_drop_height
+                                    / (self.current_jump_height - self.jump_block_height))
+                                / 2.0
                         };
                         let expected = (self.max_climb_forward * pct).min(self.max_climb_forward);
                         moved = (expected - self.current_climb_forward).max(0.0);
@@ -1147,7 +1296,11 @@ impl Walk {
                         t[2] += self.climb_forward_direction[2] * moved;
                     }
                     if self.blending {
-                        let mh = heading_or(self.climb_forward_direction[0], self.climb_forward_direction[2], heading);
+                        let mh = heading_or(
+                            self.climb_forward_direction[0],
+                            self.climb_forward_direction[2],
+                            heading,
+                        );
                         heading = self.blend_heading(heading, mh, dt, moved / dt, rel);
                     }
                     self.lock_orientation(s, heading);
@@ -1158,12 +1311,17 @@ impl Walk {
                 let moved;
                 if self.climb_up_distance > 0.0 {
                     let prev = self.climb_up_distance;
-                    self.climb_up_distance = Self::climb_move(self.climb_up_direction, prev, distance, &mut t);
+                    self.climb_up_distance =
+                        Self::climb_move(self.climb_up_direction, prev, distance, &mut t);
                     moved = prev - self.climb_up_distance;
                 } else if self.current_climb_forward < self.max_climb_forward {
                     let remaining = self.max_climb_forward - self.current_climb_forward;
                     moved = if distance < remaining {
-                        if remaining - distance <= 1.0e-5 { remaining } else { distance }
+                        if remaining - distance <= 1.0e-5 {
+                            remaining
+                        } else {
+                            distance
+                        }
                     } else {
                         remaining
                     };
@@ -1175,7 +1333,11 @@ impl Walk {
                     moved = 0.0;
                 }
                 if self.blending {
-                    let mh = heading_or(self.climb_forward_direction[0], self.climb_forward_direction[2], heading);
+                    let mh = heading_or(
+                        self.climb_forward_direction[0],
+                        self.climb_forward_direction[2],
+                        heading,
+                    );
                     heading = self.blend_heading(heading, mh, dt, moved / dt, rel);
                 }
                 self.lock_orientation(s, heading);
@@ -1194,8 +1356,11 @@ impl Walk {
                         max_forward = d / dt;
                     }
                 }
-                self.fall_speed = accelerate_drag_capped(self.fall_speed, 5.0 * self.p.gravity, dt, max_vertical).max(0.0);
-                self.move_speed = max_forward.clamp(0.0, self.move_speed + dt * self.p.acceleration);
+                self.fall_speed =
+                    accelerate_drag_capped(self.fall_speed, 5.0 * self.p.gravity, dt, max_vertical)
+                        .max(0.0);
+                self.move_speed =
+                    max_forward.clamp(0.0, self.move_speed + dt * self.p.acceleration);
                 if self.move_speed > max_horizontal {
                     self.move_speed = max_horizontal;
                 }
@@ -1204,16 +1369,29 @@ impl Walk {
                 }
                 let mut vertical = self.climb_forward_direction[1];
                 if self.predicted_fall_height > 0.0 {
-                    self.total_drop_distance += (self.climb_forward_direction[1] * self.move_speed * dt).abs();
+                    self.total_drop_distance +=
+                        (self.climb_forward_direction[1] * self.move_speed * dt).abs();
                     let scaled = (self.total_drop_distance / self.predicted_fall_height).min(1.0);
-                    vertical *= self.p.descent_steepness.powf(self.p.descent_blending) * scaled.powf(self.p.descent_blending);
+                    vertical *= self.p.descent_steepness.powf(self.p.descent_blending)
+                        * scaled.powf(self.p.descent_blending);
                 }
-                t = mul([self.climb_forward_direction[0], vertical, self.climb_forward_direction[2]], self.move_speed * dt);
+                t = mul(
+                    [
+                        self.climb_forward_direction[0],
+                        vertical,
+                        self.climb_forward_direction[2],
+                    ],
+                    self.move_speed * dt,
+                );
                 t[1] = t[1].min(-self.fall_speed * dt);
                 let e = self.p.epsilon_speed;
                 t = [clip(t[0], e), clip(t[1], e), clip(t[2], e)];
                 if self.blending {
-                    let mh = heading_or(self.climb_forward_direction[0], self.climb_forward_direction[2], heading);
+                    let mh = heading_or(
+                        self.climb_forward_direction[0],
+                        self.climb_forward_direction[2],
+                        heading,
+                    );
                     heading = self.blend_heading(heading, mh, dt, self.move_speed, s.turn_speed());
                 }
                 self.lock_orientation(s, heading);
@@ -1233,7 +1411,8 @@ impl Walk {
                         let eps = self.p.epsilon_angle;
                         if turn < -eps || turn > eps {
                             let max = (dt * self.max_body_rotation_speed() * rel)
-                                .clamp(0.0, std::f64::consts::FRAC_PI_2 as f32 as f64) as f32;
+                                .clamp(0.0, std::f64::consts::FRAC_PI_2 as f32 as f64)
+                                as f32;
                             turn = turn.clamp(-max, max);
                             heading = trig::normalize_turn(heading + turn);
                             s.set_yaw(heading);
@@ -1242,7 +1421,8 @@ impl Walk {
                         }
                         heading = move_heading;
                     }
-                    self.move_speed = (self.current_relative_speed * max_horizontal).clamp(0.0, self.move_speed + dt * self.p.acceleration);
+                    self.move_speed = (self.current_relative_speed * max_horizontal)
+                        .clamp(0.0, self.move_speed + dt * self.p.acceleration);
                     if self.fall_speed > 0.0 {
                         self.fall_speed = 0.0;
                     }
@@ -1257,9 +1437,17 @@ impl Walk {
                             if turn.abs() > self.p.blend_rest_turn_angle {
                                 blend_resting = true;
                             }
-                            heading = self.blend_heading_with(heading, move_heading, dt, self.move_speed, turn, rel);
+                            heading = self.blend_heading_with(
+                                heading,
+                                move_heading,
+                                dt,
+                                self.move_speed,
+                                turn,
+                                rel,
+                            );
                         } else {
-                            heading = self.blend_heading(heading, move_heading, dt, self.move_speed, rel);
+                            heading =
+                                self.blend_heading(heading, move_heading, dt, self.move_speed, rel);
                         }
                         s.set_yaw(heading);
                         self.fully_rotated = true;
@@ -1278,7 +1466,8 @@ impl Walk {
                     if !s.has_yaw_or_direction() {
                         s.set_yaw(heading);
                     }
-                    self.fall_speed = -gravity_drag(-self.fall_speed, 5.0 * self.p.gravity, dt, max_vertical);
+                    self.fall_speed =
+                        -gravity_drag(-self.fall_speed, 5.0 * self.p.gravity, dt, max_vertical);
                 }
                 if self.move_speed > max_horizontal {
                     self.move_speed = max_horizontal;
@@ -1293,7 +1482,10 @@ impl Walk {
                 t[1] = -self.fall_speed * dt;
                 let max_d = s.max_distance;
                 if self.can_steer() && max_d < f64::MAX && max_d > 0.0 {
-                    let l = (t[0] * t[0] * SELECT[0] + t[1] * t[1] * SELECT[1] + t[2] * t[2] * SELECT[2]).sqrt();
+                    let l = (t[0] * t[0] * SELECT[0]
+                        + t[1] * t[1] * SELECT[1]
+                        + t[2] * t[2] * SELECT[2])
+                        .sqrt();
                     if l > max_d {
                         t = mul(t, max_d / l);
                     }
@@ -1354,7 +1546,9 @@ impl Walk {
                 } else {
                     self.on_ground = false;
                     let at = fma(self.position, end_slide, t);
-                    if self.drop_blocked(w, at, drop, eff).is_err() && self.valid_walk_position(w, self.last_valid, eff) {
+                    if self.drop_blocked(w, at, drop, eff).is_err()
+                        && self.valid_walk_position(w, self.last_valid, eff)
+                    {
                         end_slide = self.shorten_slide(t, end_slide);
                         self.obstructed = true;
                         self.on_ground = true;
@@ -1375,7 +1569,9 @@ impl Walk {
                     && !self.valid_walk_position(w, self.position, eff)
                     && self.valid_walk_position(w, self.last_valid, eff)
                 {
-                    let (p, f) = self.bisect_with(self.last_valid, self.position, &mut |s, p| s.valid_walk_position(w, p, eff));
+                    let (p, f) = self.bisect_with(self.last_valid, self.position, &mut |s, p| {
+                        s.valid_walk_position(w, p, eff)
+                    });
                     self.position = p;
                     scale *= f;
                     if f == 0.0 {
@@ -1385,8 +1581,14 @@ impl Walk {
             }
             if self.kind != Kind::Ascending {
                 if self.on_ground {
-                    let moved = t[0] * t[0] * SELECT[0] + t[1] * t[1] * SELECT[1] + t[2] * t[2] * SELECT[2] > 0.0;
-                    self.set_kind(if !self.obstructed && moved { Kind::Moving } else { Kind::Standing });
+                    let moved =
+                        t[0] * t[0] * SELECT[0] + t[1] * t[1] * SELECT[1] + t[2] * t[2] * SELECT[2]
+                            > 0.0;
+                    self.set_kind(if !self.obstructed && moved {
+                        Kind::Moving
+                    } else {
+                        Kind::Standing
+                    });
                 } else if self.initiate_descend(w, t, was_on_ground) {
                     self.position = self.last_valid;
                     self.move_speed = 0.0;
@@ -1430,7 +1632,8 @@ impl Walk {
                     if fall >= self.p.max_drop_height {
                         self.move_speed = 0.0;
                     } else if fall > self.p.max_climb_height {
-                        self.move_speed *= (fall - self.p.max_climb_height) / (self.p.max_drop_height - self.p.max_climb_height);
+                        self.move_speed *= (fall - self.p.max_climb_height)
+                            / (self.p.max_drop_height - self.p.max_climb_height);
                         self.clamp_speeds();
                     }
                 }
@@ -1455,7 +1658,12 @@ impl Walk {
             self.process_triggers(w);
             return dt * scale;
         }
-        let mut climb = if !short && !needs_rotation && self.on_solid_ground() && c.known && self.climbable(w, &c, eff) {
+        let mut climb = if !short
+            && !needs_rotation
+            && self.on_solid_ground()
+            && c.known
+            && self.climbable(w, &c, eff)
+        {
             self.try_climb(w, t, eff)
         } else {
             if avoid_damage && c.will_damage {
@@ -1488,15 +1696,30 @@ impl Walk {
                 let (p, _) = self.bisect(w, self.last_valid, self.position);
                 self.position = p;
             }
-            let moved = dot(sub(self.last_valid, self.position), sub(self.last_valid, self.position));
-            self.set_kind(if moved > self.p.epsilon_speed { Kind::Moving } else { Kind::Standing });
+            let moved = dot(
+                sub(self.last_valid, self.position),
+                sub(self.last_valid, self.position),
+            );
+            self.set_kind(if moved > self.p.epsilon_speed {
+                Kind::Moving
+            } else {
+                Kind::Standing
+            });
         } else {
             self.set_kind(Kind::Standing);
         }
         dt
     }
 
-    fn calculate_yaw(&mut self, w: &dyn Env, body: &Steering, head: &mut Steering, max_head: f32, max_body: f32, t: [f64; 3]) {
+    fn calculate_yaw(
+        &mut self,
+        w: &dyn Env,
+        body: &Steering,
+        head: &mut Steering,
+        max_head: f32,
+        max_body: f32,
+        t: [f64; 3],
+    ) {
         let body_yaw_before = self.yaw;
         if body.has_yaw_or_direction() {
             self.yaw = body.yaw_or_direction();
@@ -1521,12 +1744,21 @@ impl Walk {
                     let bt = trig::turn_angle(body_yaw_before, target).clamp(-max_body, max_body);
                     self.yaw = trig::wrap_angle(self.yaw + bt);
                 }
-                head.set_yaw(trig::wrap_angle(initial + if offset > hi { hi } else { lo }));
+                head.set_yaw(trig::wrap_angle(
+                    initial + if offset > hi { hi } else { lo },
+                ));
             }
         }
     }
 
-    fn calculate_pitch(&mut self, w: &dyn Env, body: &Steering, head: &mut Steering, max_head: f32, t: [f64; 3]) {
+    fn calculate_pitch(
+        &mut self,
+        w: &dyn Env,
+        body: &Steering,
+        head: &mut Steering,
+        max_head: f32,
+        t: [f64; 3],
+    ) {
         if body.has_pitch_or_direction() {
             self.pitch = body.pitch_or_direction();
         } else if dot(t, t) > 0.1 {
@@ -1579,8 +1811,10 @@ impl Walk {
             self.relaxed |= BREATHE | WADE;
         }
         let max_body = (dt * self.max_body_rotation_speed() * body.turn_speed()) as f32;
-        let max_head =
-            (dt * self.p.max_head_rotation_speed as f64 * head.turn_speed() * self.effect_speed_multiplier) as f32;
+        let max_head = (dt
+            * self.p.max_head_rotation_speed as f64
+            * head.turn_speed()
+            * self.effect_speed_multiplier) as f32;
         self.calculate_yaw(w, body, head, max_head, max_body, t);
         self.calculate_pitch(w, body, head, max_head, t);
         if body.has_roll {
@@ -1596,7 +1830,13 @@ impl Walk {
     }
 
     /// Updates the movement states from the tick's velocity.
-    pub fn update_states(&mut self, w: &dyn Env, st: &mut States, body: &Steering, velocity: [f64; 3]) {
+    pub fn update_states(
+        &mut self,
+        w: &dyn Env,
+        st: &mut States,
+        body: &Steering,
+        velocity: [f64; 3],
+    ) {
         let last_fast = st.running;
         st.climbing = false;
         st.swim_jumping = false;
@@ -1624,7 +1864,9 @@ impl Walk {
                 Kind::Ascending => {
                     if !self.jumping {
                         match self.p.ascent {
-                            Ascent::Walk => (st.jumping, st.idle, st.flying) = (false, false, false),
+                            Ascent::Walk => {
+                                (st.jumping, st.idle, st.flying) = (false, false, false)
+                            }
                             Ascent::Jump => (st.jumping, st.idle, st.flying) = (true, false, false),
                             Ascent::Climb => {
                                 (st.jumping, st.idle, st.flying) = (false, false, false);
@@ -1649,17 +1891,21 @@ impl Walk {
                     if self.predicted_fall_height >= self.p.min_descent_animation_height - 1.0e-5 {
                         match self.p.descent {
                             Descent::Walk => {
-                                (st.falling, st.idle, st.running, st.walking, st.flying) = (false, false, fast, !fast, false)
+                                (st.falling, st.idle, st.running, st.walking, st.flying) =
+                                    (false, false, fast, !fast, false)
                             }
                             Descent::Fall => {
-                                (st.falling, st.idle, st.running, st.walking, st.flying) = (true, false, false, false, false)
+                                (st.falling, st.idle, st.running, st.walking, st.flying) =
+                                    (true, false, false, false, false)
                             }
                             Descent::Idle => {
-                                (st.falling, st.idle, st.running, st.walking, st.flying) = (false, true, false, false, false)
+                                (st.falling, st.idle, st.running, st.walking, st.flying) =
+                                    (false, true, false, false, false)
                             }
                         }
                     } else {
-                        (st.falling, st.idle, st.running, st.walking, st.flying) = (false, false, fast, !fast, false);
+                        (st.falling, st.idle, st.running, st.walking, st.flying) =
+                            (false, false, fast, !fast, false);
                     }
                     st.horizontal_idle = false;
                     st.swimming = false;
@@ -1698,7 +1944,9 @@ impl Walk {
     /// (probeMove).
     pub fn probe(&mut self, w: &dyn Env, pm: &mut ProbeMove) -> f64 {
         let mut movement = pm.direction;
-        let mut left = movement[0] * movement[0] * SELECT[0] + movement[1] * movement[1] * SELECT[1] + movement[2] * movement[2] * SELECT[2];
+        let mut left = movement[0] * movement[0] * SELECT[0]
+            + movement[1] * movement[1] * SELECT[1]
+            + movement[2] * movement[2] * SELECT[2];
         if left == 0.0 {
             return 0.0;
         }
@@ -1714,11 +1962,17 @@ impl Walk {
             self.on_ground
         } else {
             let mut r = std::mem::take(&mut self.result);
-            let v = r.validate(w, None, self.hitbox, pm.position, collision::SOLID, &|_| true);
+            let v = r.validate(w, None, self.hitbox, pm.position, collision::SOLID, &|_| {
+                true
+            });
             self.result = r;
             v == 1
         };
-        movement = [movement[0] * SELECT[0], movement[1] * SELECT[1], movement[2] * SELECT[2]];
+        movement = [
+            movement[0] * SELECT[0],
+            movement[1] * SELECT[1],
+            movement[2] * SELECT[2],
+        ];
         if !on_ground {
             match self.drop_blocked(w, pm.position, drop, cons) {
                 Err(()) => {
@@ -1729,7 +1983,11 @@ impl Walk {
             }
         }
         let towards = |p: [f64; 3]| -> ([f64; 3], f64) {
-            let m = [(target[0] - p[0]) * SELECT[0], (target[1] - p[1]) * SELECT[1], (target[2] - p[2]) * SELECT[2]];
+            let m = [
+                (target[0] - p[0]) * SELECT[0],
+                (target[1] - p[1]) * SELECT[1],
+                (target[2] - p[2]) * SELECT[2],
+            ];
             (m, plane2(p, target))
         };
         while left > 0.0 {
@@ -1754,7 +2012,9 @@ impl Walk {
                     } else {
                         let before = pm.position;
                         pm.position = c.point;
-                        if !self.valid_walk_position(w, pm.position, cons) && self.valid_walk_position(w, initial, cons) {
+                        if !self.valid_walk_position(w, pm.position, cons)
+                            && self.valid_walk_position(w, initial, cons)
+                        {
                             pm.position = before;
                             return plane(initial, before);
                         }
@@ -1770,7 +2030,8 @@ impl Walk {
                         0.0
                     } else {
                         let max = self.p.max_climb_height;
-                        self.climb_height(w, pm.position, movement, max, 0.1, cons).0
+                        self.climb_height(w, pm.position, movement, max, 0.1, cons)
+                            .0
                     };
                     if climb <= 0.0 {
                         return plane(initial, pm.position);
@@ -1782,7 +2043,9 @@ impl Walk {
                     if end_slide >= 1.0 {
                         let before = pm.position;
                         pm.position = add(pm.position, movement);
-                        if !self.valid_walk_position(w, pm.position, cons) && self.valid_walk_position(w, initial, cons) {
+                        if !self.valid_walk_position(w, pm.position, cons)
+                            && self.valid_walk_position(w, initial, cons)
+                        {
                             pm.position = before;
                             return plane(initial, before);
                         }
@@ -1901,7 +2164,11 @@ mod tests {
         walk_north(&mut w, &pen, 30);
         assert!(w.on_ground);
         assert_eq!(w.kind, Kind::Moving);
-        assert!((w.position[2] - (0.5 - 2.0)).abs() < 1.0e-9, "{:?}", w.position);
+        assert!(
+            (w.position[2] - (0.5 - 2.0)).abs() < 1.0e-9,
+            "{:?}",
+            w.position
+        );
         assert_eq!(w.position[1], 64.0);
     }
 
@@ -1916,7 +2183,11 @@ mod tests {
         }
         let mut w = pig([0.5, 64.0, 0.5]);
         walk_north(&mut w, &pen, 60);
-        assert!((w.position[2] - (-2.0 + 0.45)).abs() < 1.0e-6, "{:?}", w.position);
+        assert!(
+            (w.position[2] - (-2.0 + 0.45)).abs() < 1.0e-6,
+            "{:?}",
+            w.position
+        );
         assert!(w.obstructed);
     }
 

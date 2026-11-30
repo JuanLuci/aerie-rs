@@ -31,11 +31,18 @@ impl Path {
         let mut rot = rotation;
         for &(turn, dist) in steps {
             rot[1] += turn;
-            let d = [trig::heading_x(rot[1]) as f64, 0.0, trig::heading_z(rot[1]) as f64];
+            let d = [
+                trig::heading_x(rot[1]) as f64,
+                0.0,
+                trig::heading_z(rot[1]) as f64,
+            ];
             let l = (d[0] * d[0] + d[1] * d[1] + d[2] * d[2]).sqrt();
             let s = dist * scale / l;
             pos = [pos[0] + d[0] * s, pos[1] + d[1] * s, pos[2] + d[2] * s];
-            p.waypoints.push(Waypoint { position: pos, rotation: rot });
+            p.waypoints.push(Waypoint {
+                position: pos,
+                rotation: rot,
+            });
         }
         p
     }
@@ -47,7 +54,10 @@ pub fn parse_steps(s: &str) -> Result<Vec<(f32, f64)>, String> {
     let mut out = Vec::new();
     let mut i = 0;
     while i < parts.len() {
-        let deg: f32 = parts[i].trim().parse().map_err(|e| format!("Invalid number format: {e}"))?;
+        let deg: f32 = parts[i]
+            .trim()
+            .parse()
+            .map_err(|e| format!("Invalid number format: {e}"))?;
         let dist: f64 = parts
             .get(i + 1)
             .ok_or("Instructions must be defined in pairs! Missing distance value.")?
@@ -108,7 +118,8 @@ impl Sensor {
         let Some(path) = path else {
             return false;
         };
-        let d2 = |a: [f64; 3], b: [f64; 3]| (0..3).map(|i| (a[i] - b[i]) * (a[i] - b[i])).sum::<f64>();
+        let d2 =
+            |a: [f64; 3], b: [f64; 3]| (0..3).map(|i| (a[i] - b[i]) * (a[i] - b[i])).sum::<f64>();
         let prev = self.distance2;
         let mut cached = false;
         if let Some(c) = self.closest {
@@ -247,7 +258,11 @@ impl Pursue {
     /// Steers from `me` (both points masked by `select`).
     pub fn compute(&self, me: [f64; 3], select: [f64; 3], out: &mut Steering) -> bool {
         let s = [me[0] * select[0], me[1] * select[1], me[2] * select[2]];
-        let t = [self.target[0] * select[0], self.target[1] * select[1], self.target[2] * select[2]];
+        let t = [
+            self.target[0] * select[0],
+            self.target[1] * select[1],
+            self.target[2] * select[2],
+        ];
         let mut d = [t[0] - s[0], t[1] - s[1], t[2] - s[2]];
         out.set_translation(d);
         let d2 = d[0] * d[0] + d[1] * d[1] + d[2] * d[2];
@@ -365,8 +380,10 @@ impl Motion {
             self.rotate.desired = self.view_direction + self.observation_sector;
             self.observation_sector *= -1.0;
         }
-        self.observation_delay = self.wait_time * range(r, self.s.delay_scale[0], self.s.delay_scale[1]);
-        self.observation_delay += self.observation_delay * range(r, self.s.delay_percent[0], self.s.delay_percent[1]);
+        self.observation_delay =
+            self.wait_time * range(r, self.s.delay_scale[0], self.s.delay_scale[1]);
+        self.observation_delay +=
+            self.observation_delay * range(r, self.s.delay_percent[0], self.s.delay_percent[1]);
     }
 
     fn tick_observation(&mut self, dt: f64) -> bool {
@@ -381,7 +398,11 @@ impl Motion {
     fn init_direction(&mut self, r: &mut dyn Rng) {
         self.current_direction = Some(match self.s.direction {
             Direction::Random | Direction::Any => {
-                if r.next_bool() { Direction::Forward } else { Direction::Backward }
+                if r.next_bool() {
+                    Direction::Forward
+                } else {
+                    Direction::Backward
+                }
             }
             d => d,
         });
@@ -415,7 +436,11 @@ impl Motion {
                 Shape::Points => {
                     if self.s.direction != Direction::Random {
                         shuffle(r, &mut self.visit_order);
-                        self.visit_index = self.visit_order.iter().position(|&v| Some(v) == self.index).unwrap_or(usize::MAX);
+                        self.visit_index = self
+                            .visit_order
+                            .iter()
+                            .position(|&v| Some(v) == self.index)
+                            .unwrap_or(usize::MAX);
                     }
                 }
                 Shape::Loop => {}
@@ -423,7 +448,11 @@ impl Motion {
         } else {
             self.index = Some(match self.s.shape {
                 Shape::Line | Shape::Chain => {
-                    if self.current_direction == Some(Direction::Forward) { 0 } else { n - 1 }
+                    if self.current_direction == Some(Direction::Forward) {
+                        0
+                    } else {
+                        n - 1
+                    }
                 }
                 Shape::Loop => 0,
                 Shape::Points => {
@@ -453,9 +482,17 @@ impl Motion {
         match self.s.shape {
             Shape::Line | Shape::Loop | Shape::Chain => {
                 if self.s.direction == Direction::Random || self.current_direction.is_none() {
-                    self.current_direction = Some(if r.next_bool() { Direction::Forward } else { Direction::Backward });
+                    self.current_direction = Some(if r.next_bool() {
+                        Direction::Forward
+                    } else {
+                        Direction::Backward
+                    });
                 }
-                i += if self.current_direction == Some(Direction::Forward) { 1 } else { -1 };
+                i += if self.current_direction == Some(Direction::Forward) {
+                    1
+                } else {
+                    -1
+                };
                 if i < 0 || i >= n {
                     if self.s.shape == Shape::Loop {
                         i = (i + n) % n;
@@ -589,7 +626,8 @@ impl Motion {
                 let max = (w[0] - l[0]) * (c[0] - l[0]) * SELECT[0]
                     + (w[1] - l[1]) * (c[1] - l[1]) * SELECT[1]
                     + (w[2] - l[2]) * (c[2] - l[2]) * SELECT[2];
-                let distance = range(r, self.s.min_walk_distance, self.s.max_walk_distance).min(max);
+                let distance =
+                    range(r, self.s.min_walk_distance, self.s.max_walk_distance).min(max);
                 if distance >= max - self.s.node_width {
                     self.next = self.waypoint;
                 } else {
@@ -601,7 +639,9 @@ impl Motion {
             self.speed = range(r, self.s.min_relative_speed, self.s.max_relative_speed);
             self.pursue.target = self.next;
             self.pursue.set_distances(self.s.node_width, 0.1);
-            if (!self.s.use_node_view_direction || self.s.min_node_delay <= 0.0) && self.wait_time <= 0.0 {
+            if (!self.s.use_node_view_direction || self.s.min_node_delay <= 0.0)
+                && self.wait_time <= 0.0
+            {
                 self.rotate.desired = look_at(self.current, self.next, heading);
                 self.pending_delay = self.s.min_node_delay > 0.0;
             } else {
@@ -659,7 +699,11 @@ impl Motion {
 fn ortho(a: [f64; 3], b: [f64; 3], along: f64, side: f64) -> [f64; 3] {
     let d = [b[0] - a[0], b[1] - a[1], b[2] - a[2]];
     let up = [0.0, 1.0, 0.0];
-    let o = [d[1] * up[2] - d[2] * up[1], d[2] * up[0] - d[0] * up[2], d[0] * up[1] - d[1] * up[0]];
+    let o = [
+        d[1] * up[2] - d[2] * up[1],
+        d[2] * up[0] - d[0] * up[2],
+        d[0] * up[1] - d[1] * up[0],
+    ];
     let lambda = along / (d[0] * d[0] + d[1] * d[1] + d[2] * d[2]).sqrt();
     let k = side / (o[0] * o[0] + o[1] * o[1] + o[2] * o[2]).sqrt();
     [
@@ -672,7 +716,11 @@ fn ortho(a: [f64; 3], b: [f64; 3], along: f64, side: f64) -> [f64; 3] {
 /// The heading from `me` to `at` (`hint` when on top of it).
 fn look_at(me: [f64; 3], at: [f64; 3], hint: f32) -> f32 {
     let (dx, dz) = (at[0] - me[0], at[2] - me[2]);
-    if dx == 0.0 && dz == 0.0 { hint } else { trig::heading_from(dx, dz) }
+    if dx == 0.0 && dz == 0.0 {
+        hint
+    } else {
+        trig::heading_from(dx, dz)
+    }
 }
 
 #[cfg(test)]
@@ -705,7 +753,14 @@ mod tests {
             .iter()
             .map(|w| w.position.map(|c| (c * 1000.0).round() as i64))
             .collect();
-        assert_eq!(w, vec![[500, 64000, 500], [500, 64000, -3500], [-2500, 64000, -3500]]);
+        assert_eq!(
+            w,
+            vec![
+                [500, 64000, 500],
+                [500, 64000, -3500],
+                [-2500, 64000, -3500]
+            ]
+        );
     }
 
     /// First it turns to face the next node, then walks at half speed.
@@ -716,12 +771,32 @@ mod tests {
         let mut m = Motion::new(Settings::default());
         m.activate();
         let mut out = Steering::default();
-        assert!(m.steer(&mut Fixed, Some(&path), true, [0.5, 64.0, 0.5], 0.0, 1.0 / 30.0, &mut out));
+        assert!(m.steer(
+            &mut Fixed,
+            Some(&path),
+            true,
+            [0.5, 64.0, 0.5],
+            0.0,
+            1.0 / 30.0,
+            &mut out
+        ));
         assert!(out.has_yaw && !out.has_translation);
         let west = out.yaw;
-        assert!(m.steer(&mut Fixed, Some(&path), true, [0.5, 64.0, 0.5], west, 1.0 / 30.0, &mut out));
+        assert!(m.steer(
+            &mut Fixed,
+            Some(&path),
+            true,
+            [0.5, 64.0, 0.5],
+            west,
+            1.0 / 30.0,
+            &mut out
+        ));
         assert!(out.has_translation && !out.has_yaw);
-        assert!((out.translation[0] + 0.5).abs() < 1.0e-9, "{:?}", out.translation);
+        assert!(
+            (out.translation[0] + 0.5).abs() < 1.0e-9,
+            "{:?}",
+            out.translation
+        );
     }
 }
 
@@ -742,17 +817,31 @@ mod replay {
 
     impl World for Flat {
         fn cell(&self, x: i32, y: i32, z: i32) -> Option<Cell> {
-            let id = self.blocks.get(&(x, y, z)).copied().unwrap_or(if y < self.top { 1 } else { 0 });
-            Some(Cell { id, ..Cell::default() })
+            let id = self
+                .blocks
+                .get(&(x, y, z))
+                .copied()
+                .unwrap_or(if y < self.top { 1 } else { 0 });
+            Some(Cell {
+                id,
+                ..Cell::default()
+            })
         }
         fn column_loaded(&self, _: i32, _: i32) -> bool {
             true
         }
         fn block(&self, id: i32) -> BlockFacts {
-            BlockFacts { solid: id != 0, empty: id == 0, ..BlockFacts::default() }
+            BlockFacts {
+                solid: id != 0,
+                empty: id == 0,
+                ..BlockFacts::default()
+            }
         }
         fn fluid(&self, _: i32) -> FluidFacts {
-            FluidFacts { max_level: 8, ..FluidFacts::default() }
+            FluidFacts {
+                max_level: 8,
+                ..FluidFacts::default()
+            }
         }
         fn boxes(&self, _: i32, _: i32) -> Boxes {
             Boxes::unit()
@@ -790,7 +879,11 @@ mod replay {
             ("in_fluid", s.in_fluid),
             ("on_ground", s.on_ground),
         ];
-        all.iter().filter(|(_, v)| *v).map(|(k, _)| *k).collect::<Vec<_>>().join(",")
+        all.iter()
+            .filter(|(_, v)| *v)
+            .map(|(k, _)| *k)
+            .collect::<Vec<_>>()
+            .join(",")
     }
 
     #[test]
@@ -799,16 +892,36 @@ mod replay {
         let Ok(file) = std::env::var("WALK_CASE") else {
             return;
         };
-        let c: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(file).unwrap()).unwrap();
+        let c: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(file).unwrap()).unwrap();
         let f = |k: &str| c[k].as_f64().unwrap();
-        let v3 = |k: &str| [c[k][0].as_f64().unwrap(), c[k][1].as_f64().unwrap(), c[k][2].as_f64().unwrap()];
-        let hb = c["hitbox"].as_array().unwrap().iter().map(|x| x.as_f64().unwrap()).collect::<Vec<_>>();
+        let v3 = |k: &str| {
+            [
+                c[k][0].as_f64().unwrap(),
+                c[k][1].as_f64().unwrap(),
+                c[k][2].as_f64().unwrap(),
+            ]
+        };
+        let hb = c["hitbox"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|x| x.as_f64().unwrap())
+            .collect::<Vec<_>>();
         let mut blocks = HashMap::new();
         for b in c["blocks"].as_array().into_iter().flatten() {
-            let b: Vec<i64> = b.as_array().unwrap().iter().map(|v| v.as_i64().unwrap()).collect();
+            let b: Vec<i64> = b
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|v| v.as_i64().unwrap())
+                .collect();
             blocks.insert((b[0] as i32, b[1] as i32, b[2] as i32), b[3] as i32);
         }
-        let world = Flat { top: c["top"].as_i64().unwrap() as i32, blocks };
+        let world = Flat {
+            top: c["top"].as_i64().unwrap() as i32,
+            blocks,
+        };
         let deg = (std::f64::consts::PI / 180.0) as f32;
         let p = Params {
             max_horizontal_speed: f("max_speed"),
@@ -824,7 +937,13 @@ mod replay {
             ..Params::default()
         };
         let start = v3("start");
-        let mut w = Walk::new(p, [hb[0], hb[1], hb[2], hb[3], hb[4], hb[5]], f("eye") as f32, start, f("yaw") as f32);
+        let mut w = Walk::new(
+            p,
+            [hb[0], hb[1], hb[2], hb[3], hb[4], hb[5]],
+            f("eye") as f32,
+            start,
+            f("yaw") as f32,
+        );
         let sides = c["sides"].as_u64().unwrap() as usize;
         let angle = std::f64::consts::TAU as f32 / sides as f32;
         let steps = vec![(angle, f("length")); sides];
@@ -835,7 +954,10 @@ mod replay {
             "Points" => Shape::Points,
             _ => Shape::Loop,
         };
-        let mut m = Motion::new(Settings { shape, ..Settings::default() });
+        let mut m = Motion::new(Settings {
+            shape,
+            ..Settings::default()
+        });
         m.activate();
         let mut sensor = Sensor::default();
         let mut st = States::default();
@@ -850,7 +972,10 @@ mod replay {
                 m.iter()
                     .map(|(k, v)| {
                         let a = v.as_array().unwrap();
-                        (k.parse().unwrap(), [0, 1, 2, 3].map(|i| a[i].as_f64().unwrap()))
+                        (
+                            k.parse().unwrap(),
+                            [0, 1, 2, 3].map(|i| a[i].as_f64().unwrap()),
+                        )
                     })
                     .collect()
             })
@@ -861,7 +986,15 @@ mod replay {
             let mut body = Steering::default();
             let mut head = Steering::default();
             if !no_path && sensor.matches(Some(&path), w.position) {
-                m.steer(&mut Zero, Some(&path), w.can_steer(), w.position, w.yaw, dt, &mut body);
+                m.steer(
+                    &mut Zero,
+                    Some(&path),
+                    w.can_steer(),
+                    w.position,
+                    w.yaw,
+                    dt,
+                    &mut body,
+                );
             } else {
                 body.clear();
             }
@@ -878,7 +1011,11 @@ mod replay {
                 let err = |dt: f64| {
                     let (mut w2, mut m2, mut s2) = (w.clone(), m.clone(), sensor.clone());
                     tick(&mut w2, &mut m2, &mut s2, dt);
-                    let d = [w2.position[0] - o[0], w2.position[1] - o[1], w2.position[2] - o[2]];
+                    let d = [
+                        w2.position[0] - o[0],
+                        w2.position[1] - o[1],
+                        w2.position[2] - o[2],
+                    ];
                     (d[0] * d[0] + d[1] * d[1] + d[2] * d[2]).sqrt() + (w2.yaw as f64 - o[3]).abs()
                 };
                 let (mut lo, mut hi) = (base, base + 0.1);
@@ -891,7 +1028,11 @@ mod replay {
                 dt = if err(fit) < err(base) { fit } else { base };
             }
             let body = tick(&mut w, &mut m, &mut sensor, dt);
-            let vel = [(w.position[0] - before[0]) / dt, (w.position[1] - before[1]) / dt, (w.position[2] - before[2]) / dt];
+            let vel = [
+                (w.position[0] - before[0]) / dt,
+                (w.position[1] - before[1]) / dt,
+                (w.position[2] - before[2]) / dt,
+            ];
             w.update_states(&world, &mut st, &body, vel);
             println!(
                 "{} {} {} {} {} {} {} dt={:.9}",

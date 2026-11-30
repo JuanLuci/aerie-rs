@@ -100,7 +100,9 @@ fn f(v: &Value, k: &str, d: f64) -> f64 {
 
 fn range(v: Option<&Value>, d: [f64; 2]) -> [f64; 2] {
     match v {
-        Some(Value::Array(a)) if a.len() == 2 => [a[0].as_f64().unwrap_or(d[0]), a[1].as_f64().unwrap_or(d[1])],
+        Some(Value::Array(a)) if a.len() == 2 => {
+            [a[0].as_f64().unwrap_or(d[0]), a[1].as_f64().unwrap_or(d[1])]
+        }
         Some(x) if x.is_number() => [x.as_f64().unwrap_or(d[0]); 2],
         _ => d,
     }
@@ -117,7 +119,10 @@ pub fn build(v: &Value, unsupported: &mut Vec<String>) -> Motion {
         "Nothing" => Motion::Nothing,
         "Sequence" => Motion::Sequence(Sequence {
             looped: v.get("Looped").and_then(Value::as_bool).unwrap_or(true),
-            restart_on_activate: v.get("RestartOnActivate").and_then(Value::as_bool).unwrap_or(false),
+            restart_on_activate: v
+                .get("RestartOnActivate")
+                .and_then(Value::as_bool)
+                .unwrap_or(false),
             steps: v
                 .get("Motions")
                 .and_then(Value::as_array)
@@ -133,7 +138,10 @@ pub fn build(v: &Value, unsupported: &mut Vec<String>) -> Motion {
             range: range(v.get("Time"), [1.0, 1.0]),
             active_time: 0.0,
             ttl: 0.0,
-            motion: Box::new(v.get("Motion").map_or(Motion::Nothing, |m| build(m, unsupported))),
+            motion: Box::new(
+                v.get("Motion")
+                    .map_or(Motion::Nothing, |m| build(m, unsupported)),
+            ),
         }),
         "Wander" | "WanderInCircle" => Motion::Wander(Wander::new(v, ty == "WanderInCircle")),
         other => {
@@ -287,14 +295,26 @@ impl Wander {
         // move constraints → wade; not avoiding block damage → damage.
         let mut constraints = 0;
         if v.get("RelaxedConstraints").is_none() {
-            if v.get("RelaxedMoveConstraints").and_then(Value::as_bool).unwrap_or(false) {
+            if v.get("RelaxedMoveConstraints")
+                .and_then(Value::as_bool)
+                .unwrap_or(false)
+            {
                 constraints |= walk::WADE;
             }
-            if !v.get("AvoidBlockDamage").and_then(Value::as_bool).unwrap_or(true) {
+            if !v
+                .get("AvoidBlockDamage")
+                .and_then(Value::as_bool)
+                .unwrap_or(true)
+            {
                 constraints |= walk::DAMAGE;
             }
         } else {
-            for c in v["RelaxedConstraints"].as_array().into_iter().flatten().filter_map(Value::as_str) {
+            for c in v["RelaxedConstraints"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(Value::as_str)
+            {
                 constraints |= match c {
                     "Damage" | "DAMAGE" => walk::DAMAGE,
                     "Wade" | "WADE" => walk::WADE,
@@ -308,7 +328,10 @@ impl Wander {
         Wander {
             min_walk_time: f(v, "MinWalkTime", 2.0),
             max_walk_time: f(v, "MaxWalkTime", 4.0),
-            relax_heading_change: v.get("RelaxHeadingChange").and_then(Value::as_bool).unwrap_or(true),
+            relax_heading_change: v
+                .get("RelaxHeadingChange")
+                .and_then(Value::as_bool)
+                .unwrap_or(true),
             relative_speed: f(v, "RelativeSpeed", 0.5),
             stop_distance: f(v, "StopDistance", 0.5),
             tests_per_tick: f(v, "TestsPerTick", 1.0) as i32,
@@ -345,17 +368,27 @@ impl Wander {
     fn restart(&mut self, cx: &mut Cx) {
         self.state = State::Searching;
         self.escape = false;
-        self.walk_time = rand_range(cx.rng, self.min_walk_time, self.max_walk_time) / cx.speed_mult as f64;
+        self.walk_time =
+            rand_range(cx.rng, self.min_walk_time, self.max_walk_time) / cx.speed_mult as f64;
         self.desired_walk_distance = self.relative_speed * cx.walk.maximum_speed() * self.walk_time;
         self.direction_index = 0;
-        self.angle_offset = if self.relax_heading_change { cx.rng.next() as f32 * SEGMENT } else { 0.0 };
+        self.angle_offset = if self.relax_heading_change {
+            cx.rng.next() as f32 * SEGMENT
+        } else {
+            0.0
+        };
         // Walking controllers are 2D: no height range; the draw is still
         // made.
         self.probe_dy = rand_range(cx.rng, -0.0, 0.0);
         self.walk_directions = self.pre_ordered;
         shuffle(&mut self.walk_directions, 0, self.inside_cone, cx.rng);
         if self.inside_cone < 31 {
-            shuffle(&mut self.walk_directions, self.inside_cone, DIRECTIONS, cx.rng);
+            shuffle(
+                &mut self.walk_directions,
+                self.inside_cone,
+                DIRECTIONS,
+                cx.rng,
+            );
         }
         self.walk_distances = [0.0; DIRECTIONS];
     }
@@ -405,7 +438,13 @@ impl Wander {
         }
         // The official ray-circle picks its plane by "up has no x": with
         // up = (0, 1, 0) that is the y/z plane, not x/z (kept as is).
-        let t = ray_circle(from[1] - reference[1], from[2] - reference[2], to[1] - from[1], to[2] - from[2], radius);
+        let t = ray_circle(
+            from[1] - reference[1],
+            from[2] - reference[2],
+            to[1] - from[1],
+            to[2] - from[2],
+            radius,
+        );
         dist * t.max(0.0)
     }
 
@@ -413,12 +452,20 @@ impl Wander {
         let dir = self.walk_directions[index];
         let heading = self.to_angle(cx, dir);
         self.target_for(cx, heading, self.desired_walk_distance);
-        let constrained = self.constrain(cx, self.probe_position, self.target, self.desired_walk_distance);
+        let constrained = self.constrain(
+            cx,
+            self.probe_position,
+            self.target,
+            self.desired_walk_distance,
+        );
         if constrained < 1.0e-5 {
             return false;
         }
         if constrained < self.desired_walk_distance {
-            self.probe_direction = mul(self.probe_direction, constrained / self.desired_walk_distance);
+            self.probe_direction = mul(
+                self.probe_direction,
+                constrained / self.desired_walk_distance,
+            );
         }
         let mut cons = self.constraints;
         if self.escaping_now {
@@ -495,7 +542,10 @@ impl Wander {
         } else if self.escape && !escape {
             self.restart(cx);
         }
-        let in_progress = matches!(cx.walk.kind, Kind::Ascending | Kind::Descending | Kind::Dropping);
+        let in_progress = matches!(
+            cx.walk.kind,
+            Kind::Ascending | Kind::Descending | Kind::Dropping
+        );
         if in_progress {
             if self.state == State::Walking {
                 self.walk_time -= dt;
@@ -547,7 +597,8 @@ impl Wander {
         }
         if self.state == State::Walking {
             self.walk_time -= dt;
-            if !self.seek.compute(cx.walk.position, self.seek_select, out) || self.walk_time <= 0.0 {
+            if !self.seek.compute(cx.walk.position, self.seek_select, out) || self.walk_time <= 0.0
+            {
                 self.restart(cx);
             }
             cx.walk.relaxed = self.constraints;
@@ -604,8 +655,16 @@ fn ray_circle(sx: f64, sy: f64, dx: f64, dy: f64, r: f64) -> f64 {
 
 fn line_sphere_lerp(center: [f64; 3], radius: f64, p: [f64; 3], q: [f64; 3]) -> f64 {
     let sel = [1.0, 0.0, 1.0];
-    let t1 = [(q[0] - p[0]) * sel[0], (q[1] - p[1]) * sel[1], (q[2] - p[2]) * sel[2]];
-    let t2 = [(p[0] - center[0]) * sel[0], (p[1] - center[1]) * sel[1], (p[2] - center[2]) * sel[2]];
+    let t1 = [
+        (q[0] - p[0]) * sel[0],
+        (q[1] - p[1]) * sel[1],
+        (q[2] - p[2]) * sel[2],
+    ];
+    let t2 = [
+        (p[0] - center[0]) * sel[0],
+        (p[1] - center[1]) * sel[1],
+        (p[2] - center[2]) * sel[2],
+    ];
     let dot = |a: [f64; 3], b: [f64; 3]| a[0] * b[0] + a[1] * b[1] + a[2] * b[2];
     let a = dot(t1, t1);
     let b = 2.0 * dot(t1, t2);

@@ -14,10 +14,10 @@
 //! ```
 
 mod account;
+mod brain;
 mod cache;
 mod chains;
 mod changes;
-mod brain;
 mod chunk;
 mod collision;
 mod commands;

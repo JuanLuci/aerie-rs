@@ -51,9 +51,14 @@ enum States {
     Role,
     /// A component's local machine, and the caller's states its imports map
     /// to (alias → (main, sub)).
-    Component { id: String, imports: HashMap<String, (String, String)> },
+    Component {
+        id: String,
+        imports: HashMap<String, (String, String)>,
+    },
     /// A component without local states (its imports still map).
-    Plain { imports: HashMap<String, (String, String)> },
+    Plain {
+        imports: HashMap<String, (String, String)>,
+    },
 }
 
 struct Ctx<'a> {
@@ -137,7 +142,11 @@ fn evaluate(v: &Value, scope: &Scope) -> Option<Result<EV, Value>> {
             }
             return Some(Err(json!({"$Compute": e, "$Scope": sc})));
         }
-        return Some(parsed.eval(&scope.values, &mut NoRandom).map_err(|_| Value::Null));
+        return Some(
+            parsed
+                .eval(&scope.values, &mut NoRandom)
+                .map_err(|_| Value::Null),
+        );
     }
     if v.is_object() {
         return None;
@@ -154,7 +163,11 @@ fn state(f: &Frame, s: &str) -> Value {
     match &f.states {
         States::Component { id, .. } => json!({"Local": id, "Sub": sub.unwrap_or(main)}),
         _ => {
-            let main = if main.is_empty() { f.parent_state().unwrap_or("") } else { main };
+            let main = if main.is_empty() {
+                f.parent_state().unwrap_or("")
+            } else {
+                main
+            };
             json!({"Main": main, "Sub": sub.unwrap_or(DEFAULT_SUB), "DefaultSub": sub.is_none()})
         }
     }
@@ -182,7 +195,8 @@ impl Ctx<'_> {
         let name = match obj.get("Reference").map(|r| evaluate(r, &f.scope)) {
             Some(Some(Ok(EV::Str(Some(s))))) => s,
             _ => {
-                self.errors.push(format!("bad reference {:?}", obj.get("Reference")));
+                self.errors
+                    .push(format!("bad reference {:?}", obj.get("Reference")));
                 return Value::Null;
             }
         };
@@ -210,7 +224,9 @@ impl Ctx<'_> {
                     }
                     "_InterfaceParameters" => {
                         let interface = file.get("Interface").and_then(Value::as_str);
-                        if let Some(block) = interface.and_then(|i| v.get(i)).and_then(Value::as_object) {
+                        if let Some(block) =
+                            interface.and_then(|i| v.get(i)).and_then(Value::as_object)
+                        {
                             for (pk, pv) in block {
                                 set_param(&mut scope, pk, pv, &f.scope);
                             }
@@ -222,8 +238,9 @@ impl Ctx<'_> {
             }
         }
         if exports.len() != import_names.len() && !import_names.is_empty() {
-            self.errors
-                .push(format!("{name}: exported states do not match imported states"));
+            self.errors.push(format!(
+                "{name}: exported states do not match imported states"
+            ));
         }
         let imports: HashMap<String, (String, String)> =
             import_names.into_iter().zip(exports).collect();
@@ -245,7 +262,9 @@ impl Ctx<'_> {
         };
         let content = file.get("Content").cloned().unwrap_or(Value::Null);
         let mut out = self.expand(&content, &mut inner);
-        if let (Some(d), States::Component { id, .. }, Value::Object(o)) = (local, &inner.states, &mut out) {
+        if let (Some(d), States::Component { id, .. }, Value::Object(o)) =
+            (local, &inner.states, &mut out)
+        {
             o.insert(
                 "$Component".into(),
                 json!({
@@ -339,7 +358,8 @@ impl Ctx<'_> {
                     match imports(f).and_then(|i| i.get(alias)) {
                         Some((m, s)) => json!({"Main": m, "Sub": s}),
                         None => {
-                            self.errors.push(format!("ParentState {alias} is not imported"));
+                            self.errors
+                                .push(format!("ParentState {alias} is not imported"));
                             Value::Null
                         }
                     }
@@ -357,9 +377,17 @@ impl Ctx<'_> {
 fn is_instruction(o: &Map<String, Value>) -> bool {
     let ty = o.get("Type").and_then(Value::as_str);
     (ty.is_none() || ty == Some("Random"))
-        && ["Sensor", "Instructions", "Actions", "BodyMotion", "HeadMotion", "Continue", "TreeMode"]
-            .iter()
-            .any(|k| o.contains_key(*k))
+        && [
+            "Sensor",
+            "Instructions",
+            "Actions",
+            "BodyMotion",
+            "HeadMotion",
+            "Continue",
+            "TreeMode",
+        ]
+        .iter()
+        .any(|k| o.contains_key(*k))
 }
 
 fn set_param(scope: &mut Scope, k: &str, v: &Value, caller: &Scope) {
@@ -476,16 +504,28 @@ mod tests {
         assert!(errors.is_empty(), "{errors:?}");
         assert_eq!(r["MotionControllerList"][0]["MaxWalkSpeed"], 5.0);
         let idle = &r["Instructions"][0];
-        assert_eq!(idle["Sensor"]["State"], json!({"Main": "Idle", "Sub": "Default", "DefaultSub": true}));
+        assert_eq!(
+            idle["Sensor"]["State"],
+            json!({"Main": "Idle", "Sub": "Default", "DefaultSub": true})
+        );
         assert_eq!(
             idle["Instructions"][0]["Actions"][0]["State"],
             json!({"Main": "Idle", "Sub": "Busy", "DefaultSub": false})
         );
         let comp = &idle["Instructions"][1];
-        assert_eq!(comp["Sensor"]["State"], json!({"Local": "c1", "Sub": "Wait"}));
+        assert_eq!(
+            comp["Sensor"]["State"],
+            json!({"Local": "c1", "Sub": "Wait"})
+        );
         assert_eq!(comp["Actions"][0]["Delay"][0], 14.0);
-        assert_eq!(comp["Actions"][0]["Delay"][1]["$Compute"], "randomInRange(1, R)");
-        assert_eq!(comp["Actions"][1]["State"], json!({"Main": "Alert", "Sub": "Default"}));
+        assert_eq!(
+            comp["Actions"][0]["Delay"][1]["$Compute"],
+            "randomInRange(1, R)"
+        );
+        assert_eq!(
+            comp["Actions"][1]["State"],
+            json!({"Main": "Alert", "Sub": "Default"})
+        );
         assert_eq!(comp["$Component"]["DefaultState"], "Wait");
         // The disabled instruction is gone.
         assert_eq!(r["Instructions"].as_array().unwrap().len(), 1);

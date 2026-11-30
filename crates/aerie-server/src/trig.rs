@@ -85,13 +85,25 @@ pub fn atan2(mut y: f32, mut x: f32) -> f32 {
             };
         }
         y = -y;
-        return if y > x { atan_at(x / y) - HALF_PI } else { -atan_at(y / x) };
+        return if y > x {
+            atan_at(x / y) - HALF_PI
+        } else {
+            -atan_at(y / x)
+        };
     }
     if x < 0.0 {
         x = -x;
-        return if y > x { atan_at(x / y) + HALF_PI } else { -atan_at(y / x) + PI };
+        return if y > x {
+            atan_at(x / y) + HALF_PI
+        } else {
+            -atan_at(y / x) + PI
+        };
     }
-    if y > x { -atan_at(x / y) + HALF_PI } else { atan_at(y / x) }
+    if y > x {
+        -atan_at(x / y) + HALF_PI
+    } else {
+        atan_at(y / x)
+    }
 }
 
 /// The heading (yaw) that faces along (x, z).
