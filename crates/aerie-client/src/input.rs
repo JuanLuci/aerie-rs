@@ -39,6 +39,9 @@ pub struct Controls {
     pub moved: bool,
     /// Set once a touch has been seen: the controls are drawn then.
     pub touch_seen: bool,
+    /// Where the window is not safe to draw (left, top, right, bottom, pixels): the buttons keep
+    /// clear of it.
+    pub insets: [f32; 4],
 }
 
 impl Controls {
@@ -52,6 +55,7 @@ impl Controls {
             fingers: HashMap::new(),
             moved: false,
             touch_seen: false,
+            insets: [0.0; 4],
         }
     }
 
@@ -87,8 +91,8 @@ impl Controls {
             0 => {
                 let (bw, bh) = (size.1 * 0.16, size.1 * 0.16);
                 let in_btn = |i: f32| {
-                    let x0 = size.0 - bw * 1.4;
-                    let y0 = size.1 - bh * (1.5 + i * 1.3);
+                    let x0 = size.0 - self.insets[2] - bw * 1.4;
+                    let y0 = size.1 - self.insets[3] - bh * (1.5 + i * 1.3);
                     at.0 >= x0 && at.0 <= x0 + bw && at.1 >= y0 && at.1 <= y0 + bh
                 };
                 let role = if in_btn(0.0) {
@@ -181,8 +185,8 @@ impl Controls {
         };
         let (bw, bh) = (size.1 * 0.16, size.1 * 0.16);
         for (i, up) in [(0.0f32, false), (1.0, true)] {
-            let x0 = size.0 - bw * 1.4;
-            let y0 = size.1 - bh * (1.5 + i * 1.3);
+            let x0 = size.0 - self.insets[2] - bw * 1.4;
+            let y0 = size.1 - self.insets[3] - bh * (1.5 + i * 1.3);
             let (a, b, c, d) = ((x0, y0), (x0 + bw, y0), (x0 + bw, y0 + bh), (x0, y0 + bh));
             push(&mut out, &[a, b, c, a, c, d], [1.0, 1.0, 1.0, 0.18]);
             // An arrow up or down.

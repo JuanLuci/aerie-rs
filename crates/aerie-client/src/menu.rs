@@ -11,7 +11,7 @@ use crate::ui::{Face, Look, Rect, Style, Ui};
 
 /// The port of an address typed without one.
 pub const DEFAULT_PORT: u16 = 5540;
-const MAX_ADDRESS: usize = 80;
+pub const MAX_ADDRESS: usize = 80;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Screen {
@@ -30,13 +30,13 @@ pub enum Action {
     OpenLink(String),
     /// Put this text on the clipboard.
     CopyCode(String),
+    /// The address field was tapped: bring up the keyboard on it.
+    EditAddress,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 enum Hit {
-    Key(char),
-    Delete,
-    Clear,
+    Field,
     Join,
     Retry,
     OpenLink,
@@ -70,8 +70,18 @@ pub struct Menu {
     unpacking: bool,
     pub address: String,
     pub error: Option<String>,
-    /// Draw the on-screen keys (a touch screen has been seen).
+    /// A touch screen has been seen: the field is edited with the system keyboard.
     pub touch: bool,
+    /// The cursor in the address, in characters (the address is ASCII).
+    pub cursor: usize,
+    /// The system keyboard is up on the address.
+    pub editing: bool,
+    /// Numbers the menu's own changes to the address, for the keyboard's editor.
+    pub generation: i32,
+    /// Where the window is not safe to draw (left, top, right, bottom, in pixels).
+    pub insets: [f32; 4],
+    /// A line kept at the bottom of every screen (the last start was cut short).
+    pub notice: Option<String>,
     hits: Vec<(Rect, Hit)>,
     opened: Instant,
 }
@@ -93,6 +103,11 @@ impl Menu {
             address: String::new(),
             error: None,
             touch: cfg!(target_os = "android"),
+            cursor: 0,
+            editing: false,
+            generation: 0,
+            insets: [0.0; 4],
+            notice: None,
             hits: Vec::new(),
             opened: Instant::now(),
         }
@@ -144,25 +159,66 @@ impl Menu {
 
     /// Starts the steps again (after a failure); a download resumes.
     pub fn restart(&mut self) {
-        let (address, touch, can_copy) =
-            (std::mem::take(&mut self.address), self.touch, self.can_copy);
+        let (address, touch, can_copy, notice) = (
+            std::mem::take(&mut self.address),
+            self.touch,
+            self.can_copy,
+            self.notice.take(),
+        );
         *self = Self::new(Screen::SignIn);
+        self.cursor = address.chars().count();
         self.address = address;
         self.touch = touch;
         self.can_copy = can_copy;
+        self.notice = notice;
         self.status = "Starting...".into();
     }
 
     pub fn type_char(&mut self, c: char) {
-        let ok = c.is_ascii_alphanumeric() || matches!(c, '.' | ':' | '-' | '_' | '[' | ']');
-        if self.screen == Screen::Server && ok && self.address.len() < MAX_ADDRESS {
-            self.address.push(c.to_ascii_lowercase());
+        if self.screen == Screen::Server && allowed(c) && self.address.len() < MAX_ADDRESS {
+            self.cursor = self.cursor.min(self.address.len());
+            self.address.insert(self.cursor, c.to_ascii_lowercase());
+            self.cursor += 1;
             self.error = None;
         }
     }
 
     pub fn backspace(&mut self) {
-        self.address.pop();
+        self.cursor = self.cursor.min(self.address.len());
+        if self.cursor > 0 {
+            self.cursor -= 1;
+            self.address.remove(self.cursor);
+        }
+    }
+
+    /// The keyboard's editor says the field is now `text` with the cursor at `cursor`
+    /// (characters). Only what an address has is taken. Returns true when what is kept differs
+    /// from what was said, so the editor has to be told (`platform::update_text`).
+    pub fn set_address(&mut self, text: &str, cursor: usize) -> bool {
+        if self.screen != Screen::Server {
+            return false;
+        }
+        let before: Vec<char> = text.chars().collect();
+        let mut kept = String::new();
+        let mut at = 0;
+        for (i, c) in before.iter().enumerate() {
+            if i == cursor {
+                at = kept.len();
+            }
+            if allowed(*c) && kept.len() < MAX_ADDRESS {
+                kept.push(c.to_ascii_lowercase());
+            }
+        }
+        if cursor >= before.len() {
+            at = kept.len();
+        }
+        let changed = kept != text || at != cursor;
+        if kept != self.address {
+            self.error = None;
+        }
+        self.address = kept;
+        self.cursor = at;
+        changed
     }
 
     pub fn enter(&mut self) -> Option<Action> {
@@ -179,21 +235,24 @@ impl Menu {
     pub fn press(&mut self, p: (f32, f32)) -> Option<Action> {
         let hit = self.hits.iter().find(|(r, _)| r.contains(p))?.1.clone();
         match hit {
-            Hit::Key(c) => self.type_char(c),
-            Hit::Delete => self.backspace(),
-            Hit::Clear => self.address.clear(),
-            Hit::Join => return self.enter(),
-            Hit::Retry => return Some(Action::Retry),
-            Hit::OpenLink => {
-                let link = self.code.as_ref()?.open_link.clone();
-                return Some(Action::OpenLink(link));
-            }
-            Hit::CopyCode => {
-                let code = self.code.as_ref()?.code.clone();
-                return Some(Action::CopyCode(code));
-            }
+            Hit::Field => Some(Action::EditAddress),
+            Hit::Join => self.enter(),
+            Hit::Retry => Some(Action::Retry),
+            Hit::OpenLink => Some(Action::OpenLink(self.code.as_ref()?.open_link.clone())),
+            Hit::CopyCode => Some(Action::CopyCode(self.code.as_ref()?.code.clone())),
         }
-        None
+    }
+
+    /// The address as the keyboard's editor holds it.
+    pub fn field(&self) -> platform::TextField<'_> {
+        platform::TextField {
+            text: &self.address,
+            cursor: self.cursor.min(self.address.len()),
+            anchor: self.cursor.min(self.address.len()),
+            max: MAX_ADDRESS,
+            suggest: false,
+            generation: self.generation,
+        }
     }
 
     /// Says something short on the sign-in screen (it fades after a while).
@@ -201,26 +260,19 @@ impl Menu {
         self.note = Some((text.into(), Instant::now() + Duration::from_secs(4)));
     }
 
-    /// Puts text in the address field (a system keyboard, a paste): what an
-    /// address cannot hold is dropped.
-    #[allow(dead_code)] // the system keyboard (#117) feeds text in here
-    pub fn insert_text(&mut self, text: &str) {
-        for c in text.chars() {
-            self.type_char(c);
-        }
-    }
-
     /// Lays out and draws the screen for a window of `size` pixels, and
     /// remembers what a tap lands on.
     pub fn draw(&mut self, size: (f32, f32)) -> Vec<UiVertex> {
         let mut ui: Ui<Hit> = Ui::new(size, false);
         ui.backdrop();
+        // The content stays in the safe area (clear of the cutout, the bars and the keyboard).
+        ui.set_insets(self.insets);
+        let safe = ui.safe();
         let (x0, cw) = ui.column();
         let cx = x0 + cw / 2.0;
-        let (_, h) = ui.size_dp();
-        let mut y = space::XL;
+        let mut y = safe.y + space::XL;
         // A short screen (a phone with the keyboard up) gets a smaller name.
-        let name = if h < 400.0 {
+        let name = if safe.h < 400.0 {
             size::HEADING
         } else {
             size::DISPLAY
@@ -233,6 +285,14 @@ impl Menu {
             Screen::Download => self.download(&mut ui, y),
             Screen::Server => self.server(&mut ui, y),
             Screen::Failed => self.failed(&mut ui, y),
+        }
+        if let Some(n) = self.notice.clone() {
+            let st = Style::new(Face::Regular, size::CAPTION, ui.c.warn);
+            let lines = ui.wrap(st, cw, &n);
+            let at = safe.y + safe.h - space::L - lines.len() as f32 * ui.line_h(st);
+            for (i, l) in lines.iter().enumerate() {
+                ui.text_centered(cx, at + i as f32 * ui.line_h(st), st, l);
+            }
         }
         let (verts, hits) = ui.finish();
         self.hits = hits;
@@ -426,13 +486,17 @@ impl Menu {
         // The field and the Join button side by side.
         let join_w = 96.0;
         let field_w = cw - join_w - space::S;
-        let caret = (self.opened.elapsed().as_millis() / 500) % 2 == 0;
+        let blink = (self.opened.elapsed().as_millis() / 500) % 2 == 0;
+        let field = Rect::new(x0, y, field_w, control::FIELD);
+        let cursor = self.cursor.min(self.address.len());
         ui.field(
-            Rect::new(x0, y, field_w, control::FIELD),
+            field,
             &self.address,
             "host:port",
-            caret,
+            cursor,
+            (self.editing || !self.touch) && blink,
         );
+        ui.hit(field, Hit::Field);
         let ready = !self.address.trim().is_empty();
         ui.button(
             Rect::new(x0 + field_w + space::S, y, join_w, control::FIELD),
@@ -443,56 +507,20 @@ impl Menu {
         );
         y += control::FIELD + space::M;
         if let Some(e) = self.error.clone() {
-            y = Self::lines(ui, y, &e, size::BODY, ui.c.danger);
-        } else if !self.touch {
-            y = Self::lines(
+            Self::lines(ui, y, &e, size::BODY, ui.c.danger);
+        } else {
+            let how = if self.touch {
+                "Tap the field to type the address."
+            } else {
+                "Type the address and press Enter."
+            };
+            Self::lines(
                 ui,
                 y,
-                &format!(
-                    "Type the address and press Enter. Without a port, {DEFAULT_PORT} is used."
-                ),
+                &format!("{how} Without a port, {DEFAULT_PORT} is used."),
                 size::CAPTION,
                 ui.c.muted,
             );
-        }
-        if self.touch {
-            self.keys(ui, y + space::S);
-        }
-    }
-
-    /// Letters, digits and the few signs an address has, as touch keys.
-    fn keys(&mut self, ui: &mut Ui<Hit>, y: f32) {
-        let rows: [&str; 4] = ["1234567890", "qwertyuiop", "asdfghjkl-", "zxcvbnm.:_"];
-        let (x0, cw) = ui.column();
-        let (_, h) = ui.size_dp();
-        let gap = space::XS + 2.0;
-        let kw = (cw - 9.0 * gap) / 10.0;
-        let kh = ((h - y - space::L) / 5.0 - gap).clamp(30.0, control::KEY + 8.0);
-        for (r, row) in rows.iter().enumerate() {
-            for (i, ch) in row.chars().enumerate() {
-                let rect = Rect::new(
-                    x0 + i as f32 * (kw + gap),
-                    y + r as f32 * (kh + gap),
-                    kw,
-                    kh,
-                );
-                ui.button(
-                    rect,
-                    &ch.to_string(),
-                    Look::Secondary,
-                    size::LABEL,
-                    Hit::Key(ch),
-                );
-            }
-        }
-        let r = y + 4.0 * (kh + gap);
-        let bw = (cw - gap) / 2.0;
-        for (i, (label, hit)) in [("Clear", Hit::Clear), ("Delete", Hit::Delete)]
-            .into_iter()
-            .enumerate()
-        {
-            let rect = Rect::new(x0 + i as f32 * (bw + gap), r, bw, kh);
-            ui.button(rect, label, Look::Secondary, size::BODY, hit);
         }
     }
 
@@ -511,6 +539,11 @@ impl Menu {
             Hit::Retry,
         );
     }
+}
+
+/// The characters an address has.
+fn allowed(c: char) -> bool {
+    c.is_ascii_alphanumeric() || matches!(c, '.' | ':' | '-' | '_' | '[' | ']')
 }
 
 /// `host` or `host:port` as the connection wants it: the default port added
@@ -562,6 +595,39 @@ mod tests {
     }
 
     #[test]
+    fn the_keyboards_edits_keep_only_what_an_address_has() {
+        let mut m = Menu::new(Screen::Server);
+        // "Pl ay.org" typed with the cursor at the end: the space goes, the cursor follows.
+        assert!(m.set_address("Pl ay.org", 9));
+        assert_eq!(m.address, "play.org");
+        assert_eq!(m.cursor, 8);
+        // A clean edit in the middle changes nothing for the editor.
+        assert!(!m.set_address("play.org", 4));
+        assert_eq!(m.cursor, 4);
+        m.type_char('x');
+        assert_eq!(m.address, "playx.org");
+        m.backspace();
+        m.backspace();
+        assert_eq!(m.address, "pla.org");
+        assert_eq!(m.cursor, 3);
+        let mut other = Menu::new(Screen::SignIn);
+        assert!(!other.set_address("abc", 3));
+        assert!(other.address.is_empty());
+    }
+
+    #[test]
+    fn the_content_keeps_inside_the_safe_area() {
+        let mut m = Menu::new(Screen::Server);
+        m.insets = [200.0, 50.0, 100.0, 30.0];
+        m.draw((1920.0, 1080.0));
+        for (r, _) in &m.hits {
+            assert!(r.x >= 200.0 && r.x + r.w <= 1920.0 - 100.0, "{r:?}");
+            assert!(r.y >= 50.0 && r.y + r.h <= 1080.0 - 30.0, "{r:?}");
+        }
+        assert!(!m.hits.is_empty());
+    }
+
+    #[test]
     fn the_sign_in_buttons_open_the_filled_in_page_and_copy_the_code() {
         let mut m = Menu::new(Screen::SignIn);
         m.can_copy = true;
@@ -595,7 +661,7 @@ mod tests {
     }
 
     #[test]
-    fn follows_the_worker_and_taps_land_on_keys() {
+    fn follows_the_worker_and_taps_land_on_the_field() {
         let mut m = Menu::new(Screen::SignIn);
         m.apply(Setup::Code {
             code: "ABCD".into(),
@@ -617,10 +683,11 @@ mod tests {
         let (r, _) = m
             .hits
             .iter()
-            .find(|(_, h)| *h == Hit::Key('q'))
+            .find(|(_, h)| *h == Hit::Field)
             .unwrap()
             .clone();
-        assert_eq!(m.press((r.x + 1.0, r.y + 1.0)), None);
+        assert_eq!(m.press((r.x + 1.0, r.y + 1.0)), Some(Action::EditAddress));
+        m.type_char('q');
         assert_eq!(m.address, "q");
         let (j, _) = m
             .hits

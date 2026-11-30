@@ -84,7 +84,6 @@ pub mod radius {
 pub mod control {
     pub const BUTTON: f32 = 48.0;
     pub const FIELD: f32 = 52.0;
-    pub const KEY: f32 = 40.0;
     pub const BAR: f32 = 10.0;
 }
 

@@ -143,6 +143,8 @@ pub struct Ui<H> {
     scale: f32,
     verts: Vec<UiVertex>,
     hits: Vec<(Rect, H)>,
+    /// The part of the screen content may use, dp.
+    safe: Rect,
     res: Option<MutexGuard<'static, Option<Res>>>,
     pub c: Colors,
 }
@@ -157,9 +159,28 @@ impl<H> Ui<H> {
             scale: scale_for(size),
             verts: Vec::new(),
             hits: Vec::new(),
+            safe: Rect::new(0.0, 0.0, size.0 / scale_for(size), size.1 / scale_for(size)),
             res: if dry { None } else { Some(res()) },
             c: colors(),
         }
+    }
+
+    /// Keeps content clear of `insets` (left, top, right, bottom, pixels): the
+    /// cutout, the bars, the keyboard. The backdrop still fills the window.
+    pub fn set_insets(&mut self, insets: [f32; 4]) {
+        let (w, h) = self.size_dp();
+        let [l, t, r, b] = insets.map(|v| v / self.scale);
+        self.safe = Rect::new(l, t, (w - l - r).max(1.0), (h - t - b).max(1.0));
+    }
+
+    /// The safe area, dp.
+    pub fn safe(&self) -> Rect {
+        self.safe
+    }
+
+    /// Lines of `s` no wider than `max_w` dp.
+    pub fn wrap(&self, style: Style, max_w: f32, s: &str) -> Vec<String> {
+        font::wrap(style.face, style.size * self.scale, s, max_w * self.scale)
     }
 
     /// The screen in dp.
@@ -177,9 +198,12 @@ impl<H> Ui<H> {
     /// The centred column most screens put their content in: its left edge
     /// and width, dp.
     pub fn column(&self) -> (f32, f32) {
-        let w = self.size_dp().0;
-        let cw = (w - 2.0 * space::XL).min(theme::COLUMN).max(120.0);
-        ((w - cw) / 2.0, cw)
+        let s = self.safe;
+        let cw = (s.w - 2.0 * space::XL)
+            .min(theme::COLUMN)
+            .max(120.0)
+            .min(s.w);
+        (s.x + (s.w - cw) / 2.0, cw)
     }
 
     // ---- shapes ----
@@ -409,9 +433,10 @@ impl<H> Ui<H> {
         self.hit(r, hit);
     }
 
-    /// A text field: what was typed (its end stays in view) or the hint, and
-    /// the caret when `caret` is true.
-    pub fn field(&mut self, r: Rect, text: &str, hint: &str, caret: bool) {
+    /// A text field: what was typed or the hint, with the caret after the
+    /// first `cursor` characters when `caret` is true. The part around the
+    /// cursor stays in view.
+    pub fn field(&mut self, r: Rect, text: &str, hint: &str, cursor: usize, caret: bool) {
         self.rounded(r, radius::CONTROL, self.c.plate_soft);
         self.border(
             r,
@@ -422,7 +447,9 @@ impl<H> Ui<H> {
         let pad = space::L;
         let style = Style::new(Face::Regular, size::LABEL, self.c.ink);
         let ty = r.y + (r.h - self.line_h(style)) / 2.0;
-        let room = r.w - 2.0 * pad - 2.0;
+        let room = (r.w - 2.0 * pad - 2.0) * self.scale;
+        let px = style.size * self.scale;
+        let caret_h = self.line_h(style) - 4.0;
         if text.is_empty() {
             let hint_style = Style {
                 color: self.c.muted,
@@ -430,20 +457,30 @@ impl<H> Ui<H> {
             };
             self.text(r.x + pad, ty, hint_style, hint);
             if caret {
-                self.fill(
-                    Rect::new(r.x + pad, ty + 2.0, 1.5, self.line_h(style) - 4.0),
-                    self.c.ink,
-                );
+                self.fill(Rect::new(r.x + pad, ty + 2.0, 1.5, caret_h), self.c.ink);
             }
             return;
         }
-        let shown = font::tail(style.face, style.size * self.scale, text, room * self.scale);
-        let w = self.text(r.x + pad, ty, style, shown);
+        let at = text
+            .char_indices()
+            .nth(cursor)
+            .map_or(text.len(), |(i, _)| i);
+        let (head, rest) = text.split_at(at);
+        let head = font::tail(style.face, px, head, room);
+        // As much of what follows the cursor as fits beside the head.
+        let left = room - font::width(style.face, px, head);
+        let mut tail_end = 0;
+        for (i, c) in rest.char_indices() {
+            if font::width(style.face, px, &rest[..i + c.len_utf8()]) > left {
+                break;
+            }
+            tail_end = i + c.len_utf8();
+        }
+        let x = r.x + pad;
+        let w = self.text(x, ty, style, head);
+        self.text(x + w, ty, style, &rest[..tail_end]);
         if caret {
-            self.fill(
-                Rect::new(r.x + pad + w + 1.0, ty + 2.0, 1.5, self.line_h(style) - 4.0),
-                self.c.ink,
-            );
+            self.fill(Rect::new(x + w + 1.0, ty + 2.0, 1.5, caret_h), self.c.ink);
         }
     }
 

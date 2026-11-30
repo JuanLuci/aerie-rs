@@ -1,9 +1,12 @@
 //! Aerie's client: a wgpu renderer for Android and desktop that joins a
 //! server and draws the terrain around the camera.
 
+#[cfg(target_os = "android")]
+mod android;
 mod app;
 mod blocks;
 mod config;
+mod device;
 mod gfx;
 mod input;
 mod menu;
@@ -33,11 +36,15 @@ pub fn run(cfg: Config) -> Result<()> {
 #[unsafe(no_mangle)]
 fn android_main(app: winit::platform::android::activity::AndroidApp) {
     use winit::platform::android::EventLoopBuilderExtAndroid;
+    // The event loop is made once in a process: a second start ends it (device.rs).
+    device::begin(&app);
     android_logger::init_once(
         android_logger::Config::default()
             .with_max_level(log::LevelFilter::Info)
             .with_tag("aerie"),
     );
+    // The Java side's activity: the browser, the clipboard, the keyboard and the service go through it.
+    platform::set_activity(app.activity_as_ptr());
     // Public to the person (Android/data/<app>/files): the args file, and an Assets.zip put by hand.
     let dir = app.external_data_path();
     let args: Vec<String> = dir
@@ -71,4 +78,6 @@ fn android_main(app: winit::platform::android::activity::AndroidApp) {
     if let Err(e) = r {
         log::error!("{e:#}");
     }
+    // Android may start a new activity in this process; the event loop cannot be made again.
+    device::finish_and_exit();
 }
