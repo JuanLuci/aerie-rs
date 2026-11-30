@@ -263,6 +263,21 @@ When the prefab follows the ground, the anchor row is the ground height
 there and each column moves by the ground height under it minus that at
 the anchor.
 
+A block holding a prefab spawner (`components.Components.PrefabSpawner`:
+`PrefabPath`, `FitHeightmap`, `InheritHeightCondition`, `PrefabWeights`)
+spawns another prefab where it stands, after the whole prefab is pasted:
+the spawner block becomes air, the spawned prefab turns by the parent's
+turn plus the block's own yaw, and moves with the ground when the parent
+follows it. When the key names several files, a random draw picks one
+(weighted by name when weights are given, else evenly), from a generator
+seeded once per top-level paste, so the order of the spawners matters.
+That order is the order in which the official server's prefab reader
+stores its columns: an open-addressing integer hash table (golden-ratio
+mixing, linear probing, load 0.75, doubled when full, iterated from the
+last slot down) filled with the block columns in the order of a first such
+table, then the columns holding only entities; within a column, upwards.
+Spawning goes at most 10 deep.
+
 ## In Aerie
 
 `crates/aerie-server/src/worldgen/`:
@@ -317,8 +332,8 @@ In the order they will be done, each compared block for block:
    shapes, biome masks and entries in another zone's folder (these types are
    skipped for now, about 94 of 229), and the prefabs caves place
    (stalactites, crystals, ores in some caves).
-2. Prefab placement: prefabs that spawn other prefabs and blocks placed
-   by chance; the surface prefabs of the biomes (patterns, heights, base
+2. Prefab placement: blocks placed by chance (no prefab uses them yet);
+   the surface prefabs of the biomes (patterns, heights, base
    checks, priorities between categories), the unique prefabs (the spawn),
    and the prefab-piece caves.
    Prefabs (trees, rocks, ruins) and unique prefabs (the spawn); spawn
@@ -378,3 +393,9 @@ pastes (30 chunks of seed −4084405 after block population, 4 prefabs each
 picked at random among 378 that spawn no other prefab, random positions
 around and across the chunk edges, all four turns, following the ground or
 not) give every cell equal to the official paste.
+
+Prefabs that spawn prefabs: 60 pastes (30 chunks of seed −4084405, 2
+each, picked at random among prefabs holding spawner blocks: cave nodes,
+dungeon rooms, ruins; random positions, turns, ground following) give
+every cell equal to the official paste; they changed up to all 1,024
+columns of a chunk.

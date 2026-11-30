@@ -29,7 +29,7 @@ pub use zones::{Column, Generator, Mix, Seeded};
 pub struct World {
     pub wg: Generator,
     pub seeded: Seeded,
-    pub prefabs: prefabs::Store,
+    pub prefabs: std::rc::Rc<prefabs::Store>,
     columns: HashMap<(i32, i32), Column>,
 }
 
@@ -45,7 +45,7 @@ impl World {
         let src = load::Source::open(assets)?;
         let wg = Generator::read(&src)?;
         let seeded = wg.seeded(seed as i32);
-        let prefabs = prefabs::Store::open(assets)?;
+        let prefabs = std::rc::Rc::new(prefabs::Store::open(assets)?);
         Ok(World {
             wg,
             seeded,
@@ -446,16 +446,18 @@ pub fn cli(args: &[String]) -> Result<()> {
                     .next()
                     .ok_or_else(|| anyhow::anyhow!("no prefab {}", f[0]))?;
                 let p = w.prefabs.get(&path)?;
+                let store = w.prefabs.clone();
                 let how = prefabs::Paste {
                     at: [f[2].parse()?, f[3].parse()?, f[4].parse()?],
                     turn: prefabs::Turn::parse(f[1])?,
                     priority: 7,
                     fit: f[5] == "true",
                     mask: None,
+                    seed: 12345,
                 };
                 let wcell = std::cell::RefCell::new(&mut w);
                 let mut h = |x: i32, z: i32| wcell.borrow_mut().height(x, z).unwrap_or(0);
-                prefabs::paste(&p, &how, n[0], n[1], &mut c, &mut h);
+                prefabs::paste(&store, &p, &how, n[0], n[1], &mut c, &mut h)?;
             }
             for l in blocks::describe(&c) {
                 println!("{l}");
