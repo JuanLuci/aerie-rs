@@ -93,6 +93,20 @@ impl Cache {
         max: f64,
         mut accept: impl FnMut(u64) -> bool,
     ) -> Option<u64> {
+        let mut found = None;
+        self.scan(players, min, max, |id| {
+            let ok = accept(id);
+            if ok {
+                found = Some(id);
+            }
+            ok
+        });
+        found
+    }
+
+    /// Visits the cached entities in [min, max) nearest first until `visit`
+    /// returns `true`.
+    pub fn scan(&self, players: bool, min: f64, max: f64, mut visit: impl FnMut(u64) -> bool) {
         let list = if players { &self.players } else { &self.npcs };
         let min2 = (min * min) as i64 as f64;
         let max2 = (max * max) as i64 as f64;
@@ -100,20 +114,50 @@ impl Cache {
             if d2 < min2 {
                 continue;
             }
-            if d2 >= max2 {
-                return None;
-            }
-            if accept(id) {
-                return Some(id);
+            if d2 >= max2 || visit(id) {
+                return;
             }
         }
-        None
     }
 }
 
 pub fn dist2(a: [f64; 3], b: [f64; 3]) -> f64 {
     let (x, y, z) = (a[0] - b[0], a[1] - b[1], a[2] - b[2]);
     x * x + y * y + z * z
+}
+
+/// What an NPC feels about an entity (in the official order).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum Attitude {
+    Ignore,
+    Hostile,
+    Neutral,
+    Friendly,
+    Revered,
+}
+
+impl Attitude {
+    pub fn parse(s: &str) -> Option<Attitude> {
+        Some(match s.to_ascii_lowercase().as_str() {
+            "ignore" => Attitude::Ignore,
+            "hostile" => Attitude::Hostile,
+            "neutral" => Attitude::Neutral,
+            "friendly" => Attitude::Friendly,
+            "revered" => Attitude::Revered,
+            _ => return None,
+        })
+    }
+}
+
+/// What filters ask about the NPC's view of an entity.
+pub trait FilterCx {
+    fn sees(&mut self, s: &Seen) -> bool;
+    fn attitude(&mut self, s: &Seen) -> Attitude;
+}
+
+/// Sorts filters cheapest first (stable), as the official sensors do.
+pub fn prioritise(filters: &mut [Filter]) {
+    filters.sort_by_key(Filter::cost);
 }
 
 /// An entity filter of a sensor.
@@ -128,6 +172,8 @@ pub enum Filter {
     Flock(bool),
     /// Nothing opaque between the NPC's eyes and the target's.
     LineOfSight,
+    /// The NPC's attitude towards the target is one of these.
+    Attitude(Vec<Attitude>),
     /// A filter type not supported yet: never passes.
     Unsupported(String),
 }
@@ -150,9 +196,25 @@ impl Filter {
                 Some(f) => Filter::Not(Box::new(Filter::build(f, unsupported))),
                 None => Filter::Unsupported("Not".into()),
             },
-            "And" => Filter::And(list("Filters", unsupported)),
-            "Or" => Filter::Or(list("Filters", unsupported)),
+            "And" => {
+                let mut l = list("Filters", unsupported);
+                prioritise(&mut l);
+                Filter::And(l)
+            }
+            "Or" => {
+                let mut l = list("Filters", unsupported);
+                prioritise(&mut l);
+                Filter::Or(l)
+            }
             "LineOfSight" => Filter::LineOfSight,
+            "Attitude" => Filter::Attitude(
+                v.get("Attitudes")
+                    .and_then(|a| a.as_array())
+                    .into_iter()
+                    .flatten()
+                    .filter_map(|a| a.as_str().and_then(Attitude::parse))
+                    .collect(),
+            ),
             "MovementState" => Filter::MovementState(
                 v.get("State")
                     .and_then(|s| s.as_str())
@@ -174,13 +236,32 @@ impl Filter {
         }
     }
 
-    /// Whether `s` passes; `los` tells whether the NPC sees it.
-    pub fn passes(&self, s: &Seen, los: &mut dyn FnMut(&Seen) -> bool) -> bool {
+    /// The official cost order (cheap filters run first).
+    pub fn cost(&self) -> i32 {
         match self {
-            Filter::Not(f) => !f.passes(s, los),
-            Filter::And(l) => l.iter().all(|f| f.passes(s, los)),
-            Filter::Or(l) => l.iter().any(|f| f.passes(s, los)),
-            Filter::LineOfSight => los(s),
+            Filter::Not(f) => f.cost(),
+            Filter::And(l) | Filter::Or(l) => {
+                let mut c = 0.0f64;
+                for (i, f) in l.iter().enumerate() {
+                    c += f.cost() as f64 * (1.0 / 2f64.powi(i as i32));
+                }
+                c as i32
+            }
+            Filter::LineOfSight => 400,
+            Filter::Attitude(_) | Filter::MovementState(_) => 0,
+            Filter::Flock(_) => 100,
+            Filter::Unsupported(_) => 0,
+        }
+    }
+
+    /// Whether `s` passes.
+    pub fn passes(&self, s: &Seen, cx: &mut dyn FilterCx) -> bool {
+        match self {
+            Filter::Not(f) => !f.passes(s, cx),
+            Filter::And(l) => l.iter().all(|f| f.passes(s, cx)),
+            Filter::Or(l) => l.iter().any(|f| f.passes(s, cx)),
+            Filter::LineOfSight => cx.sees(s),
+            Filter::Attitude(list) => list.contains(&cx.attitude(s)),
             Filter::MovementState(state) => match state.as_str() {
                 "Crouching" => s.crouching,
                 _ => false,

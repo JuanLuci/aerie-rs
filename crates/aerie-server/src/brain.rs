@@ -13,7 +13,7 @@ use std::collections::HashMap;
 
 use serde_json::Value;
 
-use crate::sense::{Cache, Filter, Seen};
+use crate::sense::{Attitude, Cache, Filter, FilterCx, Seen};
 use crate::walk::Steering;
 
 /// A state reference: the role's (main, sub, any sub) or a component's
@@ -97,6 +97,11 @@ pub trait World {
     }
     fn eye_height(&self) -> f64 {
         0.0
+    }
+    /// The attitude the role's attitude group (or a shared spawn lineage)
+    /// gives towards `target`, if any (the role defaults apply otherwise).
+    fn attitude(&self, _group: Option<&str>, _target: &Seen) -> Option<Attitude> {
+        None
     }
     /// Whether nothing opaque lies between two points.
     fn line_of_sight(&self, _from: [f64; 3], _to: [f64; 3]) -> bool {
@@ -205,6 +210,14 @@ pub struct States {
     /// Line of sight results by entity, kept for about 0.1 s.
     pub los: HashMap<u64, bool>,
     pub los_ttl: f32,
+    /// Attitudes by entity, cleared every 0.1 s.
+    pub attitudes: HashMap<u64, Attitude>,
+    pub attitude_clear: f64,
+    /// Overridden attitudes by entity (attitude, seconds left).
+    pub attitude_overrides: HashMap<u64, (Attitude, f64)>,
+    pub attitude_group: Option<String>,
+    pub default_player_attitude: Option<Attitude>,
+    pub default_npc_attitude: Option<Attitude>,
     /// Instruction resets waiting for the next tick (names; empty = all).
     pending_reset: Vec<Vec<String>>,
 }
@@ -453,6 +466,8 @@ pub struct EntitySensor {
     ignored: Option<String>,
     include_dead: bool,
     filters: Vec<Filter>,
+    /// Attitude prioritiser: attitudes best first.
+    priority: Option<Vec<Attitude>>,
 }
 
 // ---- building ---------------------------------------------------------------
@@ -530,7 +545,27 @@ impl Builder<'_> {
                 None => SensorKind::Unsupported(self.note("sensor", "State (bad state)")),
             },
             "Mob" | "Player" => {
-                let filters = self.filters(v);
+                let mut filters = self.filters(v);
+                let priority = match v.get("Prioritiser") {
+                    Some(p) if p.get("Type").and_then(Value::as_str) == Some("Attitude") => {
+                        let l: Vec<Attitude> = p
+                            .get("AttitudesByPriority")
+                            .and_then(Value::as_array)
+                            .into_iter()
+                            .flatten()
+                            .filter_map(|a| a.as_str().and_then(Attitude::parse))
+                            .collect();
+                        filters.push(Filter::Attitude(l.clone()));
+                        Some(l)
+                    }
+                    Some(p) => {
+                        let t = p.get("Type").and_then(Value::as_str).unwrap_or("");
+                        self.note("prioritiser", t);
+                        None
+                    }
+                    None => None,
+                };
+                crate::sense::prioritise(&mut filters);
                 let players = ty == "Player" || b(v, "GetPlayers", false);
                 SensorKind::Entity(Box::new(EntitySensor {
                     min: v.get("MinRange").and_then(Value::as_f64).unwrap_or(0.0),
@@ -552,6 +587,7 @@ impl Builder<'_> {
                         .map(str::to_owned),
                     include_dead: false,
                     filters,
+                    priority,
                 }))
             }
             "Target" => SensorKind::Target {
@@ -562,7 +598,11 @@ impl Builder<'_> {
                     .to_owned(),
                 range: v.get("Range").and_then(Value::as_f64).unwrap_or(f64::MAX),
                 auto_unlock: b(v, "AutoUnlockTarget", false),
-                filters: self.filters(v),
+                filters: {
+                    let mut f = self.filters(v);
+                    crate::sense::prioritise(&mut f);
+                    f
+                },
             },
             "Flag" => SensorKind::Flag {
                 name: v
@@ -970,6 +1010,19 @@ impl Brain {
             cache: Cache::new(rng.next()),
         };
         brain.states.los_ttl = 0.09 + rng.next() as f32 * 0.02;
+        brain.states.attitude_clear = 0.1;
+        brain.states.attitude_group = role
+            .get("AttitudeGroup")
+            .and_then(Value::as_str)
+            .map(str::to_owned);
+        brain.states.default_player_attitude = role
+            .get("DefaultPlayerAttitude")
+            .and_then(Value::as_str)
+            .and_then(Attitude::parse);
+        brain.states.default_npc_attitude = role
+            .get("DefaultNPCAttitude")
+            .and_then(Value::as_str)
+            .and_then(Attitude::parse);
         let mut need = Vec::new();
         for n in &brain.nodes {
             n.sensor.entity_ranges(&mut need);
@@ -1100,14 +1153,49 @@ fn sees(r: &mut Run, t: &Seen) -> bool {
     v
 }
 
-/// Whether `t` passes `filters`.
-fn passes(filters: &[Filter], r: &mut Run, t: &Seen) -> bool {
-    filters
-        .iter()
-        .all(|f| f.passes(t, &mut |s: &Seen| sees(r, s)))
+/// The NPC's attitude towards `t`: an override, else what the world says
+/// (lineage, attitude group), else the role's default for players or NPCs.
+/// Kept for 0.1 s.
+fn attitude(r: &mut Run, t: &Seen) -> Attitude {
+    if let Some(&a) = r.states.attitudes.get(&t.id) {
+        return a;
+    }
+    let a = r
+        .states
+        .attitude_overrides
+        .get(&t.id)
+        .map(|o| o.0)
+        .or_else(|| r.world.attitude(r.states.attitude_group.as_deref(), t))
+        .unwrap_or(if t.player {
+            r.states
+                .default_player_attitude
+                .unwrap_or(Attitude::Hostile)
+        } else {
+            r.states.default_npc_attitude.unwrap_or(Attitude::Neutral)
+        });
+    r.states.attitudes.insert(t.id, a);
+    a
 }
 
-/// The nearest entity an entity sensor accepts (its locked target first).
+struct RunCx<'r, 'a>(&'r mut Run<'a>);
+
+impl FilterCx for RunCx<'_, '_> {
+    fn sees(&mut self, s: &Seen) -> bool {
+        sees(self.0, s)
+    }
+    fn attitude(&mut self, s: &Seen) -> Attitude {
+        attitude(self.0, s)
+    }
+}
+
+/// Whether `t` passes `filters`.
+fn passes(filters: &[Filter], r: &mut Run, t: &Seen) -> bool {
+    let mut cx = RunCx(r);
+    filters.iter().all(|f| f.passes(t, &mut cx))
+}
+
+/// The nearest entity an entity sensor accepts (its locked target first);
+/// with an attitude prioritiser, the nearest of the best attitude.
 fn sense_entity(e: &EntitySensor, r: &mut Run) -> Option<u64> {
     let me = r.world.position();
     let own = r.world.role();
@@ -1145,21 +1233,60 @@ fn sense_entity(e: &EntitySensor, r: &mut Run) -> Option<u64> {
         .and_then(|s| r.states.marked.get(s.as_str()))
         .copied();
     let cache = r.cache;
-    let mut find = |r: &mut Run, players: bool| {
-        cache.closest(players, e.min, e.range, |id| {
-            Some(id) != ignored && r.world.entity(id).is_some_and(|t| accept(r, &t))
-        })
+    let priority_of = |r: &mut Run, t: &Seen| -> Option<usize> {
+        let a = attitude(r, t);
+        e.priority
+            .as_ref()
+            .and_then(|l| l.iter().position(|&x| x == a))
+    };
+    let mut find = |r: &mut Run, players: bool| -> Option<u64> {
+        let mut best: Option<(usize, u64)> = None;
+        cache.scan(players, e.min, e.range, |id| {
+            if Some(id) == ignored {
+                return false;
+            }
+            let Some(t) = r.world.entity(id) else {
+                return false;
+            };
+            if !accept(r, &t) {
+                return false;
+            }
+            match &e.priority {
+                None => {
+                    best = Some((0, id));
+                    true
+                }
+                Some(_) => {
+                    if let Some(p) = priority_of(r, &t)
+                        && best.is_none_or(|b| p < b.0)
+                    {
+                        best = Some((p, id));
+                    }
+                    best.is_some_and(|b| b.0 == 0)
+                }
+            }
+        });
+        best.map(|b| b.1)
     };
     let player = if e.players { find(r, true) } else { None };
     let npc = if e.npcs { find(r, false) } else { None };
     let target = match (player, npc) {
         (Some(p), Some(n)) => {
-            let d = |id: u64| {
-                r.world
-                    .entity(id)
-                    .map_or(f64::MAX, |t| crate::sense::dist2(me, t.position))
+            let tp = r.world.entity(p);
+            let tn = r.world.entity(n);
+            let (pp, pn) = match (&e.priority, &tp, &tn) {
+                (Some(_), Some(a), Some(b)) => (priority_of(r, a), priority_of(r, b)),
+                _ => (None, None),
             };
-            if d(p) <= d(n) { Some(p) } else { Some(n) }
+            if pp != pn {
+                if pp <= pn { Some(p) } else { Some(n) }
+            } else {
+                let d = |t: &Option<Seen>| {
+                    t.as_ref()
+                        .map_or(f64::MAX, |t| crate::sense::dist2(me, t.position))
+                };
+                if d(&tp) <= d(&tn) { Some(p) } else { Some(n) }
+            }
         }
         (p, n) => p.or(n),
     };
@@ -1884,6 +2011,11 @@ impl Brain {
             m.compute(cx, dt, body);
         }
         self.cache = cache;
+        self.states.attitude_clear -= dt;
+        if self.states.attitude_clear <= 0.0 {
+            self.states.attitudes.clear();
+            self.states.attitude_clear = 0.1;
+        }
         self.states.los_ttl -= dt as f32;
         if self.states.los_ttl <= 0.0 {
             self.states.los_ttl = 0.09 + cx.rng.next() as f32 * 0.02;
