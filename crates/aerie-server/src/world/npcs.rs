@@ -346,7 +346,7 @@ impl Hub {
             target_slot: i32::MIN,
             ..Default::default()
         };
-        ai.chains.start_server(&self.chains, it, ctx, r, data);
+        ai.chains.start_local(it, ctx, r, data);
         ai.attacking = true;
         ai.attack_pause = pause;
     }
@@ -835,8 +835,21 @@ impl crate::brain::World for Seer<'_, '_> {
     fn executing_attack(&self) -> bool {
         self.executing
     }
-    fn attack(&mut self, attack: Option<&str>, ty: &str, charge_for: f64, pause: f64, friendly: bool) {
-        self.attack = Some((attack.map(str::to_owned), ty.to_owned(), charge_for, pause, friendly));
+    fn attack(
+        &mut self,
+        attack: Option<&str>,
+        ty: &str,
+        charge_for: f64,
+        pause: f64,
+        friendly: bool,
+    ) {
+        self.attack = Some((
+            attack.map(str::to_owned),
+            ty.to_owned(),
+            charge_for,
+            pause,
+            friendly,
+        ));
         self.executing = true;
     }
     fn entity(&self, id: u64) -> Option<crate::sense::Seen> {

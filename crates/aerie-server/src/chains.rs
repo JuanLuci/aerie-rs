@@ -1653,6 +1653,14 @@ impl Manager {
         self.starting.push(chain);
     }
 
+    /// A chain of an entity with no client (a creature): the server runs
+    /// every step itself, never waiting for a client.
+    pub fn start_local(&mut self, ty: IT, ctx: Ctx, root: i32, data: p::InteractionChainData) {
+        let mut chain = Chain::new(ty, ctx, data, root);
+        chain.requires_client = false;
+        self.starting.push(chain);
+    }
+
     /// A server chain the client has to confirm too (the game mode swap
     /// chain): it is sent to the client and waits for its states.
     pub fn start_server_synced(
@@ -2524,21 +2532,6 @@ impl Manager {
             Op::Run { inter, .. } => book.inter_at(*inter).map_or(W::NONE, Self::waits),
             Op::Jump(_) => W::NONE,
         };
-        if std::env::var("AERIE_CHAIN_DEBUG").is_ok() && !chain.requires_client {
-            eprintln!(
-                "chain {} op {} counter {} root {} {:?} wait {:?} state {:?}",
-                chain.id,
-                index,
-                chain.counter,
-                chain.root,
-                match &op {
-                    Op::Run { inter, .. } => book.inter_at(*inter).map(|x| x.ty.clone()),
-                    Op::Jump(j) => Some(format!("jump {j}")),
-                },
-                wait,
-                chain.entries[e].state()
-            );
-        }
         // A chain no client runs (a creature's) never waits for one.
         if wait == W::CLIENT && chain.requires_client && chain.entries[e].client.is_none() {
             if host.waiting_for_client() {
@@ -2665,6 +2658,10 @@ impl Manager {
         }
         let (fork_id, key) = chain.next_fork_id(e);
         let mut f = Chain::new(ty, ctx, data, root);
+        // A creature's forks run without a client too.
+        if !chain.requires_client && chain.ctx.role.is_some() {
+            f.requires_client = false;
+        }
         f.fork_id = Some(fork_id);
         f.base_fork = Some(key);
         f.id = chain.id;

@@ -29,7 +29,11 @@ impl crate::chains::Host for NpcHost<'_> {
 
     /// A creature holds its weapon in the first hotbar slot.
     fn active_slot(&self, section: i32) -> i32 {
-        if section == crate::inventory::HOTBAR { 0 } else { -1 }
+        if section == crate::inventory::HOTBAR {
+            0
+        } else {
+            -1
+        }
     }
 
     fn item_at(&self, section: i32, slot: i32) -> Option<String> {
@@ -119,7 +123,13 @@ impl crate::chains::Host for NpcHost<'_> {
         false
     }
 
-    fn change_stats(&mut self, _stats: &[(i32, f32)], _percent: bool, _b: proto::ChangeStatBehaviour) {}
+    fn change_stats(
+        &mut self,
+        _stats: &[(i32, f32)],
+        _percent: bool,
+        _b: proto::ChangeStatBehaviour,
+    ) {
+    }
 
     fn apply_effect(&mut self, _effect: i32, _duration: Option<f32>) {}
 
@@ -163,7 +173,13 @@ impl crate::chains::Host for NpcHost<'_> {
 
 impl Hub {
     /// One tick of every creature's chains (in the chains stage).
-    pub(super) fn npc_chains_step(&self, g: &mut Inner, ground: &Ground, dt: f32, out: &mut Outgoing) {
+    pub(super) fn npc_chains_step(
+        &self,
+        g: &mut Inner,
+        ground: &Ground,
+        dt: f32,
+        out: &mut Outgoing,
+    ) {
         let mut ids: Vec<i32> = g
             .npcs
             .iter()

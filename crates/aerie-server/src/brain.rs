@@ -78,7 +78,14 @@ pub trait World {
     /// Starts an attack: the named root interaction (else the held
     /// weapon's of the type), charging for `charge_for` seconds, then no
     /// new attack for `pause` seconds.
-    fn attack(&mut self, attack: Option<&str>, ty: &str, charge_for: f64, pause: f64, friendly: bool) {
+    fn attack(
+        &mut self,
+        attack: Option<&str>,
+        ty: &str,
+        charge_for: f64,
+        pause: f64,
+        friendly: bool,
+    ) {
         let _ = (attack, ty, charge_for, pause, friendly);
     }
     fn rotation(&self) -> (f32, f32) {
@@ -3570,7 +3577,8 @@ mod tests {
                 self.busy
             }
             fn attack(&mut self, a: Option<&str>, ty: &str, _c: f64, pause: f64, _f: bool) {
-                self.started.push((a.map(str::to_owned), ty.to_owned(), pause));
+                self.started
+                    .push((a.map(str::to_owned), ty.to_owned(), pause));
                 self.busy = true;
             }
         }
@@ -3593,7 +3601,10 @@ mod tests {
             };
             brain.tick(1.0 / 30.0, &mut w, &mut cx, &mut body, &mut head);
         }
-        assert_eq!(w.started, vec![(Some("Root_Bite".into()), "Primary".into(), 2.5)]);
+        assert_eq!(
+            w.started,
+            vec![(Some("Root_Bite".into()), "Primary".into(), 2.5)]
+        );
     }
 
     /// The Damage sensor: the attacker that dealt the most is marked; a
