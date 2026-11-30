@@ -569,6 +569,7 @@ pub const WORLD_UUID: uuid::Uuid = uuid::Uuid::from_u128(0xae1e_0000_0000_4000_8
 const SPAWN: (f64, f64, f64) = (16.0, 66.0, 16.0);
 
 /// One packet to send, already serialized.
+#[derive(Clone)]
 struct Out {
     id: u32,
     payload: Vec<u8>,
@@ -734,13 +735,45 @@ fn column(
     opaque: &dyn Fn(i32) -> bool,
     light: &dyn crate::light::Source,
 ) -> Result<Vec<Out>> {
+    let changes: Vec<_> = (0..BUILT_SECTIONS).map(|cy| overlay(cx, cy, cz)).collect();
+    // A generated column nobody changed is the same at every join: kept
+    // encoded for the server's lifetime (spec 05).
+    let key = generator
+        .filter(|_| changes.iter().all(Vec::is_empty))
+        .filter(|_| (0..BUILT_SECTIONS).all(|cy| !light.lit(cx, cy, cz)))
+        .map(|g| (g.seed, cx, cz));
+    static COLUMNS: std::sync::OnceLock<
+        std::sync::Mutex<std::collections::HashMap<(u64, i32, i32), Vec<Out>>>,
+    > = std::sync::OnceLock::new();
+    let columns = COLUMNS.get_or_init(Default::default);
+    if let Some(k) = key
+        && let Some(out) = columns.lock().unwrap().get(&k)
+    {
+        return Ok(out.clone());
+    }
+    let out = encode_column(cx, cz, layers, generator, changes, opaque, light)?;
+    if let Some(k) = key {
+        columns.lock().unwrap().insert(k, out.clone());
+    }
+    Ok(out)
+}
+
+fn encode_column(
+    cx: i32,
+    cz: i32,
+    layers: &[i32],
+    generator: Option<&crate::terrain::Generator>,
+    changes: Vec<Vec<(usize, usize, usize, i32, i32, i32)>>,
+    opaque: &dyn Fn(i32) -> bool,
+    light: &dyn crate::light::Source,
+) -> Result<Vec<Out>> {
     let mut sections = Vec::new();
-    for cy in 0..BUILT_SECTIONS {
+    for (cy, changes) in (0..BUILT_SECTIONS).zip(changes) {
         let mut section = match generator {
             Some(g) => g.section(cx, cy, cz),
             None => chunk::flat(cy, layers),
         };
-        for (x, y, z, b, r, f) in overlay(cx, cy, cz) {
+        for (x, y, z, b, r, f) in changes {
             section.set(x, y, z, b);
             section.rotations[crate::chunk::index(x, y, z)] = r;
             section.fillers[crate::chunk::index(x, y, z)] = f;
@@ -940,6 +973,25 @@ fn built(
         payload: Vec::new(),
     });
     Ok(World { player, map, after })
+}
+
+/// Makes the built terrain around the spawn once, so joins find it in the
+/// cache (spec 05).
+pub fn warm_terrain(generator: &crate::terrain::Generator, opaque: &dyn Fn(i32) -> bool) {
+    for (cx, cz) in terrain_area(SPAWN) {
+        if let Err(e) = column(
+            cx,
+            cz,
+            &[],
+            Some(generator),
+            &|_, _, _| Vec::new(),
+            opaque,
+            &crate::light::Dark,
+        ) {
+            tracing::warn!("terrain not made ahead: {e}");
+            return;
+        }
+    }
 }
 
 /// The columns of the built world, nearest to where the player starts
@@ -1625,6 +1677,42 @@ fn client_packet(f: &Frame, hub: &Hub, client_id: i32, ready: &mut Ready, seen: 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn unchanged_columns_come_from_the_cache_changed_ones_do_not() {
+        let g = crate::terrain::Generator {
+            seed: 7,
+            palette: crate::terrain::Palette {
+                bedrock: 1,
+                stone: 2,
+                dirt: 3,
+                grass: 4,
+                trunk: 5,
+                leaves: 6,
+            },
+        };
+        let opaque = |b: i32| b != 0;
+        let none = |_: i32, _: i32, _: i32| Vec::new();
+        let bytes = |o: Vec<Out>| o.into_iter().map(|p| p.payload).collect::<Vec<_>>();
+        let first =
+            bytes(column(3, 4, &[], Some(&g), &none, &opaque, &crate::light::Dark).unwrap());
+        let again =
+            bytes(column(3, 4, &[], Some(&g), &none, &opaque, &crate::light::Dark).unwrap());
+        assert_eq!(first, again);
+        let one = |_: i32, cy: i32, _: i32| {
+            if cy == 9 {
+                vec![(1, 2, 3, 2, 0, 0)]
+            } else {
+                Vec::new()
+            }
+        };
+        let changed =
+            bytes(column(3, 4, &[], Some(&g), &one, &opaque, &crate::light::Dark).unwrap());
+        assert_ne!(first, changed);
+        let after =
+            bytes(column(3, 4, &[], Some(&g), &none, &opaque, &crate::light::Dark).unwrap());
+        assert_eq!(first, after);
+    }
 
     #[test]
     fn built_world_encodes() {

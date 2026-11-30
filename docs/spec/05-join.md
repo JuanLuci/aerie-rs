@@ -142,6 +142,16 @@ was the 800 ms Aerie used to spend before `JoinWorld`), so the first chunks
 arrive after the in-world packets and the last about a second and a half
 later. The official server's chunks also stream over time.
 
+The generated sections are kept for the server's lifetime, keyed by the
+seed and the section's position, in a compact form (one id for a uniform
+section, else its few distinct ids and one byte per block). Columns that no
+player changed are also kept as the packets they encode to, so a join
+sends them as they are; a column with changes is built and encoded again.
+The area around the spawn is made in the background when the server
+starts. Making the terrain for a join then takes about 5 ms instead of
+1.0 s (a `fast` build), and the terrain is out about 0.4 s after the
+player's packets instead of 1.4 s, with the same bytes.
+
 The spawn teleport waits for the gameplay flag of `ClientReady`; the list
 update of spec 27 comes with it, and right after it `BuilderToolsEnabledTools`
 (an empty list), for every player.
