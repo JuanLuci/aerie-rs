@@ -83,6 +83,17 @@ pub trait World {
     fn flock(&self) -> Option<bool> {
         None
     }
+    /// Sends a beacon message to the NPC's flock (or only its leader),
+    /// itself included or not; `age` -1 never expires.
+    fn flock_beacon(
+        &mut self,
+        _message: &str,
+        _target: Option<u64>,
+        _age: f64,
+        _to_self: bool,
+        _leader_only: bool,
+    ) {
+    }
     /// The leader of the NPC's flock.
     fn flock_leader(&self) -> Option<Seen> {
         None
@@ -222,6 +233,9 @@ pub struct States {
     pub flags: HashMap<String, bool>,
     /// Marked entities by target slot.
     pub marked: HashMap<String, u64>,
+    /// Beacon messages the role listens to: message → (target, age left,
+    /// queued). Messages it has no sensor for are not kept.
+    pub beacons: HashMap<String, (Option<u64>, f64, bool)>,
     /// Line of sight results by entity, kept for about 0.1 s.
     pub los: HashMap<u64, bool>,
     pub los_ttl: f32,
@@ -323,6 +337,13 @@ enum SensorKind {
     },
     /// The NPC's flock leader (its position and entity).
     FlockLeader,
+    /// A queued beacon message's target within range (marked in a slot).
+    Beacon {
+        message: String,
+        range: f64,
+        slot: Option<String>,
+        consume: bool,
+    },
     /// A sensor type not supported yet: never matches.
     Unsupported(String),
 }
@@ -387,6 +408,13 @@ enum ActionKind {
     /// Clears a target slot.
     ReleaseTarget(String),
     JoinFlock,
+    FlockBeacon {
+        message: String,
+        slot: Option<String>,
+        age: f64,
+        to_self: bool,
+        leader_only: bool,
+    },
     Unsupported(String),
 }
 
@@ -643,6 +671,19 @@ impl Builder<'_> {
                 },
             },
             "FlockLeader" => SensorKind::FlockLeader,
+            "Beacon" => SensorKind::Beacon {
+                message: v
+                    .get("Message")
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .to_owned(),
+                range: v.get("Range").and_then(Value::as_f64).unwrap_or(64.0),
+                slot: v
+                    .get("TargetSlot")
+                    .and_then(Value::as_str)
+                    .map(str::to_owned),
+                consume: b(v, "ConsumeMessage", true),
+            },
             "Flag" => SensorKind::Flag {
                 name: v
                     .get("Name")
@@ -835,6 +876,23 @@ impl Builder<'_> {
                 b(v, "Atomic", false),
             )),
             "JoinFlock" => ActionKind::JoinFlock,
+            "FlockBeacon" => ActionKind::FlockBeacon {
+                message: v
+                    .get("Message")
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .to_owned(),
+                slot: v
+                    .get("SendTargetSlot")
+                    .and_then(Value::as_str)
+                    .map(str::to_owned),
+                age: v
+                    .get("ExpirationTime")
+                    .and_then(Value::as_f64)
+                    .unwrap_or(1.0),
+                to_self: b(v, "SendToSelf", true),
+                leader_only: b(v, "SendToLeaderOnly", false),
+            },
             "ReleaseTarget" => ActionKind::ReleaseTarget(
                 v.get("TargetSlot")
                     .and_then(Value::as_str)
@@ -1065,6 +1123,13 @@ impl Brain {
             trace: None,
         };
         brain.states.los_ttl = 0.09 + rng.next() as f32 * 0.02;
+        let mut names = Vec::new();
+        for n in &brain.nodes {
+            n.sensor.beacon_names(&mut names);
+        }
+        for m in names {
+            brain.states.beacons.insert(m, (None, 0.0, false));
+        }
         brain.states.attitude_clear = 0.1;
         brain.states.attitude_group = role
             .get("AttitudeGroup")
@@ -1407,6 +1472,16 @@ fn sense_entity(e: &EntitySensor, r: &mut Run) -> Option<u64> {
 
 impl Sensor {
     /// The search ranges the entity sensors in this sensor need.
+    /// The beacon messages this sensor listens to.
+    fn beacon_names(&self, out: &mut Vec<String>) {
+        match &self.kind {
+            SensorKind::Beacon { message, .. } => out.push(message.clone()),
+            SensorKind::Not(s) => s.beacon_names(out),
+            SensorKind::And(l) | SensorKind::Or(l) => l.iter().for_each(|s| s.beacon_names(out)),
+            _ => {}
+        }
+    }
+
     fn entity_ranges(&self, out: &mut Vec<(bool, f64)>) {
         match &self.kind {
             SensorKind::Entity(e) => {
@@ -1579,6 +1654,40 @@ impl Sensor {
                     }
                 }
             }
+            SensorKind::Beacon {
+                message,
+                range,
+                slot,
+                consume,
+            } => {
+                self.info.target = None;
+                self.info.position = None;
+                if !base {
+                    return false;
+                }
+                let Some(b) = r.states.beacons.get_mut(message.as_str()) else {
+                    return false;
+                };
+                if !b.2 {
+                    return false;
+                }
+                if *consume {
+                    b.2 = false;
+                }
+                let Some(t) = b.0.and_then(|id| r.world.entity(id)) else {
+                    return false;
+                };
+                let me = r.world.position();
+                if crate::sense::dist2(t.position, me) > *range * *range {
+                    return false;
+                }
+                if let Some(s) = slot {
+                    r.states.marked.insert(s.clone(), t.id);
+                }
+                self.info.target = Some(t.id);
+                self.info.position = Some(t.position);
+                true
+            }
             SensorKind::FlockLeader => {
                 let l = if base { r.world.flock_leader() } else { None };
                 self.info.target = l.as_ref().map(|s| s.id);
@@ -1727,6 +1836,21 @@ impl Action {
             }
             ActionKind::ReleaseTarget(slot) => {
                 r.states.marked.remove(slot.as_str());
+            }
+            ActionKind::FlockBeacon {
+                message,
+                slot,
+                age,
+                to_self,
+                leader_only,
+            } => {
+                // The target: the slot's entity, or the NPC itself (none).
+                let target = match slot {
+                    Some(s) => r.states.marked.get(s.as_str()).copied(),
+                    None => None,
+                };
+                r.world
+                    .flock_beacon(message, target, *age, *to_self, *leader_only);
             }
             ActionKind::JoinFlock => {
                 if let Some(t) = r.info.as_ref().and_then(|i| i.target) {
@@ -2147,6 +2271,14 @@ impl Brain {
             m.compute(cx, dt, body);
         }
         self.cache = cache;
+        for b in self.states.beacons.values_mut() {
+            if b.2 && b.1 != -1.0 {
+                b.1 -= dt;
+                if b.1 <= 0.0 {
+                    b.2 = false;
+                }
+            }
+        }
         self.states.attitude_clear -= dt;
         if self.states.attitude_clear <= 0.0 {
             self.states.attitudes.clear();
@@ -2199,6 +2331,17 @@ impl Brain {
         let at = world.position();
         self.cache
             .tick(dt, at, &|radius, players| world.near(radius, players));
+    }
+
+    /// Queues a beacon message for the NPC (kept only when its role listens
+    /// to it); `age` -1 never expires.
+    pub fn receive(&mut self, message: &str, target: Option<u64>, age: f64) {
+        if age < 0.0 && age != -1.0 {
+            return;
+        }
+        if let Some(b) = self.states.beacons.get_mut(message) {
+            *b = (target, age, true);
+        }
     }
 
     /// Whether any action is waiting out a delay.
@@ -2360,6 +2503,69 @@ mod tests {
         assert_eq!(log.0, vec!["Status:Laydown"]);
         step(&mut brain, &mut log, &mut walk);
         assert!(matches!(brain.body_motion(), Some(Body::Nothing)));
+    }
+
+    /// A beacon message is sensed once (consumed) and marks its target;
+    /// messages the role does not listen to are dropped, and targets out of
+    /// range are not sensed.
+    #[test]
+    fn beacon_messages() {
+        let role = json!({
+            "StartState": "Idle",
+            "Instructions": [
+                {"Sensor": {"Type": "Beacon", "Message": "Hi", "TargetSlot": "LockedTarget", "Range": 5.0},
+                 "Actions": [{"Type": "PlayAnimation", "Slot": "Action", "Animation": "Wave"}]}
+            ]
+        });
+        struct W(Log);
+        impl World for W {
+            fn play_animation(&mut self, slot: &str, a: Option<&str>) {
+                self.0.play_animation(slot, a);
+            }
+            fn entity(&self, id: u64) -> Option<Seen> {
+                (id == 7).then(|| Seen {
+                    id: 7,
+                    position: [3.0, 0.0, 0.0],
+                    ..Seen::default()
+                })
+            }
+        }
+        let mut rng = Fixed(0.0);
+        let mut brain = Brain::build(&role, &mut rng);
+        let mut w = W(Log::default());
+        let env = Flat;
+        let mut walk = Walk::new(Params::default(), PIG, 0.5, [0.0, 64.0, 0.0], 0.0);
+        let mut step = |brain: &mut Brain, w: &mut W| {
+            let (mut body, mut head) = (Steering::default(), Steering::default());
+            let mut cx = Cx {
+                walk: &mut walk,
+                env: &env,
+                leash: [0.0; 3],
+                speed_mult: 1.0,
+                rng: &mut rng,
+                target: None,
+            };
+            brain.tick(1.0 / 30.0, w, &mut cx, &mut body, &mut head);
+        };
+        brain.receive("Bye", Some(7), 1.0);
+        step(&mut brain, &mut w);
+        assert!(w.0.0.is_empty());
+        brain.receive("Hi", Some(7), 1.0);
+        step(&mut brain, &mut w);
+        assert_eq!(w.0.0, vec!["Action:Wave"]);
+        assert_eq!(brain.states.marked.get("LockedTarget"), Some(&7));
+        step(&mut brain, &mut w);
+        assert_eq!(w.0.0.len(), 1, "consumed");
+        // A message out of range is not sensed.
+        brain.states.marked.clear();
+        brain.receive("Hi", Some(7), 1.0);
+        brain.states.beacons.get_mut("Hi").unwrap().1 = 1.0;
+        let far = json!({"StartState": "Idle", "Instructions": [{"Sensor": {"Type": "Beacon", "Message": "Hi", "Range": 2.0},
+            "Actions": [{"Type": "PlayAnimation", "Slot": "Action", "Animation": "Wave"}]}]});
+        let mut b2 = Brain::build(&far, &mut Fixed(0.0));
+        b2.receive("Hi", Some(7), 1.0);
+        step(&mut b2, &mut w);
+        assert_eq!(w.0.0.len(), 1);
     }
 
     /// A pig on flat ground: wander in a circle for a while, rest, repeat.

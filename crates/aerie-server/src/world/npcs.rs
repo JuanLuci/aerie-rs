@@ -325,6 +325,7 @@ impl Hub {
             leash: ai.leash,
             new_leash: None,
             joins: Vec::new(),
+            beacons: Vec::new(),
         };
         ai.brain.sense(dt, &seer);
         if c.new_for > 0.0 {
@@ -359,12 +360,20 @@ impl Hub {
         ai.walk.update_states(&live, &mut ai.states, &body, vel);
         let played = std::mem::take(&mut seer.played);
         let joins = std::mem::take(&mut seer.joins);
+        let beacons = std::mem::take(&mut seer.beacons);
         if let Some((at, rot)) = seer.new_leash.take() {
             ai.leash = at;
             ai.leash_rotation = rot;
         }
         for t in joins {
             join_flock(g, id, ai, t as i32);
+        }
+        for (to, m, target, age) in beacons {
+            if to == id {
+                ai.brain.receive(&m, target, age);
+            } else if let Some(a) = g.npcs.get_mut(&to).and_then(|c| c.ai.as_mut()) {
+                a.brain.receive(&m, target, age);
+            }
         }
         for (slot, anim) in played {
             if ai.play(&slot, anim.as_deref()) {
@@ -539,6 +548,8 @@ struct Seer<'a, 'b> {
     leash: [f64; 3],
     new_leash: Option<([f64; 3], (f32, f32))>,
     joins: Vec<u64>,
+    /// Beacon messages to deliver: (to, message, target, age).
+    beacons: Vec<(i32, String, Option<u64>, f64)>,
 }
 
 impl Seer<'_, '_> {
@@ -623,6 +634,35 @@ impl crate::brain::World for Seer<'_, '_> {
     }
     fn join_flock(&mut self, target: u64) {
         self.joins.push(target);
+    }
+    fn flock_beacon(
+        &mut self,
+        message: &str,
+        target: Option<u64>,
+        age: f64,
+        to_self: bool,
+        leader_only: bool,
+    ) {
+        let Some(f) = self.flock.and_then(|f| self.g.npc_flocks.get(&f)) else {
+            return;
+        };
+        let target = target.unwrap_or(self.me as u64);
+        let to: Vec<i32> = if leader_only {
+            match f.leader {
+                Some(l) if to_self || l as u64 != target => vec![l],
+                _ => Vec::new(),
+            }
+        } else {
+            f.members
+                .iter()
+                .copied()
+                .filter(|&m| to_self || m != self.me)
+                .collect()
+        };
+        for m in to {
+            self.beacons
+                .push((m, message.to_owned(), Some(target), age));
+        }
     }
     fn near(&self, radius: f64, players: bool) -> Vec<crate::sense::Seen> {
         let r2 = radius * radius;
