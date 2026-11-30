@@ -2,6 +2,7 @@
 //! Android), what the connection says, the meshes, and the frame.
 
 use std::{
+    collections::HashMap,
     path::{Path, PathBuf},
     sync::{Arc, Mutex, mpsc},
     time::{Duration, Instant},
@@ -23,7 +24,8 @@ use crate::device;
 use crate::gfx::{Gfx, Renderer, render_to_pixels};
 use crate::input::Controls;
 use crate::menu::{Action, Menu, Screen, with_port};
-use crate::mesh::{self, Mesh};
+use crate::mesh::{Mesh, Snapshot};
+use crate::meshjobs::MeshJobs;
 use crate::net::{self, Event, Pose};
 use crate::platform;
 use crate::setup::{self, Setup};
@@ -37,6 +39,13 @@ pub struct Session {
     pub world: World,
     pub blocks: Blocks,
     dirty: Dirty,
+    /// Meshing on the worker pool.
+    jobs: MeshJobs,
+    /// `blocks.info` as the workers read it, made again when it changes.
+    info: Arc<HashMap<u16, crate::blocks::BlockInfo>>,
+    /// The newest request for each section's mesh, to drop answers to old ones.
+    wanted: HashMap<(i32, i32, i32), u64>,
+    next_gen: u64,
     pub controls: Controls,
     rx: mpsc::Receiver<Event>,
     pose: Arc<Mutex<Pose>>,
@@ -83,6 +92,10 @@ impl Session {
             world: World::default(),
             blocks: Blocks::new(assets),
             dirty: Dirty::default(),
+            jobs: MeshJobs::new(),
+            info: Arc::default(),
+            wanted: HashMap::new(),
+            next_gen: 0,
             follow_spawn: cfg.at.is_none(),
             controls,
             rx,
@@ -103,6 +116,7 @@ impl Session {
                 Event::BlockTypes(b) => {
                     self.blocks.update(&b);
                     self.atlas_changed |= self.blocks.build_atlas();
+                    self.info = Arc::new(self.blocks.info.clone());
                     let keys: Vec<_> = self.world.sections.keys().copied().collect();
                     for k in keys {
                         self.dirty.add(k);
@@ -154,6 +168,7 @@ impl Session {
 
     fn forget(&mut self, gone: Vec<(i32, i32, i32)>) {
         for k in gone {
+            self.wanted.remove(&k);
             self.ready.push((k, None));
             for n in with_neighbours(k) {
                 if self.world.sections.contains_key(&n) {
@@ -163,20 +178,53 @@ impl Session {
         }
     }
 
-    /// Builds meshes for at most `budget`; the nearest sections first.
+    /// Hands the nearest dirty sections to the workers (as many as they have
+    /// room for) and takes what they finished. With a `budget` of a second or
+    /// more it waits until nothing is left, for a screenshot.
     pub fn mesh_for(&mut self, budget: Duration) {
         let t = Instant::now();
-        while t.elapsed() < budget {
-            let Some(k) = self.dirty.take_nearest(self.controls.pos) else {
+        loop {
+            self.collect();
+            let mut room = self.jobs.room();
+            while room > 0 {
+                let Some(k) = self.dirty.take_nearest(self.controls.pos) else {
+                    break;
+                };
+                let Some(snap) = Snapshot::take(&self.world, k) else {
+                    // Gone or air: nothing to show there.
+                    self.wanted.remove(&k);
+                    if self.world.sections.contains_key(&k) {
+                        self.ready.push((k, None));
+                    }
+                    continue;
+                };
+                self.next_gen += 1;
+                self.wanted.insert(k, self.next_gen);
+                let d = |s: i32, f: f64| (s as f64 * 32.0 + 16.0 - f).powi(2);
+                let p = self.controls.pos;
+                let dist = (d(k.0, p[0]) + d(k.1, p[1]) + d(k.2, p[2])) as i64;
+                self.jobs.submit(k, self.next_gen, dist, snap, &self.info);
+                room -= 1;
+            }
+            let waiting = !self.dirty.is_empty() || self.jobs.pending() > 0;
+            if !waiting || budget < Duration::from_secs(1) || t.elapsed() >= budget {
                 break;
-            };
-            self.ready
-                .push((k, mesh::build(&self.world, &self.blocks, k)));
+            }
+            std::thread::sleep(Duration::from_millis(1));
+        }
+    }
+
+    /// Moves the finished meshes that are still wanted to `ready`.
+    fn collect(&mut self) {
+        for d in self.jobs.take_done() {
+            if self.wanted.get(&d.key) == Some(&d.seq) {
+                self.ready.push((d.key, d.mesh));
+            }
         }
     }
 
     pub fn idle(&self) -> bool {
-        self.dirty.is_empty()
+        self.dirty.is_empty() && self.jobs.pending() == 0
     }
 
     /// Tells the connection where the camera is.
@@ -467,6 +515,7 @@ pub fn run_window(cfg: Config, event_loop: EventLoop<()>) -> Result<()> {
         cursor: (0.0, 0.0),
         frames: 0,
         fps_at: Instant::now(),
+        worst: 0.0,
         last: Instant::now(),
         grabbed: false,
         error: None,
@@ -498,6 +547,8 @@ struct App {
     cursor: (f32, f32),
     frames: u32,
     fps_at: Instant,
+    /// The longest frame since the last report, in milliseconds.
+    worst: f32,
     last: Instant,
     grabbed: bool,
     error: Option<anyhow::Error>,
@@ -633,6 +684,7 @@ impl App {
         };
         let now = Instant::now();
         let dt = (now - self.last).as_secs_f32().min(0.25);
+        self.worst = self.worst.max(dt * 1000.0);
         self.last = now;
         let size = window.inner_size();
         let fsize = (size.width as f32, size.height as f32);
@@ -719,7 +771,8 @@ impl App {
                 let fps = self.frames as f32 / self.fps_at.elapsed().as_secs_f32();
                 let p = s.controls.pos;
                 let text = format!(
-                    "{fps:.0} fps, {} sections drawn of {}, at {:.0} {:.0} {:.0}",
+                    "{fps:.0} fps (worst frame {:.0} ms), {} sections drawn of {}, at {:.0} {:.0} {:.0}",
+                    self.worst,
                     r.drawn,
                     r.mesh_count(),
                     p[0],
@@ -733,6 +786,7 @@ impl App {
                 window.set_title(&format!("Aerie - {text}"));
             }
             self.frames = 0;
+            self.worst = 0.0;
             self.fps_at = Instant::now();
         }
     }

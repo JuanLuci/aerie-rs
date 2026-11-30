@@ -1,10 +1,15 @@
 //! One mesh per 32x32x32 section: a quad for every cube face that can be
 //! seen. Cube shapes only; models are cubes for now.
 
+use std::collections::HashMap;
+use std::sync::Arc;
+
 use bytemuck::{Pod, Zeroable};
 
-use crate::blocks::{BlockInfo, Blocks, FACES, Kind};
-use crate::world::{SIZE, World, index};
+#[cfg(test)]
+use crate::blocks::Blocks;
+use crate::blocks::{BlockInfo, FACES, Kind};
+use crate::world::{SIZE, VOLUME, World, index};
 
 #[repr(C)]
 #[derive(Clone, Copy, Pod, Zeroable)]
@@ -79,13 +84,91 @@ const QUADS: [Face; FACES] = [
     },
 ];
 
-/// Builds the mesh of one section; `None` when nothing in it shows.
+/// Builds the mesh of one section, reading its neighbours from the world;
+/// `None` when nothing in it shows.
+#[cfg(test)]
 pub fn build(world: &World, blocks: &Blocks, key: (i32, i32, i32)) -> Option<Mesh> {
-    let sec = world.sections.get(&key)?;
-    let ids = sec.blocks.as_ref()?;
+    let ids = world.sections.get(&key)?.blocks.as_ref()?;
+    let (ox, oy, oz) = (key.0 * SIZE, key.1 * SIZE, key.2 * SIZE);
+    build_with(&blocks.info, key, ids, |x, y, z| {
+        world.block(ox + x, oy + y, oz + z)
+    })
+}
+
+/// What one neighbouring section holds, as a mesh job needs it.
+#[derive(Clone)]
+enum Side {
+    /// Not loaded: counts as solid.
+    Missing,
+    /// Loaded and all air.
+    Air,
+    Blocks(Arc<Vec<u16>>),
+}
+
+/// A section and its six neighbours, cheap to take (shared ids) and complete
+/// enough to mesh on another thread while the world changes.
+pub struct Snapshot {
+    key: (i32, i32, i32),
+    ids: Arc<Vec<u16>>,
+    /// In `FACES` order.
+    sides: [Side; FACES],
+}
+
+impl Snapshot {
+    /// `None` when the section is not loaded or is air (it has no mesh).
+    pub fn take(world: &World, key: (i32, i32, i32)) -> Option<Self> {
+        let ids = world.sections.get(&key)?.blocks.clone()?;
+        let sides = std::array::from_fn(|f| {
+            let n = QUADS[f].n;
+            let k = (key.0 + n[0], key.1 + n[1], key.2 + n[2]);
+            match world.sections.get(&k) {
+                None => Side::Missing,
+                Some(s) => s.blocks.clone().map_or(Side::Air, Side::Blocks),
+            }
+        });
+        Some(Self { key, ids, sides })
+    }
+
+    /// What `build` makes from the same world.
+    pub fn build(&self, info: &HashMap<u16, BlockInfo>) -> Option<Mesh> {
+        build_with(info, self.key, &self.ids, |x, y, z| {
+            // One coordinate is out of the section: that decides the side.
+            let f = if x < 0 {
+                1
+            } else if x >= SIZE {
+                0
+            } else if y < 0 {
+                3
+            } else if y >= SIZE {
+                2
+            } else if z < 0 {
+                5
+            } else {
+                4
+            };
+            match &self.sides[f] {
+                Side::Missing => None,
+                Side::Air => Some(0),
+                Side::Blocks(b) => {
+                    Some(b[index(x.rem_euclid(SIZE), y.rem_euclid(SIZE), z.rem_euclid(SIZE))])
+                }
+            }
+        })
+    }
+}
+
+/// The meshing itself. `outside(x, y, z)` is the block at section-local
+/// coordinates just past the section's edge, `None` where nothing is loaded.
+fn build_with(
+    info: &HashMap<u16, BlockInfo>,
+    key: (i32, i32, i32),
+    ids: &[u16],
+    outside: impl Fn(i32, i32, i32) -> Option<u16>,
+) -> Option<Mesh> {
+    debug_assert_eq!(ids.len(), VOLUME);
     let (ox, oy, oz) = (key.0 * SIZE, key.1 * SIZE, key.2 * SIZE);
     let mut mesh = Mesh::default();
-    let info = |id: u16| -> Option<&BlockInfo> { blocks.info.get(&id) };
+    let info = |id: u16| -> Option<&BlockInfo> { info.get(&id) };
     for y in 0..SIZE {
         for z in 0..SIZE {
             for x in 0..SIZE {
@@ -107,7 +190,7 @@ pub fn build(world: &World, blocks: &Blocks, key: (i32, i32, i32)) -> Option<Mes
                     {
                         Some(ids[index(nx, ny, nz)])
                     } else {
-                        world.block(ox + nx, oy + ny, oz + nz)
+                        outside(nx, ny, nz)
                     };
                     let Some(nid) = nid else { continue };
                     let hidden = match info(nid).map(|n| n.kind) {
@@ -175,7 +258,12 @@ mod tests {
             ids[index(x, y, z)] = 1;
         }
         let mut w = World::default();
-        w.sections.insert((0, 0, 0), Section { blocks: Some(ids) });
+        w.sections.insert(
+            (0, 0, 0),
+            Section {
+                blocks: Some(Arc::new(ids)),
+            },
+        );
         let mut b = Blocks::new(None);
         b.info.insert(1, solid());
         (w, b)
@@ -195,6 +283,50 @@ mod tests {
         let (w, b) = world_with(&[(5, 5, 5), (6, 5, 5)]);
         let m = build(&w, &b, (0, 0, 0)).unwrap();
         assert_eq!(m.indices.len() / 6, 10);
+    }
+
+    #[test]
+    fn a_snapshot_meshes_like_the_world() {
+        // Blocks along every edge, a loaded neighbour holding blocks, one
+        // that is air and the rest not loaded.
+        let mut cells = Vec::new();
+        for i in 0..SIZE {
+            for (x, y, z) in [
+                (i, 0, 0),
+                (0, i, 0),
+                (0, 0, i),
+                (i, 31, 31),
+                (31, i, 31),
+                (31, 31, i),
+                (i, 7, 9),
+            ] {
+                cells.push((x, y, z));
+            }
+        }
+        let (mut w, b) = world_with(&cells);
+        let mut next = vec![0u16; VOLUME];
+        for i in 0..SIZE {
+            next[index(0, i, 5)] = 1;
+            next[index(0, 3, i)] = 1;
+        }
+        w.sections.insert(
+            (-1, 0, 0),
+            Section {
+                blocks: Some(Arc::new(next)),
+            },
+        );
+        w.sections.insert((0, 1, 0), Section { blocks: None });
+        let a = build(&w, &b, (0, 0, 0)).unwrap();
+        let s = Snapshot::take(&w, (0, 0, 0)).unwrap();
+        // The world may change after the snapshot: the snapshot does not.
+        w.set_block(31, 31, 31, 0);
+        let c = s.build(&b.info).unwrap();
+        assert_eq!(a.indices, c.indices);
+        assert_eq!(
+            bytemuck::cast_slice::<_, u8>(&a.vertices),
+            bytemuck::cast_slice::<_, u8>(&c.vertices)
+        );
+        assert!(a.indices.len() > 36 * 8);
     }
 
     #[test]
