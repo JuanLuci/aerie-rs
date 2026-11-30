@@ -1037,4 +1037,19 @@ mod tests {
         brain.tick(dt, &mut log, &mut rng, &mut body, &mut head);
         assert!(matches!(brain.body_motion(), Some(Body::Nothing)));
     }
+
+    /// Lists what a role tree uses that the brain does not support yet: set
+    /// BRAIN_ROLE to an expanded role JSON (npc_brain example output).
+    #[test]
+    #[ignore]
+    fn unsupported_in_role() {
+        let Ok(f) = std::env::var("BRAIN_ROLE") else {
+            return;
+        };
+        let role: Value = serde_json::from_str(&std::fs::read_to_string(f).unwrap()).unwrap();
+        let b = Brain::build(&role, &mut Fixed(0.0));
+        for u in &b.unsupported {
+            println!("unsupported: {u}");
+        }
+    }
 }
