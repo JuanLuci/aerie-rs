@@ -785,10 +785,15 @@ impl Rules {
     /// A solid block's hitbox boxes for a rotation (block-local), for
     /// collisions; `None` when it is not solid.
     pub fn solid_boxes(&self, id: i32, rot: i32) -> Option<Vec<[f64; 6]>> {
-        let b = self.block(id)?;
-        if !b.solid {
+        if !self.block(id)?.solid {
             return None;
         }
+        self.hit_boxes(id, rot)
+    }
+
+    /// A block's hitbox boxes for a rotation (block-local), solid or not.
+    pub fn hit_boxes(&self, id: i32, rot: i32) -> Option<Vec<[f64; 6]>> {
+        let b = self.block(id)?;
         let unit = [0.0, 0.0, 0.0, 1.0, 1.0, 1.0];
         if b.hitbox == 0 {
             return Some(vec![unit]);

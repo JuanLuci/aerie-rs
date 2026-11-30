@@ -37,6 +37,7 @@ pub mod id {
     pub const CANCEL_INTERACTION_CHAIN: u32 = 291;
     pub const PLAY_INTERACTION_FOR: u32 = 292;
     pub const ENTITY_UPDATES: u32 = 161;
+    pub const PLAY_ANIMATION: u32 = 162;
     pub const UPDATE_BLOCK_DAMAGE: u32 = 144;
     pub const DROP_CREATIVE_ITEM: u32 = 172;
     pub const DROP_ITEM_STACK: u32 = 174;
@@ -532,6 +533,8 @@ struct Inner {
     next_item: i32,
     /// Creatures made from NPC roles (spec 37).
     npcs: BTreeMap<i32, crate::npc::Npc>,
+    /// Animations the creatures played this tick, for those who see them.
+    npc_anims: Vec<proto::PlayAnimation>,
 }
 
 impl Hub {
@@ -9145,7 +9148,7 @@ impl Hub {
             }
             g.flights.insert(fid, f);
         }
-        self.npcs_step(g, dt, &mut updates);
+        self.npcs_step(g, ground, dt, &mut updates);
         // What clients see of the falling blocks.
         let falling_moved = std::mem::take(&mut g.falling_moved);
         for (nid, f) in g.falling.iter_mut() {
@@ -9345,7 +9348,17 @@ impl Hub {
             {
                 out.to.push((viewer, p));
             }
+            for a in &g.npc_anims {
+                if g.players
+                    .get(&viewer)
+                    .is_some_and(|e| e.tracked.contains(&a.entity_id))
+                    && let Ok(p) = packet(id::PLAY_ANIMATION, a)
+                {
+                    out.to.push((viewer, p));
+                }
+            }
         }
+        g.npc_anims.clear();
         g.snap = subjects.iter().map(|s| (s.id, s.at)).collect();
     }
 

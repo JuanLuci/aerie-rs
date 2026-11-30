@@ -367,6 +367,8 @@ enum ActionKind {
         name: String,
         value: bool,
     },
+    /// Clears a target slot.
+    ReleaseTarget(String),
     Unsupported(String),
 }
 
@@ -450,6 +452,23 @@ pub struct Brain {
     pub unsupported: Vec<String>,
     /// Who is near (refreshed by `sense`).
     pub cache: Cache,
+    /// Node matches of the last tick, when tracing (tests).
+    pub trace: Option<Vec<String>>,
+}
+
+fn kind_name(k: &SensorKind) -> &'static str {
+    match k {
+        SensorKind::Any => "Any",
+        SensorKind::Not(_) => "Not",
+        SensorKind::And(_) => "And",
+        SensorKind::Or(_) => "Or",
+        SensorKind::State(_) => "State",
+        SensorKind::Entity(_) => "Mob",
+        SensorKind::Target { .. } => "Target",
+        SensorKind::Timer { .. } => "Timer",
+        SensorKind::Unsupported(_) => "Unsupported",
+        _ => "",
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -532,6 +551,7 @@ impl Builder<'_> {
                     .and_then(Value::as_array)
                     .into_iter()
                     .flatten()
+                    .filter(|s| s.get("Enabled").and_then(Value::as_bool) != Some(false))
                     .map(|s| self.sensor(Some(s)))
                     .collect();
                 if ty == "And" {
@@ -795,6 +815,12 @@ impl Builder<'_> {
                 b(v, "Blocking", false),
                 b(v, "Atomic", false),
             )),
+            "ReleaseTarget" => ActionKind::ReleaseTarget(
+                v.get("TargetSlot")
+                    .and_then(Value::as_str)
+                    .unwrap_or("LockedTarget")
+                    .to_owned(),
+            ),
             "SetFlag" => ActionKind::SetFlag {
                 name: v
                     .get("Name")
@@ -816,7 +842,11 @@ impl Builder<'_> {
     fn actions(&mut self, v: Option<&Value>, blocking: bool, atomic: bool) -> Actions {
         // `Actions` is a list, or an action list object with `Actions`.
         let list = match v {
-            Some(Value::Array(a)) => a.iter().map(|x| self.action(x)).collect(),
+            Some(Value::Array(a)) => a
+                .iter()
+                .filter(|x| x.get("Enabled").and_then(Value::as_bool) != Some(false))
+                .map(|x| self.action(x))
+                .collect(),
             Some(Value::Object(o)) => o
                 .get("Actions")
                 .or_else(|| o.get("Content"))
@@ -906,6 +936,10 @@ impl Builder<'_> {
 impl Brain {
     /// Builds the brain of an expanded role tree.
     pub fn build(role: &Value, rng: &mut dyn Rng) -> Brain {
+        // Values worked out per creature ($Compute with random parts).
+        let mut resolved = role.clone();
+        resolve_computes(&mut resolved, rng);
+        let role = &resolved;
         let mut unsupported = Vec::new();
         let mut bld = Builder {
             nodes: Vec::new(),
@@ -1008,6 +1042,7 @@ impl Brain {
             last_head: None,
             unsupported,
             cache: Cache::new(rng.next()),
+            trace: None,
         };
         brain.states.los_ttl = 0.09 + rng.next() as f32 * 0.02;
         brain.states.attitude_clear = 0.1;
@@ -1091,6 +1126,42 @@ fn register_action(a: &mut Action, rng: &mut dyn Rng) {
     }
     if let ActionKind::Sequence(l) = &mut a.kind {
         l.list.iter_mut().for_each(|x| register_action(x, rng));
+    }
+}
+
+/// Replaces `{"$Compute": expr, "$Scope": {..}}` values by their value
+/// for this creature (random parts drawn now, as the official server does
+/// when it builds a creature's role).
+fn resolve_computes(v: &mut Value, rng: &mut dyn Rng) {
+    struct R<'a>(&'a mut dyn Rng);
+    impl aerie_assets::npc_expr::Random for R<'_> {
+        fn next(&mut self) -> f64 {
+            self.0.next()
+        }
+    }
+    match v {
+        Value::Object(o) => {
+            if let Some(Value::String(e)) = o.get("$Compute").cloned() {
+                let mut scope = aerie_assets::npc_expr::Scope::new();
+                if let Some(Value::Object(sc)) = o.get_mut("$Scope") {
+                    for (k, x) in sc.iter_mut() {
+                        resolve_computes(x, rng);
+                        if let Some(val) = aerie_assets::npc_expr::Value::from_json(x) {
+                            scope.insert(k.clone(), val);
+                        }
+                    }
+                }
+                *v = aerie_assets::npc_expr::eval(&e, &scope, &mut R(rng))
+                    .map(|r| r.to_json())
+                    .unwrap_or(Value::Null);
+                return;
+            }
+            for x in o.values_mut() {
+                resolve_computes(x, rng);
+            }
+        }
+        Value::Array(a) => a.iter_mut().for_each(|x| resolve_computes(x, rng)),
+        _ => {}
     }
 }
 
@@ -1608,6 +1679,9 @@ impl Action {
             ActionKind::SetFlag { name, value } => {
                 r.states.flags.insert(name.clone(), *value);
             }
+            ActionKind::ReleaseTarget(slot) => {
+                r.states.marked.remove(slot.as_str());
+            }
             ActionKind::Sequence(l) => return l.execute(r),
         }
         true
@@ -1736,7 +1810,15 @@ impl Actions {
 impl Brain {
     fn matches(&mut self, n: usize, r: &mut Run) -> bool {
         r.node = n;
-        if self.nodes[n].sensor.matches(r) {
+        let m = self.nodes[n].sensor.matches(r);
+        if let Some(t) = &mut self.trace {
+            t.push(format!(
+                "{n}:{}{}",
+                if m { "Y" } else { "n" },
+                kind_name(&self.nodes[n].sensor.kind)
+            ));
+        }
+        if m {
             let node = &self.nodes[n];
             if !node.tree_mode
                 && !node.continue_after
@@ -2513,6 +2595,29 @@ mod tests {
             lock -= dt;
             for a in w.log.0.drain(..) {
                 println!("{tick} anim {a}");
+            }
+            if let Some(t) = &mut brain.trace {
+                if std::env::var("BRAIN_NODES").is_ok() {
+                    println!("{tick} nodes {}", t.join(" "));
+                }
+                t.clear();
+            } else if std::env::var("BRAIN_NODES").is_ok() {
+                brain.trace = Some(Vec::new());
+            }
+            if std::env::var("BRAIN_TRACE").is_ok() {
+                let locals: Vec<_> = brain
+                    .states
+                    .locals
+                    .iter()
+                    .map(|(k, v)| format!("{k}={}", v.0))
+                    .collect();
+                println!(
+                    "{tick} state {}.{} {:?} body={:?}",
+                    brain.states.main,
+                    brain.states.sub,
+                    locals,
+                    brain.last_body.map(|n| brain.nodes[n].name.clone())
+                );
             }
             println!("{tick} look {} {} {}", walk.head[1], walk.head[0], walk.yaw);
             println!(

@@ -61,7 +61,6 @@ pub struct Flee {
 impl Flee {
     fn new(v: &Value) -> Flee {
         let f = |k: &str, d: f64| v.get(k).and_then(Value::as_f64).unwrap_or(d);
-        let b = |k: &str, d: bool| v.get(k).and_then(Value::as_bool).unwrap_or(d);
         let rad = |deg: f64| (deg * std::f64::consts::PI / 180.0) as f32;
         let jitter = rad(f("DirectionJitter", 45.0));
         let erratic = f("ErraticDistance", 4.0);

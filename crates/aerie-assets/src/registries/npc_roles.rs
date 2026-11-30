@@ -499,6 +499,11 @@ pub fn build(ctx: &Ctx) -> Result<(String, Vec<u8>)> {
         };
         used.insert(model);
         out += &format!("R {key} {j}\n");
+        // The behaviour tree as the brain reads it (references inlined,
+        // states resolved).
+        if let Some((tree, _)) = super::npc_brain::expand_role(&roles.own, key) {
+            out += &format!("B {key} {}\n", serde_json::to_string(&tree).unwrap_or_default());
+        }
     }
     let mut blob = Vec::new();
     for m in used {

@@ -144,6 +144,29 @@ impl Hub {
         let held = equipment.1 != "Empty" || equipment.2 != "Empty";
         g.next_item = g.next_item.max(super::FIRST_ITEM_ID) + 1;
         let nid = g.next_item;
+        let ai = self.npc_book.brain(&role.key).map(|tree| {
+            let hb = model
+                .hitbox
+                .as_ref()
+                .map_or([-0.3, 0.0, -0.3, 0.3, 1.8, 0.3], |h| {
+                    [
+                        h.min_x as f64,
+                        h.min_y as f64,
+                        h.min_z as f64,
+                        h.max_x as f64,
+                        h.max_y as f64,
+                        h.max_z as f64,
+                    ]
+                });
+            Box::new(crate::npc_ai::Ai::new(
+                tree,
+                hb,
+                model.eye_height,
+                at,
+                body.yaw,
+                rand::thread_rng().r#gen(),
+            ))
+        });
         let npc = Npc {
             use_root: self.npc_book.use_root(),
             death_root: role.death.as_deref().and_then(|d| {
@@ -164,6 +187,7 @@ impl Hub {
             resend_equipment: held,
             age: 0,
             frozen: spawn.frozen || spawn.head_rotation.is_some(),
+            ai,
             role,
         };
         tracing::info!(
@@ -224,9 +248,16 @@ impl Hub {
         g.npcs.get(&id).map(|c| c.full(id, &self.stat_types))
     }
 
-    /// One tick of the creatures: their "new" period runs down, and what a
-    /// creature holds is sent again once, the tick after it was made.
-    pub(super) fn npcs_step(&self, g: &mut Inner, dt: f32, updates: &mut Vec<proto::EntityUpdate>) {
+    /// One tick of the creatures: their "new" period runs down, what a
+    /// creature holds is sent again once (the tick after it was made), and
+    /// each creature with a behaviour senses, thinks and walks (spec 41).
+    pub(super) fn npcs_step(
+        &self,
+        g: &mut Inner,
+        ground: &super::Ground,
+        dt: f32,
+        updates: &mut Vec<proto::EntityUpdate>,
+    ) {
         for (n, c) in g.npcs.iter_mut() {
             c.age += 1;
             if c.resend_equipment && c.age >= 2 {
@@ -237,9 +268,335 @@ impl Hub {
                     updates: Some(vec![c.equipment_update()]),
                 });
             }
+        }
+        let ids: Vec<i32> = g.npcs.keys().copied().collect();
+        for id in ids {
+            let Some(mut c) = g.npcs.remove(&id) else {
+                continue;
+            };
+            if let Some(mut ai) = c.ai.take() {
+                if !c.frozen {
+                    self.npc_think(g, ground, id, &mut c, &mut ai, dt, updates);
+                }
+                c.ai = Some(ai);
+            }
             if c.new_for > 0.0 {
                 c.new_for -= dt;
             }
+            g.npcs.insert(id, c);
         }
+    }
+
+    /// One creature's tick: its senses refresh (also while it is still
+    /// new), then — once its spawn lock is over — its brain runs, its body
+    /// and head steer, and what changed goes to those who see it.
+    #[allow(clippy::too_many_arguments)]
+    fn npc_think(
+        &self,
+        g: &mut Inner,
+        ground: &super::Ground,
+        id: i32,
+        c: &mut Npc,
+        ai: &mut crate::npc_ai::Ai,
+        dt: f32,
+        updates: &mut Vec<proto::EntityUpdate>,
+    ) {
+        let live = Live {
+            view: super::View {
+                g,
+                ground,
+                hub_rules: &self.rules,
+            },
+            rules: &self.rules,
+        };
+        let mut seer = Seer {
+            g,
+            live: &live,
+            me: id,
+            at: c.position,
+            body: (c.body.pitch, c.body.yaw),
+            eye: c.model.eye_height as f64,
+            role: c.role.key.clone(),
+            played: Vec::new(),
+            eye_players: self.eye_height,
+        };
+        ai.brain.sense(dt, &seer);
+        if c.new_for > 0.0 {
+            return;
+        }
+        let before = (c.position, c.body.clone(), c.look.clone(), ai.states);
+        let (mut body, mut head) = (
+            crate::walk::Steering::default(),
+            crate::walk::Steering::default(),
+        );
+        ai.walk.position = c.position;
+        {
+            let mut cx = crate::motions::Cx {
+                walk: &mut ai.walk,
+                env: &live,
+                leash: c.position,
+                speed_mult: 1.0,
+                rng: &mut ai.dice,
+                target: None,
+            };
+            ai.brain
+                .tick(dt as f64, &mut seer, &mut cx, &mut body, &mut head);
+        }
+        let from = ai.walk.position;
+        ai.walk.steer(&live, &mut body, &mut head, dt as f64);
+        let to = ai.walk.position;
+        let vel = [
+            (to[0] - from[0]) / dt as f64,
+            (to[1] - from[1]) / dt as f64,
+            (to[2] - from[2]) / dt as f64,
+        ];
+        ai.walk.update_states(&live, &mut ai.states, &body, vel);
+        let played = std::mem::take(&mut seer.played);
+        for (slot, anim) in played {
+            if ai.play(&slot, anim.as_deref()) {
+                g.npc_anims.push(proto::PlayAnimation {
+                    entity_id: id,
+                    item_animations_id: None,
+                    animation_id: anim,
+                    slot: proto::AnimationSlot(slot_index(&slot)),
+                });
+            }
+        }
+        c.position = to;
+        c.body = proto::Direction {
+            yaw: ai.walk.yaw,
+            pitch: ai.walk.pitch,
+            roll: 0.0,
+        };
+        c.look = proto::Direction {
+            pitch: ai.walk.head[0],
+            yaw: ai.walk.head[1],
+            roll: ai.walk.head[2],
+        };
+        let mut parts = Vec::new();
+        if (c.position, &c.body, &c.look) != (before.0, &before.1, &before.2) {
+            parts.push(proto::ComponentUpdate::TransformUpdate(Box::new(
+                proto::TransformUpdate {
+                    transform: proto::ModelTransform {
+                        position: Some(proto::Position {
+                            x: c.position[0],
+                            y: c.position[1],
+                            z: c.position[2],
+                        }),
+                        body_orientation: Some(c.body.clone()),
+                        look_orientation: Some(c.look.clone()),
+                    },
+                },
+            )));
+        }
+        if ai.states != before.3 {
+            parts.push(proto::ComponentUpdate::MovementStatesUpdate(Box::new(
+                proto::MovementStatesUpdate {
+                    movement_states: movement_states(&ai.states),
+                },
+            )));
+        }
+        if !parts.is_empty() {
+            updates.push(proto::EntityUpdate {
+                network_id: id,
+                removed: None,
+                updates: Some(parts),
+            });
+        }
+    }
+}
+
+fn slot_index(slot: &str) -> i32 {
+    match slot {
+        "Movement" => 0,
+        "Status" => 1,
+        "Action" => 2,
+        "Face" => 3,
+        "Emote" => 4,
+        _ => 1,
+    }
+}
+
+fn movement_states(s: &crate::walk::States) -> proto::MovementStates {
+    proto::MovementStates {
+        idle: s.idle,
+        horizontal_idle: s.horizontal_idle,
+        jumping: s.jumping,
+        flying: s.flying,
+        walking: s.walking,
+        running: s.running,
+        sprinting: s.sprinting,
+        crouching: s.crouching,
+        forced_crouching: s.forced_crouching,
+        falling: s.falling,
+        climbing: s.climbing,
+        in_fluid: s.in_fluid,
+        swimming: s.swimming,
+        swim_jumping: s.swim_jumping,
+        on_ground: s.on_ground,
+        mantling: s.mantling,
+        sliding: s.sliding,
+        mounting: s.mounting,
+        rolling: s.rolling,
+        sitting: s.sitting,
+        gliding: s.gliding,
+        sleeping: s.sleeping,
+        ..Default::default()
+    }
+}
+
+/// The world's blocks as a creature's collisions and sight see them.
+struct Live<'a> {
+    view: super::View<'a>,
+    rules: &'a crate::support::Rules,
+}
+
+impl crate::collision::World for Live<'_> {
+    fn cell(&self, x: i32, y: i32, z: i32) -> Option<crate::collision::Cell> {
+        use crate::support::World;
+        let (id, rot) = self.view.block(x, y, z);
+        Some(crate::collision::Cell {
+            id,
+            rot,
+            filler: self.view.g.fillers.get(&(x, y, z)).copied().unwrap_or(0),
+            ..Default::default()
+        })
+    }
+    fn column_loaded(&self, _: i32, _: i32) -> bool {
+        true
+    }
+    fn block(&self, id: i32) -> crate::collision::BlockFacts {
+        match self.rules.block(id) {
+            Some(b) => crate::collision::BlockFacts {
+                solid: b.solid,
+                empty: id == 0 || (!b.solid && b.hitbox == 0),
+                unknown: b.unknown,
+                see_through: b.opacity == 3,
+                ..Default::default()
+            },
+            None => crate::collision::BlockFacts {
+                empty: id == 0,
+                unknown: id != 0,
+                ..Default::default()
+            },
+        }
+    }
+    fn fluid(&self, _: i32) -> crate::collision::FluidFacts {
+        crate::collision::FluidFacts {
+            max_level: 8,
+            ..Default::default()
+        }
+    }
+    fn boxes(&self, id: i32, rot: i32) -> crate::collision::Boxes {
+        let list = self
+            .rules
+            .hit_boxes(id, rot)
+            .unwrap_or_else(|| vec![[0.0, 0.0, 0.0, 1.0, 1.0, 1.0]]);
+        let mut overall = [f64::MAX, f64::MAX, f64::MAX, f64::MIN, f64::MIN, f64::MIN];
+        for b in &list {
+            for i in 0..3 {
+                overall[i] = overall[i].min(b[i]);
+                overall[i + 3] = overall[i + 3].max(b[i + 3]);
+            }
+        }
+        crate::collision::Boxes {
+            overall,
+            details: if list.len() > 1 { list } else { Vec::new() },
+        }
+    }
+}
+
+impl crate::walk::Env for Live<'_> {}
+
+/// What a creature's brain sees of the world.
+struct Seer<'a, 'b> {
+    g: &'a Inner,
+    live: &'b Live<'a>,
+    me: i32,
+    at: [f64; 3],
+    body: (f32, f32),
+    eye: f64,
+    role: String,
+    played: Vec<(String, Option<String>)>,
+    eye_players: f64,
+}
+
+impl Seer<'_, '_> {
+    fn seen_player(&self, id: i32) -> Option<crate::sense::Seen> {
+        let e = self.g.players.get(&id)?;
+        // Creative players are not detected by creatures.
+        if e.creative || !e.in_world {
+            return None;
+        }
+        let p = e.position.as_ref()?;
+        Some(crate::sense::Seen {
+            id: id as u64,
+            position: [p.x, p.y, p.z],
+            player: true,
+            eye_height: self.eye_players,
+            ..Default::default()
+        })
+    }
+
+    fn seen_npc(&self, id: i32) -> Option<crate::sense::Seen> {
+        if id == self.me {
+            return None;
+        }
+        let c = self.g.npcs.get(&id)?;
+        Some(crate::sense::Seen {
+            id: id as u64,
+            position: c.position,
+            player: false,
+            role: Some(c.role.key.clone()),
+            eye_height: c.model.eye_height as f64,
+            ..Default::default()
+        })
+    }
+}
+
+impl crate::brain::World for Seer<'_, '_> {
+    fn play_animation(&mut self, slot: &str, animation: Option<&str>) {
+        self.played
+            .push((slot.to_owned(), animation.map(str::to_owned)));
+    }
+    fn position(&self) -> [f64; 3] {
+        self.at
+    }
+    fn rotation(&self) -> (f32, f32) {
+        self.body
+    }
+    fn leash(&self) -> [f64; 3] {
+        self.at
+    }
+    fn near(&self, radius: f64, players: bool) -> Vec<crate::sense::Seen> {
+        let r2 = radius * radius;
+        let ids: Vec<i32> = if players {
+            self.g.players.keys().copied().collect()
+        } else {
+            self.g.npcs.keys().copied().collect()
+        };
+        ids.into_iter()
+            .filter_map(|i| {
+                if players {
+                    self.seen_player(i)
+                } else {
+                    self.seen_npc(i)
+                }
+            })
+            .filter(|s| crate::sense::dist2(s.position, self.at) <= r2)
+            .collect()
+    }
+    fn entity(&self, id: u64) -> Option<crate::sense::Seen> {
+        let id = id as i32;
+        self.seen_player(id).or_else(|| self.seen_npc(id))
+    }
+    fn role(&self) -> String {
+        self.role.clone()
+    }
+    fn eye_height(&self) -> f64 {
+        self.eye
+    }
+    fn line_of_sight(&self, from: [f64; 3], to: [f64; 3]) -> bool {
+        crate::sense::line_of_sight(self.live, from, to)
     }
 }

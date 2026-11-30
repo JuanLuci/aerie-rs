@@ -43,6 +43,7 @@ mod meta;
 mod motions;
 mod movement;
 mod npc;
+mod npc_ai;
 mod npc_path;
 mod pages;
 mod perf;

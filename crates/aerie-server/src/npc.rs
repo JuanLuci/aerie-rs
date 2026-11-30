@@ -70,6 +70,8 @@ pub struct Book {
     models: HashMap<String, proto::Model>,
     /// The root interaction every creature is used with.
     use_npc: Option<i32>,
+    /// Behaviour trees by role (lowercase key).
+    brains: HashMap<String, Value>,
 }
 
 fn f6(v: &Value) -> Option<[f64; 6]> {
@@ -109,6 +111,11 @@ impl Book {
             let mut p = l.splitn(3, ' ');
             match (p.next(), p.next(), p.next()) {
                 (Some("X"), Some("use"), Some(i)) => b.use_npc = i.trim().parse().ok(),
+                (Some("B"), Some(key), Some(j)) => {
+                    if let Ok(v) = serde_json::from_str::<Value>(j) {
+                        b.brains.insert(key.to_lowercase(), v);
+                    }
+                }
                 (Some("R"), Some(key), Some(j)) => {
                     let Ok(v) = serde_json::from_str::<Value>(j) else {
                         continue;
@@ -211,6 +218,11 @@ impl Book {
     /// A role by name (any letter case).
     pub fn role(&self, name: &str) -> Option<&Role> {
         self.roles.get(&name.to_lowercase())
+    }
+
+    /// A role's behaviour tree.
+    pub fn brain(&self, name: &str) -> Option<&Value> {
+        self.brains.get(&name.to_lowercase())
     }
 
     /// The names of the roles that can be spawned.
@@ -342,8 +354,9 @@ pub struct Npc {
     pub resend_equipment: bool,
     /// Ticks since it was made.
     pub age: u32,
-    #[allow(dead_code)] // read by the behaviour (issue 24)
     pub frozen: bool,
+    /// Its behaviour, when its role has one.
+    pub ai: Option<Box<crate::npc_ai::Ai>>,
 }
 
 impl Npc {
