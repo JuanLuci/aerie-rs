@@ -172,7 +172,15 @@ registries the server sends. A made column is also kept with the world
 environment registries: those bytes, compressed; about 16 KB a column), so
 it is made once in the world's life; the version is raised when the
 generator's output changes. A join and the start-up warm-up ask for their
-whole area at once and the threads share it out. A new player appears at
+whole area at once and the threads share it out. At most `--terrain-cache`
+columns (512 by default) stay in memory, sections and extras together; the
+least recently used go first and are read back from the world's files when
+wanted again (the join's encoded columns are kept only while their terrain
+is). The generator itself keeps at most about 2 million prefab cells and
+2048 grown caves, the least recently used going first (read or grown again,
+the same). Prefab files are read straight into the few fields used, not
+into a JSON tree, so a large one no longer takes several times its size
+while it is read. A new player appears at
 the world's first spawn point (on the spawn room of the spawn zone). The world reads a
 generated cell's rotation and filler from the generator (a door or any
 block bigger than a cell in a prefab is whole), keeping the last 16 sections
