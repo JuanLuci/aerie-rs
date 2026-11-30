@@ -11,6 +11,7 @@ pub mod blocks;
 pub mod capture;
 pub mod caves;
 pub mod climate;
+pub mod finish;
 pub mod java;
 pub mod load;
 pub mod noise;
@@ -47,6 +48,7 @@ impl World {
             );
         }
         let src = load::Source::open(assets)?;
+        blocks::set_fluid_levels(&finish::read_fluid_levels(assets)?);
         let wg = Generator::read(&src)?;
         let seeded = wg.seeded(seed as i32);
         let prefabs = std::rc::Rc::new(prefabs::Store::open(assets)?);
@@ -113,6 +115,59 @@ impl World {
         Ok(out)
     }
 
+    /// Chunk (cx, cz) as the world gets it: blocks (with rotations and
+    /// fillers) and fluids (with levels) after block population, caves,
+    /// prefabs and water; the environment of each cell; the tint of each
+    /// column. `info` gives the block properties the generator needs (see
+    /// `capture::CapturedInfo::from_registry`).
+    pub fn generate(&mut self, cx: i32, cz: i32, info: &dyn caves::BlockInfo) -> Result<Generated> {
+        let mut out = self.chunk_surface(cx, cz, info, None)?;
+        self.finish(cx, cz, &mut out, info)?;
+        let seed = self.seed();
+        let mut raw = Vec::with_capacity(40 * 40);
+        for dx in -finish::TINT_RADIUS..32 + finish::TINT_RADIUS {
+            for dz in -finish::TINT_RADIUS..32 + finish::TINT_RADIUS {
+                let (x, z) = (cx * 32 + dx, cz * 32 + dz);
+                let c = self.column(x, z)?;
+                raw.push(self.wg.biome(&c).blocks.tint.get(seed, x, z));
+            }
+        }
+        let w = 32 + 2 * finish::TINT_RADIUS;
+        let tints = finish::tints(|dx, dz| {
+            raw[((dx + finish::TINT_RADIUS) * w + dz + finish::TINT_RADIUS) as usize]
+        });
+        Ok(Generated {
+            cells: out.cells,
+            env: out.env,
+            tints,
+        })
+    }
+
+    /// The last step: each biome's water.
+    fn finish(
+        &mut self,
+        cx: i32,
+        cz: i32,
+        out: &mut blocks::Chunk,
+        info: &dyn caves::BlockInfo,
+    ) -> Result<()> {
+        let mut cols = Vec::with_capacity(32 * 32);
+        for lx in 0..32 {
+            for lz in 0..32 {
+                cols.push(self.column(cx * 32 + lx, cz * 32 + lz)?);
+            }
+        }
+        let wg = &self.wg;
+        finish::water(
+            self.seeded.seed,
+            out,
+            (cx, cz),
+            |lx, lz| &wg.biome(&cols[lx * 32 + lz]).blocks,
+            info,
+        );
+        Ok(())
+    }
+
     /// The unique prefabs of the world (found once).
     pub fn unique_prefabs(&mut self) -> Result<Vec<uniques::Placed>> {
         if let Some(u) = &self.uniques {
@@ -154,6 +209,13 @@ impl World {
         let wg = &self.gen_ref();
         let seed = self.seeded.seed;
         let mut out = blocks::Chunk::new();
+        for lx in 0..32 {
+            for lz in 0..32 {
+                let (x, z) = (cx * 32 + lx as i32, cz * 32 + lz as i32);
+                let env = wg.biome(&cols[lx * 32 + lz]).blocks.envs.get(seed, x, z);
+                out.set_env_column(lx, lz, env);
+            }
+        }
         blocks::populate(
             seed,
             cx,
@@ -275,6 +337,59 @@ impl World {
     pub fn forget(&mut self) {
         self.columns.clear();
     }
+}
+
+/// Per column: `x z tint=AARRGGBB:` then runs of equal cells over every
+/// row, as `Block[@rotation][^filler][+Fluid~level]/Environment`.
+pub fn describe_full(g: &Generated) -> Vec<String> {
+    let text = |i: usize| {
+        let c = g.cells[i];
+        let mut t = blocks::block_name(c.block);
+        if c.rotation != 0 {
+            t.push_str(&format!("@{}", c.rotation));
+        }
+        if c.filler != 0 {
+            t.push_str(&format!("^{}", c.filler));
+        }
+        if c.fluid != 0 || c.level != 0 {
+            t.push_str(&format!("+{}~{}", blocks::fluid_name(c.fluid), c.level));
+        }
+        t.push('/');
+        t.push_str(&blocks::env_name(g.env[i]));
+        t
+    };
+    let mut lines = Vec::new();
+    for x in 0..32 {
+        for z in 0..32 {
+            let mut s = format!("{x} {z} tint={:08x}:", g.tints[z * 32 + x]);
+            let mut prev: Option<String> = None;
+            let mut start = 0;
+            for y in 0..=zones::HEIGHT as i32 {
+                let cur = (y < zones::HEIGHT as i32).then(|| text(blocks::at(x, y, z)));
+                if cur != prev {
+                    if let Some(p) = &prev {
+                        s.push_str(&format!(" {start}-{}={p}", y - 1));
+                    }
+                    prev = cur;
+                    start = y;
+                }
+            }
+            lines.push(s);
+        }
+    }
+    lines
+}
+
+/// A generated chunk.
+pub struct Generated {
+    /// Every cell, at index `(y * 32 + z) * 32 + x` (`blocks::at`), y from
+    /// 0 to 319: block (`blocks::block_name`), rotation index, filler
+    /// offset (packed), fluid (`blocks::fluid_name`) and fluid level.
+    pub cells: Vec<blocks::Cell>,
+    /// The environment of every cell, same index (`blocks::env_name`).
+    pub env: Vec<u16>,
+    /// The tint of every column, at index `z * 32 + x`, as `0xAARRGGBB`.
+    pub tints: Vec<u32>,
 }
 
 /// The generator and the columns worked out so far, for lookups that
@@ -548,6 +663,28 @@ pub fn cli(args: &[String]) -> Result<()> {
                 w.forget();
             }
         }
+        Some("full") => {
+            // full CAPTURE CX,CZ...: per chunk, what `World::generate`
+            // gives; per column the tint, then runs of cells as
+            // `Block[@rotation][^filler][+Fluid~level]/Environment`.
+            let dir = rest
+                .get(1)
+                .ok_or_else(|| anyhow::anyhow!("full CAPTURE CX,CZ..."))?;
+            let cap = capture::Captured::read(Path::new(dir))?;
+            let info = capture::CapturedInfo::new(&cap);
+            for a in &rest[2..] {
+                let (x, z) = a
+                    .split_once(',')
+                    .ok_or_else(|| anyhow::anyhow!("chunk as CX,CZ"))?;
+                let (cx, cz) = (x.parse::<i32>()?, z.parse::<i32>()?);
+                let g = w.generate(cx, cz, &info)?;
+                println!("chunk {cx} {cz}");
+                for l in describe_full(&g) {
+                    println!("{l}");
+                }
+                w.forget();
+            }
+        }
         Some("caveprefabs") => {
             // caveprefabs ZONE#I X0 Z0 X1 Z1: the caves of one type whose
             // entry points fall in the rectangle, with the prefabs their
@@ -658,6 +795,7 @@ pub fn cli(args: &[String]) -> Result<()> {
                     mask: None,
                     seed: 12345,
                     spawn: None,
+                    env: None,
                 };
                 let wcell = std::cell::RefCell::new(&mut w);
                 let mut h = |x: i32, z: i32| wcell.borrow_mut().height(x, z).unwrap_or(0);

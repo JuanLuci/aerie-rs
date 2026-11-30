@@ -60,6 +60,22 @@ impl Turn {
         rotation - rotation % 4 + yaw
     }
 
+    /// A filler offset (packed x, z, y in 5 bits each) turned with the
+    /// prefab.
+    pub fn filler(self, f: u16) -> u16 {
+        if self.0 & 3 == 0 || f == 0 {
+            return f;
+        }
+        let sign = |n: i32| if n & 16 != 0 { n | -32 } else { n };
+        let (x, z, y) = (
+            sign(f as i32 & 31),
+            sign(f as i32 >> 5 & 31),
+            f as i32 >> 10 & 31,
+        );
+        let (nx, nz) = (self.x(x, z), self.z(x, z));
+        ((nx & 31) | (nz & 31) << 5 | y << 10) as u16
+    }
+
     pub fn parse(s: &str) -> Result<Turn> {
         Ok(Turn(match s.trim_start_matches("ROTATION_") {
             "0" => 0,
@@ -248,7 +264,8 @@ impl Prefab {
             let cell = Cell {
                 block: block_id(&key),
                 rotation: b["rotation"].as_i64().unwrap_or(0) as u8,
-                fluid: 0,
+                filler: b["filler"].as_i64().unwrap_or(0) as u16,
+                ..Default::default()
             };
             if let Some(s) = b
                 .get("components")
@@ -290,6 +307,7 @@ impl Prefab {
                 Cell::default()
             });
             e.fluid = fluid_id(f["name"].as_str().unwrap_or("Empty"));
+            e.level = f["level"].as_i64().unwrap_or(0) as u8;
         }
         let cells: Vec<(i32, i32, i32, Cell)> =
             order.iter().map(|k| (k.0, k.1, k.2, map[k])).collect();
@@ -575,6 +593,8 @@ pub struct Paste<'a> {
     /// (x, z, y), drawing from the paste's random sequence (always when
     /// `None`).
     pub spawn: Option<&'a dyn Fn(i32, i32, i32, &mut Lcg) -> bool>,
+    /// The environment of every cell the paste reaches.
+    pub env: Option<u16>,
 }
 
 struct State<'a, 'b> {
@@ -657,6 +677,7 @@ impl State<'_, '_> {
             let (ux, uz) = (bx as usize, bz as usize);
             let put = Cell {
                 rotation: self.turn.block(cell.rotation),
+                filler: self.turn.filler(cell.filler),
                 ..cell
             };
             if let Some(m) = self.how.mask {
@@ -665,7 +686,9 @@ impl State<'_, '_> {
                 }
             }
             self.out.set_block(ux, by, uz, self.how.priority, put);
-            self.out.set_fluid(ux, by, uz, self.how.priority, put.fluid);
+            self.out
+                .set_fluid_level(ux, by, uz, self.how.priority, put.fluid, put.level);
+            self.out.set_env(ux, by, uz, self.how.env);
         }
         for c in &p.children {
             if self.depth >= 10 {

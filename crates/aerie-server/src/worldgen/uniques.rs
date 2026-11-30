@@ -87,6 +87,7 @@ pub struct UniqueGen {
     exclusion2: f64,
     is_spawn: bool,
     border: f64,
+    env: Option<u16>,
 }
 
 /// A zone's unique prefabs.
@@ -247,6 +248,7 @@ impl UniqueGen {
             exclusion2: exclusion * exclusion,
             is_spawn: c.raw("IsSpawn").as_bool().unwrap_or(false),
             border: c.f64_or("BorderExclusion", 25.0)?,
+            env: super::blocks::read_env(&c)?,
         })
     }
 }
@@ -627,6 +629,7 @@ impl Lookup<'_> {
                 mask: mask.as_ref().map(|m| m as &dyn Fn(Cell, Cell) -> bool),
                 seed: mix2(p.at[0] as i64, p.at[2] as i64).wrapping_mul(-1058827062),
                 spawn: None,
+                env: g.env,
             };
             let failed = std::cell::RefCell::new(None);
             let lk = std::cell::RefCell::new(&mut *self);

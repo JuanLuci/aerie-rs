@@ -42,6 +42,10 @@ pub trait BlockInfo {
     fn transparent(&self, block: u16) -> bool;
     /// Needs support from below (`down`) or above.
     fn needs_support(&self, block: u16, rotation: u8, down: bool) -> bool;
+    /// A full cube: water does not fill its cell.
+    fn solid(&self, block: u16) -> bool;
+    /// A block type the registry has.
+    fn known(&self, block: u16) -> bool;
 }
 
 /// A float range picked at random (in degrees in the files, radians here
@@ -557,6 +561,8 @@ struct NodeType {
     priority: i32,
     children: Vec<ChildEntry>,
     prefabs: Vec<PrefabEntry>,
+    /// Its own environment (else the cave type's).
+    env: Option<u16>,
 }
 
 /// Picks among weighted things: no draw when there is one.
@@ -594,25 +600,21 @@ fn height_ok(c: &Option<Curve>, seed: i32, x: i32, y: i32, z: i32) -> bool {
 /// puts there.
 pub struct BlockMask {
     default: MaskRule,
-    /// Rules by what is put (base name, fluid).
+    /// Rules by what is put (name, fluid).
     specific: Vec<((String, u16), MaskRule)>,
 }
 
 struct MaskRule {
     match_empty: bool,
-    /// (blocks or any, replace); blocks as (base name, fluid): a name
-    /// covers the block and its state variants.
+    /// (blocks or any, replace); blocks as (name, fluid).
     entries: Vec<(Option<Vec<(String, u16)>>, bool)>,
 }
 
-/// Whether `block` is `base` or one of its state variants.
-fn is_variant(block: u16, base: &str) -> bool {
-    let name = super::blocks::block_name(block);
-    name == base
-        || name
-            .strip_prefix('*')
-            .and_then(|n| n.strip_prefix(base))
-            .is_some_and(|r| r.starts_with("_State_Definitions_"))
+/// Whether `block` is the block named `name`. A mask names exact block
+/// types: the state variants of a block (`*NAME_State_Definitions_...`)
+/// are other blocks to it.
+fn same_block(block: u16, name: &str) -> bool {
+    super::blocks::block_name(block) == name
 }
 
 impl MaskRule {
@@ -624,7 +626,7 @@ impl MaskRule {
                         && (if n.is_empty() {
                             block == 0
                         } else {
-                            is_variant(block, n)
+                            same_block(block, n)
                         })
                 })
             }) {
@@ -718,7 +720,7 @@ impl BlockMask {
     pub fn replaces(&self, cur: Cell, next: Cell) -> bool {
         self.specific
             .iter()
-            .find(|((n, f), _)| *f == next.fluid && is_variant(next.block, n))
+            .find(|((n, f), _)| *f == next.fluid && same_block(next.block, n))
             .map_or(&self.default, |(_, r)| r)
             .replaces(cur.block, cur.fluid)
     }
@@ -815,6 +817,8 @@ pub struct CaveType {
     surface_limited: bool,
     /// Its prefabs paste as submerged.
     submerge: bool,
+    /// The environment of the cells it carves (nodes may have their own).
+    env: Option<u16>,
     pub max_size: f64,
     /// Everything in it is something Aerie can build yet.
     pub supported: bool,
@@ -1011,6 +1015,7 @@ impl Loader<'_> {
             priority: n.i32_or("Priority", 0)?,
             children: vec![],
             prefabs,
+            env: super::blocks::read_env(&n)?,
         }));
         if let Some(k) = key {
             self.by_name.insert(k.to_string(), idx);
@@ -1304,6 +1309,7 @@ fn read_type(
         submerge: t.raw("Submerge").as_bool().unwrap_or(false),
         max_size,
         supported: l.supported,
+        env: super::blocks::read_env(t)?,
     })
 }
 
@@ -1830,6 +1836,7 @@ impl Cave {
                     seed: java::mix2(o[0].to_bits() as i64, o[2].to_bits() as i64)
                         .wrapping_mul(1406794441),
                     spawn: None,
+                    env: t.nodes[n.node].env.or(t.env),
                 };
                 paste(store, prefab, &how, cx, cz, out, &mut |_, _| 0)?;
                 continue;
@@ -1857,6 +1864,7 @@ impl Cave {
                     seed: java::mix(java::mix2(cp.at[0] as i64, cp.at[2] as i64))
                         .wrapping_mul(-99562191),
                     spawn: None,
+                    env: t.env,
                 };
                 let p = store.get(&cp.path)?;
                 paste(store, &p, &how, cx, cz, out, &mut |_, _| 0)?;
@@ -1878,6 +1886,7 @@ fn carve_node(
     r: &mut Lcg,
 ) {
     let nt = &t.nodes[n.node];
+    let env = nt.env.or(t.env);
     let Some((low, high)) = n.shape.bounds() else {
         return;
     };
@@ -1910,10 +1919,12 @@ fn carve_node(
                 let fill = t.filling(nt, y, r);
                 if t.mask.replaces(cur, fill) {
                     if out.set_block_cave(lx, y, lz, 6, fill) {
+                        out.set_env(lx, y, lz, env);
                         lowest = lowest.min(y);
                         highest = highest.max(y);
                     }
                     if out.set_fluid_cave(lx, y, lz, 6, fill.fluid) {
+                        out.set_env(lx, y, lz, env);
                         lowest = lowest.min(y);
                         highest = highest.max(y);
                     }
@@ -1969,8 +1980,12 @@ fn carve_node(
                     Some(ps) => ps.contains(&(p.block, p.fluid)),
                 };
                 if ok {
-                    out.set_block_cave(lx, y, lz, 5, cell);
-                    out.set_fluid_cave(lx, y, lz, 5, cell.fluid);
+                    if out.set_block_cave(lx, y, lz, 5, cell) {
+                        out.set_env(lx, y, lz, env);
+                    }
+                    if out.set_fluid_cave(lx, y, lz, 5, cell.fluid) {
+                        out.set_env(lx, y, lz, env);
+                    }
                 }
             }
             for (y, ceiling) in [
@@ -2172,6 +2187,7 @@ mod tests {
             submerge: false,
             max_size: 0.0,
             supported: true,
+            env: None,
         };
         assert!(mk(true).replaces(&t, 0, -1.0, 0.0, 100));
         assert!(!mk(false).replaces(&t, 0, -1.0, 0.0, 100));

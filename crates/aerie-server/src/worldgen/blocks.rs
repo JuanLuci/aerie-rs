@@ -31,12 +31,19 @@ const SALT_BLOCK_ARRAY: Text = Text::known(-1596354952, 16);
 const SALT_COVER: Text = Text::known(-732850950, 20);
 const SALT_WATER: Text = Text::known(-1445767944, 15);
 
-/// Block and fluid names, as small numbers (0 is nothing).
+/// Block, fluid and environment names, as small numbers (0 is nothing
+/// for blocks and fluids, the unknown environment for environments).
 struct Names {
     blocks: Vec<String>,
     block_ids: HashMap<String, u16>,
     fluids: Vec<String>,
     fluid_ids: HashMap<String, u16>,
+    /// The level a fluid is put at when none is given, by fluid id.
+    fluid_full: Vec<u8>,
+    /// Full levels read from the fluid definitions, by name.
+    full_by_name: HashMap<String, u8>,
+    envs: Vec<String>,
+    env_ids: HashMap<String, u16>,
 }
 
 fn names() -> &'static Mutex<Names> {
@@ -47,6 +54,10 @@ fn names() -> &'static Mutex<Names> {
             block_ids: HashMap::from([("Empty".into(), 0)]),
             fluids: vec!["Empty".into()],
             fluid_ids: HashMap::from([("Empty".into(), 0)]),
+            fluid_full: vec![0],
+            full_by_name: HashMap::new(),
+            envs: vec!["Unknown".into()],
+            env_ids: HashMap::from([("Unknown".into(), 0)]),
         })
     })
 }
@@ -68,9 +79,46 @@ pub fn fluid_id(name: &str) -> u16 {
         return i;
     }
     let i = n.fluids.len() as u16;
+    let full = n.full_by_name.get(name).copied().unwrap_or(DEFAULT_FULL);
     n.fluids.push(name.to_string());
     n.fluid_ids.insert(name.to_string(), i);
+    n.fluid_full.push(full);
     i
+}
+
+/// A fluid's level when nothing says otherwise.
+const DEFAULT_FULL: u8 = 8;
+
+/// The level a fluid is put at when none is given: its full level.
+pub fn fluid_full(id: u16) -> u8 {
+    names().lock().unwrap().fluid_full[id as usize]
+}
+
+/// Sets the full level of each fluid (by name), from the fluid
+/// definitions.
+pub fn set_fluid_levels(levels: &HashMap<String, u8>) {
+    let mut n = names().lock().unwrap();
+    n.full_by_name = levels.clone();
+    for i in 1..n.fluids.len() {
+        let full = levels.get(&n.fluids[i]).copied().unwrap_or(DEFAULT_FULL);
+        n.fluid_full[i] = full;
+    }
+}
+
+/// An environment's number (the unknown environment is 0).
+pub fn env_id(name: &str) -> u16 {
+    let mut n = names().lock().unwrap();
+    if let Some(&i) = n.env_ids.get(name) {
+        return i;
+    }
+    let i = n.envs.len() as u16;
+    n.envs.push(name.to_string());
+    n.env_ids.insert(name.to_string(), i);
+    i
+}
+
+pub fn env_name(id: u16) -> String {
+    names().lock().unwrap().envs[id as usize].clone()
 }
 
 pub fn block_name(id: u16) -> String {
@@ -81,12 +129,18 @@ pub fn fluid_name(id: u16) -> String {
     names().lock().unwrap().fluids[id as usize].clone()
 }
 
-/// A block (with its rotation) and a fluid in one cell.
+/// A block (with its rotation and filler offset) and a fluid (with its
+/// level) in one cell.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 pub struct Cell {
     pub block: u16,
     pub rotation: u8,
     pub fluid: u16,
+    /// Fluid level; 0 with a fluid means its full level.
+    pub level: u8,
+    /// For the parts of a block bigger than one cell: the offset to the
+    /// cell holding the block, packed (x, z, y in 5 bits each).
+    pub filler: u16,
 }
 
 /// Parses a block key with optional `|Yaw=`, `|Pitch=`, `|Roll=` (degrees)
@@ -114,7 +168,7 @@ pub fn parse_block(key: &str) -> Result<Cell> {
     Ok(Cell {
         block: block_id(name),
         rotation: roll * 16 + pitch * 4 + yaw,
-        fluid: 0,
+        ..Default::default()
     })
 }
 
@@ -293,6 +347,8 @@ pub struct Layer {
     pub entries: Vec<LayerEntry>,
     pub mask: Mask,
     pub offset: Option<Amount>,
+    /// The environment of the cells the layer paints.
+    pub env: Option<u16>,
 }
 
 impl Layer {
@@ -356,6 +412,7 @@ impl Layer {
             entries,
             mask,
             offset,
+            env: read_env(n)?,
         })
     }
 }
@@ -462,10 +519,16 @@ pub struct Water {
 /// What a biome builds its columns from.
 pub struct BiomeBlocks {
     pub filling: Cell,
+    /// The environment of the filling's cells above the lowest open row.
+    pub filling_env: Option<u16>,
     pub statics: Vec<Layer>,
     pub dynamics: Vec<Layer>,
     pub covers: Vec<Cover>,
     pub water: Vec<Water>,
+    /// The colour of the biome's columns, before averaging.
+    pub tint: super::finish::ByColumn<u32>,
+    /// The environment of the biome's columns.
+    pub envs: super::finish::ByColumn<u16>,
 }
 
 impl BiomeBlocks {
@@ -511,14 +574,27 @@ impl BiomeBlocks {
             }
         }
         let water = read_water(seed, biome.get("Water")?.as_ref())?;
+        let tint = super::finish::read_tint(seed, biome.get("Tint")?.as_ref())?;
+        let envs = super::finish::read_envs(seed, biome.get("Environment")?.as_ref())?;
         Ok(BiomeBlocks {
             filling,
+            filling_env: read_env(&layers)?,
             statics,
             dynamics,
             covers,
             water,
+            tint,
+            envs,
         })
     }
+}
+
+/// An optional `Environment` name.
+pub fn read_env(n: &Node) -> Result<Option<u16>> {
+    if !n.v.is_object() || !n.has("Environment") {
+        return Ok(None);
+    }
+    Ok(Some(env_id(n.req("Environment")?.as_str()?)))
 }
 
 fn read_water(seed: SeedPath, n: Option<&Node>) -> Result<Vec<Water>> {
@@ -586,16 +662,32 @@ fn read_water(seed: SeedPath, n: Option<&Node>) -> Result<Vec<Water>> {
 }
 
 /// A 32 x 32 column of cells being generated, with the priority each cell
-/// was written with.
+/// was written with and each cell's environment.
 pub struct Chunk {
     pub cells: Vec<Cell>,
     pub priority: Vec<u8>,
+    pub env: Vec<u16>,
+    /// Per 32-row section, whether a block was ever put in it: until then
+    /// writing nothing (with a rotation or filler) keeps the section bare.
+    used: [bool; HEIGHT / SIZE],
 }
 
 pub const SIZE: usize = 32;
 
-fn at(x: usize, y: i32, z: usize) -> usize {
+/// The index of a cell: `(y * 32 + z) * 32 + x`.
+pub fn at(x: usize, y: i32, z: usize) -> usize {
     (y as usize * SIZE + z) * SIZE + x
+}
+
+/// A fluid with a level as a cell holds it: a level of 0 empties the
+/// cell and an empty cell has level 0 (levels keep 4 bits).
+fn fluid_cell(fluid: u16, level: u8) -> (u16, u8) {
+    let level = level & 15;
+    if level == 0 || fluid == 0 {
+        (0, 0)
+    } else {
+        (fluid, level)
+    }
 }
 
 impl Chunk {
@@ -603,7 +695,23 @@ impl Chunk {
         Self {
             cells: vec![Cell::default(); SIZE * SIZE * HEIGHT],
             priority: vec![0; SIZE * SIZE * HEIGHT],
+            env: vec![0; SIZE * SIZE * HEIGHT],
+            used: [false; HEIGHT / SIZE],
         }
+    }
+
+    /// Puts a block, its rotation and filler into cell `i` (row `y`).
+    pub fn put_block(&mut self, i: usize, y: i32, c: Cell) {
+        let s = y as usize / SIZE;
+        if !self.used[s] {
+            if c.block == 0 {
+                return;
+            }
+            self.used[s] = true;
+        }
+        self.cells[i].block = c.block;
+        self.cells[i].rotation = c.rotation;
+        self.cells[i].filler = c.filler;
     }
 
     pub fn get(&self, x: usize, y: i32, z: usize) -> Cell {
@@ -625,12 +733,24 @@ impl Chunk {
             return false;
         }
         self.priority[i] = prio;
-        self.cells[i].block = c.block;
-        self.cells[i].rotation = c.rotation;
+        self.put_block(i, y, c);
         true
     }
 
+    /// Writes a fluid at its full level.
     pub fn set_fluid(&mut self, x: usize, y: i32, z: usize, prio: u8, fluid: u16) -> bool {
+        self.set_fluid_level(x, y, z, prio, fluid, fluid_full(fluid))
+    }
+
+    pub fn set_fluid_level(
+        &mut self,
+        x: usize,
+        y: i32,
+        z: usize,
+        prio: u8,
+        fluid: u16,
+        level: u8,
+    ) -> bool {
         if !(0..HEIGHT as i32).contains(&y) {
             return false;
         }
@@ -639,14 +759,35 @@ impl Chunk {
             return false;
         }
         self.priority[i] = prio;
-        self.cells[i].fluid = fluid;
+        (self.cells[i].fluid, self.cells[i].level) = fluid_cell(fluid, level);
         true
+    }
+
+    /// Sets a cell's environment (`None` leaves it).
+    pub fn set_env(&mut self, x: usize, y: i32, z: usize, env: Option<u16>) {
+        if let Some(e) = env {
+            if (0..HEIGHT as i32).contains(&y) {
+                self.env[at(x, y, z)] = e;
+            }
+        }
+    }
+
+    /// Sets the environment of a whole column.
+    pub fn set_env_column(&mut self, x: usize, z: usize, env: u16) {
+        for y in 0..HEIGHT as i32 {
+            self.env[at(x, y, z)] = env;
+        }
     }
 }
 
 impl Chunk {
     pub fn prio(&self, x: usize, y: i32, z: usize) -> u8 {
         self.priority[at(x, y, z)] & 31
+    }
+
+    /// The raw priority, with the submerged mark (32).
+    pub fn raw_prio(&self, x: usize, y: i32, z: usize) -> u8 {
+        self.priority[at(x, y, z)]
     }
 
     /// The cave writing rule: cave fill does not replace what a cave
@@ -675,8 +816,7 @@ impl Chunk {
         let Some(i) = self.cave_rule(x, y, z, prio) else {
             return false;
         };
-        self.cells[i].block = c.block;
-        self.cells[i].rotation = c.rotation;
+        self.put_block(i, y, c);
         true
     }
 
@@ -684,18 +824,19 @@ impl Chunk {
         let Some(i) = self.cave_rule(x, y, z, prio) else {
             return false;
         };
-        self.cells[i].fluid = fluid;
+        (self.cells[i].fluid, self.cells[i].level) = fluid_cell(fluid, fluid_full(fluid));
         true
     }
 
-    /// Writes a cell whatever was there.
+    /// Writes a cell whatever was there (its fluid at its full level).
     pub fn override_cell(&mut self, x: usize, y: i32, z: usize, prio: u8, c: Cell) {
         if !(0..HEIGHT as i32).contains(&y) {
             return;
         }
         let i = at(x, y, z);
         self.priority[i] = prio;
-        self.cells[i] = c;
+        (self.cells[i].fluid, self.cells[i].level) = fluid_cell(c.fluid, fluid_full(c.fluid));
+        self.put_block(i, y, Cell { filler: 0, ..c });
     }
 
     /// The topmost row holding a block light does not pass through (0 if
@@ -772,7 +913,9 @@ fn column(
         if !(t > p.noise) && t != 1.0 {
             empty = true;
         } else {
-            out.set_block(cx, y, cz, 1, b.filling);
+            if out.set_block(cx, y, cz, 1, b.filling) {
+                out.set_env(cx, y, cz, b.filling_env);
+            }
             if empty {
                 surfaces.push(y);
                 empty = false;
@@ -793,8 +936,18 @@ fn column(
 }
 
 fn put(out: &mut Chunk, cx: usize, y: i32, cz: usize, prio: u8, c: Cell) {
-    out.set_block(cx, y, cz, prio, c);
-    out.set_fluid(cx, y, cz, prio, c.fluid);
+    put_env(out, cx, y, cz, prio, c, None);
+}
+
+/// Writes a block, then its fluid; each write that lands sets the cell's
+/// environment.
+fn put_env(out: &mut Chunk, cx: usize, y: i32, cz: usize, prio: u8, c: Cell, env: Option<u16>) {
+    if out.set_block(cx, y, cz, prio, c) {
+        out.set_env(cx, y, cz, env);
+    }
+    if out.set_fluid(cx, y, cz, prio, c.fluid) {
+        out.set_env(cx, y, cz, env);
+    }
 }
 
 fn static_layers(
@@ -825,11 +978,17 @@ fn static_layers(
             for _ in 0..reps {
                 ly -= 1;
                 if out.get(cx, ly, cz).block != 0 {
-                    put(out, cx, ly, cz, 2, c);
+                    put_env(out, cx, ly, cz, 2, c, layer.env);
                 }
                 if ly <= min {
                     return;
                 }
+            }
+        }
+        if e.stack.entries.is_empty() && layer.env.is_some() {
+            let max = max_v.min(HEIGHT as i32);
+            for y in (min..max).rev() {
+                out.set_env(cx, y, cz, layer.env);
             }
         }
         if let Some(c) = last {
@@ -874,7 +1033,7 @@ fn dynamic_layers(
                     if y <= surface && out.get(cx, y, cz).block == 0 {
                         break 'layers;
                     }
-                    put(out, cx, y, cz, 2, c);
+                    put_env(out, cx, y, cz, 2, c, layer.env);
                     y -= 1;
                 }
             }
@@ -953,18 +1112,18 @@ pub fn describe(c: &Chunk) -> Vec<String> {
     for x in 0..SIZE {
         for z in 0..SIZE {
             let mut s = format!("{x} {z}:");
-            let mut prev: Option<Cell> = None;
+            let mut prev: Option<String> = None;
             let mut start = 0;
             for y in 0..=HEIGHT as i32 {
                 let cur = if y < HEIGHT as i32 {
                     let c = c.get(x, y, z);
-                    (c.block != 0 || c.fluid != 0).then_some(c)
+                    (c.block != 0 || c.fluid != 0).then(|| cell_text(c))
                 } else {
                     None
                 };
                 if cur != prev {
-                    if let Some(p) = prev {
-                        s.push_str(&format!(" {start}-{}={}", y - 1, cell_text(p)));
+                    if let Some(p) = &prev {
+                        s.push_str(&format!(" {start}-{}={p}", y - 1));
                     }
                     prev = cur;
                     start = y;

@@ -12,8 +12,22 @@ use anyhow::{Context, Result};
 use crate::chunk::{SIZE, Section, index};
 
 /// Light passes through; the faces needing support, each with whether
-/// its requirements turn with the block.
-pub type Props = (bool, Vec<(i32, Vec<bool>)>);
+/// its requirements turn with the block; a full cube (fluids do not flow
+/// into it).
+pub type Props = (bool, Vec<(i32, Vec<bool>)>, bool);
+
+/// The properties the generator needs of one block type.
+fn props_of(b: &proto::BlockType) -> Props {
+    let faces = b
+        .support
+        .iter()
+        .flatten()
+        .map(|(n, reqs)| (n.0, reqs.iter().map(|q| q.rotate).collect()))
+        .collect();
+    let solid =
+        b.draw_type == proto::DrawType::CUBE || b.draw_type == proto::DrawType::CUBE_WITH_MODEL;
+    (b.opacity == proto::Opacity::TRANSPARENT, faces, solid)
+}
 
 /// The sections of a capture (last one sent wins) and block names by id.
 pub struct Captured {
@@ -51,15 +65,9 @@ impl Captured {
                         names.resize(i + 1, String::new());
                     }
                     if props.len() <= i {
-                        props.resize(i + 1, (false, Vec::new()));
+                        props.resize(i + 1, (false, Vec::new(), false));
                     }
-                    let faces = b
-                        .support
-                        .iter()
-                        .flatten()
-                        .map(|(n, reqs)| (n.0, reqs.iter().map(|q| q.rotate).collect()))
-                        .collect();
-                    props[i] = (b.opacity == proto::Opacity::TRANSPARENT, faces);
+                    props[i] = props_of(&b);
                     names[i] = b.name.unwrap_or_default();
                 }
             } else {
@@ -134,6 +142,17 @@ impl CapturedInfo {
         Self { by_name }
     }
 
+    /// From a block registry (the one the server sends its players).
+    pub fn from_registry(m: &proto::UpdateBlockTypes) -> Self {
+        let by_name = m
+            .block_types
+            .iter()
+            .flatten()
+            .filter_map(|(_, b)| Some((b.name.clone()?, props_of(b))))
+            .collect();
+        Self { by_name }
+    }
+
     fn get(&self, block: u16) -> Option<&Props> {
         self.by_name.get(&super::blocks::block_name(block))
     }
@@ -142,6 +161,14 @@ impl CapturedInfo {
 impl super::caves::BlockInfo for CapturedInfo {
     fn transparent(&self, block: u16) -> bool {
         self.get(block).is_some_and(|p| p.0)
+    }
+
+    fn solid(&self, block: u16) -> bool {
+        self.get(block).is_some_and(|p| p.2)
+    }
+
+    fn known(&self, block: u16) -> bool {
+        self.get(block).is_some()
     }
 
     /// Whether the block, turned so, needs support on its bottom (`down`)
