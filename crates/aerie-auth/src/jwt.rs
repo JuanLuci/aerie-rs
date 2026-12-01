@@ -30,6 +30,30 @@ struct Jwk {
 pub struct TokenVerifier {
     http: reqwest::Client,
     keys: RwLock<HashMap<String, VerifyingKey>>,
+    /// Where the last keys fetched are kept: read at start, so that tokens
+    /// can be checked while the service cannot be reached.
+    cache: Option<std::path::PathBuf>,
+}
+
+/// The Ed25519 keys of a key set, by key id.
+fn parse_keys(body: &[u8]) -> Result<HashMap<String, VerifyingKey>> {
+    let jwks: Jwks = serde_json::from_slice(body)?;
+    let mut map = HashMap::new();
+    for k in jwks.keys {
+        if k.kty.as_deref() != Some("OKP") || k.crv.as_deref() != Some("Ed25519") {
+            continue;
+        }
+        let (Some(kid), Some(x)) = (k.kid, k.x) else {
+            continue;
+        };
+        let bytes: [u8; 32] = b64(&x)?
+            .try_into()
+            .map_err(|_| Error::BadToken("bad key length".into()))?;
+        if let Ok(key) = VerifyingKey::from_bytes(&bytes) {
+            map.insert(kid, key);
+        }
+    }
+    Ok(map)
 }
 
 fn b64(s: &str) -> Result<Vec<u8>> {
@@ -43,6 +67,36 @@ impl TokenVerifier {
         Self {
             http,
             keys: RwLock::new(HashMap::new()),
+            cache: None,
+        }
+    }
+
+    /// Keeps the keys in `cache` too, and starts with those already there.
+    pub fn with_cache(http: reqwest::Client, cache: std::path::PathBuf) -> Self {
+        let keys = std::fs::read(&cache)
+            .ok()
+            .and_then(|b| parse_keys(&b).ok())
+            .unwrap_or_default();
+        Self {
+            http,
+            keys: RwLock::new(keys),
+            cache: Some(cache),
+        }
+    }
+
+    /// Fetches the keys, retrying with growing waits (up to a minute apart)
+    /// until it works: run in the background at start.
+    pub async fn prefetch(&self) {
+        let mut wait = std::time::Duration::from_secs(2);
+        loop {
+            match self.fetch_keys().await {
+                Ok(()) => return,
+                Err(e) => {
+                    tracing::warn!("fetching the session service's keys failed ({e}); retrying");
+                    tokio::time::sleep(wait).await;
+                    wait = (wait * 2).min(std::time::Duration::from_secs(60));
+                }
+            }
         }
     }
 
@@ -52,20 +106,12 @@ impl TokenVerifier {
             .get(format!("{SESSION_SERVICE}/.well-known/jwks.json"))
             .send()
             .await?;
-        let jwks: Jwks = check("jwks", r).await?.json().await?;
-        let mut map = HashMap::new();
-        for k in jwks.keys {
-            if k.kty.as_deref() != Some("OKP") || k.crv.as_deref() != Some("Ed25519") {
-                continue;
-            }
-            let (Some(kid), Some(x)) = (k.kid, k.x) else {
-                continue;
-            };
-            let bytes: [u8; 32] = b64(&x)?
-                .try_into()
-                .map_err(|_| Error::BadToken("bad key length".into()))?;
-            if let Ok(key) = VerifyingKey::from_bytes(&bytes) {
-                map.insert(kid, key);
+        let body = check("jwks", r).await?.bytes().await?;
+        let map = parse_keys(&body)?;
+        if let Some(path) = &self.cache {
+            let tmp = path.with_extension("tmp");
+            if tokio::fs::write(&tmp, &body).await.is_ok() {
+                let _ = tokio::fs::rename(&tmp, path).await;
             }
         }
         *self.keys.write().await = map;
@@ -200,4 +246,30 @@ pub fn check_access(
         ));
     }
     Ok(())
+}
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn keys_come_back_from_the_cache() {
+        // An Ed25519 public key (32 bytes), as a key set lists it.
+        let x = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode([
+            215, 90, 152, 1, 130, 177, 10, 183, 213, 75, 254, 211, 201, 100, 7, 58, 14, 225, 114,
+            243, 218, 166, 35, 37, 175, 2, 26, 104, 247, 7, 81, 26,
+        ]);
+        let body = format!(
+            r#"{{"keys":[{{"kid":"k1","kty":"OKP","crv":"Ed25519","x":"{x}"}},{{"kid":"rsa","kty":"RSA"}}]}}"#
+        );
+        let dir = std::env::temp_dir().join(format!("aerie-jwks-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let cache = dir.join("keys.json");
+        std::fs::write(&cache, &body).unwrap();
+        let v = TokenVerifier::with_cache(reqwest::Client::new(), cache);
+        let keys = v.keys.try_read().unwrap();
+        assert_eq!(keys.len(), 1);
+        assert!(keys.contains_key("k1"));
+        drop(keys);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }
