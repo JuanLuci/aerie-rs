@@ -44,6 +44,7 @@ mod id {
     pub const SET_CHUNK_ENVIRONMENTS: u32 = 134;
     pub const SET_FLUIDS: u32 = 136;
     pub const SET_COLUMN: u32 = 138;
+    pub const UNLOAD_CHUNKS: u32 = 182;
     pub const ADD_TO_PLAYER_LIST: u32 = 224;
     pub const PLAYER_LIST_PING: u32 = 227;
     pub const CLEAR_WORLD_MAP: u32 = 242;
@@ -55,17 +56,16 @@ mod id {
 /// How long to wait for `ClientReady` before sending the world anyway.
 const READY_TIMEOUT: Duration = Duration::from_secs(30);
 
-/// Built world: a square of empty columns around the spawn.
-/// The client waits on joining until the chunks around it arrive (about
-/// 30 s otherwise): it asks for a view radius of 224 blocks, 7 chunks.
-const BUILT_RADIUS: i32 = 7;
+/// The spawn area made ahead at start-up, so the first joins find it made:
+/// the columns within 7 of the spawn's (a client asks for a view radius of
+/// 224 blocks, 7 chunks). Players are then sent terrain by their own view
+/// radius (spec 43).
+const WARM_RADIUS: i32 = 7;
 /// The column a position is in.
 fn column_of(p: (f64, f64, f64)) -> (i32, i32) {
     ((p.0 / 32.0).floor() as i32, (p.2 / 32.0).floor() as i32)
 }
 
-/// Columns sent per half second as a player moves into new ground.
-const STREAM_PER_ROUND: usize = 8;
 const BUILT_SECTIONS: i32 = 10;
 /// The built world's terrain, bottom up: (blocks tried in order, layers).
 /// Without block ids (no `Assets.zip`) the world stays empty.
@@ -157,10 +157,17 @@ pub struct PlayerParts {
 impl PlayerParts {
     /// The gameplay, time and movement settings of the configuration the
     /// world is set to now (it can change while the world runs).
-    pub fn with_gameplay(&mut self, c: crate::gameplay::Config) {
+    /// The world's gameplay configuration, with the movement settings of
+    /// the player's game mode (fly allowed only in creative, spec 30).
+    pub fn with_gameplay(&mut self, c: crate::gameplay::Config, creative: bool) {
         self.gameplay = c.gameplay.or(self.gameplay.take());
         self.time = c.time.or(self.time.take());
-        self.movement = c.creative_movement.or(self.movement.take());
+        let movement = if creative {
+            c.creative_movement
+        } else {
+            c.adventure_movement
+        };
+        self.movement = movement.or(self.movement.take());
         self.sound_set = c.creative_sound_set.or(self.sound_set.take());
     }
 
@@ -727,8 +734,10 @@ fn uniform_tint(rgba: [u8; 4]) -> Vec<i8> {
 /// Grass green, as the captured columns' tints.
 const GRASS_TINT: [u8; 4] = [0x28, 0x95, 0x5b, 0xff];
 
-/// Block changes inside a section: (x, y, z within it, block id).
-pub type Overlay<'a> = &'a dyn Fn(i32, i32, i32) -> Vec<(usize, usize, usize, i32, i32, i32)>;
+/// Block changes inside a section: (x, y, z within it, block id,
+/// rotation, filler).
+pub type Changes = Vec<(usize, usize, usize, i32, i32, i32)>;
+pub type Overlay<'a> = &'a dyn Fn(i32, i32, i32) -> Changes;
 
 /// One column of the built world, as the official server sends it: its
 /// `SetColumn`, then each section with its environment and fluids. The
@@ -817,7 +826,21 @@ fn column_packets(
     sections: Vec<(Option<Vec<u8>>, Vec<u8>)>,
 ) -> Result<Vec<Out>> {
     let mut out = Vec::with_capacity(1 + 3 * sections.len());
-    out.push(Out::new(
+    out.push(head_packet(cx, cz, heightmap, extras)?);
+    for (cy, (data, local_light)) in sections.into_iter().enumerate() {
+        out.extend(section_out(cx, cy as i32, cz, data, local_light, extras)?);
+    }
+    Ok(out)
+}
+
+/// A column's `SetColumn`.
+fn head_packet(
+    cx: i32,
+    cz: i32,
+    heightmap: Vec<i32>,
+    extras: Option<&crate::terrain::Extras>,
+) -> Result<Out> {
+    Out::new(
         id::SET_COLUMN,
         &proto::SetColumn {
             x: cx,
@@ -828,48 +851,163 @@ fn column_packets(
                 None => uniform_tint(GRASS_TINT),
             },
         },
-    )?);
-    for (cy, (data, local_light)) in sections.into_iter().enumerate() {
-        out.push(Out::new(
-            id::SET_CHUNK,
-            &proto::SetChunk {
-                x: cx,
-                y: cy as i32,
-                z: cz,
-                local_light: Some(local_light.into_iter().map(|b| b as i8).collect()),
-                global_light: None,
-                data: data.map(|d| d.into_iter().map(|b| b as i8).collect()),
-            },
-        )?);
-        // The generator's environments and fluids, else the empty forms
-        // the official server sends.
-        let (envs, fluids) = match extras {
-            Some(x) => (
-                x.envs[cy].iter().map(|&b| b as i8).collect(),
-                x.fluids[cy].iter().map(|&b| b as i8).collect(),
-            ),
-            None => (vec![0, 0], vec![0, 0]),
-        };
-        out.push(Out::new(
+    )
+}
+
+/// One section's packets: its `SetChunk`, its environments and its fluids.
+fn section_out(
+    cx: i32,
+    cy: i32,
+    cz: i32,
+    data: Option<Vec<u8>>,
+    local_light: Vec<u8>,
+    extras: Option<&crate::terrain::Extras>,
+) -> Result<[Out; 3]> {
+    let set_chunk = Out::new(
+        id::SET_CHUNK,
+        &proto::SetChunk {
+            x: cx,
+            y: cy,
+            z: cz,
+            local_light: Some(local_light.into_iter().map(|b| b as i8).collect()),
+            global_light: None,
+            data: data.map(|d| d.into_iter().map(|b| b as i8).collect()),
+        },
+    )?;
+    // The generator's environments and fluids, else the empty forms the
+    // official server sends.
+    let (envs, fluids) = match extras {
+        Some(x) => (
+            x.envs[cy as usize].iter().map(|&b| b as i8).collect(),
+            x.fluids[cy as usize].iter().map(|&b| b as i8).collect(),
+        ),
+        None => (vec![0, 0], vec![0, 0]),
+    };
+    Ok([
+        set_chunk,
+        Out::new(
             id::SET_CHUNK_ENVIRONMENTS,
             &proto::SetChunkEnvironments {
                 x: cx,
-                y: cy as i32,
+                y: cy,
                 z: cz,
                 environments: envs,
             },
-        )?);
-        out.push(Out::new(
+        )?,
+        Out::new(
             id::SET_FLUIDS,
             &proto::SetFluids {
                 x: cx,
-                y: cy as i32,
+                y: cy,
                 z: cz,
                 data: Some(fluids),
             },
-        )?);
+        )?,
+    ])
+}
+
+/// What a streamed column or section is made from.
+struct Terrain<'a> {
+    layers: &'a [i32],
+    generator: Option<&'a crate::terrain::Generator>,
+    overlay: Overlay<'a>,
+    opaque: &'a dyn Fn(i32) -> bool,
+    light: &'a dyn crate::light::Source,
+}
+
+impl Terrain<'_> {
+    /// Section (cx, cy, cz) with the changed blocks in it.
+    fn section(&self, cx: i32, cy: i32, cz: i32, changes: &Changes) -> chunk::Section {
+        let mut section = match self.generator {
+            Some(g) => g.section(cx, cy, cz),
+            None => chunk::flat(cy, self.layers),
+        };
+        for &(x, y, z, b, r, f) in changes {
+            section.set(x, y, z, b);
+            section.rotations[crate::chunk::index(x, y, z)] = r;
+            section.fillers[crate::chunk::index(x, y, z)] = f;
+        }
+        section
     }
-    Ok(out)
+
+    /// The column's heightmap: the generator's for a column nobody
+    /// changed, else worked out from its blocks.
+    fn heightmap(&self, cx: i32, cz: i32, extras: Option<&crate::terrain::Extras>) -> Vec<i32> {
+        let changes: Vec<Changes> = (0..BUILT_SECTIONS)
+            .map(|cy| (self.overlay)(cx, cy, cz))
+            .collect();
+        if let Some(x) = extras
+            && changes.iter().all(Vec::is_empty)
+        {
+            return x.heightmap.clone();
+        }
+        let sections: Vec<chunk::Section> = (0..BUILT_SECTIONS)
+            .zip(&changes)
+            .map(|(cy, c)| self.section(cx, cy, cz, c))
+            .collect();
+        chunk::heightmap(&sections, self.opaque)
+    }
+
+    /// A column's `SetColumn` (spec 43: it goes before any of its
+    /// sections).
+    fn head(&self, cx: i32, cz: i32) -> Result<Out> {
+        let extras = self
+            .generator
+            .and_then(|g| crate::terrain::extras(g.seed, cx, cz));
+        head_packet(
+            cx,
+            cz,
+            self.heightmap(cx, cz, extras.as_deref()),
+            extras.as_deref(),
+        )
+    }
+
+    /// One section's packets. A generated section nobody changed or lit is
+    /// sent as the bytes the generator's cache holds, without decoding
+    /// them.
+    fn section_packets(&self, cx: i32, cy: i32, cz: i32) -> Result<[Out; 3]> {
+        let extras = self
+            .generator
+            .and_then(|g| crate::terrain::extras(g.seed, cx, cz));
+        let changes = (self.overlay)(cx, cy, cz);
+        let lit = self.light.lit(cx, cy, cz);
+        let kept = match self.generator {
+            Some(g) if changes.is_empty() => g.encoded(cx, cy, cz),
+            _ => None,
+        };
+        let (data, local_light) = match kept {
+            Some(data) if !lit => (data, vec![0]),
+            kept => {
+                let section = self.section(cx, cy, cz, &changes);
+                // One zero byte, unless a block changed in or above the
+                // section (spec 37).
+                let local_light = if lit {
+                    let heightmap = self.heightmap(cx, cz, extras.as_deref());
+                    crate::light::section_light(&section.blocks, &heightmap, cy, self.light)
+                } else {
+                    vec![0]
+                };
+                (kept.unwrap_or_else(|| section.encode()), local_light)
+            }
+        };
+        section_out(cx, cy, cz, data, local_light, extras.as_deref())
+    }
+}
+
+/// The play loop's terrain source: columns of the game's generator are
+/// made on its threads and only looked at here; the stand-in and the flat
+/// world are made on the spot.
+struct Ground(Option<&'static std::sync::Arc<crate::terrain::Real>>);
+
+impl crate::streaming::Ground for Ground {
+    fn request(&mut self, cx: i32, cz: i32) {
+        if let Some(r) = self.0 {
+            r.prefetch(&[(cx, cz)]);
+        }
+    }
+    fn ready(&mut self, cx: i32, cz: i32) -> bool {
+        self.0.is_none_or(|r| r.ready(cx, cz))
+    }
 }
 
 /// Aerie's own world: the server's game mode (adventure unless
@@ -1021,37 +1159,24 @@ pub fn warm_terrain(generator: &crate::terrain::Generator, opaque: &dyn Fn(i32) 
     }
 }
 
-/// The columns of the built world, nearest to where the player starts
-/// first.
+/// The spawn area made ahead: the columns within `WARM_RADIUS` of the
+/// column `start` is in, nearest first.
 fn terrain_area(start: (f64, f64, f64)) -> Vec<(i32, i32)> {
     let (ccx, ccz) = column_of(start);
-    let mut area: Vec<(i32, i32)> = (ccx - BUILT_RADIUS..=ccx + BUILT_RADIUS)
-        .flat_map(|x| (ccz - BUILT_RADIUS..=ccz + BUILT_RADIUS).map(move |z| (x, z)))
+    let r = WARM_RADIUS;
+    let mut area: Vec<(i32, i32)> = (ccx - r..=ccx + r)
+        .flat_map(|x| (ccz - r..=ccz + r).map(move |z| (x, z)))
+        .filter(|(x, z)| (x - ccx).pow(2) + (z - ccz).pow(2) <= r * r)
         .collect();
     area.sort_by_key(|(x, z)| (x - ccx).pow(2) + (z - ccz).pow(2));
     area
 }
 
-/// One column of the built world with the damage of the blocks being broken
-/// in it. Making the whole area is the slow part of a join (about a
-/// second), so it is made column by column after the player's packets are
-/// out, answering the client in between.
-fn terrain_column(
-    (cx, cz): (i32, i32),
-    layers: &[i32],
-    generator: Option<&crate::terrain::Generator>,
-    overlay: Overlay,
-    opaque: &dyn Fn(i32) -> bool,
-    light: &dyn crate::light::Source,
-    damage: &dyn Fn(i32, i32) -> Vec<(u32, Vec<u8>)>,
-) -> Result<Vec<Out>> {
-    let mut out = column(cx, cz, layers, generator, overlay, opaque, light)?;
-    out.extend(
-        damage(cx, cz)
-            .into_iter()
-            .map(|(id, payload)| Out { id, payload }),
-    );
-    Ok(out)
+/// Whether a column is in the spawn area made ahead (kept in memory for
+/// the next joins).
+fn in_warm_area(cx: i32, cz: i32) -> bool {
+    let (sx, sz) = column_of(spawn());
+    (cx - sx).pow(2) + (cz - sz).pow(2) <= WARM_RADIUS * WARM_RADIUS
 }
 
 /// The two streams the server opens before `JoinWorld`, Chunks first. QUIC
@@ -1357,7 +1482,6 @@ async fn in_world(
                 &{
                     // The player's own stats as saved (spec 17).
                     let mut p = settings.player.clone();
-                    p.with_gameplay(hub.gameplay_config());
                     let (settings, at, dilation) = hub.clock_for_join();
                     p.with_clock(settings, at, dilation);
                     if let Some(s) = hub.stat_values(client_id) {
@@ -1369,6 +1493,7 @@ async fn in_world(
                     p.invulnerable = joined
                         .as_ref()
                         .map_or(hub.default_creative(), |j| j.creative);
+                    p.with_gameplay(hub.gameplay_config(), p.invulnerable);
                     p.nameplate = joined
                         .as_ref()
                         .filter(|j| j.returning)
@@ -1511,43 +1636,8 @@ async fn in_world(
         {
             hub.spawn_teleport(client_id, at)?;
         }
-        // The terrain last: it takes the longest to make. The client is
-        // answered between columns.
-        let started = std::time::Instant::now();
-        let mut build_t = Duration::ZERO;
-        let area = terrain_area(start);
-        // The game's generator makes the columns on its threads meanwhile.
-        if let Some(r) = crate::terrain::real() {
-            r.prefetch(&area);
-        }
-        for at in area {
-            while let Ok(f) = tokio::time::timeout(Duration::ZERO, g.next()).await {
-                if !client_packet(&f?, hub, client_id, &mut ready, &mut seen) {
-                    return Ok(());
-                }
-            }
-            let t0 = std::time::Instant::now();
-            let out = terrain_column(
-                at,
-                &layers,
-                generator.as_ref(),
-                &overlay,
-                &|b| hub.opaque(b),
-                hub,
-                &|x, z| hub.damage_packets(x, z),
-            )?;
-            build_t += t0.elapsed();
-            for p in &out {
-                write_out(g, &mut streams, p.id, &p.payload).await?;
-                sent[p.channel() as usize] += 1;
-            }
-            flush_outbox(g, &mut streams, outbox).await?;
-        }
-        info!(
-            "terrain sent in {:?} (making it {:?})",
-            started.elapsed(),
-            build_t
-        );
+        // The terrain follows in the play loop, by the view radius
+        // (spec 43).
     }
     info!(
         "world sent: {} game, {} chunk and {} map packets (client ready after {:?})",
@@ -1559,19 +1649,17 @@ async fn in_world(
 
     // In the world: ping, deliver what other players cause, and read the client.
     let mut report = tokio::time::interval(Duration::from_secs(10));
-    // Columns this client has: the built area at first; more as it moves.
-    let mut columns: std::collections::HashSet<(i32, i32)> = if replayed {
-        Default::default()
-    } else {
-        let (ccx, ccz) = column_of(start);
-        (ccx - BUILT_RADIUS..=ccx + BUILT_RADIUS)
-            .flat_map(|x| (ccz - BUILT_RADIUS..=ccz + BUILT_RADIUS).map(move |z| (x, z)))
-            .collect()
-    };
-    settings
-        .hub
-        .columns_sent(client_id, columns.iter().copied());
-    let mut stream_tick = tokio::time::interval(Duration::from_millis(500));
+    // The terrain this client has, and the rate it gets more at (spec 43).
+    let per_second = crate::streaming::rate_for(conn.remote_address().ip());
+    let mut tracker = crate::streaming::Tracker::new(per_second);
+    let mut ground = Ground(generator.as_ref().and(crate::terrain::real()));
+    let mut stream_tick = tokio::time::interval(Duration::from_secs_f64(
+        1.0 / crate::streaming::TICKS_PER_SECOND as f64,
+    ));
+    stream_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    let mut last_tick = std::time::Instant::now();
+    let terrain_started = last_tick;
+    let mut terrain_done = false;
     let mut last_pos = None;
     loop {
         tokio::select! {
@@ -1590,46 +1678,84 @@ async fn in_world(
                 }
             }
             _ = stream_tick.tick(), if !replayed => {
-                // Columns around the player that it does not have yet, the
-                // nearest first, a few per round.
-                if let Some(p) = hub.position(client_id) {
-                    let (pcx, pcz) = ((p.x / 32.0).floor() as i32, (p.z / 32.0).floor() as i32);
-                    let mut todo: Vec<(i32, i32)> = (pcx - BUILT_RADIUS..=pcx + BUILT_RADIUS)
-                        .flat_map(|x| (pcz - BUILT_RADIUS..=pcz + BUILT_RADIUS).map(move |z| (x, z)))
-                        .filter(|c| !columns.contains(c))
-                        .collect();
-                    todo.sort_by_key(|(x, z)| (x - pcx).pow(2) + (z - pcz).pow(2));
-                    // With the game's generator, columns are asked for and
-                    // only those already made are sent: waiting for one
-                    // here would stop every packet to the client (it gives
-                    // up after a while).
-                    if let Some(r) = crate::terrain::real() {
-                        r.prefetch(&todo);
-                        todo.retain(|&(cx, cz)| r.ready(cx, cz));
-                    }
-                    for (cx, cz) in todo.into_iter().take(STREAM_PER_ROUND) {
-                        let overlay = |x, y, z| hub.changes_in(x, y, z);
-                        for p in column(
-                            cx,
-                            cz,
-                            &layers,
-                            generator.as_ref(),
-                            &overlay,
-                            &|b| hub.opaque(b),
-                            hub,
-                        )? {
-                            let mut wire = Vec::new();
-                            frame::encode(p.id, &p.payload, &mut wire)?;
-                            streams.chunks.write_all(&wire).await?;
+                let now = std::time::Instant::now();
+                let dt = (now - last_tick).as_secs_f32();
+                last_tick = now;
+                // Where it starts until its first move or the spawn
+                // teleport: the official server streams from the moment
+                // the client is ready for chunks.
+                let p = hub.position(client_id).map_or(start, |p| (p.x, p.y, p.z));
+                let radius = hub
+                    .view_chunks(client_id)
+                    .unwrap_or(crate::visibility::DEFAULT_CLIENT_CHUNKS);
+                let sphere = crate::streaming::Sphere::shared(hub.max_view_radius());
+                let events = tracker.tick([p.0, p.1, p.2], radius, dt, &sphere, &mut ground);
+                // Made into bytes first: nothing that cannot cross threads
+                // is kept across the write.
+                let wire = {
+                    let terrain = Terrain {
+                        layers: &layers,
+                        generator: generator.as_ref(),
+                        overlay: &overlay,
+                        opaque: &|b| hub.opaque(b),
+                        light: hub,
+                    };
+                    let mut wire = Vec::new();
+                    for e in events {
+                        use crate::streaming::Event;
+                        match e {
+                            Event::Column(cx, cz) => {
+                                let p = terrain.head(cx, cz)?;
+                                frame::encode(p.id, &p.payload, &mut wire)?;
+                                hub.columns_sent(client_id, [(cx, cz)]);
+                            }
+                            Event::Section(cx, cy, cz) => {
+                                for p in terrain.section_packets(cx, cy, cz)? {
+                                    frame::encode(p.id, &p.payload, &mut wire)?;
+                                }
+                                for (id, payload) in hub.damage_packets(cx, cy, cz) {
+                                    frame::encode(id, &payload, &mut wire)?;
+                                }
+                            }
+                            Event::Unload { sections, columns } => {
+                                let gone: Vec<(i32, i32)> = columns
+                                    .iter()
+                                    .flatten()
+                                    .collect::<Vec<_>>()
+                                    .chunks(2)
+                                    .map(|c| (*c[0], *c[1]))
+                                    .collect();
+                                let mut payload = Vec::new();
+                                proto::UnloadChunks { sections, columns }.encode(&mut payload)?;
+                                frame::encode(id::UNLOAD_CHUNKS, &payload, &mut wire)?;
+                                // What no player has any more leaves memory
+                                // too, but the spawn area.
+                                if let Some(made) = &generator {
+                                    for (cx, cz) in hub.columns_unloaded(client_id, &gone) {
+                                        if !in_warm_area(cx, cz) {
+                                            crate::terrain::forget(made.seed, cx, cz);
+                                        }
+                                    }
+                                } else {
+                                    hub.columns_unloaded(client_id, &gone);
+                                }
+                            }
                         }
-                        for (id, payload) in hub.damage_packets(cx, cz) {
-                            let mut wire = Vec::new();
-                            frame::encode(id, &payload, &mut wire)?;
-                            streams.chunks.write_all(&wire).await?;
-                        }
-                        columns.insert((cx, cz));
-                        hub.columns_sent(client_id, [(cx, cz)]);
                     }
+                    wire
+                };
+                if !wire.is_empty() {
+                    streams.chunks.write_all(&wire).await?;
+                }
+                if !terrain_done && tracker.sections() > 0 && tracker.done() {
+                    terrain_done = true;
+                    info!(
+                        "{}: terrain in view sent in {:?} ({} columns, {} sections)",
+                        player.username,
+                        terrain_started.elapsed(),
+                        tracker.columns(),
+                        tracker.sections()
+                    );
                 }
             }
             _ = report.tick() => {
@@ -1758,17 +1884,20 @@ mod tests {
     fn built_world_encodes() {
         let w = built(1, &PlayerParts::default(), None, SPAWN, false, 32).unwrap();
         let layers = terrain_layers(|k| Some(k.len() as i32));
-        let terrain: Vec<Out> = terrain_area(SPAWN)
-            .into_iter()
-            .flat_map(|at| {
-                terrain_column(
-                    at,
+        let area = terrain_area(SPAWN);
+        // A circle of radius 7: 149 columns.
+        assert_eq!(area.len(), 149);
+        let terrain: Vec<Out> = area
+            .iter()
+            .flat_map(|&(cx, cz)| {
+                column(
+                    cx,
+                    cz,
                     &layers,
                     None,
                     &|_, _, _| Vec::new(),
                     &|_| true,
                     &crate::light::Dark,
-                    &|_, _| Vec::new(),
                 )
                 .unwrap()
             })
@@ -1777,8 +1906,7 @@ mod tests {
             .iter()
             .filter(|p| p.id == id::SET_CHUNK && p.payload.len() > 100)
             .count();
-        let side = (2 * BUILT_RADIUS + 1) as usize;
-        assert_eq!(solid, side * side * 2, "two solid sections per column");
+        assert_eq!(solid, area.len() * 2, "two solid sections per column");
         for p in std::iter::once(&built_head(&None).unwrap().join)
             .chain(&w.after)
             .chain(&terrain)

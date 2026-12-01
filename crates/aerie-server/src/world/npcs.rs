@@ -45,18 +45,6 @@ impl Hub {
             }
             return;
         };
-        let mut rng = rand::thread_rng();
-        let mut pick = |w: &[f64]| -> usize {
-            let total: f64 = w.iter().sum();
-            let mut x = rng.gen_range(0.0..total.max(f64::MIN_POSITIVE));
-            for (i, v) in w.iter().enumerate() {
-                if x < *v {
-                    return i;
-                }
-                x -= v;
-            }
-            w.len().saturating_sub(1)
-        };
         let Some((min, max)) = self.npc_book.scale_range(&role) else {
             self.tell(id, "That creature has no model in the assets");
             return;
@@ -68,7 +56,7 @@ impl Hub {
             Some(s) => s.clamp(min, max),
             None => min + (max - min) * rand::thread_rng().r#gen::<f32>(),
         };
-        let Some(model) = self.npc_book.model(&role, scale, &mut pick) else {
+        let Some(model) = self.npc_model(&role, scale) else {
             self.tell(id, "That creature has no model in the assets");
             return;
         };
@@ -120,6 +108,50 @@ impl Hub {
             },
             None => body.clone(),
         };
+        let frozen = spawn.frozen || spawn.head_rotation.is_some();
+        let key = role.key.clone();
+        let nid = self.make_npc(&mut g, role, model, at, body, head, frozen);
+        if let Some(c) = g.npcs.get(&nid) {
+            tracing::info!(
+                "{key} created with id {} at position {:.2}/{:.2}/{:.2}",
+                c.uuid,
+                at[0],
+                at[1],
+                at[2]
+            );
+        }
+    }
+
+    /// A role's model at a scale, with its random attachments picked.
+    pub(super) fn npc_model(&self, role: &crate::npc::Role, scale: f32) -> Option<proto::Model> {
+        let mut rng = rand::thread_rng();
+        let mut pick = |w: &[f64]| -> usize {
+            let total: f64 = w.iter().sum();
+            let mut x = rng.gen_range(0.0..total.max(f64::MIN_POSITIVE));
+            for (i, v) in w.iter().enumerate() {
+                if x < *v {
+                    return i;
+                }
+                x -= v;
+            }
+            w.len().saturating_sub(1)
+        };
+        self.npc_book.model(role, scale, &mut pick)
+    }
+
+    /// A creature of `role` with `model`, its feet at `at`, its body and
+    /// head turned so, into the world; its network id.
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn make_npc(
+        &self,
+        g: &mut Inner,
+        role: crate::npc::Role,
+        model: proto::Model,
+        at: [f64; 3],
+        body: proto::Direction,
+        head: proto::Direction,
+        frozen: bool,
+    ) -> i32 {
         // Its stats: the type's own values, its health maximum moved to
         // the role's, and full.
         let mut stats = crate::stats::StatMap::new(&self.stat_types);
@@ -197,14 +229,14 @@ impl Hub {
             equipment,
             resend_equipment: held,
             age: 0,
-            frozen: spawn.frozen || spawn.head_rotation.is_some(),
+            frozen,
             ai,
             role,
             last_damage: None,
             corpse: None,
             effects: Default::default(),
         };
-        tracing::info!(
+        tracing::debug!(
             "{} created with id {} at position {:.2}/{:.2}/{:.2}",
             npc.role.key,
             npc.uuid,
@@ -213,6 +245,7 @@ impl Hub {
             at[2]
         );
         g.npcs.insert(nid, npc);
+        nid
     }
 
     /// What a creature holds and wears at the start: the first hotbar item,

@@ -16,6 +16,10 @@ pub struct PlayerData {
     /// The body's and the head's rotation when the player left.
     pub body: Option<Facing>,
     pub look: Option<Facing>,
+    /// Where it was (feet), kept with the periodic save so that a server
+    /// stopped without warning (an app closed on a phone) loses a few
+    /// seconds at most.
+    pub position: Option<[f64; 3]>,
     pub effects: Vec<SavedEffect>,
 }
 
@@ -40,6 +44,9 @@ impl PlayerData {
             if let Some([y, p, r]) = f {
                 t.push_str(&format!("{key} {y} {p} {r}\n"));
             }
+        }
+        if let Some([x, y, z]) = self.position {
+            t.push_str(&format!("position {x} {y} {z}\n"));
         }
         for e in &self.effects {
             // Names and icons hold no spaces; the icon is last and optional.
@@ -69,6 +76,11 @@ impl PlayerData {
                 ["mode", m] => d.creative = Some(*m == "creative"),
                 ["body", rest @ ..] => d.body = facing(rest),
                 ["look", rest @ ..] => d.look = facing(rest),
+                ["position", x, y, z] => {
+                    if let (Ok(x), Ok(y), Ok(z)) = (x.parse(), y.parse(), z.parse()) {
+                        d.position = Some([x, y, z]);
+                    }
+                }
                 [
                     "effect",
                     name,
@@ -120,6 +132,7 @@ mod tests {
             creative: Some(true),
             body: Some([1.0, 0.0, 0.0]),
             look: Some([1.0, 0.3, 0.0]),
+            position: Some([949.5, 122.25, -238.125]),
             effects: vec![
                 SavedEffect {
                     name: "HealthRegen_Buff_Raw".into(),

@@ -39,6 +39,34 @@ server).
   other on it, so it may vary between official runs. Compare blocks by
   name, not by id.
 
+## Terrain by view radius (#18)
+
+Compared with `tools/diff/terrain.py` on a walk at radius 4 far from the
+spawn and on radius changes and a climb (spec 43). The columns, sections and
+unloads after arriving are the same on both servers.
+
+- **timing — sections come faster.** The official server averages about
+  600 sections a second on the probe's loopback (100 ms windows of up to
+  120); Aerie sends 40 every tick (up to 1200 a second) when the columns are
+  made. The official server's section loads finish on other threads, and
+  those still under way count against the next tick; Aerie makes each
+  section in the tick.
+- **timing — `SetColumn` order among columns that finish together.** Both
+  send a column when it is made; which one finishes first depends on each
+  server's generator, so the column order (and the sections' order across
+  columns) differs on new ground.
+- **timing — new ground.** Aerie's generator made the 49 columns of a
+  radius 4 area in about 3 s against about 2 s for the official server.
+- **missing — a full chunk stream does not pause the terrain.** The
+  official server skips a player's terrain tick while the client's chunk
+  stream cannot take more; Aerie's write waits instead.
+- **missing — hot radius.** The official server ticks only sections within
+  8 of a player; Aerie has no section ticking to limit (no packets change).
+- **uncompared — LAN and remote rates** (1280 and 360 sections a second):
+  the probe only connects over loopback. A radius beyond the server's limit
+  was checked on Aerie only (`--max-view-radius 3`): the official test
+  server keeps its limit at 32.
+
 ## Doors (#9)
 
 - **timing — the first opening of a generated door.** The official server
@@ -63,6 +91,27 @@ server).
   the Self sensor's `Stat` filter live (unit tested), `PickupDropOnDeath`,
   nested drop lists and drop conditions, creature-on-creature hits.
 - **missing — friendly-fire avoidance, ballistic aiming, aim claiming.**
+- **missing — world-spawned creatures are not saved with their chunk**
+  (spec 42). Aerie removes one once its chunk is outside every player's
+  view radius and places new ones when a player comes back; the official
+  server saves them with the chunk and brings the same ones back.
+- **timing — the first world-spawned creatures after a teleport come up
+  to 10 seconds later** than on the official server (probe in creative,
+  seed 1796049298795, three fresh places): Aerie's hot chunks only take
+  part once their terrain is made. After that the numbers match: the 149
+  hot chunks, every environment's segments and expected count (113.14 in
+  all) are the same, the counted creatures 109 against 113 after 3
+  minutes, and the creatures the probe sees settle at 64 against 65.
+- **value — world-spawned creatures between the hot radius (8 chunks) and
+  the view radius keep thinking**; the official server freezes them with
+  their chunk.
+- **value — the spawn light test** reads only the sky (full above the
+  column's highest opaque block) and no block light. No rule that can
+  place anything in the build tests light (the night "Void" rules weigh 0
+  in every moon phase).
+- **missing — the despawn animation** of a despawned world creature, the
+  rejection counts of `/spawning stats`, spawn markers, spawn beacons,
+  spawn suppression, `/spawning populate`.
 
 ## Combat and damage (#26)
 
