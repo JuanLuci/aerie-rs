@@ -1,4 +1,4 @@
-"Commons Clause" License Condition v1.0
+"Commons Clause" License Condition v1.0, with an exception for server hosting
 
 The Software is provided to you by the Licensor under the License, as defined
 below, subject to the following condition.
@@ -14,6 +14,14 @@ consulting/support services related to the Software), a product or service
 whose value derives, entirely or substantially, from the functionality of the
 Software. Any license notice or attribution required by the License must also
 include this Commons Clause License Condition notice.
+
+Exception for server hosting: running, hosting or renting out servers that use
+the Software, changed or not, for a fee or not, together with the support that
+comes with that hosting, and charging for things offered on those servers, is
+not "Selling" the Software. Hosting companies may offer the Software in their
+paid server plans. The condition above still applies to everything else, in
+particular to selling copies of the Software or of a work based on it (paid
+forks, builds or distributions, or a product that ships it).
 
 Software: Aerie
 License: Apache License, Version 2.0
