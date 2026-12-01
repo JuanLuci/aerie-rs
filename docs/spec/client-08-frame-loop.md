@@ -98,6 +98,19 @@ Outside the game (menus, loading) only the 2D interface is drawn.
 11. If rendering: update the scene data (below) and mark the frame as
     having scene data.
 
+### What each step receives
+
+- Ticks take no time argument: a tick is always 1/60 s. The FPS overlay's
+  tick is the exception and gets the frame time.
+- In the pre-update, the time module, the camera and interaction get the
+  frame time; the entity store gets the frame time, the interpolation
+  alpha and the paused flag; the map and the character controller get
+  the alpha; lights and particles get the camera position; inventory
+  gets nothing.
+- Every module update gets the frame time, except voice, which gets the
+  camera position and orientation.
+- Entity interpolation (in the tick) belongs to the entity store.
+
 ### Module ticks (60 per second)
 
 In order: time; entity interpolation; map; character controller (not
