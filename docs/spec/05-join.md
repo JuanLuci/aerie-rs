@@ -69,6 +69,11 @@ client                                  server
   player-list packets go out. A gameplay-ready that arrives earlier is
   remembered until the player is in the world. The movement a client sends
   before that is ignored.
+- **Facing at the start.** A player with saved facing (spec 35) keeps it. A
+  player without one faces the way the world's spawn point does: the yaw the
+  generator gives the spawn point (spec 40), with pitch and roll 0, for both
+  the body and the look, in the player's entity and in the spawn teleport
+  (3π/2 for the default world, as on the official server).
 - Between `WorldLoadFinished` and `JoinWorld` the official server needs
   about 10 to 30 ms (the command tree is the largest part); from `JoinWorld`
   to the player packets, about 10 to 25 ms with the probe, which answers
