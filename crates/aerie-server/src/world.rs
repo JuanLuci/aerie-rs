@@ -20,6 +20,7 @@ mod hit;
 mod hurt;
 mod npc_chains;
 mod npcs;
+mod projectiles;
 mod spawns;
 mod tier;
 mod time;
@@ -195,6 +196,9 @@ struct Entry {
     placed_ops: std::collections::HashSet<(i32, String, i32)>,
     /// The interaction chains it runs (spec 18).
     chains: crate::chains::Manager,
+    /// Its stat values as of the last tick, for the interactions a stat
+    /// runs at its minimum or maximum.
+    stat_last: Vec<f32>,
     /// The effects active on it (spec 19).
     effects: crate::effects::Controller,
     /// The movement states the client last reported.
@@ -408,6 +412,8 @@ pub struct Hub {
     chains: crate::chains::Book,
     /// NPC roles and their models (spec 37).
     npc_book: crate::npc::Book,
+    /// Projectile kinds and their models (spec 44).
+    projectiles: crate::projectile::Book,
     /// World spawning's rules (spec 42).
     spawn_book: crate::spawning::Book,
     /// Creatures appear around players on their own (`--no-npc-spawning`
@@ -569,6 +575,8 @@ struct Inner {
     next_item: i32,
     /// Creatures made from NPC roles (spec 37).
     npcs: BTreeMap<i32, crate::npc::Npc>,
+    /// Projectiles in flight or lying where they landed (spec 44).
+    shots: BTreeMap<i32, projectiles::Shot>,
     /// The creatures' flocks, and the next flock id.
     npc_flocks: BTreeMap<u32, crate::npc_ai::Flock>,
     next_flock: u32,
@@ -1634,6 +1642,7 @@ impl Hub {
             if e.view.is_none() {
                 continue;
             }
+            self.stat_value_effects(e);
             let (own, others) = e.stats.take_updates();
             if let Some(u) = own {
                 g.stat_updates.push((
@@ -1691,6 +1700,48 @@ impl Hub {
                 });
                 if !(first && empty) {
                     e.equipment_pending = Some(u);
+                }
+            }
+        }
+    }
+
+    /// A stat that reached its minimum or maximum since the last tick runs
+    /// its interactions (spec 17): stamina run out breaks a guard.
+    fn stat_value_effects(&self, e: &mut Entry) {
+        let types = &self.stat_types.types;
+        if e.stat_last.len() != types.len() {
+            e.stat_last = (0..types.len())
+                .map(|i| e.stats.get(i).unwrap_or(0.0))
+                .collect();
+            return;
+        }
+        for (i, ty) in types.iter().enumerate() {
+            let now = e.stats.get(i).unwrap_or(0.0);
+            let before = std::mem::replace(&mut e.stat_last[i], now);
+            if ty.value_effects == [None; 2] || before == now {
+                continue;
+            }
+            for (side, hit) in ["Min", "Max"].into_iter().zip(ty.reached(before, now)) {
+                let name = format!("*{}_{side}ValueEffects_Interactions", ty.key);
+                if hit && let Some(root) = self.chains.root_named(&name) {
+                    let held = e.inv.get(inventory::HOTBAR, e.hotbar_slot).map(|s| s.item);
+                    let ctx = crate::chains::Ctx {
+                        section: inventory::HOTBAR,
+                        slot: e.hotbar_slot,
+                        original: held.clone(),
+                        held,
+                        ..Default::default()
+                    };
+                    e.chains.start_server_synced(
+                        proto::InteractionType::ENTITY_STAT_EFFECT,
+                        ctx,
+                        root,
+                        proto::InteractionChainData {
+                            entity_id: -1,
+                            target_slot: i32::MIN,
+                            ..Default::default()
+                        },
+                    );
                 }
             }
         }
@@ -2164,6 +2215,7 @@ impl Hub {
                     no_physics: false,
                     placed_ops: Default::default(),
                     chains: Default::default(),
+                    stat_last: Vec::new(),
                     effects: {
                         let mut c = crate::effects::Controller::default();
                         c.restore(&self.effects, &data.effects);
@@ -5428,6 +5480,7 @@ impl Hub {
             });
         }
         self.npc_subjects(g, &mut v);
+        self.shot_subjects(g, &mut v);
         v
     }
 
@@ -7894,6 +7947,12 @@ impl crate::chains::Host for ChainHost<'_> {
                 .filter(|s| ctx.held.as_deref() == Some(s.item.as_str()));
             if let Some(h) = &held {
                 let n = m.adjust_held_item_quantity;
+                // The stack the chain started with must still be there,
+                // worn as it was (a throw that wore it takes nothing).
+                if n < 0 && ctx.held_wear.is_some_and(|d| d != h.durability) {
+                    ok = false;
+                    break 'run;
+                }
                 if n < 0 {
                     if h.n < -n {
                         ok = false;
@@ -8028,6 +8087,28 @@ impl crate::chains::Host for ChainHost<'_> {
 
     fn network_id(&self) -> i32 {
         self.pid
+    }
+
+    fn launch(
+        &mut self,
+        l: &crate::chains::Launch,
+        _ctx: &crate::chains::Ctx,
+        client: Option<&proto::InteractionSyncData>,
+    ) {
+        self.hub
+            .launch(self.g, self.ground, self.pid, l, client, self.out);
+    }
+
+    fn remove_entity(&mut self, id: i32) -> bool {
+        self.hub.remove_shot(self.g, id)
+    }
+
+    fn proxy_root(&self, copy: uuid::Uuid, ty: proto::InteractionType) -> Option<(i32, i32)> {
+        self.hub.predicted_root(self.g, self.pid, copy, ty)
+    }
+
+    fn durability_at(&self, section: i32, slot: i32) -> Option<f64> {
+        self.player()?.inv.get(section, slot).map(|s| s.durability)
     }
 
     fn body(&self, id: i32) -> Option<crate::hitzone::Body> {
@@ -8520,6 +8601,9 @@ impl Hub {
             // Effects tick before the chains that may add new ones; their
             // updates go out after.
             hub.effects_step(g, dt);
+            // Projectiles fly before the chains, so a hit's chain runs
+            // the tick it lands; one launched this tick flies at once.
+            hub.projectiles_step(g, ground, dt, out);
             hub.chains_step(g, ground, dt, out);
             hub.npc_chains_step(g, ground, dt, out);
             hub.hurt_step(g, dt, out);
@@ -9334,6 +9418,8 @@ impl Hub {
                 });
             }
         }
+        // What clients see of the projectiles.
+        self.shot_updates(g, &mut updates);
         // What clients see of the items.
         for (nid, it) in g.items.iter_mut() {
             if it.born > tick {
@@ -9602,6 +9688,9 @@ impl Hub {
         }
         if let Some(full) = self.npc_full(g, id) {
             return Some(full);
+        }
+        if g.shots.contains_key(&id) {
+            return self.shot_full(g, id);
         }
         g.flights.get(&id).map(|f| flight_entity(id, f))
     }

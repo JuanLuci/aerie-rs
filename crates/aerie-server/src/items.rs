@@ -323,7 +323,7 @@ pub struct Hit {
 
 /// The box `bx` (around `pos`) moving by `step` against one block box
 /// at `at`.
-fn against(
+pub fn against(
     pos: [f64; 3],
     step: [f64; 3],
     bx: [f64; 6],

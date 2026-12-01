@@ -1584,6 +1584,12 @@ pub fn server_table(ctx: &Ctx) -> Result<String> {
         "BlockedEffects",
         "BlockedInteractions",
         "IgnoreForFlaggedConditions",
+        "ProjectileId",
+        "RotationOffset",
+        "IgnorePitch",
+        "IgnoreYaw",
+        "IgnoreRoll",
+        "Lifetime",
     ];
     let store = ctx.store(PATH)?;
     let order = ctx.order(PATH, BUILTIN)?;
