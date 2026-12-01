@@ -220,7 +220,7 @@ pub struct Play {
     /// Health, stamina and the other stats of the player.
     pub stats: stats::Stats,
     /// The chat's lines, newest last, with when they came.
-    pub chat_lines: Vec<(String, std::time::Instant)>,
+    pub chat_lines: Vec<(Vec<aerie_game::markup::Run>, std::time::Instant)>,
     /// The hotbar slot last drawn and since when (the held item's name shows a moment).
     pub hud_slot: (i32, Option<std::time::Instant>),
     /// The game's interface documents, pictures and texts (from the assets).
@@ -653,9 +653,10 @@ impl Play {
                 210 => {
                     let m = proto::ServerMessage::decode(p, 0)?.0;
                     if let Some(m) = &m.message {
-                        let text = message_text(&self.ui, m);
+                        let runs = message_runs(&self.ui, m, &Default::default());
+                        let text: String = runs.iter().map(|r| r.text.as_str()).collect();
                         log::info!("server says: {text}");
-                        self.chat_lines.push((text, std::time::Instant::now()));
+                        self.chat_lines.push((runs, std::time::Instant::now()));
                         if self.chat_lines.len() > CHAT_KEPT {
                             self.chat_lines.remove(0);
                         }
@@ -1490,6 +1491,73 @@ impl Play {
 
 /// A chat line as text: its words, or its message key translated with the
 /// game's texts and its parameters filled in.
+/// A chat line as styled runs (spec client-19): its words (or its
+/// message key translated) with the message's own style, its markup
+/// (`<color is>`, `<b>`...) read when it has some, then its children.
+pub fn message_runs(
+    lib: &crate::uidoc::Library,
+    m: &proto::FormattedMessage,
+    base: &aerie_game::markup::Style,
+) -> Vec<aerie_game::markup::Run> {
+    use aerie_game::markup;
+    let mut style = base.clone();
+    if let Some(c) = m.color.as_deref().and_then(markup::parse_color) {
+        style.color = Some(c);
+    }
+    style.bold |= m.bold.unwrap_or(false);
+    style.italic |= m.italic.unwrap_or(false);
+    style.underline |= m.underlined.unwrap_or(false);
+    style.strike |= m.strikethrough.unwrap_or(false);
+    if m.link.is_some() {
+        style.link = m.link.clone();
+    }
+    let mut own = m.clone();
+    own.children = None;
+    let text = message_text(lib, &own);
+    let translate = |k: &str| {
+        let k = if k.starts_with("server.") {
+            k.to_owned()
+        } else {
+            format!("server.{k}")
+        };
+        lib.has_text(&k).then(|| lib.text(&k, &[]))
+    };
+    let item = |id: &str| {
+        let k = format!("server.items.{id}.name");
+        Some(if lib.has_text(&k) {
+            lib.text(&k, &[])
+        } else {
+            items::display_name(id)
+        })
+    };
+    let mut out: Vec<markup::Run> = if text.contains('<') || text.contains('\\') {
+        markup::parse(&text, &translate, &item)
+            .into_iter()
+            .map(|mut r| {
+                // The message's style under the markup's own.
+                r.style.color = r.style.color.or(style.color);
+                r.style.bold |= style.bold;
+                r.style.italic |= style.italic;
+                r.style.underline |= style.underline;
+                r.style.strike |= style.strike;
+                r.style.link = r.style.link.or(style.link.clone());
+                r
+            })
+            .collect()
+    } else if text.is_empty() {
+        Vec::new()
+    } else {
+        vec![markup::Run {
+            text,
+            style: style.clone(),
+        }]
+    };
+    for c in m.children.iter().flatten() {
+        out.extend(message_runs(lib, c, &style));
+    }
+    out
+}
+
 fn message_text(lib: &crate::uidoc::Library, m: &proto::FormattedMessage) -> String {
     let mut params: Vec<(String, String)> = Vec::new();
     for (k, v) in m.params.iter().flatten() {
@@ -1540,6 +1608,27 @@ pub fn screen_ray(yaw: f32, pitch: f32, p: [f32; 2], size: (f32, f32)) -> Vec3 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn chat_markup_becomes_coloured_runs() {
+        let lib = crate::uidoc::Library::new(None);
+        let m = proto::FormattedMessage {
+            raw_text: Some("<color is=\"#ff4040\">Warning</color>: <b>hot</b>".into()),
+            markup_enabled: true,
+            children: Some(vec![proto::FormattedMessage {
+                raw_text: Some(" lava".into()),
+                color: Some("#ffaa00".into()),
+                ..Default::default()
+            }]),
+            ..Default::default()
+        };
+        let runs = message_runs(&lib, &m, &Default::default());
+        let text: String = runs.iter().map(|r| r.text.as_str()).collect();
+        assert_eq!(text, "Warning: hot lava");
+        assert_eq!(runs[0].style.color, Some(0xff4040));
+        assert!(runs.iter().any(|r| r.text == "hot" && r.style.bold));
+        assert_eq!(runs.last().unwrap().style.color, Some(0xffaa00));
+    }
 
     #[test]
     fn the_middle_of_the_screen_is_where_the_camera_looks() {

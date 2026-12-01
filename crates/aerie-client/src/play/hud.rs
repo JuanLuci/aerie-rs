@@ -756,7 +756,7 @@ fn chat(ui: &mut Ui<Hit>, p: &Play, open: bool) {
         bottom -= chat_box_h(ui) + 8.0;
     }
     let now = std::time::Instant::now();
-    let mut lines: Vec<(String, f32)> = Vec::new();
+    let mut lines: Vec<(Vec<(String, aerie_game::markup::Style)>, f32)> = Vec::new();
     for (text, at) in p.chat_lines.iter().rev() {
         let age = (now - *at).as_secs_f32();
         let a = if open {
@@ -767,7 +767,7 @@ fn chat(ui: &mut Ui<Hit>, p: &Play, open: bool) {
         if a <= 0.0 {
             break;
         }
-        for l in ui.wrap(st, w - 12.0, text).into_iter().rev() {
+        for l in wrap_runs(ui, w - 12.0, text).into_iter().rev() {
             lines.push((l, a));
         }
         if lines.len() >= LINES {
@@ -788,10 +788,83 @@ fn chat(ui: &mut Ui<Hit>, p: &Play, open: bool) {
     );
     for (i, (l, a)) in lines.iter().rev().enumerate() {
         let y = top + i as f32 * lh;
-        let sh = Style::new(Face::Regular, 12.0, black(0.8 * a));
-        ui.text(x + 1.0, y + 1.0, sh, l);
-        ui.text(x, y, Style::new(Face::Regular, 12.0, white(0.95 * a)), l);
+        let mut cx = x;
+        for (text, s) in l {
+            let face = if s.bold {
+                Face::SemiBold
+            } else {
+                Face::Regular
+            };
+            let col = match s.color {
+                Some(c) => crate::ui::theme::rgba(c, 0.95 * a),
+                None => white(0.95 * a),
+            };
+            let sh = Style::new(face, 12.0, black(0.8 * a));
+            ui.text(cx + 1.0, y + 1.0, sh, text);
+            let w = ui.text(cx, y, Style::new(face, 12.0, col), text);
+            if s.underline || s.link.is_some() {
+                ui.fill(Rect::new(cx, y + lh - 3.0, w, 1.0), col);
+            }
+            if s.strike {
+                ui.fill(Rect::new(cx, y + lh / 2.0, w, 1.0), col);
+            }
+            cx += w;
+        }
     }
+}
+
+/// Styled runs cut into lines at most `width` dp wide, at spaces where it
+/// can (a word longer than a line is cut where it must).
+fn wrap_runs(
+    ui: &Ui<Hit>,
+    width: f32,
+    runs: &[aerie_game::markup::Run],
+) -> Vec<Vec<(String, aerie_game::markup::Style)>> {
+    let face = |s: &aerie_game::markup::Style| {
+        if s.bold {
+            Face::SemiBold
+        } else {
+            Face::Regular
+        }
+    };
+    let mut lines: Vec<Vec<(String, aerie_game::markup::Style)>> = vec![Vec::new()];
+    let mut used = 0.0f32;
+    for r in runs {
+        let st = Style::new(face(&r.style), 12.0, white(1.0));
+        for (li, part) in r.text.split('\n').enumerate() {
+            if li > 0 {
+                lines.push(Vec::new());
+                used = 0.0;
+            }
+            // Words with the spaces after them.
+            let mut word = String::new();
+            let mut words = Vec::new();
+            for ch in part.chars() {
+                word.push(ch);
+                if ch == ' ' {
+                    words.push(std::mem::take(&mut word));
+                }
+            }
+            if !word.is_empty() {
+                words.push(word);
+            }
+            for w in words {
+                let ww = ui.measure(st, &w);
+                if used + ww > width && used > 0.0 {
+                    lines.push(Vec::new());
+                    used = 0.0;
+                }
+                let line = lines.last_mut().unwrap();
+                match line.last_mut() {
+                    Some((t, s)) if *s == r.style => t.push_str(&w),
+                    _ => line.push((w.clone(), r.style.clone())),
+                }
+                used += ww;
+            }
+        }
+    }
+    lines.retain(|l| !l.is_empty());
+    lines
 }
 
 /// Where the chat's bottom is: above the hotbar, or above the phone's
