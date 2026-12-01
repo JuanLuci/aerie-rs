@@ -129,7 +129,7 @@ impl State {
     }
 
     /// A cell's fluid now.
-    fn at(&self, ground: &Ground, x: i32, y: i32, z: i32) -> (i32, u8) {
+    pub(super) fn at(&self, ground: &Ground, x: i32, y: i32, z: i32) -> (i32, u8) {
         let (sec, i) = section_of(x, y, z);
         if let Some(v) = self.diff.get(&sec).and_then(|d| d.get(&(i as u16))) {
             return *v;

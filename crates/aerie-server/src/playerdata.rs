@@ -21,6 +21,8 @@ pub struct PlayerData {
     /// seconds at most.
     pub position: Option<[f64; 3]>,
     pub effects: Vec<SavedEffect>,
+    /// The beds it claimed (spec 39).
+    pub respawn_points: Vec<crate::respawn::Point>,
 }
 
 fn facing(w: &[&str]) -> Option<Facing> {
@@ -64,6 +66,10 @@ impl PlayerData {
                     .as_deref()
                     .map_or("-", |i| if i.is_empty() { "." } else { i }),
             ));
+        }
+        for p in &self.respawn_points {
+            t.push_str(&p.line());
+            t.push('\n');
         }
         t
     }
@@ -115,6 +121,7 @@ impl PlayerData {
                         invulnerable: *inv == "1",
                     });
                 }
+                ["respawn", ..] => d.respawn_points.extend(crate::respawn::Point::parse(l)),
                 _ => {}
             }
         }
@@ -157,6 +164,12 @@ mod tests {
                     invulnerable: true,
                 },
             ],
+            respawn_points: vec![crate::respawn::Point {
+                block: [-8000, 121, 8000],
+                at: [-7999.5, 121.15000000596046, 8000.975000023842],
+                name: "Bed by the sea".into(),
+                yaw: 0.0,
+            }],
         };
         assert_eq!(PlayerData::parse(&d.text()), d);
     }
