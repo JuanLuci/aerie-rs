@@ -590,12 +590,19 @@ impl Session {
             .iter()
             .filter(|(id, e)| **id != self.entities.own && e.name.is_some())
             .map(|(_, e)| {
-                let h = e
-                    .look
-                    .as_ref()
-                    .map_or(1.0, |l| l.eye_height.max(0.5) * l.scale * e.scale);
+                // Over the top of its hitbox (spec client-11), in its pose.
+                let pose = if e.states.crouching {
+                    crate::entities::HitboxPose::Crouching
+                } else if e.states.sitting {
+                    crate::entities::HitboxPose::Sitting
+                } else if e.states.sleeping {
+                    crate::entities::HitboxPose::Sleeping
+                } else {
+                    crate::entities::HitboxPose::Standing
+                };
+                let top = e.look.as_ref().map_or(1.0, |l| l.hitbox_in(pose)[4]);
                 (
-                    e.at + glam::Vec3::Y * (h + 0.6),
+                    e.at + glam::Vec3::Y * (top + 0.35),
                     e.name.clone().unwrap_or_default(),
                 )
             })

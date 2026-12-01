@@ -20,6 +20,12 @@ pub const DRAW_DISTANCE: f32 = 80.0;
 const FOLLOW: f32 = 14.0;
 /// Seconds a hurt animation plays after a hit.
 const HURT: f32 = 0.35;
+/// Model units per block of an entity's model (spec client-11): a point
+/// `p` of the model is at `p * Model.scale / 64` blocks from the feet.
+pub const ENTITY_UNIT: f32 = 64.0;
+/// The hitbox of a model that names none (spec client-11): min x, y, z,
+/// max x, y, z, in blocks from the feet.
+pub const DEFAULT_HITBOX: [f32; 6] = [-0.25, 0.0, -0.25, 0.25, 0.5, 0.25];
 
 /// A model as the server describes it (`Model`).
 #[derive(Clone, Debug, Default)]
@@ -31,9 +37,45 @@ pub struct Look {
     /// and their speeds.
     pub sets: HashMap<String, Vec<(String, f32)>>,
     pub attachments: Vec<Part>,
-    pub eye_height: f32,
     /// The gradient colouring a greyscale texture (set, id).
     pub gradient: Option<(String, String)>,
+    /// The model's hitbox in blocks from the feet (min x, y, z, max x,
+    /// y, z), or [`DEFAULT_HITBOX`].
+    pub hitbox: [f32; 6],
+    /// How far crouching, sitting and sleeping move the hitbox's top.
+    pub pose_offsets: [f32; 3],
+}
+
+/// A pose that changes the hitbox's height (spec client-11).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum HitboxPose {
+    Standing,
+    Crouching,
+    Sitting,
+    Sleeping,
+}
+
+impl Look {
+    /// What one unit of the model's rig (built in block-model units,
+    /// [`crate::model::UNIT`] a block) is scaled by to stand in the world:
+    /// `Model.scale / 64` per model unit. The entity's own `entityScale` is
+    /// never applied on top: the server already folded it into
+    /// `Model.scale`.
+    pub fn rig_scale(&self) -> f32 {
+        self.scale * crate::model::UNIT / ENTITY_UNIT
+    }
+
+    /// The hitbox in a pose: only its top moves.
+    pub fn hitbox_in(&self, pose: HitboxPose) -> [f32; 6] {
+        let mut b = self.hitbox;
+        b[4] += match pose {
+            HitboxPose::Standing => 0.0,
+            HitboxPose::Crouching => self.pose_offsets[0],
+            HitboxPose::Sitting => self.pose_offsets[1],
+            HitboxPose::Sleeping => self.pose_offsets[2],
+        };
+        b
+    }
 }
 
 /// A model hung on another (hair, clothes, an udder): its nodes named
@@ -81,8 +123,11 @@ impl Look {
                     })
                 })
                 .collect(),
-            eye_height: m.eye_height,
             gradient: m.gradient_set.clone().zip(m.gradient_id.clone()),
+            hitbox: m.hitbox.as_ref().map_or(DEFAULT_HITBOX, |h| {
+                [h.min_x, h.min_y, h.min_z, h.max_x, h.max_y, h.max_z]
+            }),
+            pose_offsets: [m.crouch_offset, m.sitting_offset, m.sleeping_offset],
         })
     }
 }
@@ -213,12 +258,9 @@ impl Entities {
             for c in u.updates.iter().flatten() {
                 use proto::ComponentUpdate as C;
                 match c {
-                    C::ModelUpdate(m) => {
-                        e.look = m.model.as_ref().and_then(Look::of);
-                        if m.entity_scale > 0.0 {
-                            e.scale = m.entity_scale;
-                        }
-                    }
+                    // The model's own scale only: its `entityScale` is
+                    // ignored (spec client-11).
+                    C::ModelUpdate(m) => e.look = m.model.as_ref().and_then(Look::of),
                     C::ItemUpdate(i) => {
                         e.item = Some(i.item.item_id.clone());
                         if i.entity_scale > 0.0 {
@@ -437,7 +479,7 @@ impl Entities {
         // Models face +Z; a yaw of 0 looks toward -Z.
         let place = Mat4::from_translation(e.at)
             * Mat4::from_quat(Quat::from_rotation_y(e.yaw + std::f32::consts::PI))
-            * Mat4::from_scale(Vec3::splat(look.scale * e.scale));
+            * Mat4::from_scale(Vec3::splat(look.rig_scale()));
         let mut changed = false;
         let tex = look.texture.as_deref().and_then(|t| {
             let (spot, scale, new) = texture(blocks, t, look.gradient.as_ref())?;
@@ -633,5 +675,80 @@ mod tests {
             updates: None,
         });
         assert!(e.list.is_empty());
+    }
+
+    fn modelled(
+        id: i32,
+        scale: f32,
+        entity_scale: f32,
+        hitbox: Option<proto::Hitbox>,
+    ) -> proto::EntityUpdates {
+        proto::EntityUpdates {
+            removed: None,
+            updates: Some(vec![proto::EntityUpdate {
+                network_id: id,
+                removed: None,
+                updates: Some(vec![proto::ComponentUpdate::ModelUpdate(Box::new(
+                    proto::ModelUpdate {
+                        model: Some(proto::Model {
+                            path: Some("Bear.blockymodel".into()),
+                            scale,
+                            hitbox,
+                            crouch_offset: -0.4,
+                            ..Default::default()
+                        }),
+                        entity_scale,
+                    },
+                ))]),
+            }]),
+        }
+    }
+
+    #[test]
+    fn a_model_is_sized_by_its_scale_over_64_and_never_by_entity_scale() {
+        let mut e = Entities::default();
+        // A bear the server scaled by 1.2: Model.scale already holds it,
+        // entityScale says it again.
+        e.update(&modelled(3, 1.2, 1.2, None));
+        let look = e.list[&3].look.clone().unwrap();
+        // The rig is in block-model units (32 a block): a model unit is
+        // 1.2 / 64 blocks, so the rig is scaled by 1.2 * 32 / 64.
+        assert!(
+            (look.rig_scale() - 0.6).abs() < 1e-6,
+            "{}",
+            look.rig_scale()
+        );
+        // 115 model units at scale 1 are 1.8 blocks.
+        let one = Look {
+            scale: 1.0,
+            ..look.clone()
+        };
+        let tall = 115.0 / crate::model::UNIT * one.rig_scale();
+        assert!((tall - 1.797).abs() < 1e-3, "{tall}");
+        // entityScale is not kept for a model.
+        assert_eq!(e.list[&3].scale, 1.0);
+    }
+
+    #[test]
+    fn the_hitbox_is_the_models_or_the_default_and_poses_raise_its_top() {
+        let mut e = Entities::default();
+        e.update(&modelled(4, 1.0, 1.0, None));
+        let look = e.list[&4].look.clone().unwrap();
+        assert_eq!(look.hitbox, DEFAULT_HITBOX);
+        let h = proto::Hitbox {
+            min_x: -0.8,
+            min_y: 0.0,
+            min_z: -1.3,
+            max_x: 0.8,
+            max_y: 1.8,
+            max_z: 1.0,
+        };
+        e.update(&modelled(5, 1.0, 1.0, Some(h)));
+        let look = e.list[&5].look.clone().unwrap();
+        assert_eq!(look.hitbox, [-0.8, 0.0, -1.3, 0.8, 1.8, 1.0]);
+        assert_eq!(look.hitbox_in(HitboxPose::Standing), look.hitbox);
+        let crouch = look.hitbox_in(HitboxPose::Crouching);
+        assert!((crouch[4] - 1.4).abs() < 1e-6);
+        assert_eq!(crouch[..4], look.hitbox[..4]);
     }
 }
