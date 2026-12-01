@@ -26,6 +26,12 @@ pub enum Hit {
     Panel,
     /// A control of the server's page (an index into `Play::page_paths`).
     Page(usize),
+    /// The chat button (touch).
+    Chat,
+    /// The pause button (touch).
+    PauseButton,
+    /// A button of the pause menu: back, touch controls, leave.
+    Pause(u8),
 }
 
 fn white(a: f32) -> Color {
@@ -38,7 +44,7 @@ fn black(a: f32) -> Color {
 pub fn draw(p: &mut Play, size: (f32, f32), c: &Controls) -> Vec<UiVertex> {
     let mut ui: Ui<Hit> = Ui::new(size, false);
     ui.set_insets(crate::platform::safe_insets());
-    if !p.inventory_open && p.page.is_none() {
+    if !p.wants_pointer() {
         if let Some(t) = p.target {
             outline(&mut ui, size, c, t.cell);
         }
@@ -49,18 +55,26 @@ pub fn draw(p: &mut Play, size: (f32, f32), c: &Controls) -> Vec<UiVertex> {
         hotbar(&mut ui, p);
     }
     if p.inventory_open {
-        if !inventory_doc(&mut ui, p, fsize) {
+        if !inventory_doc(&mut ui, p, fsize, c.touch_seen) {
             hotbar(&mut ui, p);
             inventory(&mut ui, p);
         }
     } else {
-        chat(&mut ui, p, false);
-        if !c.touch_seen {
-            hints(&mut ui, &[("Inventory", "TAB")]);
+        let open = p.chat_input.is_some();
+        chat(&mut ui, p, open);
+        if let Some(line) = p.chat_input.clone() {
+            chat_input(&mut ui, &line);
+        } else if c.touch_seen {
+            chat_button(&mut ui);
+            pause_button(&mut ui);
+        } else {
+            hints(&mut ui, &[("Chat", "ENTER"), ("Inventory", "TAB")]);
         }
     }
     if p.page.is_some() {
-        page(&mut ui, p, fsize);
+        page(&mut ui, p, fsize, c.touch_seen);
+    } else if p.paused {
+        pause_menu(&mut ui, p, fsize, c.touch_seen);
     }
     let (verts, hits) = ui.finish();
     p.hud_hits = hits;
@@ -97,14 +111,19 @@ fn slot_view(p: &Play, section: i32, index: i32) -> crate::uidoc::view::SlotView
 
 /// The inventory screen drawn from its document (`uidoc::inventory`); false
 /// when the documents are not there (no assets).
-fn inventory_doc(ui: &mut Ui<Hit>, p: &mut Play, size: (f32, f32)) -> bool {
+fn inventory_doc(ui: &mut Ui<Hit>, p: &mut Play, size: (f32, f32), touch: bool) -> bool {
     use crate::uidoc::inventory;
     let counts = (
         p.items.sections.get(&STORAGE).map_or(36, |s| s.capacity),
         p.items.hotbar_size(),
     );
     if p.inventory_screen.as_ref().map(|s| s.1) != Some(counts) {
-        p.inventory_screen = inventory::page(&p.ui, counts.0, counts.1, 0).map(|pg| (pg, counts));
+        p.inventory_screen = inventory::page(&p.ui, counts.0, counts.1, 0).map(|mut pg| {
+            if touch {
+                inventory::compact(&mut pg);
+            }
+            (pg, counts)
+        });
     }
     let Some((mut page, _)) = p.inventory_screen.take() else {
         return false;
@@ -121,7 +140,8 @@ fn inventory_doc(ui: &mut Ui<Hit>, p: &mut Play, size: (f32, f32)) -> bool {
         }
     }
     let items = |sec: i32, i: i32| slot_view(p, sec, i);
-    let drawn = crate::uidoc::view::draw(&p.ui, ui, &page.roots, size, None, &items);
+    let scale = screen_scale(&p.ui, &page.roots, size, touch);
+    let drawn = crate::uidoc::view::draw_at(&p.ui, ui, &page.roots, size, None, &items, scale);
     for (b, path) in &drawn.hits {
         let n = node_at(&page, path);
         let num = |k: &str| {
@@ -149,17 +169,69 @@ fn node_at<'a>(
     page.node(path)
 }
 
+/// The desktop's scale, or on a touch screen the one that fills it.
+fn screen_scale(
+    lib: &crate::uidoc::Library,
+    roots: &[crate::uidoc::eval::Node],
+    size: (f32, f32),
+    touch: bool,
+) -> f32 {
+    if touch {
+        crate::uidoc::view::fit_scale(lib, roots, size)
+    } else {
+        crate::uidoc::view::scale_for(size)
+    }
+}
+
 /// A box in pixels as the toolkit's rectangle (dp).
 fn px_rect(ui: &Ui<Hit>, b: crate::uidoc::view::Bx) -> Rect {
     let s = ui.scale();
     Rect::new(b.x / s, b.y / s, b.w / s, b.h / s)
 }
 
+/// The pause menu over everything.
+fn pause_menu(ui: &mut Ui<Hit>, p: &mut Play, size: (f32, f32), touch: bool) {
+    if p.pause_page.is_none() {
+        p.pause_page = crate::uidoc::inventory::pause(&p.ui);
+    }
+    let Some(page) = p.pause_page.take() else {
+        return;
+    };
+    let items = |_: i32, _: i32| crate::uidoc::view::SlotView::default();
+    let scale = screen_scale(&p.ui, &page.roots, size, touch);
+    let drawn = crate::uidoc::view::draw_at(&p.ui, ui, &page.roots, size, None, &items, scale);
+    let s = ui.scale();
+    ui.hit(Rect::new(0.0, 0.0, size.0 / s, size.1 / s), Hit::Panel);
+    for (b, path) in drawn.hits {
+        let which = match page.node(&path).and_then(|n| n.id.as_deref()) {
+            Some("Resume") => 0,
+            Some("Controls") => 1,
+            Some("Leave") => 2,
+            _ => continue,
+        };
+        ui.hit(px_rect(ui, b), Hit::Pause(which));
+    }
+    p.pause_page = Some(page);
+}
+
+/// The pause button (a phone has no escape key), right of the chat's.
+fn pause_button(ui: &mut Ui<Hit>) {
+    let safe = ui.safe();
+    let r = Rect::new(safe.x + 56.0, safe.y + 10.0, 40.0, 32.0);
+    ui.rounded(r, 4.0, tone::plate());
+    ui.border(r, 4.0, 1.0, tone::edge());
+    for dx in [14.0, 22.0] {
+        ui.fill(Rect::new(r.x + dx, r.y + 9.0, 4.0, 14.0), white(0.85));
+    }
+    ui.hit(r, Hit::PauseButton);
+}
+
 /// The server's page over everything, its buttons hits.
-fn page(ui: &mut Ui<Hit>, p: &mut Play, size: (f32, f32)) {
+fn page(ui: &mut Ui<Hit>, p: &mut Play, size: (f32, f32), touch: bool) {
     let Some(page) = p.page.take() else { return };
     let items = |sec: i32, i: i32| slot_view(p, sec, i);
-    let drawn = crate::uidoc::view::draw(&p.ui, ui, &page.roots, size, None, &items);
+    let scale = screen_scale(&p.ui, &page.roots, size, touch);
+    let drawn = crate::uidoc::view::draw_at(&p.ui, ui, &page.roots, size, None, &items, scale);
     p.page_paths.clear();
     // Everything under the page is covered: a tap there goes nowhere.
     let s = ui.scale();
@@ -361,15 +433,44 @@ fn hotbar(ui: &mut Ui<Hit>, p: &mut Play) {
     let n = p.items.hotbar_size();
     let (x0, y, total) = hotbar_row(ui, n);
     let active = p.shown_slot();
-    for i in 0..n {
-        let r = Rect::new(x0 + i as f32 * (SLOT + GAP), y, SLOT, SLOT);
-        let label = (i + 1).to_string();
-        slot(ui, p, r, HOTBAR, i, i == active, Some(&label));
-    }
-    // The utility slot: what the active one holds, one slot's room apart.
-    let u = Rect::new(x0 - SLOT - 3.0 * GAP - 6.0, y, SLOT, SLOT);
+    // With the game's files: its slot pictures; else plain plates.
+    let docs =
+        p.ui.picture("/Common/UI/ItemQualities/Slots/SlotDefault.png")
+            .is_some();
     let ua = p.items.active_of(UTILITY).max(0);
-    slot(ui, p, u, UTILITY, ua, false, None);
+    let u = Rect::new(x0 - SLOT - 3.0 * GAP - 6.0, y, SLOT, SLOT);
+    let mut cells: Vec<(Rect, i32, i32, Option<String>)> = (0..n)
+        .map(|i| {
+            let r = Rect::new(x0 + i as f32 * (SLOT + GAP), y, SLOT, SLOT);
+            (r, HOTBAR, i, Some((i + 1).to_string()))
+        })
+        .collect();
+    cells.push((u, UTILITY, ua, None));
+    for (r, sec, i, label) in cells {
+        if docs {
+            let us = ui.scale();
+            let b = crate::uidoc::view::Bx {
+                x: r.x * us,
+                y: r.y * us,
+                w: r.w * us,
+                h: r.h * us,
+            };
+            let mut v = slot_view(p, sec, i);
+            v.lit = sec == HOTBAR && i == active;
+            crate::uidoc::view::draw_slot(&p.ui, ui, b, &v, b.w / 73.0, label.as_deref(), false);
+            ui.hit(r, Hit::Slot(sec, i));
+        } else {
+            slot(
+                ui,
+                p,
+                r,
+                sec,
+                i,
+                sec == HOTBAR && i == active,
+                label.as_deref(),
+            );
+        }
+    }
     if !p.inventory_open {
         vitals(ui, p, x0, y - 10.0, total);
     }
@@ -464,7 +565,11 @@ fn chat(ui: &mut Ui<Hit>, p: &Play, open: bool) {
     let lh = ui.line_h(st) + 2.0;
     let safe = ui.safe();
     let w = (safe.w * 0.42).clamp(220.0, 420.0);
-    let bottom = safe.y + safe.h - SLOT - 30.0;
+    // Above the hotbar and its bar; above the typing box while it is open.
+    let mut bottom = safe.y + safe.h - SLOT - 26.0;
+    if open {
+        bottom -= chat_box_h(ui) + 8.0;
+    }
     let now = std::time::Instant::now();
     let mut lines: Vec<(String, f32)> = Vec::new();
     for (text, at) in p.chat_lines.iter().rev() {
@@ -502,6 +607,56 @@ fn chat(ui: &mut Ui<Hit>, p: &Play, open: bool) {
         ui.text(x + 1.0, y + 1.0, sh, l);
         ui.text(x, y, Style::new(Face::Regular, 12.0, white(0.95 * a)), l);
     }
+}
+
+fn chat_box_h(ui: &Ui<Hit>) -> f32 {
+    ui.line_h(Style::new(Face::Regular, 13.0, white(1.0))) + 10.0
+}
+
+/// The line being typed, in a box under the chat's lines, with a caret.
+fn chat_input(ui: &mut Ui<Hit>, line: &str) {
+    let safe = ui.safe();
+    let w = (safe.w * 0.42).clamp(220.0, 420.0);
+    let st = Style::new(Face::Regular, 13.0, white(1.0));
+    let h = chat_box_h(ui);
+    let y = safe.y + safe.h - SLOT - 26.0 - h;
+    let r = Rect::new(safe.x + 4.0, y, w, h);
+    ui.rounded(r, 3.0, black(0.6));
+    ui.border(r, 3.0, 1.0, tone::edge());
+    let blink = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_millis() / 500 % 2);
+    // The end of a long line stays in view.
+    let mut shown: String = line.to_owned();
+    while ui.measure(st, &shown) > w - 20.0 && !shown.is_empty() {
+        shown.remove(0);
+    }
+    let tw = ui.text(r.x + 6.0, r.y + 5.0, st, &shown);
+    if blink == 0 {
+        ui.fill(
+            Rect::new(r.x + 7.0 + tw, r.y + 5.0, 1.5, h - 10.0),
+            white(0.9),
+        );
+    }
+    ui.hit(r, Hit::Panel);
+}
+
+/// A button that opens the chat (a phone has no Enter key), top left.
+fn chat_button(ui: &mut Ui<Hit>) {
+    let safe = ui.safe();
+    let r = Rect::new(safe.x + 10.0, safe.y + 10.0, 40.0, 32.0);
+    ui.rounded(r, 4.0, tone::plate());
+    ui.border(r, 4.0, 1.0, tone::edge());
+    // A speech bubble: a rounded box and its tail.
+    let b = Rect::new(r.x + 10.0, r.y + 8.0, 20.0, 13.0);
+    ui.rounded(b, 3.0, white(0.85));
+    ui.tri(
+        (b.x + 4.0, b.y + b.h - 1.0),
+        (b.x + 10.0, b.y + b.h - 1.0),
+        (b.x + 4.0, b.y + b.h + 5.0),
+        white(0.85),
+    );
+    ui.hit(r, Hit::Chat);
 }
 
 /// The keys at the bottom right (on a desktop): what they open.
@@ -594,6 +749,36 @@ impl Play {
             }
             return true;
         }
+        if self.paused {
+            match hit {
+                Some(Hit::Pause(0)) => self.paused = false,
+                Some(Hit::Pause(1)) => {
+                    self.paused = false;
+                    self.touch_settings = true;
+                }
+                Some(Hit::Pause(2)) => {
+                    self.paused = false;
+                    self.leave = true;
+                }
+                _ => {}
+            }
+            return true;
+        }
+        if hit == Some(Hit::PauseButton) {
+            self.paused = true;
+            return true;
+        }
+        if self.chat_input.is_some() {
+            // A tap outside the line closes the chat.
+            if hit != Some(Hit::Panel) {
+                self.chat_input = None;
+            }
+            return true;
+        }
+        if hit == Some(Hit::Chat) {
+            self.open_chat("");
+            return true;
+        }
         if !self.inventory_open {
             // Only the hotbar takes taps; the world gets the rest.
             if let Some(Hit::Slot(HOTBAR, i)) = hit {
@@ -617,7 +802,7 @@ impl Play {
                 self.inventory_open = false;
                 self.picked = None;
             }
-            Some(Hit::Panel) | Some(Hit::Page(_)) => {}
+            Some(Hit::Panel | Hit::Page(_) | Hit::Chat | Hit::PauseButton | Hit::Pause(_)) => {}
         }
         true
     }

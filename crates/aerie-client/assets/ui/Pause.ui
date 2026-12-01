@@ -1,0 +1,35 @@
+// Aerie's pause menu, in the game's interface language: Aerie's layout,
+// the templates and pictures of the player's Assets.zip.
+$C = "Common.ui";
+
+Group #Pause {
+  Background: #000000(0.5);
+  LayoutMode: Middle;
+
+  Group #Menu {
+    Anchor: (Width: 440);
+    LayoutMode: Top;
+    Background: (TexturePath: "Common/ContainerPatch.png", Border: 23);
+    Padding: (Horizontal: 32, Top: 30, Bottom: 32);
+
+    Group {
+      Anchor: (Height: 0);
+      Background: (TexturePath: "Common/ContainerDecorationTop.png", Anchor: (Width: 236, Height: 11, Top: -36));
+    }
+
+    Label #Title {
+      Text: "Game Paused";
+      Anchor: (Bottom: 22);
+      Style: (FontSize: 24, RenderBold: true, RenderUppercase: true, TextColor: #d3dee3, HorizontalAlignment: Center);
+    }
+
+    $C.@TextButton #Resume { @Text = "Back to Game"; @Anchor = (Bottom: 12); }
+    $C.@SecondaryTextButton #Controls { @Text = "Touch Controls"; @Anchor = (Bottom: 12); }
+    $C.@SecondaryTextButton #Leave { @Text = "Leave World"; }
+
+    Group {
+      Anchor: (Height: 0);
+      Background: (TexturePath: "Common/ContainerDecorationBottom.png", Anchor: (Width: 236, Height: 11, Bottom: -38));
+    }
+  }
+}

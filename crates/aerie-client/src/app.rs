@@ -1052,6 +1052,36 @@ impl App {
         if self.menu.editing && (self.session.is_some() || self.menu.screen != Screen::Server) {
             self.stop_editing();
         }
+        // The chat on a phone: the system keyboard opens and closes with it.
+        if let Some(s) = self.session.as_mut().filter(|s| s.playing) {
+            let open = s.play.chat_input.is_some();
+            if open != s.play.chat_shown {
+                s.play.chat_shown = open;
+                if open && s.controls.touch_seen {
+                    let text = s.play.chat_input.clone().unwrap_or_default();
+                    platform::show_text(&platform::TextField {
+                        text: &text,
+                        cursor: text.chars().count(),
+                        anchor: text.chars().count(),
+                        max: 256,
+                        suggest: true,
+                        generation: 0,
+                    });
+                } else if !open {
+                    platform::hide_text();
+                }
+            }
+            if open {
+                for e in platform::take_text_events() {
+                    match e {
+                        platform::TextEvent::Edit { text, .. } => s.play.chat_input = Some(text),
+                        platform::TextEvent::Action => s.play.send_chat(),
+                        platform::TextEvent::Key(_) => {}
+                    }
+                }
+                return;
+            }
+        }
         for e in platform::take_text_events() {
             if !self.menu.editing {
                 continue;
@@ -1099,6 +1129,25 @@ impl App {
         if let Some(s) = self.session.as_mut() {
             s.controls.touch.set_insets(insets);
             s.pump();
+        }
+        // The pause menu's choices the app carries out.
+        if let Some(s) = self.session.as_mut() {
+            if std::mem::take(&mut s.play.touch_settings) {
+                s.controls.open_panel(crate::touch::popup::Panel::Settings);
+            }
+            if s.play.leave {
+                if self.cfg.direct {
+                    event_loop.exit();
+                    return;
+                }
+                log::info!("leaving the world");
+                self.session = None;
+                self.renderer = None;
+                self.menu.screen = Screen::Server;
+                let _ = window.set_cursor_grab(CursorGrabMode::None);
+                window.set_cursor_visible(true);
+                self.grabbed = false;
+            }
         }
         if let Some(why) = self.session.as_ref().and_then(|s| s.closed.clone()) {
             if self.cfg.direct {
@@ -1300,13 +1349,58 @@ impl ApplicationHandler for App {
             }
             WindowEvent::KeyboardInput { event, .. } => {
                 let down = event.state == ElementState::Pressed;
+                // Typing in the chat takes every key.
+                if let Some(s) = self.session.as_mut()
+                    && s.playing
+                    && let Some(line) = s.play.chat_input.as_mut()
+                {
+                    if down {
+                        match event.logical_key {
+                            Key::Named(NamedKey::Enter) => s.play.send_chat(),
+                            Key::Named(NamedKey::Escape) => s.play.chat_input = None,
+                            Key::Named(NamedKey::Backspace) => {
+                                line.pop();
+                            }
+                            _ => {
+                                for c in event.text.iter().flat_map(|t| t.chars()) {
+                                    if !c.is_control() && line.chars().count() < 256 {
+                                        line.push(c);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    return;
+                }
                 if let Some(s) = self.session.as_mut() {
+                    if down
+                        && s.playing
+                        && !s.play.wants_pointer()
+                        && let Key::Named(NamedKey::Enter) | Key::Character(_) = &event.logical_key
+                        && matches!(
+                            event.physical_key,
+                            PhysicalKey::Code(KeyCode::Enter | KeyCode::KeyT | KeyCode::Slash)
+                        )
+                    {
+                        let start = if event.physical_key == PhysicalKey::Code(KeyCode::Slash) {
+                            "/"
+                        } else {
+                            ""
+                        };
+                        s.play.open_chat(start);
+                        s.controls.release_keys();
+                        return;
+                    }
                     if let PhysicalKey::Code(code) = event.physical_key {
                         if code == KeyCode::Escape && down && s.play.page.is_some() {
                             s.play.dismiss_page();
                         } else if code == KeyCode::Escape && down && s.play.inventory_open {
                             s.play.inventory_open = false;
                             s.play.picked = None;
+                        } else if code == KeyCode::Escape && down && s.playing {
+                            // The pause menu, or back to the game from it.
+                            s.play.paused = !s.play.paused;
+                            s.controls.release_keys();
                         } else if code == KeyCode::Escape && down {
                             self.grab(false);
                             if let Some(p) = self.phone.as_mut() {

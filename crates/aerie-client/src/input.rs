@@ -141,6 +141,11 @@ impl Controls {
         Vec3::new(self.pos[0] as f32, self.pos[1] as f32, self.pos[2] as f32)
     }
 
+    /// Lets go of every held key (a screen took the keyboard).
+    pub fn release_keys(&mut self) {
+        self.held.clear();
+    }
+
     pub fn key(&mut self, code: KeyCode, down: bool) {
         let repeat = down && self.held.contains(&code);
         self.held.retain(|k| *k != code);

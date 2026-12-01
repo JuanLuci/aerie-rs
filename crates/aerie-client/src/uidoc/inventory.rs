@@ -9,6 +9,24 @@ use super::eval::{Ctx, Node, Val, instantiate};
 use super::page::Page;
 
 pub const DOC: &str = include_str!("../../assets/ui/Inventory.ui");
+/// The pause menu (`assets/ui/Pause.ui`).
+pub const PAUSE: &str = include_str!("../../assets/ui/Pause.ui");
+
+/// The pause menu's page.
+pub fn pause(lib: &Library) -> Option<Page> {
+    let doc = lib.compile("Pause.ui", PAUSE)?;
+    let ctx = Ctx::root(doc.clone());
+    Some(Page {
+        key: "Pause".into(),
+        roots: doc
+            .doc
+            .roots
+            .iter()
+            .map(|r| instantiate(r, &ctx, HashMap::new()))
+            .collect(),
+        ..Default::default()
+    })
+}
 
 /// A slot's side and the gap after it, in interface units.
 pub const SLOT: f64 = 73.0;
@@ -97,6 +115,39 @@ pub fn page(lib: &Library, storage: i32, hotbar: i32, recipes: i32) -> Option<Pa
         r.children = rows(RECIPES, recipes, 3);
     }
     Some(p)
+}
+
+/// For a touch screen: the character panel left out, the other two
+/// panels alone in the middle (they are drawn larger then).
+pub fn compact(p: &mut Page) {
+    let Some(root) = p.roots.first_mut() else {
+        return;
+    };
+    if let Some(c) = root.find_mut("Character") {
+        c.set("Visible", Val::Word("false".into()));
+    }
+    // Side by side: a phone is held sideways.
+    if let Some(panels) = root.find_mut("Panels") {
+        panels.set("Anchor", tuple(&[("Width", 1474.0), ("Height", 461.0)]));
+    }
+    for (id, left) in [("Crafting", 0.0), ("Storage", 747.0)] {
+        if let Some(n) = root.find_mut(id) {
+            n.set(
+                "Anchor",
+                tuple(&[
+                    ("Left", left),
+                    ("Top", 0.0),
+                    ("Width", 727.0),
+                    ("Height", 461.0),
+                ]),
+            );
+        }
+    }
+    for id in ["Tabs", "Back", "Hints"] {
+        if let Some(n) = root.find_mut(id) {
+            n.set("Visible", Val::Word("false".into()));
+        }
+    }
 }
 
 /// Puts `text` in the label `id` (its `#Value` child when it has one).

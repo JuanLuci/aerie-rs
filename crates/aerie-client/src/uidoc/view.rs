@@ -296,6 +296,132 @@ pub struct SlotView {
     pub wear: Option<f32>,
 }
 
+/// An item slot at `p` (pixels): the game's slot picture, the item's icon,
+/// how many, its wear, a gold edge when lit, a number in the corner. `s` is
+/// pixels per interface unit (a slot is 73 units across).
+pub fn draw_slot<H>(
+    lib: &Library,
+    ui: &mut Ui<H>,
+    p: Bx,
+    v: &SlotView,
+    s: f32,
+    label: Option<&str>,
+    hovered: bool,
+) {
+    let us = ui.scale();
+    match lib.picture("/Common/UI/ItemQualities/Slots/SlotDefault.png") {
+        Some(pic) => patch_px(ui, &pic, p, [8.0 * s; 4], [8.0; 4], [1.0; 4]),
+        None => ui.fill_px(p.x, p.y, p.w, p.h, [0.02, 0.03, 0.05, 0.8]),
+    }
+    if hovered {
+        ui.fill_px(p.x, p.y, p.w, p.h, [1.0, 1.0, 1.0, 0.06]);
+    }
+    if let Some(l) = label {
+        let st = Style::new(
+            Face::SemiBold,
+            12.0 * s / us,
+            crate::ui::theme::rgba(0x96a9be, 1.0),
+        );
+        ui.text((p.x + 5.0 * s) / us, (p.y + 3.0 * s) / us, st, l);
+    }
+    let icon = v
+        .icon
+        .as_deref()
+        .and_then(|i| lib.picture(&format!("/{i}")));
+    if let Some(pic) = icon {
+        let side = p.w.min(p.h) * 0.74;
+        let (w, h) = if pic.w >= pic.h {
+            (side, side * pic.h / pic.w)
+        } else {
+            (side * pic.w / pic.h, side)
+        };
+        let (x, y) = (p.x + (p.w - w) / 2.0, p.y + (p.h - h) / 2.0);
+        ui.image_px((x, y), (x + w, y + h), pic.a, pic.b, [1.0; 4]);
+    } else if let Some(name) = &v.name {
+        let st = Style::new(Face::Regular, 11.0 * s / us, [0.85, 0.85, 0.85, 1.0]);
+        let short: String = name.chars().take(8).collect();
+        ui.text((p.x + 5.0 * s) / us, (p.y + p.h * 0.4) / us, st, &short);
+    }
+    if let Some(f) = v.wear {
+        let (x, y, w) = (p.x + p.w * 0.12, p.y + p.h * 0.86, p.w * 0.76);
+        ui.fill_px(x, y, w, 3.0 * s, [0.0, 0.0, 0.0, 0.7]);
+        ui.fill_px(x, y, w * f, 3.0 * s, [1.0 - f, 0.3 + 0.5 * f, 0.1, 1.0]);
+    }
+    if v.quantity > 1 {
+        let size = 17.0 * s;
+        let t = v.quantity.to_string();
+        let tw = font::width(Face::SemiBold, size, &t);
+        let (x, y) = (p.x + p.w - tw - 5.0 * s, p.y + p.h - size * 1.35);
+        let sh = Style::new(Face::SemiBold, size / us, [0.0, 0.0, 0.0, 0.85]);
+        ui.text((x + 1.5) / us, (y + 1.5) / us, sh, &t);
+        let st = Style::new(Face::SemiBold, size / us, [1.0; 4]);
+        ui.text(x / us, y / us, st, &t);
+    }
+    if v.lit {
+        let t = (2.5 * s).max(1.5);
+        let gold = crate::ui::theme::rgba(0xe8a93b, 1.0);
+        ui.fill_px(p.x, p.y, p.w, t, gold);
+        ui.fill_px(p.x, p.y + p.h - t, p.w, t, gold);
+        ui.fill_px(p.x, p.y, t, p.h, gold);
+        ui.fill_px(p.x + p.w - t, p.y, t, p.h, gold);
+    }
+}
+
+/// A picture in nine parts at `p` (pixels): `border` the screen sizes of
+/// its borders (left, top, right, bottom), `tex` the same borders in the
+/// picture's units; the corners keep their size, the rest stretches.
+pub fn patch_px<H>(
+    ui: &mut Ui<H>,
+    pic: &Pic,
+    p: Bx,
+    border: [f32; 4],
+    tex: [f32; 4],
+    tint: [f32; 4],
+) {
+    if p.w <= 0.0 || p.h <= 0.0 {
+        return;
+    }
+    let bx = |v: f32| v.min(p.w / 2.0);
+    let by = |v: f32| v.min(p.h / 2.0);
+    let xs = [
+        p.x,
+        p.x + bx(border[0]),
+        p.x + p.w - bx(border[2]),
+        p.x + p.w,
+    ];
+    let ys = [
+        p.y,
+        p.y + by(border[1]),
+        p.y + p.h - by(border[3]),
+        p.y + p.h,
+    ];
+    let du = (pic.b[0] - pic.a[0]) / pic.w;
+    let dv = (pic.b[1] - pic.a[1]) / pic.h;
+    let us = [
+        pic.a[0],
+        pic.a[0] + tex[0] * du,
+        pic.b[0] - tex[2] * du,
+        pic.b[0],
+    ];
+    let vs = [
+        pic.a[1],
+        pic.a[1] + tex[1] * dv,
+        pic.b[1] - tex[3] * dv,
+        pic.b[1],
+    ];
+    for j in 0..3 {
+        for i in 0..3 {
+            ui.image_px(
+                (xs[i], ys[j]),
+                (xs[i + 1], ys[j + 1]),
+                [us[i], vs[j]],
+                [us[i + 1], vs[j + 1]],
+                tint,
+            );
+        }
+    }
+}
+
 /// Where the items come from: section and slot to what to show.
 pub type Items<'a> = &'a dyn Fn(i32, i32) -> SlotView;
 
@@ -318,7 +444,44 @@ pub fn draw<H>(
     cursor: Option<(f32, f32)>,
     items: Items,
 ) -> Drawn {
-    let s = scale_for(size);
+    draw_at(lib, ui, roots, size, cursor, items, scale_for(size))
+}
+
+/// The scale that makes what `roots` hold (their children's sizes) fill
+/// a screen of `size` pixels, for touch screens, where the desktop's scale
+/// leaves it too small to read.
+pub fn fit_scale(lib: &Library, roots: &[Node], size: (f32, f32)) -> f32 {
+    let (mut w, mut h) = (0.0f32, 0.0f32);
+    for r in roots.iter().filter(|r| visible(r)) {
+        for c in r.children.iter().filter(|c| visible(c)) {
+            let (cw, ch) = measure(lib, c, 1920.0);
+            let a = anchor_of(c.get("Anchor"));
+            // Bars along the screen's edges do not count.
+            if a.width.is_none() && a.height.is_some_and(|h| h < 60.0) {
+                continue;
+            }
+            w = w.max(cw);
+            h = h.max(ch);
+        }
+    }
+    if w <= 0.0 || h <= 0.0 {
+        return scale_for(size);
+    }
+    (size.0 / (w + 60.0))
+        .min(size.1 / (h + 60.0))
+        .max(scale_for(size))
+}
+
+/// [`draw`] at `s` pixels per unit.
+pub fn draw_at<H>(
+    lib: &Library,
+    ui: &mut Ui<H>,
+    roots: &[crate::uidoc::eval::Node],
+    size: (f32, f32),
+    cursor: Option<(f32, f32)>,
+    items: Items,
+    s: f32,
+) -> Drawn {
     let mut p = Pass {
         lib,
         items,
@@ -541,66 +704,12 @@ impl<H> Pass<'_, H> {
     fn item_slot(&mut self, n: &Node, b: Bx, hovered: bool) {
         let num = |k: &str| n.get(k).and_then(Val::num).unwrap_or(0.0) as i32;
         let v = (self.items)(num("Section"), num("Index"));
-        if let Some(pic) = self
-            .lib
-            .picture("/Common/UI/ItemQualities/Slots/SlotDefault.png")
-        {
-            self.patch(&pic, b, [8.0; 4], [1.0; 4]);
-        }
-        let p = self.px(b);
-        if hovered {
-            self.ui.fill_px(p.x, p.y, p.w, p.h, [1.0, 1.0, 1.0, 0.06]);
-        }
-        let icon = v
-            .icon
-            .as_deref()
-            .and_then(|i| self.lib.picture(&format!("/{i}")));
-        if let Some(pic) = icon {
-            let side = p.w.min(p.h) * 0.74;
-            let (w, h) = if pic.w >= pic.h {
-                (side, side * pic.h / pic.w)
-            } else {
-                (side * pic.w / pic.h, side)
-            };
-            let (x, y) = (p.x + (p.w - w) / 2.0, p.y + (p.h - h) / 2.0);
-            self.ui
-                .image_px((x, y), (x + w, y + h), pic.a, pic.b, [1.0; 4]);
-        } else if let Some(name) = &v.name {
-            let us = self.ui.scale();
-            let st = Style::new(Face::Regular, 10.0 * self.s / us, [0.85, 0.85, 0.85, 1.0]);
-            let short: String = name.chars().take(8).collect();
-            self.ui.text((p.x + 4.0) / us, (p.y + 4.0) / us, st, &short);
-        }
-        if let Some(f) = v.wear {
-            let (x, y, w) = (p.x + p.w * 0.12, p.y + p.h * 0.86, p.w * 0.76);
-            self.ui.fill_px(x, y, w, 3.0 * self.s, [0.0, 0.0, 0.0, 0.7]);
-            self.ui.fill_px(
-                x,
-                y,
-                w * f,
-                3.0 * self.s,
-                [1.0 - f, 0.3 + 0.5 * f, 0.1, 1.0],
-            );
-        }
-        if v.quantity > 1 {
-            let us = self.ui.scale();
-            let size = 17.0 * self.s;
-            let t = v.quantity.to_string();
-            let tw = font::width(Face::SemiBold, size, &t);
-            let (x, y) = (p.x + p.w - tw - 5.0 * self.s, p.y + p.h - size * 1.35);
-            let sh = Style::new(Face::SemiBold, size / us, [0.0, 0.0, 0.0, 0.85]);
-            self.ui.text((x + 1.5) / us, (y + 1.5) / us, sh, &t);
-            let st = Style::new(Face::SemiBold, size / us, [1.0; 4]);
-            self.ui.text(x / us, y / us, st, &t);
-        }
-        if v.lit {
-            let t = (2.0 * self.s).max(1.5);
-            let gold = crate::ui::theme::rgba(0xe8a93b, 1.0);
-            self.ui.fill_px(p.x, p.y, p.w, t, gold);
-            self.ui.fill_px(p.x, p.y + p.h - t, p.w, t, gold);
-            self.ui.fill_px(p.x, p.y, t, p.h, gold);
-            self.ui.fill_px(p.x + p.w - t, p.y, t, p.h, gold);
-        }
+        let label = match n.get("Label") {
+            Some(Val::Str(t)) => Some(t.clone()),
+            _ => None,
+        };
+        let pb = self.px(b);
+        draw_slot(self.lib, self.ui, pb, &v, self.s, label.as_deref(), hovered);
     }
 
     fn text(&mut self, n: &Node, inner: Bx, hovered: bool) {
@@ -693,52 +802,10 @@ impl<H> Pass<'_, H> {
         }
     }
 
-    /// A picture in nine parts: the corners kept at their size (borders in
-    /// units: left, top, right, bottom), the edges and the middle stretched.
+    /// A picture in nine parts over `b` (units), borders in units.
     fn patch(&mut self, pic: &Pic, b: Bx, border: [f32; 4], tint: [f32; 4]) {
         let p = self.px(b);
-        if p.w <= 0.0 || p.h <= 0.0 {
-            return;
-        }
-        // Screen sizes of the borders, never more than half the box.
-        let sx = |u: f32| (u * self.s).min(p.w / 2.0);
-        let sy = |u: f32| (u * self.s).min(p.h / 2.0);
-        let xs = [
-            p.x,
-            p.x + sx(border[0]),
-            p.x + p.w - sx(border[2]),
-            p.x + p.w,
-        ];
-        let ys = [
-            p.y,
-            p.y + sy(border[1]),
-            p.y + p.h - sy(border[3]),
-            p.y + p.h,
-        ];
-        let du = (pic.b[0] - pic.a[0]) / pic.w;
-        let dv = (pic.b[1] - pic.a[1]) / pic.h;
-        let us = [
-            pic.a[0],
-            pic.a[0] + border[0] * du,
-            pic.b[0] - border[2] * du,
-            pic.b[0],
-        ];
-        let vs = [
-            pic.a[1],
-            pic.a[1] + border[1] * dv,
-            pic.b[1] - border[3] * dv,
-            pic.b[1],
-        ];
-        for j in 0..3 {
-            for i in 0..3 {
-                self.ui.image_px(
-                    (xs[i], ys[j]),
-                    (xs[i + 1], ys[j + 1]),
-                    [us[i], vs[j]],
-                    [us[i + 1], vs[j + 1]],
-                    tint,
-                );
-            }
-        }
+        let screen = border.map(|v| v * self.s);
+        patch_px(self.ui, pic, p, screen, border, tint);
     }
 }

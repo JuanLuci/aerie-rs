@@ -89,6 +89,17 @@ pub struct Play {
     pub name: String,
     /// The pointer was last given to a screen (not the camera).
     pub pointer_shown: bool,
+    /// The line being typed into the chat, while the chat is open.
+    pub chat_input: Option<String>,
+    /// The chat was open last frame (the phone's keyboard follows it).
+    pub chat_shown: bool,
+    /// The pause menu is open (its page, built once).
+    pub paused: bool,
+    pub pause_page: Option<crate::uidoc::page::Page>,
+    /// The player chose to leave the world (the app goes back to its menus).
+    pub leave: bool,
+    /// The player asked for the touch controls' settings (the app opens them).
+    pub touch_settings: bool,
 }
 
 /// How many chat lines are kept.
@@ -122,6 +133,12 @@ impl Play {
             page_paths: Vec::new(),
             name: String::new(),
             pointer_shown: false,
+            chat_input: None,
+            chat_shown: false,
+            paused: false,
+            pause_page: None,
+            leave: false,
+            touch_settings: false,
         }
     }
 
@@ -154,7 +171,25 @@ impl Play {
 
     /// A screen over the world wants the pointer (inventory, a page).
     pub fn wants_pointer(&self) -> bool {
-        self.inventory_open || self.page.is_some()
+        self.inventory_open || self.page.is_some() || self.chat_input.is_some() || self.paused
+    }
+
+    /// Opens the chat to type in, starting with `text` (`/` for a command).
+    pub fn open_chat(&mut self, text: &str) {
+        if self.page.is_none() {
+            self.inventory_open = false;
+            self.chat_input = Some(text.to_owned());
+        }
+    }
+
+    /// Sends what was typed (when anything) and closes the chat.
+    pub fn send_chat(&mut self) {
+        if let Some(t) = self.chat_input.take() {
+            let t = t.trim();
+            if !t.is_empty() {
+                self.chat(t);
+            }
+        }
     }
 
     /// Says `text` in the chat (a command when it starts with `/`).
