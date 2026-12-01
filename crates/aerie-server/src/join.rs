@@ -1446,6 +1446,11 @@ async fn in_world(
     // The official server sends the packets before `JoinWorld` and
     // `JoinWorld` at once; the world follows only when the client is ready
     // for chunks (spec 05).
+    // The list of commands the player may run comes first, as the official
+    // server sends it when the player enters play (spec 28).
+    if !replayed && let Some((id, payload)) = hub.command_tree_packet(client_id) {
+        g.send_raw(id, &payload).await?;
+    }
     for p in &head.before {
         g.send_raw(p.id, &p.payload).await?;
     }
@@ -1793,6 +1798,7 @@ fn client_packet(f: &Frame, hub: &Hub, client_id: i32, ready: &mut Ready, seen: 
         world::id::CLIENT_OPEN_WINDOW => Some(hub.client_open_window(client_id, &f.payload)),
         world::id::SEND_WINDOW_ACTION => Some(hub.window_action(client_id, &f.payload)),
         world::id::CLOSE_WINDOW => Some(hub.close_window(client_id, &f.payload)),
+        world::id::ARG_VALUES_REQUEST => Some(hub.arg_values(client_id, &f.payload)),
         world::id::CUSTOM_PAGE_EVENT => {
             hub.custom_page_event(client_id, &f.payload);
             Some(Ok(()))

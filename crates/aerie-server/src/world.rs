@@ -71,6 +71,9 @@ pub mod id {
     pub const SEND_WINDOW_ACTION: u32 = 203;
     pub const CLIENT_OPEN_WINDOW: u32 = 204;
     pub const SET_PAGE: u32 = 216;
+    pub const COMMAND_TREE_SYNC: u32 = 238;
+    pub const ARG_VALUES_REQUEST: u32 = 239;
+    pub const ARG_VALUES_RESPONSE: u32 = 247;
 }
 
 /// Network ids of dropped items start here, far from players'.
@@ -133,6 +136,8 @@ struct Entry {
     sent: Option<crate::movement::Sent>,
     /// The open custom page and what the client still owes (spec 33).
     pages: crate::pages::Pages,
+    /// When the client last asked for each argument type's values.
+    arg_asks: HashMap<String, std::time::Instant>,
     /// The open crafting window.
     window: Option<crate::crafting::Window>,
     /// Queued crafts (spec 09).
@@ -2180,6 +2185,7 @@ impl Hub {
                     saved_data: String::new(),
                     sent: None,
                     pages: Default::default(),
+                    arg_asks: HashMap::new(),
                     window: None,
                     queue: Default::default(),
                     next_window: 0,
@@ -5961,6 +5967,65 @@ impl Hub {
                 _ => {}
             }
         }
+    }
+
+    /// The `CommandTreeSync` of the commands this player may run (spec 28).
+    pub fn command_tree_packet(&self, id: i32) -> Option<Packet> {
+        let list = crate::commands::command_list(self, &|n| self.can(id, n));
+        packet(self::id::COMMAND_TREE_SYNC, &list).ok()
+    }
+
+    pub fn send_command_tree(&self, id: i32) {
+        if let Some(p) = self.command_tree_packet(id) {
+            self.send(id, p);
+        }
+    }
+
+    /// `ArgValuesRequest`: the client wants the values of an argument type
+    /// while the player types (spec 28). An unknown type, a long id or text,
+    /// and a type asked again within 50 ms get no answer.
+    pub fn arg_values(&self, id: i32, payload: &[u8]) -> Result<()> {
+        let (m, _) = proto::ArgValuesRequest::decode(payload, 0)?;
+        let Some(type_id) = m.arg_type_id else {
+            return Ok(());
+        };
+        let text = m.partial.unwrap_or_default();
+        if type_id.encode_utf16().count() > 128 || text.encode_utf16().count() > 256 {
+            return Ok(());
+        }
+        let at = {
+            let mut g = self.inner.lock().unwrap();
+            let Some(e) = g.players.get_mut(&id) else {
+                return Ok(());
+            };
+            e.position.as_ref().map(|p| [p.x, p.y, p.z])
+        };
+        let Some((values, complete)) = crate::commands::suggest(&type_id, &text, self, at) else {
+            return Ok(());
+        };
+        {
+            let mut g = self.inner.lock().unwrap();
+            let Some(e) = g.players.get_mut(&id) else {
+                return Ok(());
+            };
+            let now = std::time::Instant::now();
+            if e.arg_asks
+                .get(&type_id)
+                .is_some_and(|t| now.duration_since(*t) < std::time::Duration::from_millis(50))
+            {
+                return Ok(());
+            }
+            e.arg_asks.insert(type_id.clone(), now);
+        }
+        let n = values.len();
+        let answer = proto::ArgValuesResponse {
+            arg_type_id: Some(type_id),
+            values: Some(values),
+            continuations: Some(vec![false; n]),
+            is_complete: complete,
+        };
+        self.send(id, packet(self::id::ARG_VALUES_RESPONSE, &answer)?);
+        Ok(())
     }
 
     /// What a client sent about its custom page (`CustomPageEvent`); it is
