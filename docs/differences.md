@@ -103,6 +103,37 @@ unloads after arriving are the same on both servers.
 - **uncompared — breaking a block bigger than one cell that the generator
   placed.** The probe has no step to break blocks.
 
+## Blocks that change when used (#9, spec 22)
+
+- **missing — crops do not grow.** A harvested berry bush (or any crop)
+  goes back to its bare state and stays so: farming stages, their
+  durations, growth modifiers and the regrowth after a harvest are not
+  run. Only a first stage that sets an interaction state is followed after
+  a harvest (block and prefab stages are not).
+- **missing — the change state step's "update block state" setting** is
+  not read (it only matters for blocks with block entities).
+- **timing — a crop's state after a harvest.** The official server
+  changes the cell in a world task run after the step; Aerie changes it
+  at once. Not seen in a comparison (the sound and the block change travel
+  on different streams, so their order is not compared).
+- **uncompared — change block, block condition.** Both run on the server
+  (a hoe tilling soil; a crystal recolouring a lantern), but the probe's
+  secondary step does not aim at a block, so they were not run against
+  the official server.
+
+## Chain step types (#1, spec 18)
+
+- **uncompared — first click, apply force, cooldown steps.** They run on
+  the server as the official server runs them, driven by the client's
+  states (first click, apply force) or by the cooldowns (trigger, reset,
+  condition, increment; a unit test covers trigger and condition), but no
+  probe step makes a client send those states, so they were not compared.
+- **missing — ability cooldowns.** A trigger cooldown step that asks for
+  its ability's cooldown uses its own (abilities are not run).
+- **missing — apply force for creatures.** The push, and the ground and
+  collision checks a creature's own step makes, are not run: the step
+  ends by its run time.
+
 ## Creatures (#24, #27)
 
 - **timing — Wolf_Black backs away 5 ticks later** (official tick 75 after
