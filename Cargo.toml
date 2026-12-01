@@ -1,6 +1,6 @@
 [workspace]
 resolver = "3"
-members = ["crates/aerie-assets","crates/aerie-auth", "crates/aerie-client", "crates/aerie-game", "crates/aerie-protocol", "crates/aerie-server"]
+members = ["crates/aerie-assets", "crates/aerie-audio", "crates/aerie-auth", "crates/aerie-client", "crates/aerie-game", "crates/aerie-protocol", "crates/aerie-server"]
 
 [workspace.package]
 edition = "2024"
