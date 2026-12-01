@@ -101,6 +101,7 @@ const GAME_PACKETS: &[u32] = &[
     72,  // UpdateEntityStatTypes
     100, // SetClientId
     101, // SetGameMode
+    110, // UpdateMovementSettings (auto-jump)
     170, // UpdatePlayerInventory
     145, // UpdateTimeSettings
     146, // UpdateTime

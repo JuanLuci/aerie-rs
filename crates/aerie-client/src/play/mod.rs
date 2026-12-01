@@ -38,10 +38,13 @@ use aerie_game::interaction::{
     ChainIds, ChainOrigin, Interaction, InteractionEnv, InteractionType, Press, RootInfo,
     StartOutcome, SyncQueue,
 };
-use body::{Body, Wish};
+use body::{Body, CellBox, Wish};
 use items::{HOTBAR, Items};
 use ray::Hit;
 
+/// Seconds the view takes to ease most of a step's rise in (it falls
+/// behind by the rise, then catches up by this time constant).
+const STEP_EASE: f64 = 0.05;
 /// The eyes are this far above the feet.
 pub const EYE_HEIGHT: f64 = 1.6;
 /// How far blocks can be reached: in adventure, in creative.
@@ -273,6 +276,10 @@ pub struct Play {
     own_interactions: Option<OwnInteractions>,
     /// Ticks run (the clock queued clicks are aged by).
     ticks: u64,
+    /// How far the view still sits below the eyes after a step up, at the
+    /// end of the last tick and the one before (it eases the rise in).
+    view_drop: f64,
+    prev_view_drop: f64,
     /// The movement the tick reports to the server (spec client-17).
     movement: aerie_game::MovementSender<proto::MovementStates>,
 }
@@ -341,6 +348,8 @@ impl Play {
             own_interactions: None,
             ticks: 0,
             movement: aerie_game::MovementSender::default(),
+            view_drop: 0.0,
+            prev_view_drop: 0.0,
         }
     }
 
@@ -605,6 +614,18 @@ impl Play {
                     .shapes
                     .update_hitboxes(&proto::UpdateBlockHitboxes::decode(p, 0)?.0),
                 100 => self.network_id = proto::SetClientId::decode(p, 0)?.0.client_id,
+                110 => {
+                    let m = proto::UpdateMovementSettings::decode(p, 0)?
+                        .0
+                        .movement_settings;
+                    self.body.auto_jump = body::AutoJumpSettings {
+                        max_angle: m.auto_jump_obstacle_max_angle as f64,
+                        effect: m.auto_jump_obstacle_effect_duration as f64,
+                        sprint_effect: m.auto_jump_obstacle_sprint_effect_duration as f64,
+                        speed_loss: m.auto_jump_obstacle_speed_loss as f64,
+                        sprint_speed_loss: m.auto_jump_obstacle_sprint_speed_loss as f64,
+                    };
+                }
                 101 => {
                     let m = proto::SetGameMode::decode(p, 0)?.0;
                     self.creative = m.game_mode == proto::GameMode::CREATIVE;
@@ -762,6 +783,8 @@ impl Play {
     pub fn teleport(&mut self, feet: [f64; 3], look: Option<(f32, f32)>, c: &mut Controls) {
         self.body.feet = feet;
         self.prev_feet = feet;
+        self.view_drop = 0.0;
+        self.prev_view_drop = 0.0;
         self.body.vel = [0.0; 3];
         self.movement.reset();
         self.placed = true;
@@ -919,7 +942,11 @@ impl Play {
             self.tick(&i, (c.yaw, c.pitch), world);
         }
         if self.placed {
-            c.pos = self.eye_of(self.drawn_feet(self.ticker.alpha()));
+            let alpha = self.ticker.alpha();
+            let mut eye = self.eye_of(self.drawn_feet(alpha));
+            let a = alpha as f64;
+            eye[1] -= self.prev_view_drop + (self.view_drop - self.prev_view_drop) * a;
+            c.pos = eye;
         }
         // What is aimed at: through the finger that holds or taps, else the
         // crosshair.
@@ -1001,23 +1028,62 @@ impl Play {
                     auto_jump: true,
                 }
             };
-            let solid = |x, y, z| self.kind(world, x, y, z).is_some_and(|k| k.solid);
+            let cells = |x, y, z, out: &mut Vec<CellBox>| self.cell_boxes(world, x, y, z, out);
             let loaded = |x, y, z| world.block(x, y, z).is_some();
             let mut b = self.body.clone();
             // Inside a block (put there, or a block placed on it): out on top.
             for _ in 0..4 {
-                if !b.stuck(&solid) {
+                if !b.stuck(&cells) {
                     break;
                 }
                 b.feet[1] = b.feet[1].floor() + 1.0;
             }
-            b.step(dt as f64, wish, &solid, &loaded);
+            b.step(dt as f64, wish, &cells, &loaded);
             self.body = b;
+            // A step up: the view eases over the rise (spec client-12).
+            self.prev_view_drop = self.view_drop;
+            let rise: f64 = self.body.stepped.iter().map(|s| s.rise).sum();
+            self.view_drop = (self.view_drop + rise) * (-(dt as f64) / STEP_EASE).exp();
+            if self.view_drop < 1e-3 {
+                self.view_drop = 0.0;
+            }
+            // TODO(spec client-12): an auto-jump plays the StepWalk,
+            // StepRun, StepSprint or StepCrouchWalk sound event; this
+            // client has no sound yet.
             self.send_movement(i, yaw, pitch);
         }
         self.act(dt, world);
         if self.placed {
             self.body_fx(dt, i, world);
+        }
+    }
+
+    /// What stops the body in a cell: the turned hitbox of a solid block
+    /// (a filler cell: its block's, cut to the cell).
+    fn cell_boxes(&self, world: &World, x: i32, y: i32, z: i32, out: &mut Vec<CellBox>) {
+        if !self.is_solid(world, x, y, z) {
+            return;
+        }
+        let filler = world.filler(x, y, z);
+        let off = crate::world::filler_offset(filler);
+        let (bx, by, bz) = (x - off[0], y - off[1], z - off[2]);
+        let Some(id) = world.block(bx, by, bz) else {
+            out.push([0.0, 0.0, 0.0, 1.0, 1.0, 1.0]);
+            return;
+        };
+        let rot = world.rotation(bx, by, bz);
+        for b in self.shapes.boxes(id, rot) {
+            let mut c: CellBox = std::array::from_fn(|k| b[k] as f64 + off[k % 3] as f64);
+            if filler != 0 {
+                for k in 0..3 {
+                    c[k] = c[k].max(0.0);
+                    c[k + 3] = c[k + 3].min(1.0);
+                }
+                if (0..3).any(|k| c[k] >= c[k + 3]) {
+                    continue;
+                }
+            }
+            out.push(c);
         }
     }
 
@@ -1520,6 +1586,57 @@ mod tests {
         let eye_z = c.pos[2];
         let want = 0.5 - one * 0.25;
         assert!((eye_z - want).abs() < 1e-3, "{eye_z} {want}");
+    }
+
+    #[test]
+    fn the_view_eases_over_a_step_up() {
+        // A floor at y 0 and a ledge a block high from z -2 on, walked
+        // into toward -Z.
+        let mut world = World::default();
+        for (sx, sz) in [(0, 0), (0, -1), (-1, 0), (-1, -1)] {
+            world
+                .sections
+                .insert((sx, 0, sz), crate::world::Section::of(None));
+        }
+        for x in -4..4 {
+            for z in -6..4 {
+                world.set_block(x, 0, z, 5);
+            }
+        }
+        for x in -4..4 {
+            for z in -6..=-2 {
+                world.set_block(x, 1, z, 5);
+            }
+        }
+        let (mut p, mut c) = walking_play();
+        p.teleport([0.5, 1.0, 0.5], None, &mut c);
+        let tick = aerie_game::TICK_LENGTH as f32;
+        let mut stepped = false;
+        for _ in 0..60 {
+            p.update(tick, &mut c, &world, (100.0, 100.0));
+            if !p.body.stepped.is_empty() {
+                stepped = true;
+                break;
+            }
+        }
+        assert!(stepped, "auto-jump onto the block: {:?}", p.body.feet);
+        assert!((p.body.feet[1] - 2.0).abs() < 1e-3);
+        // The view is still well below the eyes, then catches up.
+        let eye = |p: &Play| p.body.feet[1] + EYE_HEIGHT;
+        p.update(tick, &mut c, &world, (100.0, 100.0));
+        assert!(c.pos[1] < eye(&p) - 0.3, "{} {}", c.pos[1], eye(&p));
+        let mut last = c.pos[1];
+        for _ in 0..30 {
+            p.update(tick, &mut c, &world, (100.0, 100.0));
+            assert!(c.pos[1] >= last - 1e-9, "never back down");
+            last = c.pos[1];
+        }
+        assert!(
+            (c.pos[1] - eye(&p)).abs() < 1e-6,
+            "{} {}",
+            c.pos[1],
+            eye(&p)
+        );
     }
 
     #[test]
