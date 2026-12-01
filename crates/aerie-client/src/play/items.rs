@@ -10,6 +10,7 @@ use aerie_protocol::proto;
 /// Inventory sections by the ids the protocol uses.
 pub const HOTBAR: i32 = -1;
 pub const STORAGE: i32 = -2;
+pub const UTILITY: i32 = -5;
 
 /// What the client needs of an item type.
 #[derive(Clone, Debug, Default)]
@@ -119,6 +120,11 @@ impl Items {
     pub fn set_active(&mut self, section: i32, slot: i32) {
         self.active.insert(section, slot);
         self.version += 1;
+    }
+
+    /// The active slot of `section` (-1: none).
+    pub fn active_of(&self, section: i32) -> i32 {
+        self.active.get(&section).copied().unwrap_or(-1)
     }
 
     /// The active hotbar slot.

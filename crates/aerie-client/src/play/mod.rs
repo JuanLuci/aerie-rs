@@ -11,6 +11,7 @@ pub mod icons;
 pub mod items;
 pub mod ray;
 pub mod script;
+pub mod stats;
 
 use std::collections::HashMap;
 
@@ -71,7 +72,16 @@ pub struct Play {
     pending_slot: Option<i32>,
     /// A place waiting for the chain that runs to end, and what it aimed at.
     queued_place: Option<Option<Hit>>,
+    /// Health, stamina and the other stats of the player.
+    pub stats: stats::Stats,
+    /// The chat's lines, newest last, with when they came.
+    pub chat_lines: Vec<(String, std::time::Instant)>,
+    /// The hotbar slot last drawn and since when (the held item's name shows a moment).
+    pub hud_slot: (i32, Option<std::time::Instant>),
 }
+
+/// How many chat lines are kept.
+const CHAT_KEPT: usize = 100;
 
 impl Play {
     pub fn new(out: Outbox, pack: Option<Pack>, feet: [f64; 3]) -> Self {
@@ -92,6 +102,9 @@ impl Play {
             since_place: 1.0,
             queued_place: None,
             pending_slot: None,
+            stats: stats::Stats::default(),
+            chat_lines: Vec::new(),
+            hud_slot: (-1, None),
         }
     }
 
@@ -136,6 +149,12 @@ impl Play {
                 54 => self
                     .items
                     .update_types(&proto::UpdateItems::decode(p, 0)?.0),
+                72 => self
+                    .stats
+                    .update_types(&proto::UpdateEntityStatTypes::decode(p, 0)?.0),
+                161 => self
+                    .stats
+                    .update_entities(&proto::EntityUpdates::decode(p, 0)?.0, self.network_id),
                 100 => self.network_id = proto::SetClientId::decode(p, 0)?.0.client_id,
                 101 => {
                     let m = proto::SetGameMode::decode(p, 0)?.0;
@@ -164,7 +183,12 @@ impl Play {
                 210 => {
                     let m = proto::ServerMessage::decode(p, 0)?.0;
                     if let Some(m) = &m.message {
-                        log::info!("server says: {}", message_text(m));
+                        let text = message_text(m);
+                        log::info!("server says: {text}");
+                        self.chat_lines.push((text, std::time::Instant::now()));
+                        if self.chat_lines.len() > CHAT_KEPT {
+                            self.chat_lines.remove(0);
+                        }
                     }
                 }
                 290 => {

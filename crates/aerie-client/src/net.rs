@@ -65,9 +65,11 @@ const GAME_PACKETS: &[u32] = &[
     66,  // UpdateInteractions
     67,  // UpdateRootInteractions
     68,  // UpdateUnarmedInteractions
+    72,  // UpdateEntityStatTypes
     100, // SetClientId
     101, // SetGameMode
     170, // UpdatePlayerInventory
+    161, // EntityUpdates (the player's own stats)
     177, // SetActiveSlot
     210, // ServerMessage
     290, // SyncInteractionChains

@@ -6,7 +6,7 @@
 use glam::{Mat4, Vec3, Vec4};
 
 use super::Play;
-use super::items::{HOTBAR, STORAGE, display_name};
+use super::items::{HOTBAR, STORAGE, UTILITY, display_name};
 use crate::gfx::{UiVertex, look_dir};
 use crate::input::Controls;
 use crate::ui::theme::Color;
@@ -45,6 +45,11 @@ pub fn draw(p: &mut Play, size: (f32, f32), c: &Controls) -> Vec<UiVertex> {
     hotbar(&mut ui, p);
     if p.inventory_open {
         inventory(&mut ui, p);
+    } else {
+        chat(&mut ui, p, false);
+        if !c.touch_seen {
+            hints(&mut ui, &[("Inventory", "TAB")]);
+        }
     }
     let (verts, hits) = ui.finish();
     p.hud_hits = hits;
@@ -134,25 +139,68 @@ fn outline(ui: &mut Ui<Hit>, size: (f32, f32), c: &Controls, cell: [i32; 3]) {
     }
 }
 
-/// One slot: its plate, the item's icon (or its name), how many.
-fn slot(ui: &mut Ui<Hit>, p: &mut Play, r: Rect, section: i32, index: i32, active: bool) {
+/// The in-game palette: a dark slate blue, a lighter edge, the gold of
+/// what is chosen (Aerie's own, after the game's look).
+pub mod tone {
+    use crate::ui::theme::{Color, rgba};
+    pub fn plate() -> Color {
+        rgba(0x18212e, 0.78)
+    }
+    pub fn edge() -> Color {
+        rgba(0x3c4d63, 0.95)
+    }
+    pub fn panel() -> Color {
+        rgba(0x121a26, 0.94)
+    }
+    pub fn title() -> Color {
+        rgba(0x1d2839, 1.0)
+    }
+    pub fn label() -> Color {
+        rgba(0x96a9be, 1.0)
+    }
+    pub fn gold() -> Color {
+        rgba(0xe8a93b, 1.0)
+    }
+    pub fn health() -> Color {
+        rgba(0xd9364f, 1.0)
+    }
+    pub fn stamina() -> Color {
+        rgba(0xe9b934, 1.0)
+    }
+    pub fn key() -> Color {
+        rgba(0x2f4c78, 0.95)
+    }
+}
+
+/// One slot: its plate, the item's icon (or its name), how many, and its
+/// number (`label`) in the corner.
+fn slot(
+    ui: &mut Ui<Hit>,
+    p: &mut Play,
+    r: Rect,
+    section: i32,
+    index: i32,
+    active: bool,
+    label: Option<&str>,
+) {
     let picked = p.picked == Some((section, index));
-    ui.rounded(r, 6.0, black(if active { 0.55 } else { 0.4 }));
-    let stroke = if active || picked { 2.5 } else { 1.0 };
-    let edge = if picked {
-        [1.0, 0.85, 0.3, 1.0]
-    } else {
-        white(if active { 0.95 } else { 0.35 })
-    };
-    ui.border(r, 6.0, stroke, edge);
+    ui.rounded(r, 2.0, tone::plate());
+    ui.border(r, 2.0, 1.0, tone::edge());
+    if active || picked {
+        ui.border(r, 2.0, 2.0, tone::gold());
+    }
     ui.hit(r, Hit::Slot(section, index));
+    if let Some(l) = label {
+        let st = Style::new(Face::SemiBold, 8.0, tone::label());
+        ui.text(r.x + 3.0, r.y + 1.5, st, l);
+    }
     let Some(stack) = p.items.stack(section, index).cloned() else {
         return;
     };
     let icon = p.items.types.get(&stack.id).and_then(|t| t.icon.clone());
     match p.icons.get(&stack.id, icon.as_deref()) {
         Some(uv) => {
-            let pad = r.w * 0.12;
+            let pad = r.w * 0.14;
             let side = r.w - 2.0 * pad;
             let (w, h) = if uv.aspect >= 1.0 {
                 (side, side / uv.aspect)
@@ -172,38 +220,198 @@ fn slot(ui: &mut Ui<Hit>, p: &mut Play, r: Rect, section: i32, index: i32, activ
         let st = Style::new(Face::SemiBold, 11.0, white(1.0));
         let t = stack.quantity.to_string();
         let tw = ui.measure(st, &t);
-        let (x, y) = (r.x + r.w - tw - 4.0, r.y + r.h - ui.line_h(st) - 1.0);
-        let shadow = Style::new(Face::SemiBold, 11.0, black(0.8));
+        let (x, y) = (r.x + r.w - tw - 3.0, r.y + r.h - ui.line_h(st));
+        let shadow = Style::new(Face::SemiBold, 11.0, black(0.85));
         ui.text(x + 1.0, y + 1.0, shadow, &t);
         ui.text(x, y, st, &t);
     }
     if stack.max_durability > 0.0 && stack.durability < stack.max_durability {
         let f = (stack.durability / stack.max_durability).clamp(0.0, 1.0) as f32;
-        let bar = Rect::new(r.x + 5.0, r.y + r.h - 5.0, (r.w - 10.0) * f, 2.5);
-        ui.fill(bar, [1.0 - f, f, 0.2, 0.9]);
+        let back = Rect::new(r.x + 4.0, r.y + r.h - 5.0, r.w - 8.0, 2.5);
+        ui.fill(back, black(0.6));
+        let bar = Rect::new(back.x, back.y, back.w * f, back.h);
+        ui.fill(bar, [1.0 - f, 0.35 + 0.55 * f, 0.25, 0.95]);
     }
 }
 
-/// The hotbar: centred along the bottom, the active slot lit, the held
-/// item's name above it.
-fn hotbar(ui: &mut Ui<Hit>, p: &mut Play) {
-    let n = p.items.hotbar_size();
+/// Where the hotbar's row is: its left edge, top, and the width of its
+/// slots (the utility slot sits apart on its left).
+fn hotbar_row(ui: &Ui<Hit>, n: i32) -> (f32, f32, f32) {
     let safe = ui.safe();
     let total = n as f32 * SLOT + (n - 1) as f32 * GAP;
     let x0 = safe.x + (safe.w - total) / 2.0;
     let y = safe.y + safe.h - SLOT - 6.0;
+    (x0, y, total)
+}
+
+/// The hotbar: centred along the bottom, numbered, the active slot in gold;
+/// the utility slot apart on its left; health and stamina in one thin bar
+/// above it; the held item's name a moment after it changes.
+fn hotbar(ui: &mut Ui<Hit>, p: &mut Play) {
+    let n = p.items.hotbar_size();
+    let (x0, y, total) = hotbar_row(ui, n);
     let active = p.shown_slot();
     for i in 0..n {
         let r = Rect::new(x0 + i as f32 * (SLOT + GAP), y, SLOT, SLOT);
-        slot(ui, p, r, HOTBAR, i, i == active);
+        let label = (i + 1).to_string();
+        slot(ui, p, r, HOTBAR, i, i == active, Some(&label));
     }
-    if let Some(s) = p.items.held().filter(|_| !p.inventory_open) {
-        let st = Style::new(Face::SemiBold, 13.0, white(0.95));
+    // The utility slot: what the active one holds, one slot's room apart.
+    let u = Rect::new(x0 - SLOT - 3.0 * GAP - 6.0, y, SLOT, SLOT);
+    let ua = p.items.active_of(UTILITY).max(0);
+    slot(ui, p, u, UTILITY, ua, false, None);
+    if !p.inventory_open {
+        vitals(ui, p, x0, y - 10.0, total);
+    }
+    // The held item's name for two seconds after the slot changes.
+    let now = std::time::Instant::now();
+    if p.hud_slot.0 != active {
+        p.hud_slot = (active, (p.hud_slot.0 >= 0).then_some(now));
+    }
+    let fade = p.hud_slot.1.map_or(0.0, |t| {
+        1.0 - ((now - t).as_secs_f32() - 1.5).clamp(0.0, 0.5) * 2.0
+    });
+    if fade > 0.0
+        && !p.inventory_open
+        && let Some(s) = p.items.held()
+    {
+        let st = Style::new(Face::SemiBold, 13.0, white(0.95 * fade));
         let name = display_name(&s.id);
-        let ty = y - ui.line_h(st) - 4.0;
-        let shadow = Style::new(Face::SemiBold, 13.0, black(0.7));
-        ui.text_centered(safe.x + safe.w / 2.0 + 1.0, ty + 1.0, shadow, &name);
-        ui.text_centered(safe.x + safe.w / 2.0, ty, st, &name);
+        let ty = y - 34.0;
+        let cx = x0 + total / 2.0;
+        let shadow = Style::new(Face::SemiBold, 13.0, black(0.7 * fade));
+        ui.text_centered(cx + 1.0, ty + 1.0, shadow, &name);
+        ui.text_centered(cx, ty, st, &name);
+    }
+}
+
+/// Health from the left to the middle, stamina from the middle to the
+/// right, `y` its top, as wide as the hotbar.
+fn vitals(ui: &mut Ui<Hit>, p: &Play, x: f32, y: f32, w: f32) {
+    let (h, t) = (5.0, 4.0);
+    let half = (w - 8.0) / 2.0;
+    let health = p.stats.get("Health");
+    let stamina = p.stats.get("Stamina");
+    // Health empties toward the heart, stamina toward the bolt.
+    if let Some(b) = health {
+        let back = Rect::new(x + 13.0, y, half - 13.0, h);
+        ui.fill(back, black(0.55));
+        let f = b.fraction();
+        ui.fill(Rect::new(back.x, y, back.w * f, h), tone::health());
+        ui.fill(Rect::new(back.x, y, back.w * f, 1.5), white(0.25));
+        heart(ui, (x + 4.0, y + h / 2.0), 10.0);
+    }
+    if let Some(b) = stamina {
+        let back = Rect::new(x + w - half, y, half - 13.0, h);
+        ui.fill(back, black(0.55));
+        let f = b.fraction();
+        let fw = back.w * f;
+        ui.fill(Rect::new(back.x + back.w - fw, y, fw, h), tone::stamina());
+        ui.fill(Rect::new(back.x + back.w - fw, y, fw, 1.5), white(0.3));
+        bolt(ui, (x + w - 4.0, y + h / 2.0), 11.0);
+    }
+    let _ = t;
+}
+
+/// A heart centred on `c`, `s` dp across.
+fn heart(ui: &mut Ui<Hit>, c: (f32, f32), s: f32) {
+    let r = s * 0.28;
+    let col = tone::health();
+    ui.disc((c.0 - r * 0.85, c.1 - r * 0.45), r, col);
+    ui.disc((c.0 + r * 0.85, c.1 - r * 0.45), r, col);
+    ui.tri(
+        (c.0 - s * 0.5, c.1 - r * 0.2),
+        (c.0 + s * 0.5, c.1 - r * 0.2),
+        (c.0, c.1 + s * 0.5),
+        col,
+    );
+}
+
+/// A lightning bolt centred on `c`, `s` dp tall.
+fn bolt(ui: &mut Ui<Hit>, c: (f32, f32), s: f32) {
+    let col = tone::stamina();
+    let (x, y) = (c.0, c.1 - s / 2.0);
+    ui.tri(
+        (x + 0.15 * s, y),
+        (x - 0.35 * s, y + 0.58 * s),
+        (x + 0.05 * s, y + 0.5 * s),
+        col,
+    );
+    ui.tri(
+        (x - 0.05 * s, y + 0.5 * s),
+        (x + 0.35 * s, y + 0.42 * s),
+        (x - 0.15 * s, y + s),
+        col,
+    );
+}
+
+/// The chat's recent lines at the bottom left, fading after a while; all
+/// of the last ones while the chat is open.
+fn chat(ui: &mut Ui<Hit>, p: &Play, open: bool) {
+    const SHOWN: f32 = 10.0;
+    const LINES: usize = 7;
+    let st = Style::new(Face::Regular, 12.0, white(1.0));
+    let lh = ui.line_h(st) + 2.0;
+    let safe = ui.safe();
+    let w = (safe.w * 0.42).clamp(220.0, 420.0);
+    let bottom = safe.y + safe.h - SLOT - 30.0;
+    let now = std::time::Instant::now();
+    let mut lines: Vec<(String, f32)> = Vec::new();
+    for (text, at) in p.chat_lines.iter().rev() {
+        let age = (now - *at).as_secs_f32();
+        let a = if open {
+            1.0
+        } else {
+            (1.0 - (age - SHOWN).max(0.0)).clamp(0.0, 1.0)
+        };
+        if a <= 0.0 {
+            break;
+        }
+        for l in ui.wrap(st, w - 12.0, text).into_iter().rev() {
+            lines.push((l, a));
+        }
+        if lines.len() >= LINES {
+            break;
+        }
+    }
+    lines.truncate(LINES);
+    if lines.is_empty() {
+        return;
+    }
+    let x = safe.x + 8.0;
+    let top = bottom - lines.len() as f32 * lh;
+    let alpha = lines.iter().map(|l| l.1).fold(0.0, f32::max);
+    ui.rounded(
+        Rect::new(x - 4.0, top - 4.0, w, bottom - top + 8.0),
+        3.0,
+        black(0.35 * alpha),
+    );
+    for (i, (l, a)) in lines.iter().rev().enumerate() {
+        let y = top + i as f32 * lh;
+        let sh = Style::new(Face::Regular, 12.0, black(0.8 * a));
+        ui.text(x + 1.0, y + 1.0, sh, l);
+        ui.text(x, y, Style::new(Face::Regular, 12.0, white(0.95 * a)), l);
+    }
+}
+
+/// The keys at the bottom right (on a desktop): what they open.
+fn hints(ui: &mut Ui<Hit>, keys: &[(&str, &str)]) {
+    let safe = ui.safe();
+    let st = Style::new(Face::SemiBold, 10.0, white(0.85));
+    let kst = Style::new(Face::SemiBold, 9.0, white(1.0));
+    let lh = 18.0;
+    let mut y = safe.y + safe.h - 8.0 - keys.len() as f32 * lh;
+    for (what, key) in keys {
+        let kw = ui.measure(kst, key) + 10.0;
+        let kx = safe.x + safe.w - 10.0 - kw;
+        let chip = Rect::new(kx, y + 1.0, kw, 14.0);
+        ui.rounded(chip, 3.0, tone::key());
+        ui.text_centered(kx + kw / 2.0, y + 2.0, kst, key);
+        let tw = ui.measure(st, what);
+        let sh = Style::new(Face::SemiBold, 10.0, black(0.7));
+        ui.text(kx - 6.0 - tw + 1.0, y + 2.0, sh, what);
+        ui.text(kx - 6.0 - tw, y + 1.0, st, what);
+        y += lh;
     }
 }
 
@@ -243,13 +451,13 @@ fn inventory(ui: &mut Ui<Hit>, p: &mut Play) {
             SLOT,
             SLOT,
         );
-        slot(ui, p, r, STORAGE, i, false);
+        slot(ui, p, r, STORAGE, i, false, None);
     }
     let hy = gy + grid_h + 10.0;
     let active = p.shown_slot();
     for i in 0..p.items.hotbar_size() {
         let r = Rect::new(gx + i as f32 * (SLOT + GAP), hy, SLOT, SLOT);
-        slot(ui, p, r, HOTBAR, i, i == active);
+        slot(ui, p, r, HOTBAR, i, i == active, None);
     }
 }
 
