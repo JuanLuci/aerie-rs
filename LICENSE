@@ -16,10 +16,15 @@ Software. Any license notice or attribution required by the License must also
 include this Commons Clause License Condition notice.
 
 Exception for server hosting: running, hosting or renting out servers that use
-the Software, changed or not, for a fee or not, together with the support that
-comes with that hosting, and charging for things offered on those servers, is
-not "Selling" the Software. Hosting companies may offer the Software in their
-paid server plans. The condition above still applies to everything else, in
+the Software, for a fee or not, together with the support that comes with that
+hosting, and charging for things offered on those servers, is not "Selling"
+the Software, provided that the servers run the Software unmodified, or that
+the complete source code of every modification they run is available to the
+public, free of charge and under this License, for as long as the modified
+Software is offered. Configuration, plugins, mods, worlds and other content
+that run on the Software through its interfaces are not modifications of the
+Software. Hosting companies may offer the Software in their paid server plans
+on these terms. The condition above still applies to everything else, in
 particular to selling copies of the Software or of a work based on it (paid
 forks, builds or distributions, or a product that ships it).
 

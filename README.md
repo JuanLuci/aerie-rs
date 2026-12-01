@@ -187,7 +187,9 @@ In plain words (the licence files are what count):
 - **You may** read, build, use and change the code, fork it under the same
   terms, contribute back, and run your own servers with it.
 - **You may** host Aerie servers for money: hosting companies can offer it in
-  their paid plans, and servers can sell things to their players.
+  their paid plans, and servers can sell things to their players. Plugins,
+  mods and configuration are yours; changes to Aerie itself that a paid
+  server runs must be published under the same licence.
 - **You may** make videos, streams and guides with it, monetized or not.
 - **You may not** sell Aerie itself or a work based on it: no paid copies,
   paid forks or paid builds.
