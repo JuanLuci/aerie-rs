@@ -21,8 +21,6 @@ pub struct Perf {
     /// The world's share of the screen's resolution, percent.
     pub render_scale: u32,
     pub particles: usize,
-    pub entities: usize,
-    pub entities_drawn: usize,
     count: u32,
     span: f32,
     /// What is shown: the graph, the debug screen.
