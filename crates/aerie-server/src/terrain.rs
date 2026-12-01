@@ -730,26 +730,62 @@ impl Generator {
             y.rem_euclid(s) as usize,
             z.rem_euclid(s) as usize,
         );
+        // Recently read sections per thread, read in place from the bytes
+        // the cache keeps (a few KB each, not the 384 KB of a decoded one):
+        // creatures all over the view each read the cells around them every
+        // tick, so the set is large.
+        type Seen = std::collections::HashMap<
+            (u64, i32, i32, i32),
+            (Arc<crate::chunk::PackedSection>, u64),
+        >;
         thread_local! {
-            static DECODED: std::cell::RefCell<Vec<((u64, i32, i32, i32), Arc<Section>)>> =
-                const { std::cell::RefCell::new(Vec::new()) };
+            static PACKED: std::cell::RefCell<(Seen, usize, u64)> =
+                std::cell::RefCell::new((Default::default(), 0, 0));
         }
-        let sec = DECODED.with(|d| {
-            let mut d = d.borrow_mut();
-            if let Some(pos) = d.iter().position(|(k, _)| *k == key) {
-                let hit = d.remove(pos);
-                d.push(hit.clone());
-                return hit.1;
+        /// Bytes of sections kept per thread at most (oldest half dropped
+        /// past it).
+        const KEEP: usize = 8 << 20;
+        let sec = PACKED.with(|p| {
+            let (seen, bytes, clock) = &mut *p.borrow_mut();
+            *clock += 1;
+            if let Some((s, used)) = seen.get_mut(&key) {
+                *used = *clock;
+                return Some(s.clone());
             }
-            let sec = Arc::new(self.section(key.1, key.2, key.3));
-            // The last 16 sections read (about 6 MB a thread at most).
-            if d.len() == 16 {
-                d.remove(0);
+            let read = || match sections().lock().unwrap().get(key) {
+                Some(Cached::Encoded(d)) => Some(d.clone()),
+                _ => None,
+            };
+            // Made already (or read back) by the generator's threads; else
+            // the slow path, which waits for it, first.
+            let data = read().or_else(|| {
+                let _ = self.section(key.1, key.2, key.3);
+                read()
+            })?;
+            let s = Arc::new(crate::chunk::PackedSection::parse(data).ok()?);
+            *bytes += s.size();
+            seen.insert(key, (s.clone(), *clock));
+            if *bytes > KEEP {
+                let mut ages: Vec<u64> = seen.values().map(|(_, u)| *u).collect();
+                ages.sort_unstable();
+                let cut = ages[ages.len() / 2];
+                seen.retain(|_, (_, u)| *u > cut);
+                *bytes = seen.values().map(|(s, _)| s.size()).sum();
             }
-            d.push((key, sec.clone()));
-            sec
+            Some(s)
         });
-        (sec.blocks[i], sec.rotations[i], sec.fillers[i])
+        match sec {
+            Some(s) => {
+                let (b, f, r) = s.cell(i);
+                (b, r, f)
+            }
+            // Not the generator's bytes (should not happen with it running):
+            // decoded.
+            None => {
+                let s = self.section(key.1, key.2, key.3);
+                (s.blocks[i], s.rotations[i], s.fillers[i])
+            }
+        }
     }
 
     /// Section (cx, cy, cz) as `SetChunk.data` (`None` inside for air),
