@@ -104,6 +104,7 @@ dependencies = [
  "aerie-auth",
  "aerie-protocol",
  "anyhow",
+ "crc32fast",
  "memory-stats",
  "quinn",
  "rand 0.8.8",
