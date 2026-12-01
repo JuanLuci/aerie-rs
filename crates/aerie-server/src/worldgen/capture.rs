@@ -126,9 +126,11 @@ impl Captured {
     }
 }
 
-/// Block properties taken from a capture's block registry, by name.
+/// Block properties taken from a capture's block registry, by name; looked
+/// up once per generator block number, then by number.
 pub struct CapturedInfo {
-    by_name: HashMap<String, Props>,
+    by_name: HashMap<String, std::sync::Arc<Props>>,
+    by_id: std::sync::RwLock<Vec<Option<Option<std::sync::Arc<Props>>>>>,
 }
 
 impl CapturedInfo {
@@ -137,9 +139,12 @@ impl CapturedInfo {
             .names
             .iter()
             .cloned()
-            .zip(c.props.iter().cloned())
+            .zip(c.props.iter().cloned().map(std::sync::Arc::new))
             .collect();
-        Self { by_name }
+        Self {
+            by_name,
+            by_id: Default::default(),
+        }
     }
 
     /// From a block registry (the one the server sends its players).
@@ -148,13 +153,26 @@ impl CapturedInfo {
             .block_types
             .iter()
             .flatten()
-            .filter_map(|(_, b)| Some((b.name.clone()?, props_of(b))))
+            .filter_map(|(_, b)| Some((b.name.clone()?, std::sync::Arc::new(props_of(b)))))
             .collect();
-        Self { by_name }
+        Self {
+            by_name,
+            by_id: Default::default(),
+        }
     }
 
-    fn get(&self, block: u16) -> Option<&Props> {
-        self.by_name.get(&super::blocks::block_name(block))
+    fn get(&self, block: u16) -> Option<std::sync::Arc<Props>> {
+        let i = block as usize;
+        if let Some(Some(p)) = self.by_id.read().unwrap().get(i) {
+            return p.clone();
+        }
+        let p = self.by_name.get(&super::blocks::block_name(block)).cloned();
+        let mut by_id = self.by_id.write().unwrap();
+        if by_id.len() <= i {
+            by_id.resize(i + 1, None);
+        }
+        by_id[i] = Some(p.clone());
+        p
     }
 }
 
