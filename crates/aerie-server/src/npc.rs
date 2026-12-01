@@ -154,6 +154,7 @@ impl Book {
                             "Attack=Melee" => b.combat_tags.melee = Some(i),
                             "Attack=Ranged" => b.combat_tags.ranged = Some(i),
                             "Attack=Block" => b.combat_tags.block = Some(i),
+                            "AimingReference" => b.combat_tags.aiming = Some(i),
                             _ => {}
                         }
                     }

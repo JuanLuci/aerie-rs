@@ -1290,6 +1290,31 @@ mod tests {
     }
 
     #[test]
+    fn a_creature_in_view_at_join_is_sent_by_the_next_tick() {
+        let hub = Hub::default().with_stats(crate::stats::Types::parse(TABLE));
+        let pig = 5000;
+        hub.inner
+            .lock()
+            .unwrap()
+            .npcs
+            .insert(pig, creature([0.0, 70.0, 0.0]));
+        let (a, mut rx) = hub.join("Ana", uuid::Uuid::from_u128(1));
+        let view = proto::EntityUpdate {
+            network_id: a,
+            removed: None,
+            updates: Some(Vec::new()),
+        };
+        hub.enter_world(a, view).unwrap();
+        // Not sent with the join: not known yet.
+        let known = |hub: &Hub| hub.inner.lock().unwrap().players[&a].tracked.contains(&pig);
+        assert!(!known(&hub));
+        ids(&mut rx);
+        hub.tick();
+        assert!(known(&hub));
+        assert!(ids(&mut rx).contains(&id::ENTITY_UPDATES));
+    }
+
+    #[test]
     fn a_hit_on_a_creature_is_recorded_and_kills_it() {
         let (hub, a, _rx) = hub();
         let npc = creature([0.0, 70.0, 0.0]);

@@ -32,6 +32,10 @@ pub struct Seen {
     pub box_y: [f64; 2],
     /// Where its head faces (pitch, yaw).
     pub head: (f32, f32),
+    /// Its hit box around its feet (min x y z, max x y z).
+    pub hit_box: [f64; 6],
+    /// A creature of the looking creature's own flock.
+    pub same_flock: bool,
 }
 
 /// How often the cache is refreshed (seconds).

@@ -3,6 +3,7 @@
 //! the device it runs on).
 
 mod account;
+mod aim;
 mod astar;
 mod block_spawners;
 mod brain;

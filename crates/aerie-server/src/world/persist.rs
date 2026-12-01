@@ -20,6 +20,8 @@ const POLL: f32 = 0.5;
 /// Looks before a section that is not hot freezes, and before a column
 /// nobody has in view is unloaded (7.5 seconds).
 const POLLS: u8 = 15;
+/// Seconds a section keeps ticking after it stopped being hot.
+pub(super) const TICKS_AFTER_HOT: f32 = POLL * POLLS as f32;
 /// Sections within this distance of a player (and in its view) are hot.
 const HOT: i32 = 8;
 /// A player keeps at least the columns this close loaded.

@@ -174,8 +174,8 @@ crate).
   boxes, impact modifiers (elemental conversion), hit exclusions.
 - Moving out of a solid block, rolling.
 - The older kind's explosions.
-- Creature aim: ranged creatures do not lead or arc their shots yet
-  (ballistic aiming).
+- Creature aim: ranged creatures arc their shots (spec 51) but do not
+  lead a moving target.
 - The projectile-spawn root of a config.
 
 ## Checked against the official server

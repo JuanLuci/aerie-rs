@@ -518,14 +518,7 @@ impl Hub {
         pause: f64,
         friendly: bool,
     ) {
-        use proto::InteractionType as IT;
-        let it = match ty {
-            "Secondary" => IT::SECONDARY,
-            "Ability1" => IT::ABILITY1,
-            "Ability2" => IT::ABILITY2,
-            "Ability3" => IT::ABILITY3,
-            _ => IT::PRIMARY,
-        };
+        let it = interaction_type(ty);
         let held = (c.equipment.1 != "Empty").then(|| c.equipment.1.clone());
         let Some(r) = (match root {
             Some(n) => self.chains.root_named(n),
@@ -590,6 +583,8 @@ impl Hub {
             eye_players: self.eye_height,
             book: &self.npc_book,
             chains: &self.chains,
+            projectiles: &self.projectiles,
+            held: (c.equipment.1 != "Empty").then(|| c.equipment.1.clone()),
             stat_types: &self.stat_types,
             own_stats: &c.stats,
             flock: ai.flock,
@@ -1015,6 +1010,10 @@ struct Seer<'a, 'b> {
     book: &'a crate::npc::Book,
     /// The interaction book, to read running attacks.
     chains: &'a crate::chains::Book,
+    /// The projectiles, for the arc of a ranged attack.
+    projectiles: &'a crate::projectile::Book,
+    /// What it holds in its main hand.
+    held: Option<String>,
     /// Stat types, to read entities' stats by name.
     stat_types: &'a crate::stats::Types,
     /// Its own stats (it is out of the creature map while it thinks).
@@ -1070,6 +1069,14 @@ impl Seer<'_, '_> {
             combat: e.chains.combat_view(self.chains, &self.book.combat_tags),
             box_y: self.book.player_box_y,
             head: e.look.as_ref().map_or((0.0, 0.0), |l| (l.pitch, l.yaw)),
+            hit_box: e.view.as_ref().and_then(hitbox_of).unwrap_or([
+                -0.3,
+                self.book.player_box_y[0],
+                -0.3,
+                0.3,
+                self.book.player_box_y[1],
+                0.3,
+            ]),
             // A dead player stays until it respawns, but is no target.
             dead: e.life.dead.is_some(),
             ..Default::default()
@@ -1102,9 +1109,36 @@ impl Seer<'_, '_> {
                 .as_ref()
                 .map_or([0.0, 0.0], |h| [h.min_y as f64, h.max_y as f64]),
             head: (c.look.pitch, c.look.yaw),
+            hit_box: c.model.hitbox.as_ref().map_or([0.0; 6], |h| {
+                [h.min_x, h.min_y, h.min_z, h.max_x, h.max_y, h.max_z].map(|v| v as f64)
+            }),
+            same_flock: self.flock.is_some() && c.ai.as_ref().and_then(|a| a.flock) == self.flock,
             ..Default::default()
         })
     }
+}
+
+/// The interaction type an Attack action names.
+fn interaction_type(ty: &str) -> proto::InteractionType {
+    use proto::InteractionType as IT;
+    match ty {
+        "Secondary" => IT::SECONDARY,
+        "Ability1" => IT::ABILITY1,
+        "Ability2" => IT::ABILITY2,
+        "Ability3" => IT::ABILITY3,
+        _ => IT::PRIMARY,
+    }
+}
+
+/// A player's hit box, from the model its entity was sent with.
+fn hitbox_of(view: &proto::EntityUpdate) -> Option<[f64; 6]> {
+    view.updates.iter().flatten().find_map(|c| match c {
+        proto::ComponentUpdate::ModelUpdate(m) => {
+            let h = m.model.as_ref()?.hitbox.as_ref()?;
+            Some([h.min_x, h.min_y, h.min_z, h.max_x, h.max_y, h.max_z].map(|v| v as f64))
+        }
+        _ => None,
+    })
 }
 
 impl crate::brain::World for Seer<'_, '_> {
@@ -1199,6 +1233,10 @@ impl crate::brain::World for Seer<'_, '_> {
                 .push((m, message.to_owned(), Some(target), age));
         }
     }
+    fn beacon(&mut self, to: u64, message: &str, target: u64, age: f64) {
+        self.beacons
+            .push((to as i32, message.to_owned(), Some(target), age));
+    }
     fn near(&self, radius: f64, players: bool) -> Vec<crate::sense::Seen> {
         let r2 = radius * radius;
         let ids: Vec<i32> = if players {
@@ -1225,6 +1263,40 @@ impl crate::brain::World for Seer<'_, '_> {
     }
     fn nav(&self) -> (u8, f64, f64) {
         self.nav
+    }
+    fn ballistic(&self, attack: Option<&str>, ty: &str) -> Option<crate::aim::Ballistic> {
+        let tag = self.book.combat_tags.aiming?;
+        let root = match attack {
+            Some(n) => self.chains.root_named(n),
+            None => self
+                .chains
+                .held_root(self.held.as_deref(), interaction_type(ty)),
+        }?;
+        let l = self.chains.tagged_launch(root, tag)?;
+        let kind = match (&l.config, &l.projectile) {
+            (Some(c), _) => self.projectiles.config(c),
+            (None, Some(a)) => self.projectiles.asset(a),
+            _ => None,
+        }?;
+        Some(if kind.newer {
+            crate::aim::Ballistic {
+                muzzle: kind.force,
+                gravity: kind.physics.gravity,
+                vertical: kind.offset[1] as f64,
+                horizontal: kind.offset[0] as f64,
+                depth: kind.offset[2] as f64,
+                pitch_adjust: kind.offset_by_pitch,
+            }
+        } else {
+            crate::aim::Ballistic {
+                muzzle: kind.force,
+                gravity: kind.physics.gravity,
+                vertical: kind.older.vertical,
+                horizontal: kind.older.horizontal,
+                depth: kind.older.depth,
+                pitch_adjust: kind.older.pitch_adjust,
+            }
+        })
     }
     fn attack(
         &mut self,

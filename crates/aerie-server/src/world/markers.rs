@@ -62,6 +62,8 @@ pub(super) struct Marker {
     removed: bool,
     /// Its chunk is loaded.
     active: bool,
+    /// Seconds its section keeps ticking since it was last hot (spec 47).
+    warm: f32,
 }
 
 impl Marker {
@@ -85,6 +87,7 @@ impl Marker {
             check: Check::Pending,
             removed: false,
             active: false,
+            warm: 0.0,
         }
     }
 
@@ -338,12 +341,17 @@ impl Hub {
                 Some(([p.x, p.y, p.z], view))
             })
             .collect();
-        // A marker works while its section is hot (spec 47) and its
-        // terrain is there.
+        // A marker works while its section ticks (spec 47: while it is
+        // hot, and for a while after) and its terrain is there.
         let viewers = self.viewers(g);
-        let ticking = |p: [f64; 3]| {
-            let s = super::persist::section_of(p);
-            super::persist::hot(&viewers, s) && crate::terrain::resident(seed, s.0, s.2)
+        let ticking = |m: &mut Marker| {
+            let s = super::persist::section_of(m.pos);
+            if super::persist::hot(&viewers, s) {
+                m.warm = super::persist::TICKS_AFTER_HOT;
+            } else {
+                m.warm -= dt;
+            }
+            m.warm > 0.0 && crate::terrain::resident(seed, s.0, s.2)
         };
         // New chunks near players: their markers and suppressors.
         ms.since_scan += 1;
@@ -404,7 +412,7 @@ impl Hub {
             let Some(asset) = self.marker_book.marker(&m.key).cloned() else {
                 continue;
             };
-            if !ticking(m.pos) {
+            if !ticking(m) {
                 // Its section stopped: it is checked again when it starts
                 // (its creatures go and come with their own sections).
                 if m.active {
