@@ -51,7 +51,7 @@ fn parse_float(s: &str) -> Option<f32> {
 
 impl Hub {
     /// The day, night and moon phases the gameplay configuration gives.
-    fn time_lengths(&self) -> (i32, i32, i32) {
+    pub(super) fn time_lengths(&self) -> (i32, i32, i32) {
         self.gameplay
             .lock()
             .unwrap()

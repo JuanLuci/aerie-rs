@@ -150,6 +150,15 @@ pub fn paletted(values: &[i32], out: &mut Vec<u8>) {
     }
 }
 
+/// The fluid ids of a section's `SetFluids.data` (`None` when it holds
+/// no fluid).
+pub fn fluid_ids(data: &[u8]) -> Option<Vec<i32>> {
+    if data.first().is_none_or(|&k| k == EMPTY) {
+        return None;
+    }
+    unpalette(data, &mut 0).ok()
+}
+
 /// A section's fluids as `SetFluids.data`: the fluid ids paletted as block
 /// arrays are, then whether levels follow and, if any level is not 0, one
 /// nibble per block (even indices in the low nibble).

@@ -59,7 +59,9 @@ pub enum Outcome {
 }
 
 /// Aerie's own commands, outside the tree (see spec 28, "In Aerie").
-const OTHER: &[&str] = &["pos", "perf", "setblock", "fill", "clear", "entity", "npc"];
+const OTHER: &[&str] = &[
+    "pos", "perf", "setblock", "fill", "clear", "entity", "npc", "spawning",
+];
 
 // ---------------------------------------------------------------------
 // Words
