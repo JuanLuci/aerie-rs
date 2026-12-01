@@ -12,6 +12,7 @@ pub mod icons;
 pub mod items;
 pub mod ray;
 pub mod script;
+pub mod shapes;
 pub mod stats;
 
 use std::collections::HashMap;
@@ -65,6 +66,10 @@ pub struct Play {
     kinds: HashMap<u16, Kind>,
     /// The block types that can be used, by id.
     usable: HashMap<u16, Usable>,
+    /// Block shapes (hitboxes) for the outline.
+    pub shapes: shapes::Shapes,
+    /// The boxes of the block aimed at, in world coordinates (the outline).
+    pub target_boxes: Vec<[f32; 6]>,
     /// What the block aimed at can be used for (shown under the crosshair).
     pub hint: Option<String>,
     /// The prompt was tapped (touch): use the block.
@@ -141,6 +146,8 @@ impl Play {
             network_id: 0,
             kinds: HashMap::new(),
             usable: HashMap::new(),
+            shapes: shapes::Shapes::default(),
+            target_boxes: Vec::new(),
             hint: None,
             use_tapped: false,
             actor: Actor::default(),
@@ -230,6 +237,17 @@ impl Play {
 
     /// The pocket crafting window follows the inventory screen.
     fn sync_pocket(&mut self) {
+        // A bench's window closes with the screen it opened.
+        if !self.inventory_open
+            && let Some(b) = self.crafting.bench.take()
+        {
+            self.send(202, &proto::CloseWindow { id: b.window });
+            self.crafting.selected = None;
+            self.inventory_screen = None;
+        }
+        if self.crafting.bench.is_some() {
+            return;
+        }
         if self.inventory_open == self.pocket_open {
             return;
         }
@@ -250,7 +268,7 @@ impl Play {
     pub fn craft(&self) {
         if let Some(r) = self.crafting.chosen() {
             log::info!("crafting {}", r.id);
-            self.send(203, &craft::craft_action(&r.id, 1));
+            self.send(203, &craft::craft_action(self.crafting.window(), &r.id, 1));
         }
     }
 
@@ -319,6 +337,7 @@ impl Play {
                             aimable: solid || b.draw_type != proto::DrawType::EMPTY,
                         };
                         self.kinds.insert(*i as u16, kind);
+                        self.shapes.set_block_hitbox(*i as u16, b.hitbox);
                         let uses = b
                             .interactions
                             .iter()
@@ -355,6 +374,9 @@ impl Play {
                 228 => self
                     .crafting
                     .update_known(&proto::UpdateKnownRecipes::decode(p, 0)?.0),
+                41 => self
+                    .shapes
+                    .update_hitboxes(&proto::UpdateBlockHitboxes::decode(p, 0)?.0),
                 100 => self.network_id = proto::SetClientId::decode(p, 0)?.0.client_id,
                 101 => {
                     let m = proto::SetGameMode::decode(p, 0)?.0;
@@ -389,6 +411,45 @@ impl Play {
                         if self.chat_lines.len() > CHAT_KEPT {
                             self.chat_lines.remove(0);
                         }
+                    }
+                }
+                200 => {
+                    let m = proto::OpenWindow::decode(p, 0)?.0;
+                    use proto::WindowType as W;
+                    let recipes = matches!(
+                        m.window_type,
+                        W::BASIC_CRAFTING | W::DIAGRAM_CRAFTING | W::STRUCTURAL_CRAFTING
+                    );
+                    let bench = m
+                        .window_data
+                        .as_deref()
+                        .filter(|_| recipes)
+                        .and_then(|d| craft::Bench::parse(m.id, d));
+                    log::info!("window {} opened: {:?}", m.id, m.window_type);
+                    if let Some(b) = bench {
+                        // The pocket window gives way to the bench's.
+                        if self.pocket_open {
+                            self.send(202, &proto::CloseWindow { id: craft::WINDOW });
+                            self.pocket_open = false;
+                        }
+                        self.crafting.bench = Some(b);
+                        self.crafting.selected = None;
+                        self.inventory_screen = None;
+                        self.inventory_open = true;
+                        self.picked = None;
+                    }
+                }
+                202 => {
+                    let m = proto::CloseWindow::decode(p, 0)?.0;
+                    if self
+                        .crafting
+                        .bench
+                        .as_ref()
+                        .is_some_and(|b| b.window == m.id)
+                    {
+                        self.crafting.bench = None;
+                        self.inventory_open = false;
+                        self.inventory_screen = None;
                     }
                 }
                 216 => {
@@ -547,6 +608,29 @@ impl Play {
         self.sync_pocket();
         let key = if c.touch_seen { "Use" } else { "F" };
         self.hint = self.use_hint(world, key);
+        // The shape of the block aimed at, for its outline.
+        self.target_boxes = match self.target {
+            Some(t) => {
+                let [x, y, z] = t.cell;
+                let id = world.block(x, y, z).unwrap_or(0);
+                let rot = world.rotation(x, y, z);
+                self.shapes
+                    .boxes(id, rot)
+                    .into_iter()
+                    .map(|b| {
+                        [
+                            b[0] + x as f32,
+                            b[1] + y as f32,
+                            b[2] + z as f32,
+                            b[3] + x as f32,
+                            b[4] + y as f32,
+                            b[5] + z as f32,
+                        ]
+                    })
+                    .collect()
+            }
+            None => Vec::new(),
+        };
         if self.placed {
             let wish = if self.wants_pointer() {
                 Wish {

@@ -56,6 +56,8 @@ pub struct TouchInput {
     /// The inventory or fly button was tapped since the last poll.
     pub inventory: bool,
     pub fly: bool,
+    /// The use button was tapped since the last poll.
+    pub use_block: bool,
     /// A short tap on the world since the last poll, where it landed (0..1).
     pub tap: Option<[f32; 2]>,
     /// The second of two quick taps at the same place.
@@ -305,6 +307,10 @@ impl TouchControls {
                 self.pending.fly = true;
                 Role::Ignore
             }
+            Some(Control::Use) => {
+                self.pending.use_block = true;
+                Role::Ignore
+            }
             Some(c) => Role::Button(c),
             None => Role::Look {
                 start: point,
@@ -453,7 +459,7 @@ impl TouchControls {
                 .fingers
                 .values()
                 .any(|(r, _)| matches!(r, Role::Button(Control::Place))),
-            Control::Settings | Control::Inventory => false,
+            Control::Settings | Control::Inventory | Control::Use => false,
             Control::Fly => self.flying,
         }
     }

@@ -75,7 +75,7 @@ Group #Inventory {
 
     $C.@Container #Crafting {
       Anchor: (Left: 453, Top: 30, Width: 727, Height: 400);
-      #Title { $C.@Title { @Text = "Pocket Crafting"; @Alignment = Start; } }
+      #Title { $C.@Title #CraftTitle { @Text = "Pocket Crafting"; @Alignment = Start; } }
       #Content {
         LayoutMode: Left;
         Group #Recipes { Anchor: (Width: 260); LayoutMode: Top; }

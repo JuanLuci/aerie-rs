@@ -378,6 +378,7 @@ impl Controls {
             }
             i.inventory |= t.inventory;
             i.fly |= t.fly;
+            i.use_block |= t.use_block;
             return;
         }
         let mut speed = self.speed;

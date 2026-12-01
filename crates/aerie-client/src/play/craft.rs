@@ -31,6 +31,47 @@ pub struct Recipe {
     pocket: bool,
 }
 
+/// A bench window the server opened (spec 09): its id, the bench and its
+/// recipes by category.
+#[derive(Clone, Debug, Default)]
+pub struct Bench {
+    pub window: i32,
+    /// The bench's item (its name in the game's texts).
+    pub item: Option<String>,
+    /// The name's translation key, as the window data gives it.
+    pub name: Option<String>,
+    pub recipes: Vec<String>,
+}
+
+impl Bench {
+    /// From an `OpenWindow`'s data (JSON).
+    pub fn parse(window: i32, data: &str) -> Option<Bench> {
+        let v: serde_json::Value = serde_json::from_str(data).ok()?;
+        let mut recipes: Vec<String> = Vec::new();
+        for c in v.get("categories")?.as_array()? {
+            for r in c
+                .get("craftableRecipes")
+                .and_then(|r| r.as_array())
+                .into_iter()
+                .flatten()
+            {
+                if let Some(r) = r.as_str()
+                    && !recipes.iter().any(|x| x == r)
+                {
+                    recipes.push(r.to_owned());
+                }
+            }
+        }
+        let s = |k: &str| v.get(k).and_then(|x| x.as_str()).map(str::to_owned);
+        Some(Bench {
+            window,
+            item: s("blockItemId"),
+            name: s("name"),
+            recipes,
+        })
+    }
+}
+
 #[derive(Default)]
 pub struct Crafting {
     recipes: BTreeMap<String, Recipe>,
@@ -39,6 +80,8 @@ pub struct Crafting {
     pub resources: HashMap<String, Option<String>>,
     /// The recipe chosen on the screen.
     pub selected: Option<String>,
+    /// The bench window open now (its recipes replace the pocket's).
+    pub bench: Option<Bench>,
 }
 
 fn recipe(id: &str, r: &proto::CraftingRecipe) -> Option<Recipe> {
@@ -95,12 +138,26 @@ impl Crafting {
         }
     }
 
-    /// The recipes the inventory can make, in a steady order.
+    /// The recipes the screen offers: the open bench's, else those the
+    /// inventory can make, in a steady order.
     pub fn pocket(&self) -> Vec<&Recipe> {
+        if let Some(b) = &self.bench {
+            return b
+                .recipes
+                .iter()
+                .filter_map(|id| self.recipes.get(id))
+                .filter(|r| !r.knowledge || self.known.contains(&r.id))
+                .collect();
+        }
         self.recipes
             .values()
             .filter(|r| r.pocket && (!r.knowledge || self.known.contains(&r.id)))
             .collect()
+    }
+
+    /// The window crafting goes to: the bench's, or the pocket one.
+    pub fn window(&self) -> i32 {
+        self.bench.as_ref().map_or(WINDOW, |b| b.window)
     }
 
     pub fn chosen(&self) -> Option<&Recipe> {
@@ -146,10 +203,10 @@ impl Crafting {
     }
 }
 
-/// The window action that crafts `quantity` of the recipe `id`.
-pub fn craft_action(id: &str, quantity: i32) -> proto::SendWindowAction {
+/// The window action that crafts `quantity` of the recipe `id` in `window`.
+pub fn craft_action(window: i32, id: &str, quantity: i32) -> proto::SendWindowAction {
     proto::SendWindowAction {
-        id: WINDOW,
+        id: window,
         action: proto::WindowAction::CraftRecipeAction(Box::new(proto::CraftRecipeAction {
             recipe_id: Some(id.to_owned()),
             quantity,
@@ -169,6 +226,19 @@ mod tests {
             item_tag: 0,
             quantity: q,
         }
+    }
+
+    #[test]
+    fn a_bench_window_lists_its_categories_recipes_once() {
+        let b = Bench::parse(
+            3,
+            r#"{"type":0,"id":"Builders","name":"server.items.Bench_Builders.name","blockItemId":"Bench_Builders",
+               "categories":[{"id":"a","craftableRecipes":["x","y"]},{"id":"b","craftableRecipes":["y","z"]}]}"#,
+        )
+        .unwrap();
+        assert_eq!(b.window, 3);
+        assert_eq!(b.recipes, vec!["x", "y", "z"]);
+        assert_eq!(b.item.as_deref(), Some("Bench_Builders"));
     }
 
     #[test]

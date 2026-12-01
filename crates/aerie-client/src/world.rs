@@ -151,6 +151,15 @@ impl World {
         Some(s.blocks.as_ref().map_or(0, |b| b[index(lx, ly, lz)]))
     }
 
+    /// The rotation index of the block at a world position (0 if none).
+    pub fn rotation(&self, x: i32, y: i32, z: i32) -> u16 {
+        let ((sx, lx), (sy, ly), (sz, lz)) = (split(x), split(y), split(z));
+        self.sections
+            .get(&(sx, sy, sz))
+            .and_then(|s| s.rotations.as_ref())
+            .map_or(0, |r| r[index(lx, ly, lz)] % 64)
+    }
+
     #[cfg(test)]
     pub fn set_block(&mut self, x: i32, y: i32, z: i32, id: u16) -> Option<(i32, i32, i32)> {
         self.set_cell(x, y, z, id, 0, 0)

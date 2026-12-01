@@ -109,7 +109,7 @@ fn shade_of(n: Vec3) -> f32 {
 
 /// A rotation index (yaw + 4 pitch + 16 roll, quarter turns) as a matrix:
 /// roll about z, then pitch about x, then yaw about y.
-fn rotation(r: u16) -> [[i32; 3]; 3] {
+pub(crate) fn rotation(r: u16) -> [[i32; 3]; 3] {
     fn turn(n: u16, v: [i32; 3], f: fn([i32; 3]) -> [i32; 3]) -> [i32; 3] {
         (0..n % 4).fold(v, |v, _| f(v))
     }

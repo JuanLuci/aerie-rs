@@ -52,7 +52,15 @@ pub fn draw(p: &mut Play, size: (f32, f32), c: &Controls) -> Vec<UiVertex> {
     ui.set_insets(crate::platform::safe_insets());
     if !p.wants_pointer() {
         if let Some(t) = p.target {
-            outline(&mut ui, size, c, t.cell);
+            let boxes = if p.target_boxes.is_empty() {
+                let [x, y, z] = t.cell.map(|v| v as f32);
+                vec![[x, y, z, x + 1.0, y + 1.0, z + 1.0]]
+            } else {
+                p.target_boxes.clone()
+            };
+            for b in boxes {
+                outline(&mut ui, size, c, b);
+            }
         }
         crosshair(&mut ui);
         if let Some(h) = p.hint.clone() {
@@ -186,6 +194,12 @@ fn inventory_doc(ui: &mut Ui<Hit>, p: &mut Play, size: (f32, f32), touch: bool) 
         return false;
     };
     inventory::set_text(&mut page, "Name", &p.name);
+    // A bench's own name over its recipes.
+    let title = match p.crafting.bench.as_ref().and_then(|b| b.item.clone()) {
+        Some(item) => p.item_name(&item),
+        None => "Pocket Crafting".to_owned(),
+    };
+    inventory::set_text(&mut page, "CraftTitle", &title);
     for (id, stat, pct) in [
         ("Health", "Health", false),
         ("Stamina", "Stamina", false),
@@ -359,9 +373,9 @@ fn crosshair(ui: &mut Ui<Hit>) {
     }
 }
 
-/// The twelve edges of the aimed block's cell, projected as the renderer
-/// projects the world.
-fn outline(ui: &mut Ui<Hit>, size: (f32, f32), c: &Controls, cell: [i32; 3]) {
+/// The twelve edges of a box of the aimed block (world coordinates: min
+/// x, y, z, max x, y, z), projected as the renderer projects the world.
+fn outline(ui: &mut Ui<Hit>, size: (f32, f32), c: &Controls, bx: [f32; 6]) {
     let eye = c.eye();
     let view = Mat4::look_to_rh(eye, look_dir(c.yaw, c.pitch), Vec3::Y);
     let aspect = size.0 / size.1.max(1.0);
@@ -369,16 +383,21 @@ fn outline(ui: &mut Ui<Hit>, size: (f32, f32), c: &Controls, cell: [i32; 3]) {
     let vp = proj * view;
     let e = 0.004;
     let corner = |i: usize| {
-        let o = |bit: usize, v: i32| v as f32 + if i >> bit & 1 == 1 { 1.0 + e } else { -e };
-        Vec3::new(o(0, cell[0]), o(1, cell[1]), o(2, cell[2]))
+        let o = |bit: usize| {
+            if i >> bit & 1 == 1 {
+                bx[bit + 3] + e
+            } else {
+                bx[bit] - e
+            }
+        };
+        Vec3::new(o(0), o(1), o(2))
     };
     let clip: Vec<Vec4> = (0..8).map(|i| vp * corner(i).extend(1.0)).collect();
     let near = 0.05;
     // A side of the cell faces the eyes when they are beyond its plane.
     let faces = |axis: usize, high: bool| {
         let e = [eye.x, eye.y, eye.z][axis];
-        let c = cell[axis] as f32;
-        if high { e > c + 1.0 } else { e < c }
+        if high { e > bx[axis + 3] } else { e < bx[axis] }
     };
     for a in 0..8usize {
         for bit in 0..3 {

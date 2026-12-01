@@ -54,12 +54,14 @@ pub enum Control {
     Inventory,
     /// Starts or stops flying.
     Fly,
+    /// Uses the block aimed at (doors, chests, benches).
+    Use,
 }
 
 pub const CONTROLS: usize = Control::ALL.len();
 
 impl Control {
-    pub const ALL: [Self; 9] = [
+    pub const ALL: [Self; 10] = [
         Self::Move,
         Self::Sprint,
         Self::Up,
@@ -69,6 +71,7 @@ impl Control {
         Self::Place,
         Self::Inventory,
         Self::Fly,
+        Self::Use,
     ];
 }
 
@@ -190,6 +193,7 @@ fn default_row() -> [Placement; CONTROLS] {
         Placement::new(0.90, 0.33, 0.15), // Place
         Placement::new(0.25, 0.93, 0.10), // Inventory
         Placement::new(0.78, 0.25, 0.11), // Fly
+        Placement::new(0.66, 0.36, 0.14), // Use
     ]
 }
 

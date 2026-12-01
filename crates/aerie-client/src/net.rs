@@ -77,6 +77,7 @@ pub struct Pose {
 /// Packets the game reads itself, passed on as they come (`Event::Packet`).
 const GAME_PACKETS: &[u32] = &[
     40,  // UpdateBlockTypes (also as `BlockTypes`)
+    41,  // UpdateBlockHitboxes
     54,  // UpdateItems
     59,  // UpdateResourceTypes
     60,  // UpdateRecipes
@@ -89,6 +90,8 @@ const GAME_PACKETS: &[u32] = &[
     170, // UpdatePlayerInventory
     161, // EntityUpdates (the player's own stats)
     177, // SetActiveSlot
+    200, // OpenWindow
+    202, // CloseWindow
     210, // ServerMessage
     216, // SetPage
     218, // CustomPage
