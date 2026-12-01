@@ -111,7 +111,8 @@ effect comes from the asset, not from constants in the client:
   the same distance and depth fog formulas as above ground (client-07).
 - **Colour:** in post-processing, the scene colour becomes
   mix(grey, colour, `colorSaturation`) × `colorFilter`; bloom is also
-  multiplied by `colorFilter`. Grey is the colour's luminance.
+  multiplied by `colorFilter`. Grey is the colour's brightness,
+  0.299 r + 0.587 g + 0.114 b.
 - **Distortion:** when `distortionAmplitude` > 0, the screen texture
   coordinates are offset by (cos(u × f × π + time), sin(v × f × π +
   time)) × pixel size × amplitude, with f = `distortionFrequency`, and
