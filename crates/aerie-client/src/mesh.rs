@@ -89,6 +89,8 @@ const AO: [f32; 4] = [0.5, 0.68, 0.84, 1.0];
 
 /// Half a texel inside a tile, so neighbouring tiles do not bleed in.
 const INSET: f32 = 0.5 / TILE as f32;
+/// How far inside its texels a model face's corners sample (texels).
+const MODEL_INSET: f32 = 0.03;
 
 /// The shading of a face by the way it faces: tops full, sides 0.8 (east,
 /// west) and 0.65 (north, south), bottoms half; blended in between.
@@ -285,7 +287,30 @@ impl Snapshot {
                             kind(n) == Some(Kind::Solid) || (bi.hides_own && n == Some(id))
                         });
                         if !hidden {
-                            model(&mut b, m, [wx, wy, wz], rot, h);
+                            // What covers each side of the cell: a solid cube,
+                            // or a model with a face filling that side.
+                            let covers = |d: [i32; 3], r: &Rect2| {
+                                let (nx, ny, nz) = (x + d[0], y + d[1], z + d[2]);
+                                let Some(nid) = self.block(nx, ny, nz) else {
+                                    return false;
+                                };
+                                let Some(ni) = info.get(&nid) else {
+                                    return false;
+                                };
+                                if ni.kind == Kind::Solid {
+                                    return true;
+                                }
+                                let Some(nm) = &ni.model else { return false };
+                                let inside = |v: i32| (0..SIZE).contains(&v);
+                                let nrot = if inside(nx) && inside(ny) && inside(nz) {
+                                    self.rotations.as_ref().map_or(0, |r| r[index(nx, ny, nz)]) % 64
+                                } else {
+                                    0
+                                };
+                                let back = side_index([-d[0], -d[1], -d[2]]);
+                                holds(&side_faces(nm, nrot, back), r)
+                            };
+                            model(&mut b, m, [wx, wy, wz], rot, h, &covers);
                         }
                     }
                 }
@@ -372,8 +397,104 @@ impl Snapshot {
     }
 }
 
-/// The quads of a block's model, placed at world cell `w`.
-fn model(b: &mut Builder, m: &ModelLook, w: [i32; 3], rot: u16, h: u32) {
+/// A side of a cell by its outward direction: +x, -x, +y, -y, +z, -z.
+fn side_index(d: [i32; 3]) -> usize {
+    match d {
+        [1, 0, 0] => 0,
+        [-1, 0, 0] => 1,
+        [0, 1, 0] => 2,
+        [0, -1, 0] => 3,
+        [0, 0, 1] => 4,
+        _ => 5,
+    }
+}
+
+const SIDES: [[i32; 3]; 6] = [
+    [1, 0, 0],
+    [-1, 0, 0],
+    [0, 1, 0],
+    [0, -1, 0],
+    [0, 0, 1],
+    [0, 0, -1],
+];
+
+/// The quad's corners in the cell (0..1 each way) for a model turned by
+/// the block rotation `rot` (no random turn), with the model's scale.
+fn placed(m: &ModelLook, q: &crate::model::Quad, rot: u16) -> [Vec3; 4] {
+    let r = rotation(rot);
+    let turn = Mat3::from_cols(
+        Vec3::new(r[0][0] as f32, r[1][0] as f32, r[2][0] as f32),
+        Vec3::new(r[0][1] as f32, r[1][1] as f32, r[2][1] as f32),
+        Vec3::new(r[0][2] as f32, r[1][2] as f32, r[2][2] as f32),
+    );
+    let pivot = Vec3::new(0.0, 0.5, 0.0);
+    q.pos
+        .map(|p| Vec3::new(0.5, 0.0, 0.5) + pivot + turn * (p * m.scale - pivot))
+}
+
+/// The side of the cell a quad lies flat on, facing out of the cell.
+fn on_side(c: &[Vec3; 4]) -> Option<usize> {
+    const E: f32 = 1e-3;
+    for (i, d) in SIDES.iter().enumerate() {
+        let axis = d.iter().position(|v| *v != 0).unwrap();
+        let plane = if d[axis] > 0 { 1.0 } else { 0.0 };
+        if c.iter().all(|p| (p[axis] - plane).abs() < E) {
+            return Some(i);
+        }
+    }
+    None
+}
+
+/// A face on a side of the cell as a rectangle of that side (its two other
+/// axes: min and max).
+type Rect2 = ([f32; 2], [f32; 2]);
+
+fn rect_on(c: &[Vec3; 4], side: usize) -> Rect2 {
+    let axis = SIDES[side].iter().position(|v| *v != 0).unwrap();
+    let (a, b) = match axis {
+        0 => (1, 2),
+        1 => (0, 2),
+        _ => (0, 1),
+    };
+    let mut lo = [f32::MAX; 2];
+    let mut hi = [f32::MIN; 2];
+    for p in c {
+        lo = [lo[0].min(p[a]), lo[1].min(p[b])];
+        hi = [hi[0].max(p[a]), hi[1].max(p[b])];
+    }
+    (lo, hi)
+}
+
+/// The faces the model has lying on `side` of its cell.
+fn side_faces(m: &ModelLook, rot: u16, side: usize) -> Vec<Rect2> {
+    m.shape
+        .quads
+        .iter()
+        .map(|q| placed(m, q, rot))
+        .filter(|c| on_side(c) == Some(side))
+        .map(|c| rect_on(&c, side))
+        .collect()
+}
+
+/// Whether one of `faces` holds the rectangle `r`.
+fn holds(faces: &[Rect2], r: &Rect2) -> bool {
+    const E: f32 = 2e-3;
+    faces
+        .iter()
+        .any(|f| (0..2).all(|k| f.0[k] <= r.0[k] + E && f.1[k] >= r.1[k] - E))
+}
+
+/// The quads of a block's model, placed at world cell `w`; a face lying on
+/// a side of the cell that the neighbour there `covers` is left out (it
+/// could not be seen, and drawn it flickers along the seam).
+fn model(
+    b: &mut Builder,
+    m: &ModelLook,
+    w: [i32; 3],
+    rot: u16,
+    h: u32,
+    covers: &dyn Fn([i32; 3], &Rect2) -> bool,
+) {
     if m.textures.is_empty() || m.shape.quads.is_empty() {
         return;
     }
@@ -389,7 +510,16 @@ fn model(b: &mut Builder, m: &ModelLook, w: [i32; 3], rot: u16, h: u32) {
     let pivot = Vec3::new(0.0, 0.5, 0.0);
     let at = Vec3::new(w[0] as f32 + 0.5, w[1] as f32, w[2] as f32 + 0.5);
     let t = m.tint;
+    let random = random_turn(m, h) != Quat::IDENTITY;
     for q in &m.shape.quads {
+        if !random {
+            let c = placed(m, q, rot);
+            if let Some(side) = on_side(&c)
+                && covers(SIDES[side], &rect_on(&c, side))
+            {
+                continue;
+            }
+        }
         let n = (turn * q.normal).normalize_or_zero();
         let l = if q.shaded { shade_of(n) } else { 0.9 };
         let c = [
@@ -401,10 +531,18 @@ fn model(b: &mut Builder, m: &ModelLook, w: [i32; 3], rot: u16, h: u32) {
         let pos = q
             .pos
             .map(|p| (at + pivot + turn * (p * m.scale - pivot)).to_array());
+        // A little inside the face's rectangle of texels: on its edge the
+        // nearest texel can be the next one over (transparent, or another
+        // part of the picture), a dotted seam along the model's edges.
+        let mid = q
+            .tex
+            .iter()
+            .fold([0.0f32; 2], |m, t| [m[0] + t[0] / 4.0, m[1] + t[1] / 4.0]);
         let uv = q.tex.map(|tx| {
+            let toward = |v: f32, c: f32| v + (c - v).signum() * MODEL_INSET.min((c - v).abs());
             [
-                spot[0] as f32 + tx[0] / TILE as f32,
-                spot[1] as f32 + tx[1] / TILE as f32,
+                spot[0] as f32 + toward(tx[0], mid[0]) / TILE as f32,
+                spot[1] as f32 + toward(tx[1], mid[1]) / TILE as f32,
             ]
         });
         b.quad(pos, uv, [c; 4], true, false);
@@ -466,6 +604,25 @@ mod tests {
     use super::*;
     use crate::blocks::{CubeLook, Kind};
     use crate::world::Section;
+
+    #[test]
+    fn a_model_face_on_a_side_goes_only_where_the_neighbour_covers_it() {
+        let top = [
+            Vec3::new(0.2, 1.0, 0.2),
+            Vec3::new(0.8, 1.0, 0.2),
+            Vec3::new(0.8, 1.0, 0.8),
+            Vec3::new(0.2, 1.0, 0.8),
+        ];
+        assert_eq!(on_side(&top), Some(2));
+        let r = rect_on(&top, 2);
+        // The neighbour above: a face as big covers it, a narrower one not.
+        assert!(holds(&[([0.2, 0.2], [0.8, 0.8])], &r));
+        assert!(holds(&[([0.0, 0.0], [1.0, 1.0])], &r));
+        assert!(!holds(&[([0.3, 0.2], [0.8, 0.8])], &r));
+        // Inside the cell: on no side.
+        let mid = top.map(|p| p - Vec3::new(0.0, 0.5, 0.0));
+        assert_eq!(on_side(&mid), None);
+    }
 
     fn solid() -> BlockInfo {
         BlockInfo {
