@@ -677,7 +677,12 @@ impl App {
                     self.host = None;
                 }
                 if self.host.is_none() {
-                    match crate::host::Host::start(&self.data) {
+                    // The same Assets.zip the client found (`--assets` on a desktop).
+                    let assets = asset_candidates(&self.cfg, &self.data)
+                        .into_iter()
+                        .find(|p| Pack::open(p).is_ok())
+                        .unwrap_or_else(|| setup::assets_file(&self.data));
+                    match crate::host::Host::start(&self.data, &assets) {
                         Ok(h) => self.host = Some(h),
                         Err(e) => {
                             self.menu.error = Some(format!("Could not start the world: {e:#}"));

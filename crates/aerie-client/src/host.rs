@@ -26,15 +26,15 @@ pub fn dir(data: &Path) -> PathBuf {
 }
 
 /// The command line the hosted server runs with: every file it keeps in
-/// its folder, the game files and the account from the app's.
-fn args(data: &Path) -> Vec<String> {
+/// its folder, the game files `assets` and the account from the app's.
+fn args(data: &Path, assets: &Path) -> Vec<String> {
     let d = dir(data);
     let s = |p: PathBuf| p.to_string_lossy().into_owned();
     vec![
         "--bind".into(),
         format!("0.0.0.0:{PORT}"),
         "--assets".into(),
-        s(crate::setup::assets_file(data)),
+        s(assets.to_owned()),
         "--account".into(),
         s(crate::setup::account_file(data)),
         "--config".into(),
@@ -49,10 +49,10 @@ fn args(data: &Path) -> Vec<String> {
 }
 
 impl Host {
-    /// Starts the server for the app folder `data`.
-    pub fn start(data: &Path) -> Result<Host> {
+    /// Starts the server for the app folder `data`, with the game files `assets`.
+    pub fn start(data: &Path, assets: &Path) -> Result<Host> {
         std::fs::create_dir_all(dir(data))?;
-        let args = args(data);
+        let args = args(data, assets);
         let (stop_tx, stop_rx) = tokio::sync::oneshot::channel::<()>();
         let (done_tx, done) = mpsc::channel();
         std::thread::Builder::new()
