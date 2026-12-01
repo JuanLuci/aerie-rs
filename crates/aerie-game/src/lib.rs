@@ -11,6 +11,7 @@
 
 pub mod interaction;
 pub mod interp;
+pub mod markup;
 pub mod modules;
 pub mod profiling;
 pub mod render;
