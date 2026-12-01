@@ -42,7 +42,10 @@ pub struct Crafting {
 }
 
 fn recipe(id: &str, r: &proto::CraftingRecipe) -> Option<Recipe> {
-    let out = r.primary_output.as_ref().or(r.outputs.as_ref()?.first())?;
+    let out = r
+        .primary_output
+        .as_ref()
+        .or_else(|| r.outputs.as_ref()?.first())?;
     let input = |m: &proto::MaterialQuantity| {
         let need = if let Some(i) = &m.item_id {
             Need::Item(i.clone())
@@ -180,7 +183,7 @@ mod tests {
             primary_output: Some(mq(Some("Bench_Workbench"), None, 1)),
             bench_requirement: Some(vec![proto::BenchRequirement {
                 r#type: proto::BenchType::CRAFTING,
-                id: Some(POCKET.into()),
+                id: POCKET.into(),
                 categories: None,
                 required_tier_level: 0,
                 required_augment_tags: None,

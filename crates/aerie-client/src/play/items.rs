@@ -249,6 +249,7 @@ mod tests {
                 icon: None,
                 block: Some(5),
                 max_stack: 100,
+                ..Default::default()
             },
         );
         it.put((HOTBAR, 0), Some(stack("Rock_Stone", 60)));

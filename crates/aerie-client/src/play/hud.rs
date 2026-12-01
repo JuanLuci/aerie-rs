@@ -911,6 +911,7 @@ mod tests {
                 icon: None,
                 block: Some(3),
                 max_stack: 100,
+                ..Default::default()
             },
         );
         let s = Stack {
