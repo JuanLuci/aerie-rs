@@ -743,31 +743,7 @@ fn column(
     light: &dyn crate::light::Source,
 ) -> Result<Vec<Out>> {
     let changes: Vec<_> = (0..BUILT_SECTIONS).map(|cy| overlay(cx, cy, cz)).collect();
-    // A generated column nobody changed is the same at every join: kept
-    // encoded while its terrain is in memory (spec 05).
-    let key = generator
-        .filter(|_| changes.iter().all(Vec::is_empty))
-        .filter(|_| (0..BUILT_SECTIONS).all(|cy| !light.lit(cx, cy, cz)))
-        .map(|g| (g.seed, cx, cz));
-    static COLUMNS: std::sync::OnceLock<
-        std::sync::Mutex<std::collections::HashMap<(u64, i32, i32), Vec<Out>>>,
-    > = std::sync::OnceLock::new();
-    let columns = COLUMNS.get_or_init(Default::default);
-    if let Some(k) = key
-        && let Some(out) = columns.lock().unwrap().get(&k)
-    {
-        return Ok(out.clone());
-    }
-    let out = encode_column(cx, cz, layers, generator, changes, opaque, light)?;
-    if let Some(k) = key {
-        let mut columns = columns.lock().unwrap();
-        columns.insert(k, out.clone());
-        // Only columns whose terrain is still in memory stay.
-        if columns.len() > crate::terrain::cache_columns() {
-            columns.retain(|&(seed, x, z), _| crate::terrain::resident(seed, x, z));
-        }
-    }
-    Ok(out)
+    encode_column(cx, cz, layers, generator, changes, opaque, light)
 }
 
 fn encode_column(
@@ -779,6 +755,23 @@ fn encode_column(
     opaque: &dyn Fn(i32) -> bool,
     light: &dyn crate::light::Source,
 ) -> Result<Vec<Out>> {
+    // The game's generator's tints, environments, fluids and heightmap,
+    // when it makes the terrain.
+    let extras = generator.and_then(|g| crate::terrain::extras(g.seed, cx, cz));
+    // A generated column nobody changed or lit: the bytes the generator's
+    // cache holds, as they are (the same the sections encode to), without
+    // decoding them.
+    if let (Some(g), Some(x)) = (generator, &extras)
+        && changes.iter().all(Vec::is_empty)
+        && (0..BUILT_SECTIONS).all(|cy| !light.lit(cx, cy, cz))
+        && let Some(data) = (0..BUILT_SECTIONS)
+            .map(|cy| g.encoded(cx, cy, cz))
+            .collect::<Option<Vec<_>>>()
+    {
+        let sections = data.into_iter().map(|d| (d, vec![0])).collect();
+        return column_packets(cx, cz, x.heightmap.clone(), Some(x), sections);
+    }
+    let unchanged: Vec<bool> = changes.iter().map(Vec::is_empty).collect();
     let mut sections = Vec::new();
     for (cy, changes) in (0..BUILT_SECTIONS).zip(changes) {
         let mut section = match generator {
@@ -792,40 +785,16 @@ fn encode_column(
         }
         sections.push(section);
     }
-    // The game's generator's tints, environments and fluids, when it makes
-    // the terrain.
-    let extras = generator.and_then(|g| crate::terrain::extras(g.seed, cx, cz));
-    // The highest block that is not transparent in each column (index
-    // z * 32 + x; none: i32::MIN), as the official heightmap (spec 10).
-    let mut heightmap = vec![i32::MIN; 1024];
-    for z in 0..chunk::SIZE {
-        for x in 0..chunk::SIZE {
-            'col: for (cy, s) in sections.iter().enumerate().rev() {
-                for y in (0..chunk::SIZE).rev() {
-                    let b = s.blocks[chunk::index(x, y, z)];
-                    if b != 0 && opaque(b) {
-                        heightmap[z * chunk::SIZE + x] = (cy * chunk::SIZE + y) as i32;
-                        break 'col;
-                    }
-                }
-            }
-        }
-    }
-    let mut out = vec![Out::new(
-        id::SET_COLUMN,
-        &proto::SetColumn {
-            x: cx,
-            z: cz,
-            heightmap: heightmap.clone(),
-            tintmap: match &extras {
-                Some(x) => x.tint.iter().map(|&b| b as i8).collect(),
-                None => uniform_tint(GRASS_TINT),
-            },
-        },
-    )?];
-    for (cy, section) in sections.into_iter().enumerate() {
+    let heightmap = chunk::heightmap(&sections, opaque);
+    let mut encoded = Vec::with_capacity(sections.len());
+    for (cy, section) in sections.iter().enumerate() {
         let cy = cy as i32;
-        let data = section.encode();
+        // A section nobody changed: the generator's bytes when it has them.
+        let data = match generator {
+            Some(g) if unchanged[cy as usize] => g.encoded(cx, cy, cz),
+            _ => None,
+        }
+        .unwrap_or_else(|| section.encode());
         // One zero byte, unless a block changed in or above the section
         // (spec 37).
         let local_light = if light.lit(cx, cy, cz) {
@@ -833,11 +802,39 @@ fn encode_column(
         } else {
             vec![0]
         };
+        encoded.push((data, local_light));
+    }
+    column_packets(cx, cz, heightmap, extras.as_deref(), encoded)
+}
+
+/// A column's packets: its `SetColumn`, then per section (its data and
+/// local light) a `SetChunk`, its environments and its fluids.
+fn column_packets(
+    cx: i32,
+    cz: i32,
+    heightmap: Vec<i32>,
+    extras: Option<&crate::terrain::Extras>,
+    sections: Vec<(Option<Vec<u8>>, Vec<u8>)>,
+) -> Result<Vec<Out>> {
+    let mut out = Vec::with_capacity(1 + 3 * sections.len());
+    out.push(Out::new(
+        id::SET_COLUMN,
+        &proto::SetColumn {
+            x: cx,
+            z: cz,
+            heightmap,
+            tintmap: match extras {
+                Some(x) => x.tint.iter().map(|&b| b as i8).collect(),
+                None => uniform_tint(GRASS_TINT),
+            },
+        },
+    )?);
+    for (cy, (data, local_light)) in sections.into_iter().enumerate() {
         out.push(Out::new(
             id::SET_CHUNK,
             &proto::SetChunk {
                 x: cx,
-                y: cy,
+                y: cy as i32,
                 z: cz,
                 local_light: Some(local_light.into_iter().map(|b| b as i8).collect()),
                 global_light: None,
@@ -846,10 +843,10 @@ fn encode_column(
         )?);
         // The generator's environments and fluids, else the empty forms
         // the official server sends.
-        let (envs, fluids) = match &extras {
+        let (envs, fluids) = match extras {
             Some(x) => (
-                x.envs[cy as usize].iter().map(|&b| b as i8).collect(),
-                x.fluids[cy as usize].iter().map(|&b| b as i8).collect(),
+                x.envs[cy].iter().map(|&b| b as i8).collect(),
+                x.fluids[cy].iter().map(|&b| b as i8).collect(),
             ),
             None => (vec![0, 0], vec![0, 0]),
         };
@@ -857,7 +854,7 @@ fn encode_column(
             id::SET_CHUNK_ENVIRONMENTS,
             &proto::SetChunkEnvironments {
                 x: cx,
-                y: cy,
+                y: cy as i32,
                 z: cz,
                 environments: envs,
             },
@@ -866,7 +863,7 @@ fn encode_column(
             id::SET_FLUIDS,
             &proto::SetFluids {
                 x: cx,
-                y: cy,
+                y: cy as i32,
                 z: cz,
                 data: Some(fluids),
             },

@@ -98,6 +98,8 @@ pub fn cache_columns() -> usize {
 /// (`SetChunkEnvironments.environments`).
 pub struct Extras {
     pub tint: Vec<u8>,
+    /// `SetColumn.heightmap` (`chunk::heightmap`).
+    pub heightmap: Vec<i32>,
     pub fluids: Vec<Vec<u8>>,
     pub envs: Vec<Vec<u8>>,
 }
@@ -215,6 +217,17 @@ impl Real {
                 .filter_map(|(i, e)| Some((e.id.clone()?, *i)))
                 .collect(),
         });
+        // Blocks that do not count for a column's height, as the world's
+        // rules (`Hub::opaque`).
+        let transparent: Arc<std::collections::HashSet<i32>> = Arc::new(
+            block_types
+                .block_types
+                .iter()
+                .flatten()
+                .filter(|(_, b)| b.opacity == proto::Opacity::TRANSPARENT)
+                .map(|(i, _)| *i)
+                .collect(),
+        );
         let block_types = Arc::new(block_types);
         // The block-spawner tables, for the cells prefabs leave with one.
         let tables = Arc::new(
@@ -245,6 +258,7 @@ impl Real {
         let rx = Arc::new(Mutex::new(rx));
         let making: Arc<Making> = Arc::default();
         for n in 0..threads.max(1) {
+            let transparent = transparent.clone();
             let (mut w, ids, block_types, rx, making, store, tables) = (
                 base.fork(),
                 ids.clone(),
@@ -291,7 +305,20 @@ impl Real {
                                 }
                                 Some(column)
                             });
-                        if let Some((data, extras)) = made {
+                        if let Some((data, mut extras)) = made {
+                            // Worked out once here, not at every join.
+                            let sections: Vec<Section> = data
+                                .iter()
+                                .map(|d| {
+                                    (!d.is_empty())
+                                        .then(|| Section::decode(d).ok())
+                                        .flatten()
+                                        .unwrap_or_default()
+                                })
+                                .collect();
+                            extras.heightmap = crate::chunk::heightmap(&sections, &|b| {
+                                b != 0 && !transparent.contains(&b)
+                            });
                             extras_map()
                                 .lock()
                                 .unwrap()
@@ -360,6 +387,7 @@ fn empty_column() -> Column {
         (0..SECTIONS).map(|_| Vec::new()).collect(),
         Extras {
             tint: crate::chunk::tintmap(&[0; 1024]),
+            heightmap: vec![i32::MIN; 1024],
             fluids: none(SECTIONS as usize),
             envs: none(SECTIONS as usize),
         },
@@ -503,6 +531,7 @@ impl Mapper {
             data,
             Extras {
                 tint: crate::chunk::tintmap(&g.tints),
+                heightmap: Vec::new(),
                 fluids,
                 envs,
             },
@@ -548,7 +577,15 @@ fn read_column(bytes: &[u8]) -> Option<Column> {
         fluids.push(take()?);
         envs.push(take()?);
     }
-    Some((data, Extras { tint, fluids, envs }))
+    Some((
+        data,
+        Extras {
+            tint,
+            heightmap: Vec::new(),
+            fluids,
+            envs,
+        },
+    ))
 }
 
 /// Block ids the generator uses (from the BlockTypes registry).
@@ -713,6 +750,17 @@ impl Generator {
             sec
         });
         (sec.blocks[i], sec.rotations[i], sec.fillers[i])
+    }
+
+    /// Section (cx, cy, cz) as `SetChunk.data` (`None` inside for air),
+    /// when the game's generator made it and it is still in memory: the
+    /// bytes kept, without decoding and encoding them again.
+    pub fn encoded(&self, cx: i32, cy: i32, cz: i32) -> Option<Option<Vec<u8>>> {
+        match sections().lock().unwrap().get((self.seed, cx, cy, cz))? {
+            Cached::Encoded(d) if d.is_empty() => Some(None),
+            Cached::Encoded(d) => Some(Some(d.clone())),
+            _ => None,
+        }
     }
 
     /// Section (cx, cy, cz).

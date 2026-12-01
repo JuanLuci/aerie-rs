@@ -16,6 +16,27 @@ pub fn index(x: usize, y: usize, z: usize) -> usize {
     y << 10 | z << 5 | x
 }
 
+/// The highest block that is not transparent in each column of a stack of
+/// sections, bottom first (index z * 32 + x; none: i32::MIN), as
+/// `SetColumn.heightmap` (spec 10).
+pub fn heightmap(sections: &[Section], opaque: &dyn Fn(i32) -> bool) -> Vec<i32> {
+    let mut heightmap = vec![i32::MIN; SIZE * SIZE];
+    for z in 0..SIZE {
+        for x in 0..SIZE {
+            'col: for (cy, s) in sections.iter().enumerate().rev() {
+                for y in (0..SIZE).rev() {
+                    let b = s.blocks[index(x, y, z)];
+                    if b != 0 && opaque(b) {
+                        heightmap[z * SIZE + x] = (cy * SIZE + y) as i32;
+                        break 'col;
+                    }
+                }
+            }
+        }
+    }
+    heightmap
+}
+
 /// One section's blocks, fillers and rotations.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Section {
