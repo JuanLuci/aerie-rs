@@ -28,6 +28,7 @@ mod platform;
 mod play;
 mod rig;
 mod setup;
+mod skin;
 mod touch;
 mod ui;
 mod uidoc;

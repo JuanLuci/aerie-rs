@@ -30,8 +30,19 @@ pub struct Look {
     /// Animation set name (`Idle`, `Walk`, ...) to its animations' files
     /// and their speeds.
     pub sets: HashMap<String, Vec<(String, f32)>>,
-    pub attachments: Vec<(String, Option<String>)>,
+    pub attachments: Vec<Part>,
     pub eye_height: f32,
+    /// The gradient colouring a greyscale texture (set, id).
+    pub gradient: Option<(String, String)>,
+}
+
+/// A model hung on another (hair, clothes, an udder): its nodes named
+/// like the main model's follow them.
+#[derive(Clone, Debug, Default)]
+pub struct Part {
+    pub model: String,
+    pub texture: Option<String>,
+    pub gradient: Option<(String, String)>,
 }
 
 impl Look {
@@ -62,9 +73,16 @@ impl Look {
                 .attachments
                 .iter()
                 .flatten()
-                .filter_map(|a| Some((a.model.clone()?, a.texture.clone())))
+                .filter_map(|a| {
+                    Some(Part {
+                        model: a.model.clone()?,
+                        texture: a.texture.clone(),
+                        gradient: a.gradient_set.clone().zip(a.gradient_id.clone()),
+                    })
+                })
                 .collect(),
             eye_height: m.eye_height,
+            gradient: m.gradient_set.clone().zip(m.gradient_id.clone()),
         })
     }
 }
@@ -90,6 +108,8 @@ pub struct Ent {
     pub clock: f32,
     /// Seconds of hurt animation left.
     pub hurt: f32,
+    /// A player's look (`None`: the default pieces).
+    pub skin: Option<proto::PlayerSkin>,
     placed: bool,
     last_move: f32,
 }
@@ -110,6 +130,7 @@ impl Default for Ent {
             speed: 0.0,
             clock: 0.0,
             hurt: 0.0,
+            skin: None,
             placed: false,
             last_move: 0.0,
         }
@@ -162,6 +183,9 @@ pub struct Entities {
     pub own: i32,
     rigs: HashMap<String, Option<Arc<Rig>>>,
     anims: HashMap<String, Option<Arc<Anim>>>,
+    cosmetics: crate::skin::Cosmetics,
+    /// Each player's pieces, worked out once per skin.
+    dressed: HashMap<i32, crate::skin::Dressed>,
 }
 
 fn v3(p: &proto::Position) -> Vec3 {
@@ -172,6 +196,7 @@ impl Entities {
     pub fn update(&mut self, m: &proto::EntityUpdates) {
         for id in m.removed.iter().flatten() {
             self.list.remove(id);
+            self.dressed.remove(id);
         }
         for u in m.updates.iter().flatten() {
             let e = self.list.entry(u.network_id).or_default();
@@ -205,6 +230,10 @@ impl Entities {
                         if b.entity_scale > 0.0 {
                             e.scale = b.entity_scale;
                         }
+                    }
+                    C::PlayerSkinUpdate(k) => {
+                        e.skin = k.skin.clone();
+                        self.dressed.remove(&u.network_id);
                     }
                     C::NameplateUpdate(n) => {
                         e.name = (!n.text.is_empty()).then(|| n.text.clone());
@@ -318,7 +347,20 @@ impl Entities {
                 continue;
             }
             if let Some(look) = &e.look {
-                changed |= self.draw_model(blocks, &e, look, &mut out);
+                let mut look = look.clone();
+                if look.path.ends_with("Player.blockymodel") {
+                    // A player: the pieces of its skin on its body.
+                    if !self.dressed.contains_key(&id) {
+                        let d = self.cosmetics.dress(blocks, e.skin.as_ref());
+                        self.dressed.insert(id, d);
+                    }
+                    let d = &self.dressed[&id];
+                    if let Some(b) = &d.body {
+                        look.gradient = Some(b.clone());
+                    }
+                    look.attachments.extend(d.parts.iter().cloned());
+                }
+                changed |= self.draw_model(blocks, &e, &look, &mut out);
             } else if let Some(item) = &e.item {
                 let Some(il) = items(item) else { continue };
                 // Turning slowly, bobbing a little.
@@ -398,7 +440,7 @@ impl Entities {
             * Mat4::from_scale(Vec3::splat(look.scale * e.scale));
         let mut changed = false;
         let tex = look.texture.as_deref().and_then(|t| {
-            let (spot, scale, new) = blocks.entity_texture(t)?;
+            let (spot, scale, new) = texture(blocks, t, look.gradient.as_ref())?;
             changed |= new;
             Some((spot, scale))
         });
@@ -406,12 +448,13 @@ impl Entities {
             emit(&rig, &pose, place, tex, out);
         }
         // Attachments hang from the same nodes (they name them).
-        for (path, texture) in &look.attachments {
-            let Some(att) = self.rig(blocks, path) else {
+        for part in &look.attachments {
+            let Some(att) = self.rig(blocks, &part.model) else {
                 continue;
             };
-            let t = texture.as_deref().or(look.texture.as_deref());
-            let Some((spot, scale, new)) = t.and_then(|t| blocks.entity_texture(t)) else {
+            let t = part.texture.as_deref().or(look.texture.as_deref());
+            let g = part.gradient.as_ref().or(look.gradient.as_ref());
+            let Some((spot, scale, new)) = t.and_then(|t| texture(blocks, t, g)) else {
                 continue;
             };
             changed |= new;
@@ -438,6 +481,18 @@ impl Entities {
         let pose = rig::pose(&rig, &[]);
         emit(&rig, &pose, place, (spot, scale), out);
         new
+    }
+}
+
+/// A texture in the atlas, coloured by a gradient when it has one.
+fn texture(
+    blocks: &mut Blocks,
+    path: &str,
+    gradient: Option<&(String, String)>,
+) -> Option<([u16; 2], f32, bool)> {
+    match gradient {
+        Some((set, id)) => blocks.tinted_texture(path, set, id),
+        None => blocks.entity_texture(path),
     }
 }
 

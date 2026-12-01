@@ -553,3 +553,40 @@ fn reach_is_five_in_adventure_and_ten_in_creative() {
     assert!(hits(&mut p, true, 9.9));
     assert!(!hits(&mut p, true, 10.1));
 }
+
+// Players: the default pieces (no skin sent) are found, open and are
+// coloured.
+#[test]
+fn a_player_without_a_skin_wears_the_default_pieces() {
+    let Some(g) = game() else { return };
+    let mut blocks = crate::blocks::Blocks::new(Some(g.pack()));
+    let mut c = crate::skin::Cosmetics::default();
+    let d = c.dress(&blocks, None);
+    let body = d.body.clone().expect("a skin colour");
+    assert_eq!(body.0, "Skin");
+    assert!(d.parts.len() >= 4, "{:?}", d.parts);
+    for p in &d.parts {
+        let bytes = blocks
+            .read(&p.model)
+            .unwrap_or_else(|| panic!("{}", p.model));
+        crate::rig::Rig::parse(&bytes).unwrap();
+        let t = p.texture.as_deref().expect("a texture");
+        let got = match &p.gradient {
+            Some((set, id)) => blocks.tinted_texture(t, set, id),
+            None => blocks.entity_texture(t),
+        };
+        assert!(got.is_some(), "{t}");
+    }
+    // A named piece with a colour.
+    let skin = proto::PlayerSkin {
+        haircut: Some("Morning.Brown".into()),
+        ..Default::default()
+    };
+    let d = c.dress(&blocks, Some(&skin));
+    let hair = d
+        .parts
+        .iter()
+        .find(|p| p.model.contains("Morning"))
+        .expect("the haircut");
+    assert_eq!(hair.gradient, Some(("Hair".into(), "Brown".into())));
+}

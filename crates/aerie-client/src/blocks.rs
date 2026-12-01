@@ -124,6 +124,9 @@ pub struct Blocks {
     taken: Vec<u64>,
     /// Pictures made narrower to fit the atlas: their texels' scale.
     texel_scale: HashMap<String, f32>,
+    /// The character creator's gradient sets, and gradients read.
+    gradient_sets: Option<serde_json::Value>,
+    gradients: HashMap<String, Option<Vec<[u8; 3]>>>,
 }
 
 impl Blocks {
@@ -140,6 +143,8 @@ impl Blocks {
             placed: Vec::new(),
             taken: Vec::new(),
             texel_scale: HashMap::new(),
+            gradient_sets: None,
+            gradients: HashMap::new(),
         };
         // Tile (0, 0): the stand-in for a texture that cannot be read.
         b.place(missing_tile());
@@ -233,6 +238,11 @@ impl Blocks {
         spot.unwrap_or([0, 0])
     }
 
+    /// A file of the assets at their root (`Cosmetics/...`).
+    pub fn read_root(&self, path: &str) -> Option<Vec<u8>> {
+        self.pack.as_ref()?.read(path).ok()
+    }
+
     /// A file of the assets under `Common/`.
     pub fn read(&self, path: &str) -> Option<Vec<u8>> {
         self.pack.as_ref()?.read(&format!("Common/{path}")).ok()
@@ -246,6 +256,96 @@ impl Blocks {
         let spot = self.model_texture(path)?;
         let scale = self.texel_scale.get(path).copied().unwrap_or(1.0);
         Some((spot, scale, new))
+    }
+
+    /// The same for a greyscale texture coloured by a gradient (`set` and
+    /// `id` in the character creator's gradient sets): each texel's grey
+    /// picks the gradient's colour, its alpha stays.
+    pub fn tinted_texture(&mut self, path: &str, set: &str, id: &str) -> Option<(Spot, f32, bool)> {
+        let key = format!("{path}|{set}|{id}");
+        if !self.images.contains_key(&key) {
+            let lut = self.gradient(set, id);
+            let spot = match (self.read_image(path), lut) {
+                (Some(mut px), Some(lut)) if !lut.is_empty() => {
+                    for p in px.pixels_mut() {
+                        if p[3] == 0 {
+                            continue;
+                        }
+                        let c = lut[p[0] as usize * (lut.len() - 1) / 255];
+                        p[0] = c[0];
+                        p[1] = c[1];
+                        p[2] = c[2];
+                    }
+                    let w = px.width();
+                    let px = if w > ATLAS_COLUMNS * TILE {
+                        self.texel_scale
+                            .insert(key.clone(), (ATLAS_COLUMNS * TILE) as f32 / w as f32);
+                        let h = (px.height() * ATLAS_COLUMNS * TILE / w).max(1);
+                        image::imageops::resize(
+                            &px,
+                            ATLAS_COLUMNS * TILE,
+                            h,
+                            image::imageops::FilterType::Nearest,
+                        )
+                    } else {
+                        px
+                    };
+                    Some(self.place(px))
+                }
+                _ => None,
+            };
+            match spot {
+                Some(s) => {
+                    self.images.insert(key.clone(), Some(s));
+                }
+                // No gradient: the texture as it is.
+                None => return self.entity_texture(path),
+            }
+            let scale = self.texel_scale.get(&key).copied().unwrap_or(1.0);
+            return Some((spot?, scale, true));
+        }
+        let spot = self.images.get(&key).copied().flatten()?;
+        let scale = self.texel_scale.get(&key).copied().unwrap_or(1.0);
+        Some((spot, scale, false))
+    }
+
+    /// A gradient's colours, left to right (the first row of its picture).
+    fn gradient(&mut self, set: &str, id: &str) -> Option<Vec<[u8; 3]>> {
+        let key = format!("{set}|{id}");
+        if let Some(g) = self.gradients.get(&key) {
+            return g.clone();
+        }
+        let g = (|| {
+            if self.gradient_sets.is_none() {
+                let bytes = self
+                    .pack
+                    .as_ref()?
+                    .read("Cosmetics/CharacterCreator/GradientSets.json")
+                    .ok()?;
+                self.gradient_sets = serde_json::from_slice(&bytes).ok();
+            }
+            let sets = self.gradient_sets.as_ref()?.as_array()?;
+            let s = sets
+                .iter()
+                .find(|s| s.get("Id").and_then(|v| v.as_str()) == Some(set))?;
+            let tex = s
+                .get("Gradients")?
+                .get(id)?
+                .get("Texture")?
+                .as_str()?
+                .to_owned();
+            let img = self.read_image(&tex)?;
+            Some(
+                (0..img.width())
+                    .map(|x| {
+                        let p = img.get_pixel(x, 0);
+                        [p[0], p[1], p[2]]
+                    })
+                    .collect(),
+            )
+        })();
+        self.gradients.insert(key, g.clone());
+        g
     }
 
     /// A model's texture, whole, in as many tiles as it covers.
