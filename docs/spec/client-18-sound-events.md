@@ -67,6 +67,19 @@ The sound is placed in the 3D world with the event's attenuation
 to its audio category (volume, ducking), and registered so that
 `maxInstance` and `preventSoundInterruption` can be enforced.
 
+## Distance attenuation
+
+The audio device uses OpenAL's **linear, clamped** distance model. Each
+3D source gets its event's `startAttenuationDistance` as the reference
+distance and `maxDistance` as the maximum distance, so its gain is:
+
+- 1 within `startAttenuationDistance` of the listener;
+- falling linearly to 0 at `maxDistance`;
+- 0 beyond it.
+
+The listener follows the camera (position and orientation) every frame
+(client-08's final audio update).
+
 ## Block and item sound sets
 
 Sounds of blocks and items are reached through a sound set: the set maps
