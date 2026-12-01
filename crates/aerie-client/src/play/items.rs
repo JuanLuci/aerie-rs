@@ -52,7 +52,7 @@ pub struct Section {
 }
 
 impl Section {
-    fn from(s: &proto::InventorySection) -> Self {
+    pub fn of(s: &proto::InventorySection) -> Self {
         let slots = s
             .items
             .iter()
@@ -151,7 +151,7 @@ impl Items {
         ];
         for (id, s) in all {
             if let Some(s) = s {
-                self.sections.insert(id, Section::from(s));
+                self.sections.insert(id, Section::of(s));
             }
         }
         self.version += 1;

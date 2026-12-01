@@ -104,6 +104,7 @@ const GAME_PACKETS: &[u32] = &[
     161, // EntityUpdates (the player's own stats)
     177, // SetActiveSlot
     200, // OpenWindow
+    201, // UpdateWindow
     202, // CloseWindow
     210, // ServerMessage
     216, // SetPage

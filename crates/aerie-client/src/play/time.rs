@@ -70,6 +70,7 @@ impl Clock {
         self.secs = (self.secs + dt * rate).rem_euclid(DAY);
     }
 
+    #[cfg(test)]
     pub fn hour(&self) -> f64 {
         self.secs / 3600.0
     }

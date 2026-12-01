@@ -121,6 +121,18 @@ pub fn page(lib: &Library, storage: i32, hotbar: i32, recipes: i32) -> Option<Pa
     Some(p)
 }
 
+/// A container's slots (`section`, `count` of them) in place of the
+/// crafting panel's content, nine to a row.
+pub fn container(p: &mut Page, section: i32, count: i32) {
+    let Some(panel) = p.roots.first_mut().and_then(|r| r.find_mut("Crafting")) else {
+        return;
+    };
+    if let Some(c) = panel.find_mut("Content") {
+        c.set("LayoutMode", Val::Word("Top".into()));
+        c.children = rows(section, count, 9);
+    }
+}
+
 /// For a touch screen: the character panel left out, the other two
 /// panels alone in the middle (they are drawn larger then).
 pub fn compact(p: &mut Page) {

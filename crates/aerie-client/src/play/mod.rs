@@ -128,6 +128,9 @@ pub struct Play {
     /// Block shapes (hitboxes) for the outline.
     pub shapes: shapes::Shapes,
     /// Damaged blocks and their crack decals.
+    /// A container window open (a chest): its id (its slots are the
+    /// section of that id) and the block's item, for its title.
+    pub container: Option<(i32, Option<String>)>,
     pub cracks: cracks::Cracks,
     /// The time of day.
     pub clock: time::Clock,
@@ -216,6 +219,7 @@ impl Play {
             damage_hits: Vec::new(),
             shapes: shapes::Shapes::default(),
             cracks: cracks::Cracks::default(),
+            container: None,
             clock: time::Clock::default(),
             predict: predict::Predict::default(),
             target_boxes: None,
@@ -317,7 +321,15 @@ impl Play {
             self.crafting.selected = None;
             self.inventory_screen = None;
         }
-        if self.crafting.bench.is_some() {
+        // A chest's window too.
+        if !self.inventory_open
+            && let Some((id, _)) = self.container.take()
+        {
+            self.send(202, &proto::CloseWindow { id });
+            self.items.sections.remove(&id);
+            self.inventory_screen = None;
+        }
+        if self.crafting.bench.is_some() || self.container.is_some() {
             return;
         }
         if self.inventory_open == self.pocket_open {
@@ -556,6 +568,34 @@ impl Play {
                         .filter(|_| recipes)
                         .and_then(|d| craft::Bench::parse(m.id, d));
                     log::info!("window {} opened: {:?}", m.id, m.window_type);
+                    if m.window_type == W::CONTAINER {
+                        // A chest: its slots beside the player's.
+                        if self.pocket_open {
+                            self.send(202, &proto::CloseWindow { id: craft::WINDOW });
+                            self.pocket_open = false;
+                        }
+                        let item = m
+                            .window_data
+                            .as_deref()
+                            .and_then(|d| serde_json::from_str::<serde_json::Value>(d).ok())
+                            .and_then(|v| {
+                                v.get("blockItemId")
+                                    .or_else(|| v.get("itemId"))
+                                    .and_then(|x| x.as_str())
+                                    .map(str::to_owned)
+                            });
+                        let sec = m
+                            .inventory
+                            .as_ref()
+                            .map(items::Section::of)
+                            .unwrap_or_default();
+                        self.items.sections.insert(m.id, sec);
+                        self.items.version += 1;
+                        self.container = Some((m.id, item));
+                        self.inventory_screen = None;
+                        self.inventory_open = true;
+                        self.picked = None;
+                    }
                     if let Some(b) = bench {
                         // The pocket window gives way to the bench's.
                         if self.pocket_open {
@@ -569,8 +609,23 @@ impl Play {
                         self.picked = None;
                     }
                 }
+                201 => {
+                    let m = proto::UpdateWindow::decode(p, 0)?.0;
+                    if self.container.as_ref().is_some_and(|c| c.0 == m.id)
+                        && let Some(inv) = &m.inventory
+                    {
+                        self.items.sections.insert(m.id, items::Section::of(inv));
+                        self.items.version += 1;
+                    }
+                }
                 202 => {
                     let m = proto::CloseWindow::decode(p, 0)?.0;
+                    if self.container.as_ref().is_some_and(|c| c.0 == m.id) {
+                        self.container = None;
+                        self.items.sections.remove(&m.id);
+                        self.inventory_open = false;
+                        self.inventory_screen = None;
+                    }
                     if self
                         .crafting
                         .bench

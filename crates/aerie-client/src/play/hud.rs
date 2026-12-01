@@ -165,13 +165,26 @@ fn slot_view(p: &Play, section: i32, index: i32) -> crate::uidoc::view::SlotView
 /// when the documents are not there (no assets).
 fn inventory_doc(ui: &mut Ui<Hit>, p: &mut Play, size: (f32, f32), touch: bool) -> bool {
     use crate::uidoc::inventory;
+    // A chest open: its slots where the recipes are (the key tells the
+    // screens apart).
+    let chest = p
+        .container
+        .as_ref()
+        .map(|(id, _)| (*id, p.items.sections.get(id).map_or(0, |s| s.capacity)));
     let counts = (
         p.items.sections.get(&STORAGE).map_or(36, |s| s.capacity),
         p.items.hotbar_size(),
-        p.crafting.pocket().len() as i32,
+        match chest {
+            Some((id, cap)) => -1 - id * 1000 - cap,
+            None => p.crafting.pocket().len() as i32,
+        },
     );
     if p.inventory_screen.as_ref().map(|s| s.1) != Some(counts) {
-        p.inventory_screen = inventory::page(&p.ui, counts.0, counts.1, counts.2).map(|mut pg| {
+        let recipes = if chest.is_some() { 0 } else { counts.2 };
+        p.inventory_screen = inventory::page(&p.ui, counts.0, counts.1, recipes).map(|mut pg| {
+            if let Some((id, cap)) = chest {
+                inventory::container(&mut pg, id, cap);
+            }
             if touch {
                 inventory::compact(&mut pg);
             }
@@ -189,7 +202,14 @@ fn inventory_doc(ui: &mut Ui<Hit>, p: &mut Play, size: (f32, f32), touch: bool) 
         .map(|k| k.trim_start_matches("server."))
         .map(|k| format!("server.{k}"))
         .filter(|k| p.ui.has_text(k));
-    let title = match (named, bench.and_then(|b| b.item.clone())) {
+    let chest_item = p.container.as_ref().map(|(_, i)| i.clone());
+    let title = match (
+        named,
+        bench
+            .and_then(|b| b.item.clone())
+            .or(chest_item.clone().flatten()),
+    ) {
+        _ if chest_item.as_ref().is_some_and(|i| i.is_none()) => "Container".to_owned(),
         (Some(k), _) => p.ui.text(&k, &[]),
         (None, Some(item)) => p.item_name(&item),
         (None, None) => "Pocket Crafting".to_owned(),
