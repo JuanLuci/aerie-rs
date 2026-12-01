@@ -10,11 +10,13 @@
 //! shell, which drives a [`GameSession`] once per displayed frame.
 
 pub mod anim;
+pub mod bobbing;
 pub mod interaction;
 pub mod interp;
 pub mod look;
 pub mod markup;
 pub mod modules;
+pub mod noise;
 pub mod profiling;
 pub mod render;
 pub mod session;
