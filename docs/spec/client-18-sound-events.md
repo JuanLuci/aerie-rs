@@ -32,10 +32,10 @@ Every layer of the event is started on its own.
 A random number r in [0, 100) is drawn. If `probability` < r, the layer
 does not play this time:
 
-- a non-looping layer, or the first try of a looping one, simply stays
-  silent;
-- a looping layer that is being re-tried waits
-  `probabilityRerollDelay` seconds and draws again.
+- a non-looping layer stays silent;
+- a looping layer normally waits `probabilityRerollDelay` seconds and
+  draws again (one kind of request skips the retry; we did not identify
+  which).
 
 A layer with probability 100 always plays.
 
@@ -60,8 +60,7 @@ A layer with probability 100 always plays.
   applied (we believe uniformly between `minPitch` and `maxPitch`).
 - **Fade-in:** if `fadeIn` > 0, the volume ramps up over that time,
   never longer than the time the caller allows.
-- `looping` layers loop; others play once. A layer marked single-file
-  plays its one file directly.
+- `looping` layers loop; others play once.
 
 The sound is placed in the 3D world with the event's attenuation
 (`startAttenuationDistance` to `maxDistance`) and `spatialBlend`, routed
