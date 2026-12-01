@@ -293,10 +293,15 @@ struct GpuMesh {
     vb: wgpu::Buffer,
     ib: wgpu::Buffer,
     count: u32,
-    /// The first `opaque` indices are drawn without the alpha test.
+    /// The first `opaque` indices are drawn without the alpha test, the
+    /// ones up to `cutout` with it, the rest (small details) only near.
     opaque: u32,
+    cutout: u32,
     center: Vec3,
 }
+
+/// How far (to a section's middle) the small details are drawn, in blocks.
+const DETAIL_DISTANCE: f32 = 56.0;
 
 /// What it takes to draw the world into a colour target of one format.
 pub struct Renderer {
@@ -843,6 +848,7 @@ impl Renderer {
                 ib,
                 count: m.indices.len() as u32,
                 opaque: m.opaque,
+                cutout: m.cutout,
                 center,
             },
         );
@@ -1085,11 +1091,17 @@ impl Renderer {
             if atlas_ready {
                 // A section's bounding sphere: 16 * sqrt(3), and a little for
                 // models that reach past its edge.
-                let seen: Vec<&GpuMesh> = self
+                let mut seen: Vec<&GpuMesh> = self
                     .meshes
                     .values()
                     .filter(|m| !planes.iter().any(|p| p.dot(m.center.extend(1.0)) < -30.0))
                     .collect();
+                // Nearest first: what is in front hides more of what follows.
+                seen.sort_by(|a, b| {
+                    a.center
+                        .distance_squared(eye)
+                        .total_cmp(&b.center.distance_squared(eye))
+                });
                 self.drawn = seen.len();
                 // Opaque faces first, so the cutouts behind them are not shaded.
                 pass.set_pipeline(&self.pipeline);
@@ -1099,10 +1111,16 @@ impl Renderer {
                     pass.draw_indexed(0..m.opaque, 0, 0..1);
                 }
                 pass.set_pipeline(&self.cutout_pipeline);
-                for m in seen.iter().filter(|m| m.count > m.opaque) {
+                for m in seen.iter() {
+                    // The details only near the camera.
+                    let near = m.center.distance(eye) < DETAIL_DISTANCE;
+                    let end = if near { m.count } else { m.cutout };
+                    if end <= m.opaque {
+                        continue;
+                    }
                     pass.set_vertex_buffer(0, m.vb.slice(..));
                     pass.set_index_buffer(m.ib.slice(..), wgpu::IndexFormat::Uint32);
-                    pass.draw_indexed(m.opaque..m.count, 0, 0..1);
+                    pass.draw_indexed(m.opaque..end, 0, 0..1);
                 }
             }
             // The controls and the menus, with or without terrain under them (at full

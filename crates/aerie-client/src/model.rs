@@ -36,6 +36,8 @@ pub struct Quad {
     pub normal: Vec3,
     /// Shaded by the way it faces (`false`: flat shading).
     pub shaded: bool,
+    /// One of the six faces of a closed box: its back is never seen.
+    pub closed: bool,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -158,6 +160,7 @@ fn face(
         tex,
         normal,
         shaded,
+        closed: false,
     });
 }
 
@@ -186,6 +189,7 @@ fn walk(n: &Value, origin: Vec3, parent: Quat, out: &mut Vec<Quad>, depth: usize
             let (sx, sy, sz) = (num(size, "x"), num(size, "y"), num(size, "z"));
             match kind {
                 "box" => {
+                    let first = out.len();
                     for (name, layout) in layouts {
                         let Some(f) = frame(name) else { continue };
                         let dims = Vec3::new(sx, sy, sz);
@@ -205,6 +209,10 @@ fn walk(n: &Value, origin: Vec3, parent: Quat, out: &mut Vec<Quad>, depth: usize
                             layout,
                             shaded,
                         );
+                    }
+                    // All six faces drawn: a closed box.
+                    if out.len() - first == 6 {
+                        out[first..].iter_mut().for_each(|q| q.closed = true);
                     }
                 }
                 "quad" => {

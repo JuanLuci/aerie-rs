@@ -31,8 +31,11 @@ pub struct Vertex {
 pub struct Mesh {
     pub vertices: Vec<Vertex>,
     pub indices: Vec<u32>,
-    /// The first `opaque` indices are opaque faces, the rest have cutouts.
+    /// The first `opaque` indices are opaque faces, then cutouts up to
+    /// `cutout`, then small details (grass, flowers: models turned at
+    /// random) drawn only near the camera.
     pub opaque: u32,
+    pub cutout: u32,
 }
 
 /// A face: where the neighbour is, the corner the quad starts at and the two
@@ -511,7 +514,9 @@ fn model(
     let at = Vec3::new(w[0] as f32 + 0.5, w[1] as f32, w[2] as f32 + 0.5);
     let t = m.tint;
     let random = random_turn(m, h) != Quat::IDENTITY;
-    for q in &m.shape.quads {
+    // Models turned at random are the small things (grass, flowers, pebbles).
+    b.in_detail = random;
+    for (qi, q) in m.shape.quads.iter().enumerate() {
         if !random {
             let c = placed(m, q, rot);
             if let Some(side) = on_side(&c)
@@ -545,8 +550,12 @@ fn model(
                 spot[1] as f32 + toward(tx[1], mid[1]) / TILE as f32,
             ]
         });
-        b.quad(pos, uv, [c; 4], true, false);
+        // Opaque faces of closed boxes in the opaque pass (one side, no
+        // alpha test: much cheaper); the rest are cutouts.
+        let cutout = !m.opaque.get(qi).copied().unwrap_or(false);
+        b.quad(pos, uv, [c; 4], cutout, false);
     }
+    b.in_detail = false;
 }
 
 #[derive(Default)]
@@ -554,6 +563,9 @@ struct Builder {
     vertices: Vec<Vertex>,
     opaque: Vec<u32>,
     cutout: Vec<u32>,
+    detail: Vec<u32>,
+    /// The quads that follow are small details.
+    in_detail: bool,
 }
 
 impl Builder {
@@ -580,10 +592,12 @@ impl Builder {
         } else {
             [0, 1, 2, 0, 2, 3]
         };
-        let out = if cutout {
-            &mut self.cutout
-        } else {
+        let out = if !cutout {
             &mut self.opaque
+        } else if self.in_detail {
+            &mut self.detail
+        } else {
+            &mut self.cutout
         };
         out.extend(idx.map(|i| base + i));
     }
@@ -591,10 +605,13 @@ impl Builder {
     fn finish(mut self) -> Option<Mesh> {
         let opaque = self.opaque.len() as u32;
         self.opaque.append(&mut self.cutout);
+        let cutout = self.opaque.len() as u32;
+        self.opaque.append(&mut self.detail);
         (!self.opaque.is_empty()).then_some(Mesh {
             vertices: self.vertices,
             indices: self.opaque,
             opaque,
+            cutout,
         })
     }
 }

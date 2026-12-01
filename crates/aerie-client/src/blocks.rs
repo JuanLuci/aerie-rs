@@ -55,6 +55,9 @@ pub struct ModelLook {
     pub random: proto::RandomRotation,
     /// Colour the model is multiplied by.
     pub tint: [u8; 3],
+    /// Per quad of `shape`: a face of a closed box whose texels are all
+    /// opaque in every texture (drawn in the opaque pass, one-sided).
+    pub opaque: Arc<Vec<bool>>,
 }
 
 #[derive(Clone, Debug)]
@@ -331,6 +334,21 @@ impl Blocks {
             };
             info.cube = cube;
             if let (Some(m), Some((shape, textures))) = (info.model.as_mut(), model) {
+                let opaque = shape
+                    .quads
+                    .iter()
+                    .map(|q| {
+                        q.closed
+                            && !textures.is_empty()
+                            && textures.iter().all(|(_, spot)| {
+                                self.placed
+                                    .iter()
+                                    .find(|p| p.at == *spot)
+                                    .is_some_and(|p| opaque_texels(&p.px, &q.tex))
+                            })
+                    })
+                    .collect();
+                m.opaque = Arc::new(opaque);
                 m.shape = shape;
                 m.textures = textures;
             }
@@ -454,6 +472,7 @@ fn describe(id: i32, t: &proto::BlockType) -> (BlockInfo, Option<Wanted>) {
             },
             random: t.random_rotation,
             tint: tint[2],
+            opaque: Arc::new(Vec::new()),
         });
     }
     let kind = if cube {
@@ -481,6 +500,25 @@ fn describe(id: i32, t: &proto::BlockType) -> (BlockInfo, Option<Wanted>) {
 }
 
 /// Magenta and black squares.
+/// Whether every texel of `px` under a face's texel corners is opaque.
+fn opaque_texels(px: &image::RgbaImage, tex: &[[f32; 2]; 4]) -> bool {
+    let lo = tex
+        .iter()
+        .fold([f32::MAX; 2], |m, t| [m[0].min(t[0]), m[1].min(t[1])]);
+    let hi = tex
+        .iter()
+        .fold([f32::MIN; 2], |m, t| [m[0].max(t[0]), m[1].max(t[1])]);
+    let (x0, y0) = (lo[0].floor().max(0.0) as u32, lo[1].floor().max(0.0) as u32);
+    let (x1, y1) = (
+        (hi[0].ceil() as u32).min(px.width()),
+        (hi[1].ceil() as u32).min(px.height()),
+    );
+    if x0 >= x1 || y0 >= y1 {
+        return false;
+    }
+    (y0..y1).all(|y| (x0..x1).all(|x| px.get_pixel(x, y).0[3] >= 250))
+}
+
 fn missing_tile() -> image::RgbaImage {
     image::RgbaImage::from_fn(TILE, TILE, |x, y| {
         if (x / 8 + y / 8) % 2 == 0 {
