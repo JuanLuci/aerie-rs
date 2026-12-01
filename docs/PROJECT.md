@@ -57,7 +57,8 @@ them by itself.
   the outputs of both servers can be diffed: `cells.py` (block changes
   and sounds), `chains.py` (chain answers; `--final` ignores tick
   alignment), `effects.py`, `stats.py`, `items.py`, `falling.py`,
-  `terrain.py` (columns, sections and unloads with their times), and
+  `terrain.py` (columns, sections and unloads with their times),
+  `fluids.py` (fluid changes around a point; `--final` the end state), and
   `state.py` (the player states the probe reports).
 - Agents: `.claude/skills/aerie-probe/SKILL.md` is how a comparison is
   done, step by step.

@@ -115,6 +115,9 @@ pub struct Extras {
     pub heightmap: Vec<i32>,
     pub fluids: Vec<Vec<u8>>,
     pub envs: Vec<Vec<u8>>,
+    /// Per section, the fluid cells left marked after settling (spec 45):
+    /// they flow on once the world has the columns around.
+    pub ticking: Vec<Vec<u16>>,
 }
 
 type ExtrasMap = Mutex<HashMap<(u64, i32, i32), Arc<Extras>>>;
@@ -187,6 +190,7 @@ impl Real {
         registries: &[(u32, Vec<u8>)],
         threads: usize,
         world: Option<&std::path::Path>,
+        fluid_book: Arc<crate::fluids::Book>,
     ) -> anyhow::Result<()> {
         let payload = |id: u32| {
             registries
@@ -272,6 +276,7 @@ impl Real {
         let making: Arc<Making> = Arc::default();
         for n in 0..threads.max(1) {
             let transparent = transparent.clone();
+            let fluid_book = fluid_book.clone();
             let (mut w, ids, block_types, rx, making, store, tables) = (
                 base.fork(),
                 ids.clone(),
@@ -302,6 +307,7 @@ impl Real {
                                             tables: &tables,
                                             seed: seed as i64,
                                             at: (cx, cz),
+                                            fluids: &fluid_book,
                                         };
                                         map.column(&g, &made)
                                     }
@@ -403,6 +409,7 @@ fn empty_column() -> Column {
             heightmap: vec![i32::MIN; 1024],
             fluids: none(SECTIONS as usize),
             envs: none(SECTIONS as usize),
+            ticking: vec![Vec::new(); SECTIONS as usize],
         },
     )
 }
@@ -443,6 +450,8 @@ struct Made<'a> {
     seed: i64,
     /// The column (cx, cz).
     at: (i32, i32),
+    /// The fluid rules, to settle the column's fluids (spec 45).
+    fluids: &'a crate::fluids::Book,
 }
 
 impl Made<'_> {
@@ -489,7 +498,7 @@ impl Mapper {
         use crate::worldgen::blocks::{block_name, env_name, fluid_name};
         let ids = made.ids;
         let spawned = made.spawned(g);
-        let mut data = Vec::with_capacity(SECTIONS as usize);
+        let mut made_sections = Vec::with_capacity(SECTIONS as usize);
         let mut fluids = Vec::with_capacity(SECTIONS as usize);
         let mut envs = Vec::with_capacity(SECTIONS as usize);
         let volume = SIZE * SIZE * SIZE;
@@ -536,17 +545,36 @@ impl Mapper {
                     }
                 }
             }
-            data.push(s.encode().unwrap_or_default());
-            fluids.push(crate::chunk::fluids_data(&fl, &lv));
+            made_sections.push(s);
+            fluids.push((fl, lv));
             envs.push(crate::chunk::environments_data(&en));
         }
+        // The fluids settle before the column is first used (spec 45).
+        let ticking = if fluids.iter().any(|(f, _)| f.iter().any(|&f| f != 0)) {
+            crate::fluids::settle_column(
+                made.fluids,
+                made.at.0,
+                made.at.1,
+                &mut made_sections,
+                &mut fluids,
+            )
+        } else {
+            vec![Vec::new(); SECTIONS as usize]
+        };
         (
-            data,
+            made_sections
+                .iter()
+                .map(|s| s.encode().unwrap_or_default())
+                .collect(),
             Extras {
                 tint: crate::chunk::tintmap(&g.tints),
                 heightmap: Vec::new(),
-                fluids,
+                fluids: fluids
+                    .iter()
+                    .map(|(f, l)| crate::chunk::fluids_data(f, l))
+                    .collect(),
                 envs,
+                ticking,
             },
         )
     }
@@ -554,10 +582,11 @@ impl Mapper {
 
 /// The version of the kept columns' files: raise it when the generator's
 /// output changes, so worlds make their columns again.
-const STORE_VERSION: u32 = 3;
+const STORE_VERSION: u32 = 4;
 
 /// A column as a file: its tint bytes, then per section its block data,
-/// fluids and environments, each with a u32 length; all compressed.
+/// fluids, environments and fluid cells left marked (u16 indexes), each
+/// with a u32 length; all compressed.
 fn write_column(c: &Column) -> Vec<u8> {
     let mut out = Vec::new();
     let mut put = |b: &[u8]| {
@@ -569,6 +598,11 @@ fn write_column(c: &Column) -> Vec<u8> {
         put(&c.0[i]);
         put(&c.1.fluids[i]);
         put(&c.1.envs[i]);
+        let marks: Vec<u8> = c.1.ticking[i]
+            .iter()
+            .flat_map(|v| v.to_le_bytes())
+            .collect();
+        put(&marks);
     }
     zstd::bulk::compress(&out, 3).unwrap_or_default()
 }
@@ -585,10 +619,17 @@ fn read_column(bytes: &[u8]) -> Option<Column> {
     };
     let tint = take()?;
     let (mut data, mut fluids, mut envs) = (Vec::new(), Vec::new(), Vec::new());
+    let mut ticking = Vec::new();
     for _ in 0..SECTIONS {
         data.push(take()?);
         fluids.push(take()?);
         envs.push(take()?);
+        ticking.push(
+            take()?
+                .chunks_exact(2)
+                .map(|b| u16::from_le_bytes([b[0], b[1]]))
+                .collect(),
+        );
     }
     Some((
         data,
@@ -597,6 +638,7 @@ fn read_column(bytes: &[u8]) -> Option<Column> {
             heightmap: Vec::new(),
             fluids,
             envs,
+            ticking,
         },
     ))
 }

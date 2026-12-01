@@ -224,8 +224,8 @@ so they need nothing more.
   read (the official server reloads on `/perm reload`).
 - Commands outside Aerie's tree (`/pos`, `/perf`, `/setblock`, `/fill`,
   `/clear`, `/tp`, `/entity`) are not checked for permissions.
-- Per-argument permissions (none exist for the commands Aerie has) and the
-  command list sent to clients' tab completion are not sent.
+- Per-argument permissions: none exist for the commands Aerie has. The
+  list for tab completion follows the rules above (spec 28).
 - The `/help` page shows only the commands Aerie has, so its list is a part
   of the official one for the same player.
 - A client with a login (an authenticated server): `/kick` of a player who is

@@ -22,6 +22,7 @@ mod effects;
 mod falling;
 mod fetch;
 mod find;
+mod fluids;
 mod gamemode;
 mod gameplay;
 mod gather;
@@ -45,6 +46,7 @@ mod playerdata;
 mod playerlist;
 mod probe;
 mod processing;
+mod projectile;
 mod proxy;
 mod sense;
 mod spawning;
@@ -364,6 +366,25 @@ pub async fn run(args: Vec<String>, stop: impl std::future::Future<Output = ()>)
         .map(|(_, b)| String::from_utf8_lossy(b).into_owned())
         .unwrap_or_default();
     let rules = support::Rules::new(&registries, &physics);
+    // How fluids flow (spec 45): the fluid definitions of the assets.
+    let fluid_book = {
+        let zip = arg(&args, "--assets")
+            .map(PathBuf::from)
+            .or_else(aerie_assets::pack::Pack::default_path);
+        let defs = match zip.map(|z| fluids::read_defs(&z)) {
+            Some(Ok(d)) => d,
+            Some(Err(e)) => {
+                warn!("fluid definitions not read, fluids do not flow: {e:#}");
+                Default::default()
+            }
+            None => Default::default(),
+        };
+        let mut b = fluids::Book::new(&registries, &defs);
+        if defs.is_empty() {
+            b = fluids::Book::default();
+        }
+        Arc::new(b)
+    };
     let eye_height = extras
         .iter()
         .find(|(n, _)| n == join::PLAYER_MODEL)
@@ -406,6 +427,24 @@ pub async fn run(args: Vec<String>, stop: impl std::future::Future<Output = ()>)
             }
             _ => Default::default(),
         }
+    };
+    let projectile_book = {
+        let table = extras
+            .iter()
+            .find(|(n, _)| n == projectile::TABLE)
+            .map(|(_, b)| String::from_utf8_lossy(b).into_owned())
+            .unwrap_or_default();
+        let models = extras
+            .iter()
+            .find(|(n, _)| n == projectile::MODELS)
+            .map_or(&[][..], |(_, b)| b.as_slice());
+        let configs = registries
+            .iter()
+            .find(|(i, _)| *i == 85)
+            .map(|(_, b)| b.as_slice());
+        let b = projectile::Book::build(configs, &table, models);
+        info!("projectiles: {} kinds, {} models", b.len(), b.models.len());
+        b
     };
     let effect_book = {
         let table = extras
@@ -477,6 +516,7 @@ pub async fn run(args: Vec<String>, stop: impl std::future::Future<Output = ()>)
                 })
                 .with_book(book)
                 .with_chains(chain_book)
+                .with_projectiles(projectile_book)
                 .with_effects(effect_book)
                 .with_consume(&consume)
                 .with_lifetimes(&lifetimes)
@@ -501,6 +541,7 @@ pub async fn run(args: Vec<String>, stop: impl std::future::Future<Output = ()>)
                 )
                 .with_npc_spawning(!args.iter().any(|a| a == "--no-npc-spawning"))
                 .with_rules(rules)
+                .with_fluids(fluid_book.clone())
                 .with_eye_height(eye_height);
             // Changed blocks are kept on disk (`--world DIR`, default `aerie-world`).
             let dir = PathBuf::from(arg(&args, "--world").unwrap_or_else(|| "aerie-world".into()));
@@ -591,6 +632,7 @@ pub async fn run(args: Vec<String>, stop: impl std::future::Future<Output = ()>)
                     &settings.registries,
                     threads,
                     Some(&world),
+                    fluid_book.clone(),
                 ) {
                     Ok(()) => info!(
                         "world generator ready in {:?} (seed {})",
@@ -796,6 +838,14 @@ fn build_registries(assets: Option<String>, capture: Option<&[(u32, Vec<u8>)]>) 
             extras.push((npc::MODELS.to_string(), models));
         }
         Err(e) => warn!("npc roles not built: {e}"),
+    }
+    // How projectiles fly (spec 44).
+    match registries::projectile_server::build(&ctx) {
+        Ok((t, models)) => {
+            extras.push((projectile::TABLE.to_string(), t.into_bytes()));
+            extras.push((projectile::MODELS.to_string(), models));
+        }
+        Err(e) => warn!("projectile table not built: {e}"),
     }
     // The world spawning rules (spec 42).
     match registries::world_spawns::table(&ctx) {

@@ -231,8 +231,10 @@ any mode: the interactions on enter run only when the mode changes later
 
 ### Not done yet
 
-- `CommandTreeSync` (the command tree, about 250 KB) and the spawn
-  particles (from the gameplay configuration's spawn settings) are not sent.
+- The spawn particles (from the gameplay configuration's spawn settings)
+  are not sent. `CommandTreeSync` is sent (spec 28) but lists only the
+  commands Aerie runs, so it is much smaller than the official one (about
+  250 KB).
 - `BuilderToolsEnabledTools` is always sent empty. The official server fills
   it with the builder tool items the player's permissions allow in survival;
   the assets have none that qualify, so the list is empty here too, but a
@@ -267,7 +269,8 @@ official world's animals and periodic time packets left out).
   `JoinWorld` to the player packets 1 to 4 ms (official 10 to 25 ms), first
   `ClientTeleport` 1.50 s after `JoinWorld` (official 1.52 s). Before, Aerie
   needed 0.8 to 1.1 s before `JoinWorld`.
-- Different: `CommandTreeSync` and the spawn particles are missing (above);
+- Different: the spawn particles are missing and `CommandTreeSync` is
+  shorter (above);
   `JoinWorld` carries Aerie's world id.
 
 Creative joins (issue 95): the same script on both servers, one visit in

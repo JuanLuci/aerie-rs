@@ -12,11 +12,12 @@ server).
 
 ## World generation and terrain (#30)
 
-- **missing — fluids do not flow.** The generated water and lava are
-  equal, but the official world's fluids spread (levels 2 to 7 next to
-  their sources) and Aerie's do not. Seen joining the official world of
-  seed 1796049298795: 5124 cells in 94 of 1202 sections. Fluid ticking is
-  #29.
+- **timing — generated fluids at the edge of view.** Fluids that settled
+  against a column nobody had flow once a player gets that column; the
+  official server loads columns on its own schedule, so near the edge of
+  view a few cells differ for a while (9 cells in 4 of 1198 fresh
+  sections, joining the official world of seed 1796049298795 at x 8100,
+  z 8500; 5124 cells in 94 sections before fluids flowed).
 - **missing — chests from block spawners are empty.** The picked block is
   right, but its block entity (a chest's container and loot list) is not
   made.
@@ -38,6 +39,29 @@ server).
   other order from Aerie's. Earlier official captures disagree with each
   other on it, so it may vary between official runs. Compare blocks by
   name, not by id.
+
+## Fluids (#29, spec 45)
+
+- **missing — grass under fluids.** The official server turns
+  `Soil_Grass` covered by a fluid into `Soil_Dirt` a while later (its
+  random tick, `SpreadTo`); Aerie has no random block ticks yet. Seen in
+  every flow scenario (19 blocks around one water source in 3 s).
+- **missing — buckets and fluid items.** `PlaceFluid` (the `Fluid_*`
+  items, a filled bucket) and `RefillContainer` (an empty bucket, mugs,
+  watering cans) are not run: fluids are placed with `/fluid` only.
+- **missing — `Finite` and `Fire` fluids** (`Water_Finite`, `Fire`) do not
+  tick.
+- **missing — fluid light.** Lava gives no light (spec 38), and a fluid
+  change does not recalculate the section's light.
+- **missing — plants and blocks that need a fluid.** Support rules that
+  require a fluid (spec 10) never hold.
+- **timing — order inside a tick.** Where two fluids meet, the order of a
+  tick's packets can differ (the official server's sections are ticked in
+  its storage order, Aerie's by position); the end state is the same.
+- **uncompared — breaking by a player.** A wall broken with `/block set`
+  does not start a flow on either server (the command marks nothing);
+  breaking it by hand marks its area on both, but the probe cannot break
+  blocks yet.
 
 ## Terrain by view radius (#18)
 
@@ -122,11 +146,48 @@ unloads after arriving are the same on both servers.
   watcher's step plays of a melee hit land in other ticks.
 - **value — hit locations and particle yaws** differ slightly (the
   selector sweep and the creature's random model scale).
-- **missing — running out of stamina does not break a guard**
-  (`Stamina_Broken` is never applied).
+- **uncompared — a guard broken by running out of stamina.** The
+  stamina's minimum chain runs and puts `Stamina_Broken` on (spec 17), and
+  a hit is not blocked while it is on, but the guard step is not failed
+  in the chain states the client is sent (the official server fails it).
+  In the probe's run (`block 25` against a black wolf) the official
+  player's stamina went below zero and its guard broke; Aerie's player
+  died before its stamina ran out, so only the maximum's chain (both
+  servers: one step, finished) was compared.
+- **value — older projectiles (thrown spears) drift by up to 2·10⁻⁷ of a
+  block** from the official path: the official server flies them with the
+  measured tick length, Aerie with a fixed 1/30 s (a miss 3.5 blocks away
+  landed 3·10⁻⁵ lower). Bow arrows (the newer kind) match to the bit.
+- **timing — a predicted arrow's spawn and hit** go out in the ticks the
+  client's packets arrive; the official server sent both in one tick once,
+  Aerie one tick apart. The probe's timing, not a rule.
+- **timing — the weapon's wear after a thrown spear's hit** goes out one
+  tick later than on the official server (with the next player update).
+- **missing — projectiles in fluids** (water impulse loss and drag,
+  floating), piercing, spectral and ground-following projectiles,
+  directional hit boxes, impact modifiers, the older kind's explosions,
+  and a config's projectile-spawn root (spec 44).
+- **missing — ballistic aiming** of ranged creatures. Creature launches
+  work through the same steps (a creature's chain launches from its eyes
+  along its look), but intelligent roles (skeleton scouts, goblins) do not
+  reach their attack in Aerie yet, so creature shots are uncompared: on the
+  official server a skeleton scout shot an arrow at the probe every 4 s.
+- **uncompared — the end of a miss chain** (the arrow's removal 5 s after
+  it lands): neither server removed it within the probe's 7 s, the probe's
+  miss chain is still running then.
 - **uncompared — player against player, multi-target hits, attacker
   armor enhancements, charged sword branches, a shield in the utility
   slot, attacks from behind** (the angle rule is unit tested).
+
+## Commands (#16)
+
+- **missing — the command list for completion** lists only the commands
+  Aerie runs (18 of the official 182 for an admin); what it lists is the
+  same entry for entry (spec 28).
+- **value — values for blocks and items**: with an empty text, and among
+  equal fuzzy scores, the order is the official asset map's, which Aerie
+  does not reproduce (seen with the probe: `ston`, `plnks` and an empty text
+  for items; prefix and contain matches are the same).
 
 ## Items
 

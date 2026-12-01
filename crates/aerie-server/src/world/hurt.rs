@@ -21,6 +21,10 @@ pub(super) const BLOCKED: usize = 2;
 /// Packets made while the world is locked, sent once it is not.
 type Sends = Vec<(i32, Packet)>;
 
+/// The effect that breaks a guard once stamina ran out (the gameplay
+/// configuration's default).
+const STAMINA_BROKEN: &str = "Stamina_Broken";
+
 impl Hub {
     fn send_all(&self, sends: Sends) {
         for (to, p) in sends {
@@ -823,7 +827,17 @@ impl Hub {
             .get("Class")
             .and_then(serde_json::Value::as_str)
             .unwrap_or("Unknown");
-        let attacker_armor = self.worn(g, pid);
+        // A projectile's hit (its chain runs for it): it is where the hit
+        // comes from, and wears no armor.
+        let attacker_armor = if ctx.proxy.is_some() {
+            Vec::new()
+        } else {
+            self.worn(g, pid)
+        };
+        let from = match ctx.proxy {
+            Some(p) => self.shot_standing(g, p),
+            None => self.standing(g, pid),
+        };
         let enhanced: Vec<&proto::ItemArmor> = attacker_armor
             .iter()
             .filter_map(|(i, _)| self.book.item_stats(i)?.armor_damage.as_deref())
@@ -836,17 +850,18 @@ impl Hub {
                 .flat_map(|k| causes.iter().filter_map(|c| k.enhance.get(*c)))
                 .sum::<f64>();
         // A broken weapon in a player's hand deals less physical damage.
-        let broken_weapon = g.players.get(&pid).is_some_and(|e| {
-            !e.creative
-                && e.inv
-                    .get(crate::inventory::HOTBAR, e.hotbar_slot)
-                    .is_some_and(|st| st.broken())
-        });
+        let broken_weapon = ctx.proxy.is_none()
+            && g.players.get(&pid).is_some_and(|e| {
+                !e.creative
+                    && e.inv
+                        .get(crate::inventory::HOTBAR, e.hotbar_slot)
+                        .is_some_and(|st| st.broken())
+            });
         let fx = v
             .get("Effects")
             .filter(|x| x.is_object())
             .map(|x| std::sync::Arc::new(damage::HitEffects::parse(x)));
-        let hit = self.standing(g, pid).map(|(from, yaw)| damage::Hit {
+        let hit = from.map(|(from, yaw)| damage::Hit {
             from,
             yaw,
             at: ctx.hit_location,
@@ -878,12 +893,14 @@ impl Hub {
         let target_armor = self.worn(g, target);
         // A player holding a guard (a wielding step) against an entity
         // that stands somewhere.
+        let broken = self.effects.index_of(STAMINA_BROKEN);
         let guard = g
             .players
             .get(&target)
+            .filter(|e| broken.is_none_or(|b| !e.effects.has(b)))
             .and_then(|e| e.chains.wielding(&self.chains))
             .cloned()
-            .zip(self.standing(g, pid))
+            .zip(from)
             .zip(g.players.get(&target).and_then(|e| {
                 let p = e.position.as_ref()?;
                 Some(([p.x, p.y, p.z], e.body.as_ref().map_or(0.0, |b| b.yaw)))

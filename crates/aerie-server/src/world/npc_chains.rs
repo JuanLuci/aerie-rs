@@ -368,6 +368,20 @@ impl crate::chains::Host for NpcHost<'_> {
     fn network_id(&self) -> i32 {
         self.nid
     }
+
+    fn launch(
+        &mut self,
+        l: &crate::chains::Launch,
+        _ctx: &Ctx,
+        client: Option<&proto::InteractionSyncData>,
+    ) {
+        self.hub
+            .launch(self.g, self.ground, self.nid, l, client, self.out);
+    }
+
+    fn remove_entity(&mut self, id: i32) -> bool {
+        self.hub.remove_shot(self.g, id)
+    }
 }
 
 impl Hub {
