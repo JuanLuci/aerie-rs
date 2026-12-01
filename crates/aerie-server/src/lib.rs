@@ -46,6 +46,7 @@ mod probe;
 mod processing;
 mod proxy;
 mod sense;
+mod spawning;
 mod stats;
 mod streaming;
 mod support;
@@ -490,6 +491,14 @@ pub async fn run(args: Vec<String>, stop: impl std::future::Future<Output = ()>)
                         .find(|(n, _)| n == npc::MODELS)
                         .map_or(&[][..], |(_, b)| b.as_slice()),
                 )
+                .with_spawns(
+                    &extras
+                        .iter()
+                        .find(|(n, _)| n == spawning::TABLE)
+                        .map(|(_, b)| String::from_utf8_lossy(b).into_owned())
+                        .unwrap_or_default(),
+                )
+                .with_npc_spawning(!args.iter().any(|a| a == "--no-npc-spawning"))
                 .with_rules(rules)
                 .with_eye_height(eye_height);
             // Changed blocks are kept on disk (`--world DIR`, default `aerie-world`).
@@ -786,6 +795,18 @@ fn build_registries(assets: Option<String>, capture: Option<&[(u32, Vec<u8>)]>) 
             extras.push((npc::MODELS.to_string(), models));
         }
         Err(e) => warn!("npc roles not built: {e}"),
+    }
+    // The world spawning rules (spec 42).
+    match registries::world_spawns::table(&ctx) {
+        Ok(t) => {
+            info!(
+                "world spawns: {} rules, {} environments",
+                t.lines().filter(|l| l.starts_with("S ")).count(),
+                t.lines().filter(|l| l.starts_with("E ")).count()
+            );
+            extras.push((spawning::TABLE.to_string(), t.into_bytes()));
+        }
+        Err(e) => warn!("world spawns not built: {e}"),
     }
     // The editor tools players start with.
     match registries::builder_tools::table(&ctx) {

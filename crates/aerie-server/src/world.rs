@@ -20,6 +20,7 @@ mod hit;
 mod hurt;
 mod npc_chains;
 mod npcs;
+mod spawns;
 mod tier;
 mod time;
 
@@ -407,6 +408,11 @@ pub struct Hub {
     chains: crate::chains::Book,
     /// NPC roles and their models (spec 37).
     npc_book: crate::npc::Book,
+    /// World spawning's rules (spec 42).
+    spawn_book: crate::spawning::Book,
+    /// Creatures appear around players on their own (`--no-npc-spawning`
+    /// and `/spawning disable` turn it off).
+    npc_spawning: std::sync::atomic::AtomicBool,
     effects: crate::effects::Book,
     /// The teleport history of each player and the warps (spec 31).
     tp: crate::teleport::State,
@@ -585,6 +591,8 @@ struct Inner {
     /// Packets creatures' behaviour sends this tick (to, packet), e.g.
     /// their particles.
     npc_sends: Vec<(i32, Packet)>,
+    /// World spawning's counts and jobs (spec 42).
+    spawner: spawns::Spawner,
 }
 
 impl Inner {
@@ -1546,6 +1554,7 @@ impl Hub {
             creative: Some(e.creative),
             body: f(&e.body),
             look: f(&e.look),
+            position: e.position.as_ref().map(|p| [p.x, p.y, p.z]),
             effects: e.effects.saved(&self.effects),
         }
     }
@@ -4965,6 +4974,10 @@ impl Hub {
     /// Where a player was when it last left (`<world>/players.txt`, one
     /// line per leave: `uuid x y z`; the last one wins).
     pub fn saved_position(&self, uuid: uuid::Uuid) -> Option<proto::Position> {
+        // The player's data file first: it is written every few seconds.
+        if let Some([x, y, z]) = self.saved_data(uuid).position {
+            return Some(proto::Position { x, y, z });
+        }
         let file = self.save.as_ref()?.with_file_name("players.txt");
         let text = std::fs::read_to_string(file).ok()?;
         let u = uuid.to_string();
@@ -6027,6 +6040,7 @@ impl Hub {
         match (name, args.as_slice()) {
             ("kick" | "maxplayers" | "stop" | "op", _) => self.admin(id, name, &args),
             ("npc", _) => self.npc_command(id, &args),
+            ("spawning", _) => self.spawning_command(id, &args),
             ("damage", _) => self.damage_command(id, &args),
             ("kill", _) => self.kill_command(id, &args),
             ("player", ["respawn", rest @ ..]) => self.respawn_command(id, rest),
@@ -9302,6 +9316,7 @@ impl Hub {
             }
             g.flights.insert(fid, f);
         }
+        self.spawns_step(g, ground, dt);
         self.npcs_step(g, ground, dt, &mut updates);
         out.to.extend(std::mem::take(&mut g.npc_sends));
         self.npc_stat_updates(g, &mut updates);

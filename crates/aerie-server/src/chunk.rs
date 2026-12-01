@@ -150,6 +150,15 @@ pub fn paletted(values: &[i32], out: &mut Vec<u8>) {
     }
 }
 
+/// The fluid ids of a section's `SetFluids.data` (`None` when it holds
+/// no fluid).
+pub fn fluid_ids(data: &[u8]) -> Option<Vec<i32>> {
+    if data.first().is_none_or(|&k| k == EMPTY) {
+        return None;
+    }
+    unpalette(data, &mut 0).ok()
+}
+
 /// A section's fluids as `SetFluids.data`: the fluid ids paletted as block
 /// arrays are, then whether levels follow and, if any level is not 0, one
 /// nibble per block (even indices in the low nibble).
@@ -305,6 +314,147 @@ fn unpalette(d: &[u8], p: &mut usize) -> Result<Vec<i32>> {
     Ok(out)
 }
 
+/// A section's `SetChunk.data` read in place: each of its three arrays'
+/// palette and where its indices start, so that one cell is a few loads
+/// instead of decoding the 32768 cells (`Section::decode`). Holds the bytes.
+pub struct PackedSection {
+    data: Vec<u8>,
+    arrays: [PackedArray; 3],
+}
+
+struct PackedArray {
+    kind: u8,
+    /// Values by palette index.
+    palette: Vec<i32>,
+    /// Where the indices start in `data`.
+    at: usize,
+}
+
+impl PackedArray {
+    fn parse(d: &[u8], p: &mut usize) -> Result<Self> {
+        let need = |end: usize| -> Result<()> {
+            if end > d.len() {
+                bail!("section data ends early");
+            }
+            Ok(())
+        };
+        need(*p + 1)?;
+        let kind = d[*p];
+        *p += 1;
+        if kind == EMPTY {
+            return Ok(Self {
+                kind,
+                palette: Vec::new(),
+                at: *p,
+            });
+        }
+        need(*p + 2)?;
+        let n = i16::from_le_bytes([d[*p], d[*p + 1]]) as usize;
+        *p += 2;
+        let key = if kind == SHORT { 2 } else { 1 };
+        let mut palette = Vec::new();
+        for _ in 0..n {
+            need(*p + key + 6)?;
+            let i = if kind == SHORT {
+                u16::from_le_bytes([d[*p], d[*p + 1]]) as usize
+            } else {
+                d[*p] as usize
+            };
+            if palette.len() <= i {
+                palette.resize(i + 1, 0);
+            }
+            palette[i] = i32::from_le_bytes(d[*p + key..*p + key + 4].try_into().unwrap());
+            *p += key + 6;
+        }
+        let at = *p;
+        let len = match kind {
+            HALF_BYTE => VOLUME / 2,
+            BYTE => VOLUME,
+            SHORT => VOLUME * 2,
+            k => bail!("palette type {k} not known yet"),
+        };
+        need(*p + len)?;
+        *p += len;
+        // Indices past the palette read as 0, as `unpalette` gives them.
+        let top = match kind {
+            HALF_BYTE => 16,
+            BYTE => 256,
+            _ => 1 << 16,
+        };
+        let biggest = match kind {
+            HALF_BYTE => d[at..at + len]
+                .iter()
+                .map(|b| (b >> 4).max(b & 15) as usize)
+                .max(),
+            BYTE => d[at..at + len].iter().map(|&b| b as usize).max(),
+            _ => d[at..at + len]
+                .chunks(2)
+                .map(|b| u16::from_le_bytes([b[0], b[1]]) as usize)
+                .max(),
+        }
+        .unwrap_or(0);
+        if palette.len() <= biggest {
+            palette.resize((biggest + 1).min(top), 0);
+        }
+        Ok(Self { kind, palette, at })
+    }
+
+    fn get(&self, d: &[u8], i: usize) -> i32 {
+        let slot = match self.kind {
+            EMPTY => return 0,
+            HALF_BYTE => {
+                let b = d[self.at + i / 2];
+                (if i % 2 == 0 { b >> 4 } else { b & 15 }) as usize
+            }
+            BYTE => d[self.at + i] as usize,
+            _ => u16::from_le_bytes([d[self.at + 2 * i], d[self.at + 2 * i + 1]]) as usize,
+        };
+        self.palette[slot]
+    }
+}
+
+impl PackedSection {
+    /// `data` as `SetChunk.data` sends it; empty for an all-air section.
+    pub fn parse(data: Vec<u8>) -> Result<Self> {
+        let mut p = 0;
+        let arrays = if data.is_empty() {
+            [EMPTY; 3].map(|kind| PackedArray {
+                kind,
+                palette: Vec::new(),
+                at: 0,
+            })
+        } else {
+            let a = PackedArray::parse(&data, &mut p)?;
+            let b = PackedArray::parse(&data, &mut p)?;
+            let c = PackedArray::parse(&data, &mut p)?;
+            if p != data.len() {
+                bail!("{} bytes after the three arrays", data.len() - p);
+            }
+            [a, b, c]
+        };
+        Ok(Self { data, arrays })
+    }
+
+    /// The block, filler and rotation at cell index `i`.
+    pub fn cell(&self, i: usize) -> (i32, i32, i32) {
+        (
+            self.arrays[0].get(&self.data, i),
+            self.arrays[1].get(&self.data, i),
+            self.arrays[2].get(&self.data, i),
+        )
+    }
+
+    /// About how many bytes it holds.
+    pub fn size(&self) -> usize {
+        self.data.len()
+            + self
+                .arrays
+                .iter()
+                .map(|a| a.palette.len() * 4)
+                .sum::<usize>()
+    }
+}
+
 /// A flat world's section at section height `sy`: `layers[y]` is the block
 /// of world layer `y` (missing layers are air).
 pub fn flat(sy: i32, layers: &[i32]) -> Section {
@@ -420,4 +570,33 @@ fn captured() {
     }
     assert!(n > 0);
     eprintln!("{n} captured sections decode and re-encode");
+}
+
+#[test]
+fn a_packed_section_reads_what_decoding_gives() {
+    // Few kinds (half bytes), many (bytes), and more than 256 (shorts).
+    for kinds in [3usize, 200, 700] {
+        let mut s = Section::default();
+        let mut x = 12345u32;
+        for i in 0..VOLUME {
+            x = x.wrapping_mul(1_103_515_245).wrapping_add(12345);
+            s.blocks[i] = ((x >> 8) as usize % kinds) as i32;
+            s.rotations[i] = ((x >> 3) % 4) as i32;
+            s.fillers[i] = if i % 97 == 0 {
+                (x >> 5) as i32 & 0xfff
+            } else {
+                0
+            };
+        }
+        let data = s.encode().unwrap();
+        let back = Section::decode(&data).unwrap();
+        let p = PackedSection::parse(data).unwrap();
+        for i in (0..VOLUME).step_by(7) {
+            assert_eq!(
+                p.cell(i),
+                (back.blocks[i], back.fillers[i], back.rotations[i])
+            );
+        }
+    }
+    assert_eq!(PackedSection::parse(Vec::new()).unwrap().cell(5), (0, 0, 0));
 }

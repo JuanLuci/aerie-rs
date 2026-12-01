@@ -221,7 +221,11 @@ async fn signed_in(http: &reqwest::Client, dir: &Path, tx: &mpsc::Sender<Setup>)
         .into_iter()
         .next()
         .ok_or(aerie_auth::Error::NoProfile)?;
-    let saved = Saved { tokens, profile };
+    let saved = Saved {
+        tokens,
+        profile,
+        session: None,
+    };
     save_private(&saved, &path).await?;
     Ok(saved)
 }

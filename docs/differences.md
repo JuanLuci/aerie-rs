@@ -91,6 +91,27 @@ unloads after arriving are the same on both servers.
   the Self sensor's `Stat` filter live (unit tested), `PickupDropOnDeath`,
   nested drop lists and drop conditions, creature-on-creature hits.
 - **missing — friendly-fire avoidance, ballistic aiming, aim claiming.**
+- **missing — world-spawned creatures are not saved with their chunk**
+  (spec 42). Aerie removes one once its chunk is outside every player's
+  view radius and places new ones when a player comes back; the official
+  server saves them with the chunk and brings the same ones back.
+- **timing — the first world-spawned creatures after a teleport come up
+  to 10 seconds later** than on the official server (probe in creative,
+  seed 1796049298795, three fresh places): Aerie's hot chunks only take
+  part once their terrain is made. After that the numbers match: the 149
+  hot chunks, every environment's segments and expected count (113.14 in
+  all) are the same, the counted creatures 109 against 113 after 3
+  minutes, and the creatures the probe sees settle at 64 against 65.
+- **value — world-spawned creatures between the hot radius (8 chunks) and
+  the view radius keep thinking**; the official server freezes them with
+  their chunk.
+- **value — the spawn light test** reads only the sky (full above the
+  column's highest opaque block) and no block light. No rule that can
+  place anything in the build tests light (the night "Void" rules weigh 0
+  in every moon phase).
+- **missing — the despawn animation** of a despawned world creature, the
+  rejection counts of `/spawning stats`, spawn markers, spawn beacons,
+  spawn suppression, `/spawning populate`.
 
 ## Combat and damage (#26)
 
