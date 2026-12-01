@@ -168,6 +168,7 @@ mod tests {
                     tiles: [[3, 0]; FACES],
                 }],
                 tint: [[200, 150, 100]; FACES],
+                biome: [0; crate::blocks::FACES],
                 model: None,
                 hides_own: false,
             },

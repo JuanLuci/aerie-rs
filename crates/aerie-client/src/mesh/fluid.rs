@@ -256,6 +256,7 @@ mod tests {
                     tiles: [[0, 0]; FACES],
                 }],
                 tint: [[255; 3]; FACES],
+                biome: [0; FACES],
                 model: None,
                 hides_own: false,
             },

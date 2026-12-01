@@ -67,6 +67,9 @@ pub struct BlockInfo {
     pub cube: Vec<CubeLook>,
     /// Colour each face is multiplied by (the type's tint; white if none).
     pub tint: [[u8; 3]; FACES],
+    /// How much of each face's tint is the biome's colour instead, in
+    /// percent (`BiomeTint`).
+    pub biome: [u8; FACES],
     pub model: Option<ModelLook>,
     /// A model that more of the same block hides (leaves inside a canopy).
     pub hides_own: bool,
@@ -78,6 +81,7 @@ impl BlockInfo {
             kind: Kind::Air,
             cube: Vec::new(),
             tint: [[255; 3]; FACES],
+            biome: [0; FACES],
             model: None,
             hides_own: false,
         }
@@ -309,32 +313,6 @@ impl Blocks {
 
     /// Reads what the blocks among `ids` need to be drawn (textures, models)
     /// and have not got yet; returns whether anything changed.
-    /// The mean colour of a loaded block's top (or model) texture, tint
-    /// included, and the tint alone, 0..1: what chips of it look like.
-    pub fn dust(&self, id: u16) -> Option<([f32; 3], [f32; 3])> {
-        let info = self.info.get(&id)?;
-        let (spot, tint) = match (&info.model, info.cube.first()) {
-            (Some(m), _) if !m.textures.is_empty() => (m.textures[0].1, m.tint),
-            (_, Some(c)) => (c.tiles[2], info.tint[2]),
-            _ => return None,
-        };
-        let px = &self.placed.iter().find(|p| p.at == spot)?.px;
-        let (mut sum, mut w) = ([0.0f32; 3], 0.0f32);
-        for p in px.pixels() {
-            let a = p[3] as f32 / 255.0;
-            for c in 0..3 {
-                sum[c] += p[c] as f32 * a;
-            }
-            w += a;
-        }
-        if w < 1.0 {
-            return None;
-        }
-        let tint: [f32; 3] = std::array::from_fn(|c| tint[c] as f32 / 255.0);
-        let mean = std::array::from_fn(|c| (sum[c] / w / 255.0 * tint[c]).clamp(0.0, 1.0));
-        Some((mean, tint))
-    }
-
     pub fn load(&mut self, ids: &[u16]) -> bool {
         let mut seen = vec![false; 65536];
         let mut todo = Vec::new();
@@ -472,6 +450,13 @@ fn describe(id: i32, t: &proto::BlockType) -> (BlockInfo, Option<Wanted>) {
             }
         }
     }
+    let mut biome = [0u8; FACES];
+    if let Some(b) = &t.biome_tint {
+        let order = [b.right, b.left, b.top, b.bottom, b.front, b.back];
+        for (i, v) in order.into_iter().enumerate() {
+            biome[i] = v.clamp(0, 100) as u8;
+        }
+    }
     let mut wanted = Wanted {
         cube: Vec::new(),
         side_mask: None,
@@ -540,6 +525,7 @@ fn describe(id: i32, t: &proto::BlockType) -> (BlockInfo, Option<Wanted>) {
             kind,
             cube: Vec::new(),
             tint,
+            biome,
             model,
             hides_own,
         },

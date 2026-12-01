@@ -37,6 +37,8 @@ pub enum Event {
         sections: Vec<(i32, i32, i32)>,
         columns: Vec<(i32, i32)>,
     },
+    /// A column's biome colours (`SetColumn`), before its sections.
+    Column { x: i32, z: i32, tints: Vec<u32> },
     /// Everything left the view.
     Clear,
     /// One block changed.
@@ -504,6 +506,16 @@ fn chunk_event(id: u32, payload: &[u8]) -> Option<Event> {
                 columns: k.chunks_exact(2).map(|v| (v[0], v[1])).collect(),
             }
         }),
+        138 => proto::SetColumn::decode(payload, 0)
+            .ok()
+            .and_then(|(c, _)| {
+                let bytes: Vec<u8> = c.tintmap.iter().map(|b| *b as u8).collect();
+                Some(Event::Column {
+                    x: c.x,
+                    z: c.z,
+                    tints: crate::world::tintmap(&bytes)?,
+                })
+            }),
         139 => Some(Event::Clear),
         140 => proto::ServerSetBlock::decode(payload, 0)
             .ok()

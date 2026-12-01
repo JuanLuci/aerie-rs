@@ -72,8 +72,7 @@ impl Section {
     }
 }
 
-/// A filler value as the offset (x, y, z) to its block's own cell.
-#[cfg(test)]
+/// A filler value as the offset (x, y, z) from its block's own cell.
 pub fn filler_offset(f: u16) -> [i32; 3] {
     let s = |n: u16| {
         let n = (n & 31) as i32;
@@ -136,6 +135,52 @@ pub fn unpalette(data: &[u8], p: &mut usize) -> Result<Vec<u16>> {
 #[derive(Default)]
 pub struct World {
     pub sections: HashMap<(i32, i32, i32), Section>,
+    /// Each column's biome colours (`SetColumn.tintmap`), 0xAARRGGBB by
+    /// `z * 32 + x`.
+    pub tints: HashMap<(i32, i32), Arc<Vec<u32>>>,
+}
+
+/// A column's biome colours from `SetColumn.tintmap`: an i16 number of
+/// colours, the colours (i32 LE, 0xAARRGGBB), an i32 byte length and one
+/// 10-bit colour index per column, low bits first.
+pub fn tintmap(b: &[u8]) -> Option<Vec<u32>> {
+    let n = i16::from_le_bytes(b.get(0..2)?.try_into().ok()?).max(0) as usize;
+    let colours: Vec<u32> = (0..n)
+        .map(|i| {
+            Some(u32::from_le_bytes(
+                b.get(2 + i * 4..6 + i * 4)?.try_into().ok()?,
+            ))
+        })
+        .collect::<Option<_>>()?;
+    let at = 2 + n * 4;
+    let len = i32::from_le_bytes(b.get(at..at + 4)?.try_into().ok()?).max(0) as usize;
+    let bits = b.get(at + 4..at + 4 + len)?;
+    (0..1024)
+        .map(|i| {
+            let mut v = 0usize;
+            for k in 0..10 {
+                let p = i * 10 + k;
+                if bits.get(p / 8)? >> (p % 8) & 1 == 1 {
+                    v |= 1 << k;
+                }
+            }
+            colours.get(v).copied()
+        })
+        .collect()
+}
+
+/// The RGB of a 0xAARRGGBB colour.
+pub fn rgb(c: u32) -> [u8; 3] {
+    [(c >> 16) as u8, (c >> 8) as u8, c as u8]
+}
+
+impl World {
+    /// The biome colour of the column at a world position, if known.
+    pub fn biome(&self, x: i32, z: i32) -> Option<[u8; 3]> {
+        let ((cx, lx), (cz, lz)) = (split(x), split(z));
+        let t = self.tints.get(&(cx, cz))?;
+        t.get((lz * 32 + lx) as usize).map(|c| rgb(*c))
+    }
 }
 
 /// Floor division and the matching remainder, for block to section maths.

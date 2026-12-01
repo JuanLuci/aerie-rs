@@ -1,66 +1,92 @@
-//! The outline of the block aimed at: the twelve edges of each of its
-//! hitbox's boxes, drawn in the world (depth tested, so the edges behind
-//! the block are hidden) as thin strips that face the eyes.
+//! The outline of the block aimed at (spec client-01): one box, the
+//! bounds of the block's turned hitbox, drawn as 24 thin flat strips on
+//! its faces (each 1 % of the box wide, inward from the edges), pushed
+//! 0.005 toward the camera, black at 0.12 opacity.
 
 use glam::Vec3;
 
 use crate::mesh::Vertex;
 
-/// How far out of the box the edges sit, so the faces do not hide them.
-pub const GROW: f32 = 0.004;
-/// The edges' colour: dark, mostly opaque.
-pub const COLOR: [u8; 4] = [0, 0, 0, 190];
+/// How far toward the camera the box is moved on each axis the camera is
+/// outside the cell's slab.
+pub const NUDGE: f32 = 0.005;
+/// A strip's width, as a share of the box's size along it.
+pub const WIDTH: f32 = 0.01;
+/// Black at 0.12 opacity.
+pub const COLOR: [u8; 4] = [0, 0, 0, 31];
 /// Marks a vertex as a flat colour (no texture) for the decal shader.
 pub const FLAT_U: f32 = -1.0;
 
-/// The twelve edges of a box (min x, y, z, max x, y, z).
-pub fn edges(b: [f32; 6]) -> Vec<([f32; 3], [f32; 3])> {
-    let corner = |i: usize| -> [f32; 3] {
-        std::array::from_fn(|k| if i >> k & 1 == 1 { b[k + 3] } else { b[k] })
-    };
-    let mut out = Vec::with_capacity(12);
-    for a in 0..8usize {
-        for bit in 0..3 {
-            let b = a | 1 << bit;
-            if b != a {
-                out.push((corner(a), corner(b)));
+/// The bounds (min x, y, z, max x, y, z) of boxes: one box, never several.
+pub fn bounds(boxes: &[[f32; 6]]) -> [f32; 6] {
+    if boxes.is_empty() {
+        return [0.0, 0.0, 0.0, 1.0, 1.0, 1.0];
+    }
+    let mut b = [f32::MAX, f32::MAX, f32::MAX, f32::MIN, f32::MIN, f32::MIN];
+    for x in boxes {
+        for k in 0..3 {
+            b[k] = b[k].min(x[k]);
+            b[k + 3] = b[k + 3].max(x[k + 3]);
+        }
+    }
+    b
+}
+
+/// The move toward an eye at `eye` of the outline of `cell`.
+pub fn nudge(cell: [i32; 3], eye: Vec3) -> [f32; 3] {
+    std::array::from_fn(|k| {
+        let (e, c) = (eye[k], cell[k] as f32);
+        if e < c {
+            -NUDGE
+        } else if e > c + 1.0 {
+            NUDGE
+        } else {
+            0.0
+        }
+    })
+}
+
+/// The 24 strips of the outline of the box `b` (world coordinates): four
+/// corners each.
+pub fn strips(b: [f32; 6]) -> Vec<Vertex> {
+    let mut out = Vec::with_capacity(24 * 4);
+    for a in 0..3 {
+        let (u, v) = ((a + 1) % 3, (a + 2) % 3);
+        let (su, sv) = (b[u + 3] - b[u], b[v + 3] - b[v]);
+        let (wu, wv) = (su * WIDTH, sv * WIDTH);
+        for plane in [b[a], b[a + 3]] {
+            // Along u at both v edges, along v at both u edges.
+            let rects = [
+                (b[u], b[u + 3], b[v], b[v] + wv),
+                (b[u], b[u + 3], b[v + 3] - wv, b[v + 3]),
+                (b[u], b[u] + wu, b[v], b[v + 3]),
+                (b[u + 3] - wu, b[u + 3], b[v], b[v + 3]),
+            ];
+            for (u0, u1, v0, v1) in rects {
+                for (cu, cv) in [(u0, v0), (u1, v0), (u1, v1), (u0, v1)] {
+                    let mut p = [0.0f32; 3];
+                    p[a] = plane;
+                    p[u] = cu;
+                    p[v] = cv;
+                    out.push(Vertex {
+                        pos: p,
+                        uv: [FLAT_U, 0.0],
+                        color: COLOR,
+                    });
+                }
             }
         }
     }
     out
 }
 
-/// The strips of the outline of `boxes` seen from `eye`, `px` pixels
-/// wide on a screen `height` pixels tall at vertical field `fov_y`
-/// (radians): four corners each.
-pub fn strips(boxes: &[[f32; 6]], eye: Vec3, px: f32, height: f32, fov_y: f32) -> Vec<Vertex> {
-    // World size of a pixel one block away.
-    let per_block = 2.0 * (fov_y / 2.0).tan() / height.max(1.0) * px;
-    let mut out = Vec::new();
-    for b in boxes {
-        let g = [
-            b[0] - GROW,
-            b[1] - GROW,
-            b[2] - GROW,
-            b[3] + GROW,
-            b[4] + GROW,
-            b[5] + GROW,
-        ];
-        for (p, q) in edges(g) {
-            let (p, q) = (Vec3::from(p), Vec3::from(q));
-            let mid = (p + q) * 0.5;
-            let side = (q - p).cross(eye - mid).normalize_or_zero();
-            let half = |at: Vec3| side * (at.distance(eye) * per_block * 0.5);
-            for c in [p - half(p), p + half(p), q + half(q), q - half(q)] {
-                out.push(Vertex {
-                    pos: c.into(),
-                    uv: [FLAT_U, 0.0],
-                    color: COLOR,
-                });
-            }
-        }
-    }
-    out
+/// The outline of a block of hitbox `boxes` (in its cell) at `cell`, seen
+/// from `eye`.
+pub fn outline(boxes: &[[f32; 6]], cell: [i32; 3], eye: Vec3) -> Vec<Vertex> {
+    let b = bounds(boxes);
+    let n = nudge(cell, eye);
+    let w: [f32; 6] = std::array::from_fn(|k| b[k] + cell[k % 3] as f32 + n[k % 3]);
+    strips(w)
 }
 
 #[cfg(test)]
@@ -68,37 +94,69 @@ mod tests {
     use super::*;
 
     #[test]
-    fn edges_run_along_the_box() {
-        let b = [0.25, 0.0, 0.1, 0.75, 0.5, 0.9];
-        let e = edges(b);
-        assert_eq!(e.len(), 12);
-        for (p, q) in &e {
-            // Each edge joins two corners and runs along one axis only.
-            let differ = (0..3).filter(|k| p[*k] != q[*k]).count();
-            assert_eq!(differ, 1);
-            for c in [p, q] {
-                for k in 0..3 {
-                    assert!(c[k] == b[k] || c[k] == b[k + 3]);
-                }
+    fn one_box_the_bounds_of_all() {
+        let stair = [
+            [0.0, 0.0, 0.0, 1.0, 0.5, 1.0],
+            [0.0, 0.5, 0.5, 1.0, 1.0, 1.0],
+        ];
+        assert_eq!(bounds(&stair), [0.0, 0.0, 0.0, 1.0, 1.0, 1.0]);
+        let door = [[0.0, 0.0, 0.0, 1.0, 2.0, 0.1875]];
+        assert_eq!(bounds(&door), door[0]);
+    }
+
+    #[test]
+    fn the_mesh_of_a_unit_box() {
+        let v = strips([0.0, 0.0, 0.0, 1.0, 1.0, 1.0]);
+        // 24 strips, 48 triangles.
+        assert_eq!(v.len(), 24 * 4);
+        for q in v.chunks(4) {
+            // On the cube's surface.
+            for c in q {
+                let on = (0..3)
+                    .filter(|k| c.pos[*k] == 0.0 || c.pos[*k] == 1.0)
+                    .count();
+                assert!(on >= 1, "{:?}", c.pos);
+                assert!(c.pos.iter().all(|p| (0.0..=1.0).contains(p)));
             }
+            // 0.01 wide.
+            let ext: Vec<f32> = (0..3)
+                .map(|k| {
+                    let (lo, hi) = q.iter().fold((f32::MAX, f32::MIN), |(l, h), c| {
+                        (l.min(c.pos[k]), h.max(c.pos[k]))
+                    });
+                    hi - lo
+                })
+                .collect();
+            let mut e = ext.clone();
+            e.sort_by(f32::total_cmp);
+            assert_eq!(e[0], 0.0);
+            assert!((e[1] - 0.01).abs() < 1e-6, "{ext:?}");
+            assert_eq!(e[2], 1.0);
+            assert!(q.iter().all(|c| c.color == [0, 0, 0, 31]));
         }
     }
 
     #[test]
-    fn strips_are_thin_and_on_the_box() {
-        let b = [0.0, 0.0, 0.0, 1.0, 1.0, 1.0];
-        let eye = Vec3::new(3.0, 2.5, 4.0);
-        let v = strips(&[b], eye, 2.0, 720.0, 70f32.to_radians());
-        assert_eq!(v.len(), 12 * 4);
-        let d = eye.distance(Vec3::splat(0.5));
-        // Two pixels at that distance, give or take the perspective.
-        let width = 2.0 * 2.0 * (35f32.to_radians()).tan() / 720.0 * d;
-        for v in &v {
-            let p = Vec3::from(v.pos);
-            // Within the box grown by the strip's half width.
-            for k in 0..3 {
-                assert!(p[k] >= -GROW - width && p[k] <= 1.0 + GROW + width, "{p}");
-            }
-        }
+    fn a_half_slab_has_thinner_strips_across_its_height() {
+        let v = strips([0.0, 0.0, 0.0, 1.0, 0.5, 1.0]);
+        let thin = v.chunks(4).any(|q| {
+            let (lo, hi) = q.iter().fold((f32::MAX, f32::MIN), |(l, h), c| {
+                (l.min(c.pos[1]), h.max(c.pos[1]))
+            });
+            (hi - lo - 0.005).abs() < 1e-6
+        });
+        assert!(thin);
+    }
+
+    #[test]
+    fn nudged_toward_the_camera() {
+        assert_eq!(
+            nudge([10, 64, 0], Vec3::new(10.5, 70.0, -3.0)),
+            [0.0, NUDGE, -NUDGE]
+        );
+        assert_eq!(
+            nudge([10, 64, 0], Vec3::new(10.5, 70.0, 0.5)),
+            [0.0, NUDGE, 0.0]
+        );
     }
 }

@@ -10,7 +10,6 @@ pub mod atlas;
 pub mod defs;
 pub mod gpu;
 
-use std::collections::HashMap;
 use std::sync::Arc;
 
 use aerie_assets::pack::Pack;
@@ -211,8 +210,8 @@ pub struct Particles {
     missing: std::collections::HashSet<String>,
     /// CPU time of the last update and build, in microseconds.
     pub cost_us: (u32, u32),
-    /// Per block: its texture's mean colour and its tint (`Blocks::dust`).
-    pub dust: HashMap<u16, ([f32; 3], [f32; 3])>,
+    /// Particles started since the beginning (for checks).
+    pub spawned: u64,
     /// Where and when (`clock`) the player's own blows showed.
     own_hits: Vec<(Vec3, f32)>,
     clock: f32,
@@ -262,7 +261,7 @@ impl Particles {
             scratch: Vec::with_capacity(cap),
             missing: Default::default(),
             cost_us: (0, 0),
-            dust: HashMap::new(),
+            spawned: 0,
             own_hits: Vec::new(),
             clock: 0.0,
         }
@@ -325,7 +324,7 @@ impl Particles {
                 {
                     return;
                 }
-                let ok = self.block_event(m.block_id as u16, ev, at);
+                let ok = self.block_event(m.block_id as u16, ev, at, None);
                 log::debug!(
                     "server block effect {} of block {} at {at}: {}",
                     m.particle_type.0,
@@ -337,21 +336,41 @@ impl Particles {
         }
     }
 
-    /// A block's effect for `event` (`event::*`) at `at`.
-    pub fn block_event(&mut self, block: u16, event: usize, at: Vec3) -> bool {
-        self.block_effect(block, event, at, 1.0, 1.0)
+    /// The colour a block's particles take where the biome sets it (spec
+    /// client-02): a block tinted by its biome on top (`share` percent)
+    /// takes its top tint moved toward the biome's colour by that share,
+    /// times its `ParticleColor` when the share is not whole. `None`: the
+    /// particles' own rule (`ParticleColor`, else the set's colour).
+    pub fn biome_tint(
+        top: [u8; 3],
+        share: u8,
+        biome: Option<[u8; 3]>,
+        particle: Option<[f32; 3]>,
+    ) -> Option<[f32; 3]> {
+        let s = share.min(100) as f32 / 100.0;
+        let b = biome.filter(|_| s > 0.0)?;
+        let mut c: [f32; 3] =
+            std::array::from_fn(|i| (top[i] as f32 + (b[i] as f32 - top[i] as f32) * s) / 255.0);
+        if s < 1.0
+            && let Some(p) = particle
+        {
+            for i in 0..3 {
+                c[i] *= p[i];
+            }
+        }
+        Some(c)
     }
 
-    /// A blow of the player on a block: a few small chips, not the full
-    /// burst (that is for the block breaking).
-    pub fn block_hit(&mut self, block: u16, at: Vec3) -> bool {
-        let now = self.clock;
-        self.own_hits.retain(|(_, t)| now - t < 1.0);
-        self.own_hits.push((at, now));
-        self.block_effect(block, event::HIT, at, 0.5, 0.15)
-    }
-
-    fn block_effect(&mut self, block: u16, event: usize, at: Vec3, size: f32, amount: f32) -> bool {
+    /// A block's effect for `event` (`event::*`) at `at`. `tint` is the
+    /// block's biome colour as its particles take it, when it has one;
+    /// else its `ParticleColor`, else the set's colour.
+    pub fn block_event(
+        &mut self,
+        block: u16,
+        event: usize,
+        at: Vec3,
+        tint: Option<[f32; 3]>,
+    ) -> bool {
         let Some((set, color)) = self.lib.blocks.get(&block) else {
             return false;
         };
@@ -364,21 +383,37 @@ impl Particles {
         let place = Place {
             at: at + Vec3::from(set.offset),
             rot: Quat::IDENTITY,
-            scale: set.scale * size,
-            // The block's tint colours its chips (grass ones are green, not
-            // white); without a colour of its own its texture gives one.
-            tint: match (color.or(set.color), self.dust.get(&block)) {
-                (Some(c), Some((_, t))) => std::array::from_fn(|i| c[i] * t[i]),
-                (Some(c), None) => c,
-                (None, Some((d, _))) => *d,
-                (None, None) => [1.0; 3],
-            },
+            scale: set.scale,
+            tint: tint.or(*color).or(set.color).unwrap_or([1.0; 3]),
             max: 0.0,
-            amount,
+            amount: 1.0,
         };
         // The name is cloned only to end the borrow of the library.
         let system = system.clone();
         self.spawn(&system, place)
+    }
+
+    /// The player's own blow on the block whose cell centre is `at`: its
+    /// `Hit` effect at once.
+    pub fn block_hit(&mut self, block: u16, at: Vec3, tint: Option<[f32; 3]>) -> bool {
+        let now = self.clock;
+        self.own_hits.retain(|(_, t)| now - t < 1.0);
+        self.own_hits.push((at, now));
+        self.block_event(block, event::HIT, at, tint)
+    }
+
+    /// A blow the server reports (block damage going down): its `Hit`
+    /// effect, unless it is the player's own, already shown.
+    pub fn block_hit_seen(&mut self, block: u16, at: Vec3, tint: Option<[f32; 3]>) -> bool {
+        let now = self.clock;
+        if self
+            .own_hits
+            .iter()
+            .any(|(p, t)| now - t < 0.6 && p.distance(at) < 0.1)
+        {
+            return false;
+        }
+        self.block_event(block, event::HIT, at, tint)
     }
 
     /// Whether the block has an effect for `event`.
@@ -401,7 +436,8 @@ impl Particles {
         };
         let dist = place.at.distance(self.eye);
         let cull = if sys.cull > 0.0 { sys.cull } else { CULL };
-        if dist > cull && !sys.important {
+        // Not started beyond the cull distance and 125 blocks more.
+        if dist > cull + 125.0 && !sys.important {
             return false;
         }
         // Nearer effects get all their particles; far ones fewer.
@@ -593,6 +629,7 @@ impl Particles {
             for _ in 0..n {
                 let p = new_particle(e, slot as u32, &mut self.rng);
                 self.particles.push(p);
+                self.spawned += 1;
             }
             e.live += n;
             if e.wave_left != u32::MAX {
@@ -1056,7 +1093,7 @@ mod tests {
             .insert(7, (Some("Stone".into()), Some([0.5, 0.5, 0.5])));
         assert!(p.block_has(7, event::BREAK));
         assert!(!p.block_has(7, event::HIT));
-        assert!(p.block_event(7, event::BREAK, Vec3::ZERO));
+        assert!(p.block_event(7, event::BREAK, Vec3::ZERO, None));
         p.update(0.01, Vec3::ZERO, &|_, _, _| false);
         p.build(Vec3::new(0.0, 0.0, 5.0));
         assert_eq!(p.instances[0].color[0], 128);

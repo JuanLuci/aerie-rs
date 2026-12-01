@@ -27,11 +27,73 @@ impl Hit {
 /// Walks the cells a ray from `from` along `dir` crosses, up to `reach`
 /// blocks, and returns the first one `stops` says yes to. The cell the ray
 /// starts in is never a hit (the eyes are inside it).
+#[cfg(test)]
 pub fn cast(
     from: [f64; 3],
     dir: [f64; 3],
     reach: f64,
     mut stops: impl FnMut(i32, i32, i32) -> bool,
+) -> Option<Hit> {
+    walk(from, dir, reach, |cell, t, normal, _| {
+        stops(cell[0], cell[1], cell[2]).then_some((t, normal))
+    })
+}
+
+/// The same, but a cell stops the ray only where the ray meets one of its
+/// boxes (`boxes`: world coordinates, min x, y, z, max x, y, z; none: the
+/// cell is passed through), and up to `reach` along the ray.
+pub fn cast_boxes(
+    from: [f64; 3],
+    dir: [f64; 3],
+    reach: f64,
+    mut boxes: impl FnMut(i32, i32, i32) -> Option<Vec<[f32; 6]>>,
+) -> Option<Hit> {
+    walk(from, dir, reach, |cell, _, _, d| {
+        let list = boxes(cell[0], cell[1], cell[2])?;
+        let mut best: Option<(f64, [i32; 3])> = None;
+        for b in list {
+            // Slabs: where the ray is inside the box on every axis.
+            let (mut t0, mut t1, mut axis) = (0.0f64, f64::INFINITY, 0usize);
+            let mut miss = false;
+            for k in 0..3 {
+                let (lo, hi) = (b[k] as f64, b[k + 3] as f64);
+                if d[k].abs() < 1e-12 {
+                    if from[k] < lo || from[k] > hi {
+                        miss = true;
+                    }
+                    continue;
+                }
+                let (mut a, mut z) = ((lo - from[k]) / d[k], (hi - from[k]) / d[k]);
+                if a > z {
+                    std::mem::swap(&mut a, &mut z);
+                }
+                if a > t0 {
+                    t0 = a;
+                    axis = k;
+                }
+                t1 = t1.min(z);
+            }
+            if miss || t0 > t1 || t0 > reach {
+                continue;
+            }
+            if best.is_none_or(|(t, _)| t0 < t) {
+                let mut normal = [0; 3];
+                normal[axis] = if d[axis] > 0.0 { -1 } else { 1 };
+                best = Some((t0, normal));
+            }
+        }
+        best
+    })
+}
+
+/// The cells a ray crosses, in order, up to `reach`; `hit` gets each cell,
+/// where the ray enters it, through which side, and the ray's direction
+/// (unit), and says whether (and where, through which side) it stops.
+fn walk(
+    from: [f64; 3],
+    dir: [f64; 3],
+    reach: f64,
+    mut hit: impl FnMut([i32; 3], f64, [i32; 3], [f64; 3]) -> Option<(f64, [i32; 3])>,
 ) -> Option<Hit> {
     let len = (dir[0] * dir[0] + dir[1] * dir[1] + dir[2] * dir[2]).sqrt();
     if len < 1e-12 || !len.is_finite() {
@@ -70,13 +132,15 @@ pub fn cast(
         }
         cell[a] += step[a];
         next[a] += delta[a];
-        if stops(cell[0], cell[1], cell[2]) {
-            let mut normal = [0; 3];
-            normal[a] = -step[a];
+        let mut normal = [0; 3];
+        normal[a] = -step[a];
+        if let Some((distance, normal)) = hit(cell, t, normal, d)
+            && distance <= reach
+        {
             return Some(Hit {
                 cell,
                 normal,
-                distance: t,
+                distance,
             });
         }
     }

@@ -318,6 +318,8 @@ pub struct Renderer {
     /// Cracks over blocks being broken, and this frame's quads of them.
     decal_pipeline: wgpu::RenderPipeline,
     decals: Option<(wgpu::Buffer, wgpu::Buffer, u32)>,
+    outline_pipeline: wgpu::RenderPipeline,
+    outline: Option<(wgpu::Buffer, wgpu::Buffer, u32)>,
     ui_pipeline: wgpu::RenderPipeline,
     /// The UI atlas: its texture, the group it is bound in and the version
     /// of the pixels that went up.
@@ -576,7 +578,7 @@ impl Renderer {
         // Cutouts are drawn from both sides (plants, leaves, model faces).
         // and pulled a little toward the eye, so a flat plant lying on the
         // ground (moss, petals) does not flicker against it.
-        let terrain = |label, vs, fs, cull_mode, bias, blend: Option<wgpu::BlendState>| {
+        let terrain = |label, vs, fs, cull_mode, bias, blend: Option<wgpu::BlendState>, compare| {
             device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
                 label: Some(label),
                 layout: Some(&pl),
@@ -597,7 +599,7 @@ impl Renderer {
                 depth_stencil: Some(wgpu::DepthStencilState {
                     format: DEPTH_FORMAT,
                     depth_write_enabled: Some(blend.is_none()),
-                    depth_compare: Some(wgpu::CompareFunction::Less),
+                    depth_compare: Some(compare),
                     stencil: Default::default(),
                     bias,
                 }),
@@ -623,6 +625,7 @@ impl Renderer {
             Some(wgpu::Face::Back),
             wgpu::DepthBiasState::default(),
             None,
+            wgpu::CompareFunction::Less,
         );
         let cutout_pipeline = terrain(
             "terrain cutout",
@@ -635,6 +638,7 @@ impl Renderer {
                 clamp: 0.0,
             },
             None,
+            wgpu::CompareFunction::Less,
         );
         // Both sides, so a surface shows from under it too.
         let fluid_pipeline = terrain(
@@ -644,6 +648,7 @@ impl Renderer {
             None,
             wgpu::DepthBiasState::default(),
             Some(wgpu::BlendState::ALPHA_BLENDING),
+            wgpu::CompareFunction::Less,
         );
         // Cracks over a block being broken: blended, drawn a little toward
         // the eye so they win over the faces they lie on.
@@ -658,6 +663,18 @@ impl Renderer {
                 clamp: 0.0,
             },
             Some(wgpu::BlendState::ALPHA_BLENDING),
+            wgpu::CompareFunction::Less,
+        );
+        // The outline of the block aimed at (spec client-01): faint, over
+        // the surfaces it lies on (less or equal), writing no depth.
+        let outline_pipeline = terrain(
+            "outline",
+            "vs_main",
+            "fs_decal",
+            None,
+            wgpu::DepthBiasState::default(),
+            Some(wgpu::BlendState::ALPHA_BLENDING),
+            wgpu::CompareFunction::LessEqual,
         );
         let ui_attrs = wgpu::vertex_attr_array![0 => Float32x2, 1 => Float32x2, 2 => Float32x4];
         let ui_pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
@@ -752,6 +769,8 @@ impl Renderer {
             fluid_pipeline,
             decal_pipeline,
             decals: None,
+            outline_pipeline,
+            outline: None,
             ui_pipeline,
             ui_tex,
             ui_bind,
@@ -873,10 +892,23 @@ impl Renderer {
 
     /// This frame's decal quads (four corners each), or none.
     pub fn set_decals(&mut self, device: &wgpu::Device, quads: &[Vertex]) {
-        use wgpu::util::DeviceExt;
+        self.decals = quad_buffers(device, quads);
+    }
+
+    /// The outline's strips (four corners each).
+    pub fn set_outline(&mut self, device: &wgpu::Device, quads: &[Vertex]) {
+        self.outline = quad_buffers(device, quads);
+    }
+}
+
+fn quad_buffers(
+    device: &wgpu::Device,
+    quads: &[Vertex],
+) -> Option<(wgpu::Buffer, wgpu::Buffer, u32)> {
+    use wgpu::util::DeviceExt;
+    {
         if quads.is_empty() {
-            self.decals = None;
-            return;
+            return None;
         }
         let indices: Vec<u32> = (0..quads.len() as u32 / 4)
             .flat_map(|q| [0, 1, 2, 0, 2, 3].map(|i| q * 4 + i))
@@ -891,9 +923,11 @@ impl Renderer {
             contents: bytemuck::cast_slice(&indices),
             usage: wgpu::BufferUsages::INDEX,
         });
-        self.decals = Some((vb, ib, indices.len() as u32));
+        Some((vb, ib, indices.len() as u32))
     }
+}
 
+impl Renderer {
     pub fn set_mesh(&mut self, device: &wgpu::Device, key: (i32, i32, i32), mesh: Option<&Mesh>) {
         let Some(m) = mesh else {
             self.meshes.remove(&key);
@@ -1238,6 +1272,12 @@ impl Renderer {
                         pass.set_index_buffer(m.ib.slice(..), wgpu::IndexFormat::Uint32);
                         pass.draw_indexed(m.fluid..m.count, 0, 0..1);
                     }
+                }
+                if let Some((vb, ib, n)) = &self.outline {
+                    pass.set_pipeline(&self.outline_pipeline);
+                    pass.set_vertex_buffer(0, vb.slice(..));
+                    pass.set_index_buffer(ib.slice(..), wgpu::IndexFormat::Uint32);
+                    pass.draw_indexed(0..*n, 0, 0..1);
                 }
                 // Particles last: they test the terrain's depth and write none.
                 self.fx.draw(&mut pass);

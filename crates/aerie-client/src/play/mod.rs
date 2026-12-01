@@ -91,6 +91,28 @@ pub struct Usable {
     pub item: Option<String>,
 }
 
+/// What a blow does at once, before the server answers.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Blow {
+    /// The block goes (Creative; a soft block or a harvest).
+    Breaks,
+    /// Its hit effects play; the block waits for the server.
+    Hits,
+    /// The item cannot gather it: nothing.
+    Nothing,
+}
+
+/// What breaking a block type takes (`Gathering`).
+#[derive(Clone, Debug, Default)]
+pub struct Gather {
+    /// `Breaking.GatherType`: the tools that gather it.
+    pub ty: Option<String>,
+    /// `Soft`: goes in one blow; `true` when weapons may break it too.
+    pub soft: Option<bool>,
+    /// `Harvest`: picked in one go.
+    pub harvest: bool,
+}
+
 pub struct Play {
     pub body: Body,
     pub items: Items,
@@ -99,13 +121,16 @@ pub struct Play {
     kinds: HashMap<u16, Kind>,
     /// The block types that can be used, by id.
     usable: HashMap<u16, Usable>,
+    gather: HashMap<u16, Gather>,
+    /// Cells the server reported a blow on (block damage going down).
+    pub damage_hits: Vec<[i32; 3]>,
     /// Block shapes (hitboxes) for the outline.
     pub shapes: shapes::Shapes,
     /// Damaged blocks and their crack decals.
     pub cracks: cracks::Cracks,
     pub predict: predict::Predict,
     /// The boxes of the block aimed at, in world coordinates (the outline).
-    pub target_boxes: Vec<[f32; 6]>,
+    pub target_boxes: Option<([i32; 3], Vec<[f32; 6]>)>,
     /// What the block aimed at can be used for (shown under the crosshair).
     pub hint: Option<String>,
     /// The prompt was tapped (touch): use the block.
@@ -182,10 +207,12 @@ impl Play {
             network_id: 0,
             kinds: HashMap::new(),
             usable: HashMap::new(),
+            gather: HashMap::new(),
+            damage_hits: Vec::new(),
             shapes: shapes::Shapes::default(),
             cracks: cracks::Cracks::default(),
             predict: predict::Predict::default(),
-            target_boxes: Vec::new(),
+            target_boxes: None,
             hint: None,
             use_tapped: false,
             actor: Actor::default(),
@@ -375,16 +402,17 @@ impl Play {
                             aimable: solid || b.draw_type != proto::DrawType::EMPTY,
                         };
                         self.kinds.insert(*i as u16, kind);
-                        // Aiming (and so the outline) uses the interaction
-                        // hitbox where the type names one.
-                        let aim = if b.interaction_hitbox >= 0 {
-                            b.interaction_hitbox
-                        } else {
-                            b.hitbox
-                        };
-                        self.shapes.set_block_hitbox(*i as u16, aim);
+                        // The outline and aiming use the collision hitbox.
+                        self.shapes.set_block_hitbox(*i as u16, b.hitbox);
                         self.cracks
                             .set_block_decal(*i as u16, b.block_breaking_decal_id.as_deref());
+                        use proto::ShaderType as S;
+                        let fluidish = b
+                            .shader_effect
+                            .iter()
+                            .flatten()
+                            .any(|s| matches!(*s, S::ICE | S::WATER | S::LAVA | S::SLIME));
+                        self.cracks.set_fluidish(*i as u16, fluidish);
                         let uses = b
                             .interactions
                             .iter()
@@ -401,6 +429,19 @@ impl Play {
                         } else {
                             self.usable.remove(&(*i as u16));
                         }
+                        let g = b.gathering.as_ref();
+                        self.gather.insert(
+                            *i as u16,
+                            Gather {
+                                ty: g
+                                    .and_then(|g| g.breaking.as_ref())
+                                    .and_then(|b| b.gather_type.clone()),
+                                soft: g
+                                    .and_then(|g| g.soft.as_ref())
+                                    .map(|s| s.is_weapon_breakable),
+                                harvest: g.is_some_and(|g| g.harvest.is_some()),
+                            },
+                        );
                     }
                 }
                 54 => self
@@ -430,14 +471,20 @@ impl Play {
                         let i = c.index as u16 as i32;
                         let (x, z, y) = (i & 31, (i >> 5) & 31, i >> 10);
                         let at = [m.x * 32 + x, m.y * 32 + y, m.z * 32 + z];
-                        self.predict.damage(at, c.damage, c.delta);
+                        self.predict.damage(at, c.damage);
+                        if c.delta < 0.0 {
+                            self.damage_hits.push(at);
+                        }
                     }
                     self.cracks.damages(&m);
                 }
                 144 => {
                     let m = proto::UpdateBlockDamage::decode(p, 0)?.0;
                     if let Some(b) = &m.block_position {
-                        self.predict.damage([b.x, b.y, b.z], m.damage, m.delta);
+                        self.predict.damage([b.x, b.y, b.z], m.damage);
+                        if m.delta < 0.0 {
+                            self.damage_hits.push([b.x, b.y, b.z]);
+                        }
                     }
                     self.cracks.damage(&m);
                 }
@@ -710,28 +757,18 @@ impl Play {
         self.target = self.aim(world, c, at, size);
         let key = if c.touch_seen { "Use" } else { "F" };
         self.hint = self.use_hint(world, key);
-        // The shape of the block aimed at, for its outline.
-        self.target_boxes = match self.target {
+        // The block aimed at, for its outline: its own cell (a filler
+        // cell's block is drawn from there) and its turned hitbox.
+        self.target_boxes = match self.target.filter(|_| self.shows_outline()) {
             Some(t) => {
                 let [x, y, z] = t.cell;
+                let off = crate::world::filler_offset(world.filler(x, y, z));
+                let (x, y, z) = (x - off[0], y - off[1], z - off[2]);
                 let id = world.block(x, y, z).unwrap_or(0);
                 let rot = world.rotation(x, y, z);
-                self.shapes
-                    .boxes(id, rot)
-                    .into_iter()
-                    .map(|b| {
-                        [
-                            b[0] + x as f32,
-                            b[1] + y as f32,
-                            b[2] + z as f32,
-                            b[3] + x as f32,
-                            b[4] + y as f32,
-                            b[5] + z as f32,
-                        ]
-                    })
-                    .collect()
+                Some(([x, y, z], self.shapes.boxes(id, rot)))
             }
-            None => Vec::new(),
+            None => None,
         };
         self.since_place += dt;
         self.act(dt, &i, world);
@@ -746,36 +783,73 @@ impl Play {
             };
             if self.shapes.one_cell(id) && world.filler(p.0, p.1, p.2) == 0 {
                 let rot = world.rotation(p.0, p.1, p.2);
-                self.predict.place([p.0, p.1, p.2], (was, 0, rot), id);
+                self.predict.place([p.0, p.1, p.2], (was, 0, rot), id, 0);
             }
         }
         let held = self.items.held().map(|s| s.id.clone());
         // Each blow of a breaking chain on a block shows on the face aimed at.
-        for cell in self.actor.hits.drain(..) {
+        let hits: Vec<_> = self.actor.hits.drain(..).collect();
+        for cell in hits {
             let Some(id) = world.block(cell.0, cell.1, cell.2).filter(|&b| b != 0) else {
                 continue;
             };
             let at = [cell.0, cell.1, cell.2];
-            if self.shapes.one_cell(id) && world.filler(cell.0, cell.1, cell.2) == 0 {
-                let health = self.cracks.health.get(&at).copied().unwrap_or(1.0);
-                let rot = world.rotation(cell.0, cell.1, cell.2);
-                self.predict.hit(at, (id, 0, rot), held.clone(), health);
-            }
+            let rot = world.rotation(cell.0, cell.1, cell.2);
+            let single = self.shapes.one_cell(id) && world.filler(cell.0, cell.1, cell.2) == 0;
             let centre = Vec3::new(
                 cell.0 as f32 + 0.5,
                 cell.1 as f32 + 0.5,
                 cell.2 as f32 + 0.5,
             );
-            let at = match self.target {
-                Some(t) if t.cell == [cell.0, cell.1, cell.2] => {
-                    let n = Vec3::new(t.normal[0] as f32, t.normal[1] as f32, t.normal[2] as f32);
-                    centre + n * 0.55
+            match self.blow(id, held.as_deref()) {
+                Blow::Breaks => {
+                    if single {
+                        self.predict.remove(at, (id, 0, rot));
+                    }
                 }
-                _ => centre,
-            };
-            self.fx.push((id, crate::particles::event::HIT, at));
+                Blow::Hits => self.fx.push((id, crate::particles::event::HIT, centre)),
+                Blow::Nothing => {}
+            }
         }
         self.predict.tick(dt, |a| world.block(a[0], a[1], a[2]));
+    }
+
+    /// Whether the aimed block's outline shows: always in Creative; in
+    /// Adventure when the held item's `DisplayOutlines` is on or it is a
+    /// block. With nothing in hand it shows too (not settled: spec
+    /// client-01).
+    fn shows_outline(&self) -> bool {
+        if self.creative {
+            return true;
+        }
+        match self.items.held() {
+            None => true,
+            Some(s) => self
+                .items
+                .types
+                .get(&s.id)
+                .is_none_or(|t| t.outlines || t.block.is_some()),
+        }
+    }
+
+    /// What the player's blow with `held` does to a block of type `id`
+    /// before the server answers (spec client-04).
+    fn blow(&self, id: u16, held: Option<&str>) -> Blow {
+        if self.creative {
+            return Blow::Breaks;
+        }
+        let g = self.gather.get(&id).cloned().unwrap_or_default();
+        let item = held.and_then(|h| self.items.types.get(h));
+        let weapon = item.is_some_and(|t| t.weapon);
+        if g.harvest || g.soft.is_some_and(|by_weapon| !weapon || by_weapon) {
+            return Blow::Breaks;
+        }
+        let gathers = match (item, &g.ty) {
+            (None, _) => held.is_none(),
+            (Some(t), Some(ty)) => !t.weapon && t.gathers.iter().any(|x| x == ty),
+            (Some(_), None) => false,
+        };
+        if gathers { Blow::Hits } else { Blow::Nothing }
     }
 
     /// The hotbar slot the keys, the wheel or a tap chose.
@@ -835,13 +909,54 @@ impl Play {
             Some(p) => screen_ray(c.yaw, c.pitch, p, size),
             None => look_dir(c.yaw, c.pitch),
         };
-        let reach = if self.creative { REACH_CREATIVE } else { REACH };
-        ray::cast(
+        // A cell stops the ray where it meets the block's turned hitbox (a
+        // filler cell: its block's, from the block's own cell).
+        ray::cast_boxes(
             c.pos,
             [dir.x as f64, dir.y as f64, dir.z as f64],
-            reach,
-            |x, y, z| self.kind(world, x, y, z).is_some_and(|k| k.aimable),
+            self.reach(),
+            |x, y, z| {
+                if !self.kind(world, x, y, z).is_some_and(|k| k.aimable) {
+                    return None;
+                }
+                let off = crate::world::filler_offset(world.filler(x, y, z));
+                let (ox, oy, oz) = (x - off[0], y - off[1], z - off[2]);
+                let id = world.block(ox, oy, oz)?;
+                let rot = world.rotation(ox, oy, oz);
+                let o = [ox as f32, oy as f32, oz as f32];
+                Some(
+                    self.shapes
+                        .boxes(id, rot)
+                        .into_iter()
+                        .map(|b| std::array::from_fn(|k| b[k] + o[k % 3]))
+                        .collect(),
+                )
+            },
         )
+    }
+
+    /// How far the player reaches (spec client-05): 5 blocks in
+    /// Adventure, 10 in Creative, unless the held item's `UseDistance`
+    /// says otherwise for the mode (no entry for it: nothing in reach).
+    fn reach(&self) -> f64 {
+        let base = if self.creative { REACH_CREATIVE } else { REACH };
+        let mode = if self.creative {
+            proto::GameMode::CREATIVE
+        } else {
+            proto::GameMode::ADVENTURE
+        };
+        let table = self
+            .items
+            .held()
+            .and_then(|s| self.items.types.get(&s.id))
+            .and_then(|t| t.use_distance.as_ref());
+        match table {
+            Some(t) => t
+                .iter()
+                .find(|(m, _)| *m == mode)
+                .map_or(0.0, |(_, d)| *d as f64),
+            None => base,
+        }
     }
 
     fn view<'a>(&self, block: &'a dyn Fn((i32, i32, i32)) -> Option<i32>) -> View<'a> {

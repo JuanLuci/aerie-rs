@@ -202,6 +202,19 @@ pub struct Snapshot {
     /// middle one is the section's own).
     fluids: Vec<Option<Arc<Fluids>>>,
     envs: Option<Arc<Envs>>,
+    /// The column's biome colours.
+    tints: Option<Arc<Vec<u32>>>,
+}
+
+/// A tint with `share` percent of it the biome's colour.
+fn biome_mix(tint: [u8; 3], biome: Option<[u8; 3]>, share: u8) -> [u8; 3] {
+    match biome {
+        Some(b) if share > 0 => std::array::from_fn(|c| {
+            let s = share as f32 / 100.0;
+            (tint[c] as f32 + (b[c] as f32 - tint[c] as f32) * s).round() as u8
+        }),
+        _ => tint,
+    }
 }
 
 /// The ids of a section of air that holds fluids.
@@ -241,6 +254,7 @@ impl Snapshot {
             around,
             fluids,
             envs: s.envs.clone(),
+            tints: world.tints.get(&(key.0, key.2)).cloned(),
         })
     }
 
@@ -295,6 +309,11 @@ impl Snapshot {
                     let rot = self.rotations.as_ref().map_or(0, |r| r[i]) % 64;
                     let (wx, wy, wz) = (ox + x, oy + y, oz + z);
                     let h = hash(wx, wy, wz);
+                    let biome = self
+                        .tints
+                        .as_ref()
+                        .and_then(|t| t.get((z * SIZE + x) as usize))
+                        .map(|c| crate::world::rgb(*c));
                     if !bi.cube.is_empty() {
                         self.cube(
                             &mut b,
@@ -304,6 +323,7 @@ impl Snapshot {
                             [wx, wy, wz],
                             rot,
                             h,
+                            biome,
                             &kind,
                             &solid,
                         );
@@ -342,7 +362,8 @@ impl Snapshot {
                             // Small things (grass, flowers) are details drawn only
                             // near; leaves, which hide their own kind, are not.
                             b.detail_ok = !bi.hides_own;
-                            model(&mut b, m, [wx, wy, wz], rot, h, &covers);
+                            let tint = biome_mix(m.tint, biome, bi.biome[2]);
+                            model(&mut b, m, tint, [wx, wy, wz], rot, h, &covers);
                         }
                     }
                 }
@@ -363,6 +384,7 @@ impl Snapshot {
         w: [i32; 3],
         rot: u16,
         h: u32,
+        biome: Option<[u8; 3]>,
         kind: &impl Fn(Option<u16>) -> Option<Kind>,
         solid: &impl Fn(i32, i32, i32) -> bool,
     ) {
@@ -383,7 +405,7 @@ impl Snapshot {
             if hidden {
                 continue;
             }
-            let t = bi.tint[f];
+            let t = biome_mix(bi.tint[f], biome, bi.biome[f]);
             let shade = shade_of(Vec3::new(n[0] as f32, n[1] as f32, n[2] as f32));
             let tile = look.tiles[f];
             let mut pos = [[0.0f32; 3]; 4];
@@ -523,6 +545,7 @@ fn holds(faces: &[Rect2], r: &Rect2) -> bool {
 fn model(
     b: &mut Builder,
     m: &ModelLook,
+    tint: [u8; 3],
     w: [i32; 3],
     rot: u16,
     h: u32,
@@ -542,7 +565,7 @@ fn model(
     // Models stand on the middle of the cell's bottom and turn about its centre.
     let pivot = Vec3::new(0.0, 0.5, 0.0);
     let at = Vec3::new(w[0] as f32 + 0.5, w[1] as f32, w[2] as f32 + 0.5);
-    let t = m.tint;
+    let t = tint;
     let random = random_turn(m, h) != Quat::IDENTITY;
     // Models turned at random are the small things (grass, flowers, pebbles).
     b.in_detail = random && b.detail_ok;
@@ -685,6 +708,7 @@ mod tests {
                 tiles: [[0, 0]; FACES],
             }],
             tint: [[255; 3]; FACES],
+            biome: [0; FACES],
             model: None,
             hides_own: false,
         }

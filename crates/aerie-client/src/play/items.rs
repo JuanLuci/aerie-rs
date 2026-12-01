@@ -24,6 +24,13 @@ pub struct ItemType {
     pub resources: Vec<(String, i32)>,
     /// Its tags (recipes that take any item with a tag).
     pub tags: Vec<i32>,
+    /// The gather types its tool specs name (`Tool.Specs`).
+    pub gathers: Vec<String>,
+    pub weapon: bool,
+    /// `InteractionConfig.DisplayOutlines` (true when it has no config).
+    pub outlines: bool,
+    /// `InteractionConfig.UseDistance`, by game mode.
+    pub use_distance: Option<Vec<(proto::GameMode, f32)>>,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -101,6 +108,21 @@ impl Items {
                         .filter_map(|r| Some((r.id.clone()?, r.quantity)))
                         .collect(),
                     tags: it.tag_indexes.clone().unwrap_or_default(),
+                    gathers: it
+                        .tool
+                        .iter()
+                        .flat_map(|t| t.specs.iter().flatten())
+                        .filter_map(|s| s.gather_type.clone())
+                        .collect(),
+                    weapon: it.weapon.is_some(),
+                    outlines: it
+                        .interaction_config
+                        .as_ref()
+                        .is_none_or(|c| c.display_outlines),
+                    use_distance: it
+                        .interaction_config
+                        .as_ref()
+                        .and_then(|c| c.use_distance.clone()),
                 },
             );
         }

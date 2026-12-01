@@ -196,6 +196,7 @@ impl Session {
                     Err(e) => log::warn!("section {},{},{}: {e}", c.x, c.y, c.z),
                 },
                 Event::UnloadColumn { x, z } => {
+                    self.world.tints.remove(&(x, z));
                     let gone = self.world.remove_where(|k| k.0 == x && k.2 == z);
                     self.forget(gone);
                 }
@@ -203,7 +204,24 @@ impl Session {
                     let gone = self.world.remove_where(|k| *k == (x, y, z));
                     self.forget(gone);
                 }
+                Event::Column { x, z, tints } => {
+                    self.world.tints.insert((x, z), Arc::new(tints));
+                    // Sections already here take the column's colours.
+                    let here: Vec<_> = self
+                        .world
+                        .sections
+                        .keys()
+                        .filter(|k| k.0 == x && k.2 == z)
+                        .copied()
+                        .collect();
+                    for k in here {
+                        self.dirty.add(k);
+                    }
+                }
                 Event::Unload { sections, columns } => {
+                    for c in &columns {
+                        self.world.tints.remove(c);
+                    }
                     let sections: std::collections::HashSet<_> = sections.into_iter().collect();
                     let columns: std::collections::HashSet<_> = columns.into_iter().collect();
                     let gone = self
@@ -213,14 +231,13 @@ impl Session {
                     self.drop_far(gone);
                 }
                 Event::Clear => {
+                    self.world.tints.clear();
                     let gone = self.world.remove_where(|_| true);
                     self.forget(gone);
                 }
                 Event::SetBlock(b) => {
                     log::debug!("block {},{},{} is now {}", b.x, b.y, b.z, b.block_id);
-                    self.play
-                        .predict
-                        .server_set([b.x, b.y, b.z], b.block_id as u16);
+                    self.play.predict.server_set([b.x, b.y, b.z]);
                     let (filler, rot) = (b.filler as u16 & 0x7fff, b.rotation as u16 & 63);
                     if let Some(k) =
                         self.world
@@ -237,9 +254,7 @@ impl Session {
                         let (x, z, y) = (i & 31, (i >> 5) & 31, i >> 10);
                         let at = (b.x * 32 + x, b.y * 32 + y, b.z * 32 + z);
                         let (filler, rot) = (c.filler as u16 & 0x7fff, c.rotation as u16 & 63);
-                        self.play
-                            .predict
-                            .server_set([at.0, at.1, at.2], c.block_id as u16);
+                        self.play.predict.server_set([at.0, at.1, at.2]);
                         if let Some(k) =
                             self.world
                                 .set_cell(at.0, at.1, at.2, c.block_id as u16, filler, rot)
@@ -340,6 +355,17 @@ impl Session {
                     } else if self.follow_spawn && !self.controls.moved {
                         self.controls.pos = [p[0], p[1] + EYE_HEIGHT, p[2]];
                     }
+                }
+                Event::Fx(crate::particles::Incoming::SpawnBlock(m)) => {
+                    // A block's effect (a break, a placement): its colour
+                    // from the block and the biome where it is.
+                    let at = m.position.as_ref().map_or(glam::Vec3::ZERO, |p| {
+                        glam::Vec3::new(p.x as f32, p.y as f32, p.z as f32)
+                    });
+                    let block = m.block_id as u16;
+                    let tint = self.particle_tint(block, at);
+                    self.particles
+                        .block_event(block, m.particle_type.0 as usize, at, tint);
                 }
                 Event::Fx(m) => self.particles.packet(m),
                 Event::Packet(id, p) => self.play.packet(id, &p),
@@ -446,15 +472,6 @@ impl Session {
             if loaded {
                 self.info = Arc::new(self.blocks.info.clone());
                 self.atlas_changed = true;
-                for (_, s) in &snaps {
-                    for &id in s.ids() {
-                        if !self.particles.dust.contains_key(&id) {
-                            if let Some(c) = self.blocks.dust(id) {
-                                self.particles.dust.insert(id, c);
-                            }
-                        }
-                    }
-                }
             }
             for (k, snap) in snaps {
                 self.next_gen += 1;
@@ -518,15 +535,27 @@ impl Session {
             }
             // What the player did that shows: hits, steps, landings.
             use crate::particles::event::{HIT, RUN, SPRINT};
-            for (block, ev, at) in self.play.fx.drain(..) {
+            let fx: Vec<_> = self.play.fx.drain(..).collect();
+            for (block, ev, at) in fx {
+                let tint = self.particle_tint(block, at);
                 if ev == HIT {
-                    self.particles.block_hit(block, at);
+                    self.particles.block_hit(block, at, tint);
                     continue;
                 }
                 // A set without a sprint effect may have one for running.
-                if !self.particles.block_event(block, ev, at) && ev == SPRINT {
-                    self.particles.block_event(block, RUN, at);
+                if !self.particles.block_event(block, ev, at, tint) && ev == SPRINT {
+                    self.particles.block_event(block, RUN, at, tint);
                 }
+            }
+            // Blows the server reports (anyone's): their hit effect.
+            let seen: Vec<_> = self.play.damage_hits.drain(..).collect();
+            for [x, y, z] in seen {
+                let Some(block) = self.world.block(x, y, z).filter(|b| *b != 0) else {
+                    continue;
+                };
+                let at = glam::Vec3::new(x as f32 + 0.5, y as f32 + 0.5, z as f32 + 0.5);
+                let tint = self.particle_tint(block, at);
+                self.particles.block_hit_seen(block, at, tint);
             }
         }
         let (world, play) = (&self.world, &self.play);
@@ -553,28 +582,30 @@ impl Session {
         ui
     }
 
+    /// The colour a block's particles take at `at` when the biome sets it
+    /// (a block tinted by its biome on top): its top tint moved toward the
+    /// biome's colour by its biome share, times its `ParticleColor` when
+    /// the share is not whole. `None`: the particles' own rule (the
+    /// block's `ParticleColor`, else the set's colour).
+    fn particle_tint(&self, block: u16, at: glam::Vec3) -> Option<[f32; 3]> {
+        let info = self.blocks.info.get(&block)?;
+        crate::particles::Particles::biome_tint(
+            info.tint[2],
+            info.biome[2],
+            self.world.biome(at.x.floor() as i32, at.z.floor() as i32),
+            self.particles.lib.blocks.get(&block).and_then(|b| b.1),
+        )
+    }
+
     /// The outline of the block aimed at, as strips in the world.
     fn outline_strips(&self) -> Vec<crate::mesh::Vertex> {
         if !self.playing || self.play.wants_pointer() || crate::play::hud_hidden() {
             return Vec::new();
         }
-        let Some(t) = self.play.target else {
+        let Some((cell, boxes)) = &self.play.target_boxes else {
             return Vec::new();
         };
-        let boxes = if self.play.target_boxes.is_empty() {
-            let [x, y, z] = t.cell.map(|v| v as f32);
-            vec![[x, y, z, x + 1.0, y + 1.0, z + 1.0]]
-        } else {
-            self.play.target_boxes.clone()
-        };
-        let h = self.view_px.1;
-        crate::play::outline::strips(
-            &boxes,
-            self.controls.eye(),
-            (h / 400.0).max(1.8),
-            h,
-            crate::play::fov_y().to_radians(),
-        )
+        crate::play::outline::outline(boxes, *cell, self.controls.eye())
     }
 
     /// The quads of the cracks on damaged blocks near the camera.
@@ -599,6 +630,9 @@ impl Session {
             let id = self.world.block(x, y, z).unwrap_or(0);
             if id == 0 {
                 gone.push(cell);
+                continue;
+            }
+            if self.play.cracks.uncracked(id) {
                 continue;
             }
             let Some(path) = self.play.cracks.stage(id, health).map(str::to_owned) else {
@@ -649,9 +683,9 @@ impl Session {
             r.set_mesh(&g.device, k, m.as_ref());
         }
         // The cracks on the blocks being broken.
-        let mut decals = self.crack_quads();
-        decals.extend(self.outline_strips());
-        r.set_decals(&g.device, &decals);
+        let cracks = self.crack_quads();
+        r.set_decals(&g.device, &cracks);
+        r.set_outline(&g.device, &self.outline_strips());
         if self.atlas_changed {
             // A crack stage went into the atlas: up again next frame.
             self.blocks.build_atlas();

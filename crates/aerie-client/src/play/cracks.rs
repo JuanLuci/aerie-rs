@@ -16,6 +16,9 @@ pub struct Cracks {
     decals: HashMap<String, Vec<String>>,
     /// The decal of each block type.
     block_decal: HashMap<u16, String>,
+    /// Block types drawn like a fluid (an ice, water, lava or slime
+    /// shader effect): no cracks on them.
+    fluidish: std::collections::HashSet<u16>,
     /// Damaged blocks: the health left (0..1).
     pub health: HashMap<[i32; 3], f32>,
 }
@@ -27,6 +30,19 @@ impl Cracks {
         }
         for (id, d) in &m.block_breaking_decals {
             self.decals.insert(id.clone(), d.stage_textures.clone());
+        }
+    }
+
+    /// Whether a block type gets no cracks.
+    pub fn uncracked(&self, block: u16) -> bool {
+        self.fluidish.contains(&block)
+    }
+
+    pub fn set_fluidish(&mut self, block: u16, yes: bool) {
+        if yes {
+            self.fluidish.insert(block);
+        } else {
+            self.fluidish.remove(&block);
         }
     }
 
@@ -42,7 +58,7 @@ impl Cracks {
     }
 
     fn set(&mut self, at: [i32; 3], health: f32) {
-        if health >= 0.999 || health <= 0.0 {
+        if health >= 1.0 || health <= 0.0 {
             self.health.remove(&at);
         } else {
             self.health.insert(at, health);
@@ -69,15 +85,20 @@ impl Cracks {
         let decal = self.block_decal.get(&id).map(String::as_str);
         let stages = decal
             .and_then(|d| self.decals.get(d))
-            .or_else(|| self.decals.get("Generic"))
+            .or_else(|| self.decals.get("Unknown"))
             .or_else(|| self.decals.values().next())?;
-        if stages.is_empty() {
-            return None;
-        }
-        let n = stages.len();
-        let i = (((1.0 - health.clamp(0.0, 1.0)) * n as f32) as usize).min(n - 1);
-        Some(&stages[i])
+        Some(&stages[stage(stages.len(), health)?])
     }
+}
+
+/// Which of `n` stages shows for `health` left (spec client-02): none
+/// while whole, else `n - 1 - floor(n * health)`, within the stages.
+pub fn stage(n: usize, health: f32) -> Option<usize> {
+    if n == 0 || health >= 1.0 {
+        return None;
+    }
+    let k = (n as f32 * health).floor() as i64;
+    Some((n as i64 - 1 - k).clamp(0, n as i64 - 1) as usize)
 }
 
 /// The faces of `bx` (world min x, y, z, max x, y, z) pushed out a hair,
