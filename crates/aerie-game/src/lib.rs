@@ -9,6 +9,7 @@
 //! Windowing, the GPU device, networking and menus stay in the client
 //! shell, which drives a [`GameSession`] once per displayed frame.
 
+pub mod anim;
 pub mod interaction;
 pub mod markup;
 pub mod modules;
