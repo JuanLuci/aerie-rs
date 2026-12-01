@@ -293,12 +293,16 @@ struct GpuMesh {
     vb: wgpu::Buffer,
     ib: wgpu::Buffer,
     count: u32,
+    /// The first `opaque` indices are drawn without the alpha test.
+    opaque: u32,
     center: Vec3,
 }
 
 /// What it takes to draw the world into a colour target of one format.
 pub struct Renderer {
     pipeline: wgpu::RenderPipeline,
+    /// The same with the alpha test, for faces with transparent parts.
+    cutout_pipeline: wgpu::RenderPipeline,
     ui_pipeline: wgpu::RenderPipeline,
     /// The UI atlas: its texture, the group it is bound in and the version
     /// of the pixels that went up.
@@ -511,42 +515,63 @@ impl Renderer {
             ],
         });
         let attrs = wgpu::vertex_attr_array![
-            0 => Float32x3, 1 => Float32x2, 2 => Uint32, 3 => Unorm8x4
+            0 => Float32x3, 1 => Float32x2, 2 => Unorm8x4
         ];
-        let pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-            label: Some("terrain"),
-            layout: Some(&pl),
-            vertex: wgpu::VertexState {
-                module: &module,
-                entry_point: Some("vs_main"),
-                compilation_options: Default::default(),
-                buffers: &[Some(wgpu::VertexBufferLayout {
-                    array_stride: std::mem::size_of::<Vertex>() as u64,
-                    step_mode: wgpu::VertexStepMode::Vertex,
-                    attributes: &attrs,
-                })],
+        // Cutouts are drawn from both sides (plants, leaves, model faces).
+        // and pulled a little toward the eye, so a flat plant lying on the
+        // ground (moss, petals) does not flicker against it.
+        let terrain = |label, fs, cull_mode, bias| {
+            device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+                label: Some(label),
+                layout: Some(&pl),
+                vertex: wgpu::VertexState {
+                    module: &module,
+                    entry_point: Some("vs_main"),
+                    compilation_options: Default::default(),
+                    buffers: &[Some(wgpu::VertexBufferLayout {
+                        array_stride: std::mem::size_of::<Vertex>() as u64,
+                        step_mode: wgpu::VertexStepMode::Vertex,
+                        attributes: &attrs,
+                    })],
+                },
+                primitive: wgpu::PrimitiveState {
+                    cull_mode,
+                    ..Default::default()
+                },
+                depth_stencil: Some(wgpu::DepthStencilState {
+                    format: DEPTH_FORMAT,
+                    depth_write_enabled: Some(true),
+                    depth_compare: Some(wgpu::CompareFunction::Less),
+                    stencil: Default::default(),
+                    bias,
+                }),
+                multisample: Default::default(),
+                fragment: Some(wgpu::FragmentState {
+                    module: &module,
+                    entry_point: Some(fs),
+                    compilation_options: Default::default(),
+                    targets: &[Some(format.into())],
+                }),
+                multiview_mask: None,
+                cache: None,
+            })
+        };
+        let pipeline = terrain(
+            "terrain",
+            "fs_opaque",
+            Some(wgpu::Face::Back),
+            wgpu::DepthBiasState::default(),
+        );
+        let cutout_pipeline = terrain(
+            "terrain cutout",
+            "fs_cutout",
+            None,
+            wgpu::DepthBiasState {
+                constant: -2,
+                slope_scale: -1.0,
+                clamp: 0.0,
             },
-            primitive: wgpu::PrimitiveState {
-                cull_mode: Some(wgpu::Face::Back),
-                ..Default::default()
-            },
-            depth_stencil: Some(wgpu::DepthStencilState {
-                format: DEPTH_FORMAT,
-                depth_write_enabled: Some(true),
-                depth_compare: Some(wgpu::CompareFunction::Less),
-                stencil: Default::default(),
-                bias: Default::default(),
-            }),
-            multisample: Default::default(),
-            fragment: Some(wgpu::FragmentState {
-                module: &module,
-                entry_point: Some("fs_main"),
-                compilation_options: Default::default(),
-                targets: &[Some(format.into())],
-            }),
-            multiview_mask: None,
-            cache: None,
-        });
+        );
         let ui_attrs = wgpu::vertex_attr_array![0 => Float32x2, 1 => Float32x2, 2 => Float32x4];
         let ui_pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
             label: Some("controls"),
@@ -636,6 +661,7 @@ impl Renderer {
         });
         Self {
             pipeline,
+            cutout_pipeline,
             ui_pipeline,
             ui_tex,
             ui_bind,
@@ -688,6 +714,17 @@ impl Renderer {
         } else {
             vec![px.to_vec()]
         };
+        self.set_atlas_levels(device, _queue, &levels, dims);
+    }
+
+    /// Uploads the block textures with their mip levels made already.
+    pub fn set_atlas_levels(
+        &mut self,
+        device: &wgpu::Device,
+        _queue: &wgpu::Queue,
+        levels: &[Vec<u8>],
+        dims: (u32, u32),
+    ) {
         let tex = device.create_texture(&wgpu::TextureDescriptor {
             label: Some("atlas"),
             size: wgpu::Extent3d {
@@ -769,6 +806,7 @@ impl Renderer {
                 vb,
                 ib,
                 count: m.indices.len() as u32,
+                opaque: m.opaque,
                 center,
             },
         );
@@ -989,16 +1027,26 @@ impl Renderer {
                 pass.set_bind_group(0, bind, &[]);
             }
             if atlas_ready {
+                // A section's bounding sphere: 16 * sqrt(3), and a little for
+                // models that reach past its edge.
+                let seen: Vec<&GpuMesh> = self
+                    .meshes
+                    .values()
+                    .filter(|m| !planes.iter().any(|p| p.dot(m.center.extend(1.0)) < -30.0))
+                    .collect();
+                self.drawn = seen.len();
+                // Opaque faces first, so the cutouts behind them are not shaded.
                 pass.set_pipeline(&self.pipeline);
-                for m in self.meshes.values() {
-                    // A section's bounding sphere: 16 * sqrt(3).
-                    if planes.iter().any(|p| p.dot(m.center.extend(1.0)) < -28.0) {
-                        continue;
-                    }
+                for m in seen.iter().filter(|m| m.opaque > 0) {
                     pass.set_vertex_buffer(0, m.vb.slice(..));
                     pass.set_index_buffer(m.ib.slice(..), wgpu::IndexFormat::Uint32);
-                    pass.draw_indexed(0..m.count, 0, 0..1);
-                    self.drawn += 1;
+                    pass.draw_indexed(0..m.opaque, 0, 0..1);
+                }
+                pass.set_pipeline(&self.cutout_pipeline);
+                for m in seen.iter().filter(|m| m.count > m.opaque) {
+                    pass.set_vertex_buffer(0, m.vb.slice(..));
+                    pass.set_index_buffer(m.ib.slice(..), wgpu::IndexFormat::Uint32);
+                    pass.draw_indexed(m.opaque..m.count, 0, 0..1);
                 }
             }
             // The controls and the menus, with or without terrain under them (at full

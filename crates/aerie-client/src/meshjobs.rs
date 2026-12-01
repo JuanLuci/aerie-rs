@@ -65,6 +65,12 @@ impl Source for Queue {
         let mesh =
             std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| job.snap.build(&job.info)))
                 .unwrap_or(None);
+        if stats_wanted() {
+            let (v, q, o) = mesh.as_ref().map_or((0, 0, 0), |m| {
+                (m.vertices.len(), m.indices.len() / 6, m.opaque as usize / 6)
+            });
+            eprintln!("mesh {:?}: {q} quads ({o} opaque), {v} vertices", key);
+        }
         self.done
             .lock()
             .unwrap_or_else(|e| e.into_inner())
@@ -72,6 +78,12 @@ impl Source for Queue {
         self.pending.fetch_sub(1, Ordering::SeqCst);
         true
     }
+}
+
+/// `AERIE_MESH_STATS=1`: print each section's mesh size as it is built.
+fn stats_wanted() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("AERIE_MESH_STATS").is_some_and(|v| v != "0"))
 }
 
 /// The session's meshing queue, registered with the process's pool.
@@ -130,7 +142,7 @@ impl MeshJobs {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::blocks::{Blocks, FACES, Kind};
+    use crate::blocks::{Blocks, CubeLook, FACES, Kind};
     use crate::world::{Section, VOLUME, World, index};
 
     #[test]
@@ -140,8 +152,13 @@ mod tests {
             1,
             BlockInfo {
                 kind: Kind::Solid,
-                tiles: [3; FACES],
+                cube: vec![CubeLook {
+                    weight: 1.0,
+                    tiles: [[3, 0]; FACES],
+                }],
                 tint: [[200, 150, 100]; FACES],
+                model: None,
+                hides_own: false,
             },
         );
         // A 3x1x3 patch of sections with a pseudo-random fill.
@@ -160,12 +177,8 @@ mod tests {
                         }
                     }
                 }
-                w.sections.insert(
-                    (sx, 0, sz),
-                    Section {
-                        blocks: Some(Arc::new(ids)),
-                    },
-                );
+                w.sections
+                    .insert((sx, 0, sz), Section::of(Some(Arc::new(ids))));
             }
         }
         let jobs = MeshJobs::new();
