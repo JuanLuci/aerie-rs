@@ -23,6 +23,7 @@ mod hit;
 mod hurt;
 mod npc_chains;
 mod npcs;
+mod persist;
 mod projectiles;
 mod spawns;
 mod tier;
@@ -623,6 +624,9 @@ struct Inner {
     npc_sends: Vec<(i32, Packet)>,
     /// World spawning's counts and jobs (spec 42).
     spawner: spawns::Spawner,
+    /// Creatures out of the world with their section or column, and the
+    /// columns' saved creatures (spec 46).
+    kept: persist::Kept,
     /// Time since breathing and the void were last looked at (spec 39).
     environment_clock: f32,
     /// Beds claimed as respawn points, by block, with their owner (spec 39).
@@ -2328,6 +2332,7 @@ impl Hub {
         }
         self.save_states(&mut g);
         self.save_fluids(&mut g, &ground);
+        self.save_creatures(&mut g, true);
     }
 
     /// The players as the list shows them, in join order.
@@ -5090,6 +5095,12 @@ impl Hub {
         {
             let mut g = self.inner.lock().unwrap();
             self.load_fluids(&mut g, &dir);
+        }
+        if let Ok(text) = std::fs::read_to_string(dir.join("creatures.txt")) {
+            let mut g = self.inner.lock().unwrap();
+            g.kept.load(&text);
+            let (n, columns) = g.kept.counts();
+            info!("{n} creatures saved in {columns} columns");
         }
         self.save = Some(file);
         Ok(self)
@@ -8815,6 +8826,7 @@ impl Hub {
             if g.tick % 150 == 0 {
                 hub.save_states(g);
                 hub.save_fluids(g, ground);
+                hub.save_creatures(g, false);
             }
         });
         self.death_drops();
@@ -9586,6 +9598,7 @@ impl Hub {
             }
             g.flights.insert(fid, f);
         }
+        self.persist_step(g, ground, dt);
         self.spawns_step(g, ground, dt);
         self.npcs_step(g, ground, dt, &mut updates);
         out.to.extend(std::mem::take(&mut g.npc_sends));

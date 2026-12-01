@@ -32,6 +32,48 @@ fn facing(w: &[&str]) -> Option<Facing> {
     }
 }
 
+/// An effect as a save keeps it, on one line (also used for creatures,
+/// spec 46). Names and icons hold no spaces; the icon is last.
+pub fn effect_text(e: &SavedEffect) -> String {
+    format!(
+        "{} {} {} {} {} {} {} {} {}",
+        e.name,
+        e.initial,
+        e.remaining,
+        e.since_cycle,
+        e.cycled as u8,
+        e.infinite as u8,
+        e.debuff as u8,
+        e.invulnerable as u8,
+        e.icon
+            .as_deref()
+            .map_or("-", |i| if i.is_empty() { "." } else { i }),
+    )
+}
+
+/// The words of `effect_text`.
+pub fn parse_effect(w: &[&str]) -> Option<SavedEffect> {
+    let [name, init, rem, since, cycled, inf, debuff, inv, icon] = w else {
+        return None;
+    };
+    let f = |s: &str| s.parse::<f32>().ok();
+    Some(SavedEffect {
+        name: (*name).to_owned(),
+        initial: f(init)?,
+        remaining: f(rem)?,
+        since_cycle: f(since)?,
+        cycled: *cycled == "1",
+        infinite: *inf == "1",
+        debuff: *debuff == "1",
+        icon: match *icon {
+            "-" => None,
+            "." => Some(String::new()),
+            i => Some(i.to_owned()),
+        },
+        invulnerable: *inv == "1",
+    })
+}
+
 impl PlayerData {
     pub fn text(&self) -> String {
         let mut t = String::new();
@@ -51,21 +93,7 @@ impl PlayerData {
             t.push_str(&format!("position {x} {y} {z}\n"));
         }
         for e in &self.effects {
-            // Names and icons hold no spaces; the icon is last and optional.
-            t.push_str(&format!(
-                "effect {} {} {} {} {} {} {} {} {}\n",
-                e.name,
-                e.initial,
-                e.remaining,
-                e.since_cycle,
-                e.cycled as u8,
-                e.infinite as u8,
-                e.debuff as u8,
-                e.invulnerable as u8,
-                e.icon
-                    .as_deref()
-                    .map_or("-", |i| if i.is_empty() { "." } else { i }),
-            ));
+            t.push_str(&format!("effect {}\n", effect_text(e)));
         }
         for p in &self.respawn_points {
             t.push_str(&p.line());
@@ -87,40 +115,7 @@ impl PlayerData {
                         d.position = Some([x, y, z]);
                     }
                 }
-                [
-                    "effect",
-                    name,
-                    init,
-                    rem,
-                    since,
-                    cycled,
-                    inf,
-                    debuff,
-                    inv,
-                    icon,
-                ] => {
-                    let f = |s: &str| s.parse::<f32>().ok();
-                    let (Some(initial), Some(remaining), Some(since_cycle)) =
-                        (f(init), f(rem), f(since))
-                    else {
-                        continue;
-                    };
-                    d.effects.push(SavedEffect {
-                        name: (*name).to_owned(),
-                        initial,
-                        remaining,
-                        since_cycle,
-                        cycled: *cycled == "1",
-                        infinite: *inf == "1",
-                        debuff: *debuff == "1",
-                        icon: match *icon {
-                            "-" => None,
-                            "." => Some(String::new()),
-                            i => Some(i.to_owned()),
-                        },
-                        invulnerable: *inv == "1",
-                    });
-                }
+                ["effect", rest @ ..] => d.effects.extend(parse_effect(rest)),
                 ["respawn", ..] => d.respawn_points.extend(crate::respawn::Point::parse(l)),
                 _ => {}
             }

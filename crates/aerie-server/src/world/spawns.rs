@@ -23,15 +23,16 @@ pub(super) struct Chunk {
 }
 
 /// A creature the world placed, as the counts know it.
-struct Tracked {
-    env: i32,
+#[derive(Clone, Debug)]
+pub(super) struct Tracked {
+    pub(super) env: i32,
     /// Its role as the rule names it (lower case).
-    role: String,
-    rule: usize,
+    pub(super) role: String,
+    pub(super) rule: usize,
     /// Seconds to its next despawn check.
-    check: f32,
+    pub(super) check: f32,
     /// The chunk it was last in.
-    chunk: (i32, i32),
+    pub(super) chunk: (i32, i32),
 }
 
 /// A job: one creature (and its flock) of one role in one chunk.
@@ -63,7 +64,7 @@ pub(super) struct Spawner {
     envs: BTreeMap<i32, sp::Env>,
     chunks: HashMap<(i32, i32), Chunk>,
     /// Creatures counted per chunk and environment (spread over nearby
-    /// chunks), kept while the chunk is loaded.
+    /// chunks), kept while the chunk is loaded and saved with it (spec 46).
     spawned: HashMap<(i32, i32), HashMap<i32, f64>>,
     jobs: Vec<Job>,
     tracked: HashMap<i32, Tracked>,
@@ -520,12 +521,6 @@ impl Hub {
                 ))
             })
             .collect();
-        let loaded = |c: (i32, i32)| {
-            players.iter().any(|&(x, z, r, _)| {
-                let (dx, dz) = (c.0 - x, c.1 - z);
-                dx * dx + dz * dz <= r * r
-            })
-        };
         // The hot chunks are looked at again when a player changes chunk,
         // and every ten ticks (terrain being made becomes hot).
         s.since_hot += 1;
@@ -563,11 +558,10 @@ impl Hub {
             for c in new {
                 self.start_chunk(&mut s, seed, c, moon);
             }
-            s.spawned.retain(|c, _| loaded(*c));
             s.recalculate_world();
         }
-        // Creatures that went (killed, removed), and those whose chunk is
-        // no longer loaded (they go with it).
+        // Creatures that went (killed, removed). Those that leave with
+        // their chunk are taken off before (`spawn_unload`, spec 46).
         let ids: Vec<i32> = s.tracked.keys().copied().collect();
         for id in ids {
             match g.npcs.get(&id) {
@@ -581,12 +575,7 @@ impl Hub {
                         (c.position[0].floor() as i32) >> 5,
                         (c.position[2].floor() as i32) >> 5,
                     );
-                    if !loaded(chunk) {
-                        let t = s.tracked.remove(&id).unwrap();
-                        s.untrack(t.env, &t.role, 1);
-                        self.remove_npc(g, id);
-                        tracing::debug!("world spawning: {} unloaded with its chunk", t.role);
-                    } else if let Some(t) = s.tracked.get_mut(&id) {
+                    if let Some(t) = s.tracked.get_mut(&id) {
                         t.chunk = chunk;
                     }
                 }
@@ -1252,6 +1241,54 @@ impl Hub {
                 },
             );
         }
+    }
+
+    /// A placed creature leaves the world with its chunk (frozen or
+    /// unloaded, spec 46): it stops counting for its environment and role;
+    /// what the chunks hold stays. Its spawn reference, if it has one.
+    pub(super) fn spawn_unload(&self, g: &mut Inner, id: i32) -> Option<Tracked> {
+        let t = g.spawner.tracked.remove(&id)?;
+        g.spawner.untrack(t.env, &t.role, 1);
+        Some(t)
+    }
+
+    /// A placed creature comes back with its chunk, under a new id: it
+    /// counts for its environment and role again (the chunks' counts came
+    /// back with them).
+    pub(super) fn spawn_load(&self, g: &mut Inner, id: i32, t: Tracked) {
+        let s = &mut g.spawner;
+        let moon = s.moon.unwrap_or(0);
+        s.track(&self.spawn_book, t.env, &t.role, 1, moon);
+        s.tracked.insert(id, t);
+    }
+
+    /// A creature's spawn reference, while it is in the world.
+    pub(super) fn spawn_ref(g: &Inner, id: i32) -> Option<&Tracked> {
+        g.spawner.tracked.get(&id)
+    }
+
+    /// The creatures counted against a chunk, by environment.
+    pub(super) fn spawn_counts(g: &Inner, c: (i32, i32)) -> Option<&HashMap<i32, f64>> {
+        g.spawner.spawned.get(&c)
+    }
+
+    /// A chunk is unloaded: its counts leave memory (they are saved with
+    /// it).
+    pub(super) fn spawn_counts_take(g: &mut Inner, c: (i32, i32)) -> Option<HashMap<i32, f64>> {
+        g.spawner.spawned.remove(&c)
+    }
+
+    /// A chunk's saved counts come back with it.
+    pub(super) fn spawn_counts_put(g: &mut Inner, c: (i32, i32), counts: HashMap<i32, f64>) {
+        let m = g.spawner.spawned.entry(c).or_default();
+        for (env, n) in counts {
+            *m.entry(env).or_insert(0.0) += n;
+        }
+    }
+
+    /// The chunks that hold counts.
+    pub(super) fn spawn_count_chunks(g: &Inner) -> Vec<(i32, i32)> {
+        g.spawner.spawned.keys().copied().collect()
     }
 
     /// Takes a creature out of the world (its flock, then the creature;

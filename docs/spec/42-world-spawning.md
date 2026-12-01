@@ -176,7 +176,9 @@ environment (counted > expected × 1.25 + 4) or, with spawning on, when the
 clock is in its rule's despawn ranges. Otherwise it stays: day animals stay
 through the night. The overpopulation check is what clears creatures out
 when players move on, as the expected count drops with the chunks that
-stop being hot. Creatures are saved with their chunk and come back with it.
+stop being hot. Creatures are saved with their chunk and come back with it
+(spec 46): they stop counting for their environment and role while away,
+and the chunks' counts are saved with the chunks.
 
 `/spawning disable` and `/spawning enable` stop and restart new jobs (and
 the despawn ranges). `/spawning stats --environments` writes to the
@@ -210,11 +212,6 @@ randomness. See `docs/differences.md` for what is left.
 
 ## Not done yet
 
-- Creatures are not saved with their chunk: a creature whose chunk is no
-  longer within any player's view radius is removed, and new ones are
-  placed when players come back.
-- Creatures between the hot radius and the view radius keep thinking
-  (the official server freezes them with their chunk).
 - The light test uses the sky only (full above the column's highest
   opaque block, none below) and no block light; no rule that can place
   anything in the build depends on it.
