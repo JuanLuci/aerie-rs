@@ -16,12 +16,14 @@ use crate::messages::Msg;
 
 mod admin;
 mod beds;
+mod chests;
 mod columns;
 mod diagram;
 mod environment;
 mod fluid;
 mod hit;
 mod hurt;
+mod markers;
 mod npc_chains;
 mod npcs;
 mod persist;
@@ -245,10 +247,11 @@ struct ItemsView<'a> {
     book: &'a crate::crafting::Book,
     rules: &'a crate::support::Rules,
     bench: Option<&'a crate::crafting::Bench>,
-    /// An open processing bench: its asset and recipes (spec 16).
+    /// An open processing bench: its asset, recipes and tier (spec 16).
     processing: Option<(
         &'a crate::processing::Config,
         &'a [crate::processing::Recipe],
+        i32,
     )>,
     /// An open container: every slot takes and gives anything.
     container: bool,
@@ -329,7 +332,7 @@ impl inventory::Items for ItemsView<'_> {
                 .copied()
                 .unwrap_or(false);
         }
-        if let Some((cfg, recipes)) = self.processing {
+        if let Some((cfg, recipes, tier)) = self.processing {
             let pi = ProcItems {
                 book: self.book,
                 keys: &HashMap::new(),
@@ -337,11 +340,11 @@ impl inventory::Items for ItemsView<'_> {
             let b = crate::processing::Bench {
                 cfg,
                 recipes,
-                tier: 1,
+                tier,
                 items: &pi,
             };
             let fuel = cfg.fuel.as_ref().map_or(0, Vec::len) as i32;
-            let input = cfg.inputs(1).len() as i32;
+            let input = cfg.inputs(tier).len() as i32;
             return if slot < fuel {
                 b.fuel_takes(slot as usize, item)
             } else if slot < fuel + input {
@@ -363,8 +366,8 @@ impl inventory::Items for ItemsView<'_> {
         self.container || self.processing.is_some() || slot == 0
     }
     fn output_start(&self) -> i32 {
-        self.processing.map_or(0, |(cfg, _)| {
-            cfg.fuel.as_ref().map_or(0, Vec::len) as i32 + cfg.inputs(1).len() as i32
+        self.processing.map_or(0, |(cfg, _, tier)| {
+            cfg.fuel.as_ref().map_or(0, Vec::len) as i32 + cfg.inputs(tier).len() as i32
         })
     }
 }
@@ -438,6 +441,8 @@ pub struct Hub {
     projectiles: crate::projectile::Book,
     /// World spawning's rules (spec 42).
     spawn_book: crate::spawning::Book,
+    /// Spawn markers and suppressions (spec 48).
+    marker_book: crate::markers::Book,
     /// Creatures appear around players on their own (`--no-npc-spawning`
     /// and `/spawning disable` turn it off).
     npc_spawning: std::sync::atomic::AtomicBool,
@@ -466,6 +471,33 @@ enum Audience {
     Own,
     Others,
     All,
+}
+
+/// What stat regeneration asks about a creature.
+struct NpcWho {
+    alive: bool,
+    since_damage: Option<f32>,
+}
+
+impl crate::stats::Who for NpcWho {
+    fn alive(&self) -> bool {
+        self.alive
+    }
+    fn is_player(&self) -> bool {
+        false
+    }
+    fn since_damage(&self) -> Option<f32> {
+        self.since_damage
+    }
+    fn creative(&self) -> bool {
+        false
+    }
+    fn sprinting(&self) -> bool {
+        false
+    }
+    fn gliding(&self) -> bool {
+        false
+    }
 }
 
 /// What stat regeneration asks about a player.
@@ -638,6 +670,8 @@ struct Inner {
     environment_clock: f32,
     /// Beds claimed as respawn points, by block, with their owner (spec 39).
     beds: BTreeMap<Pos, uuid::Uuid>,
+    /// The spawn markers of the chunks read so far (spec 48).
+    spawn_markers: markers::Markers,
     /// Fluids changed from the generated terrain and their changes for
     /// clients (spec 45).
     fluid: fluid::State,
@@ -1673,6 +1707,19 @@ impl Hub {
     /// Stats for one tick (spec 17): regeneration, then each player's
     /// pending updates are set aside for the tick's entity updates.
     fn stats_step(&self, g: &mut Inner, dt: f32) {
+        // Creatures regenerate by the same rules: a creature's health comes
+        // back once it has not been hurt for a while (spec 17).
+        for c in g.npcs.values_mut() {
+            if let Some(s) = c.since_damage.as_mut() {
+                *s += dt;
+            }
+            let who = NpcWho {
+                alive: c.corpse.is_none(),
+                since_damage: c.since_damage,
+            };
+            let invulnerable = c.role.invulnerable || c.effects.invulnerable;
+            c.stats.regenerate(&self.stat_types, &who, dt, invulnerable);
+        }
         for (pid, e) in g.players.iter_mut() {
             let who = StatWho {
                 wielding: self.wielding_of(e),
@@ -2312,6 +2359,16 @@ impl Hub {
     }
 
     /// How many players are in the world.
+    /// Whether a player with this account id is connected.
+    pub fn has_player(&self, uuid: uuid::Uuid) -> bool {
+        self.inner
+            .lock()
+            .unwrap()
+            .players
+            .values()
+            .any(|e| e.uuid == uuid)
+    }
+
     pub fn player_count(&self) -> usize {
         self.inner.lock().unwrap().players.len()
     }
@@ -2340,6 +2397,7 @@ impl Hub {
         self.save_players(&mut g);
         self.save_columns(&mut g);
         self.save_creatures(&mut g, true);
+        self.save_markers(&mut g);
         drop(g);
         // Written now, not by the store's thread: the server is stopping.
         if let Some(store) = &self.store
@@ -2727,17 +2785,24 @@ impl Hub {
         id: i32,
         f: impl FnOnce(&mut Inventory, &ItemsView, &inventory::Preferences, Option<i32>),
     ) {
-        let mut g = self.inner.lock().unwrap();
-        self.inventory_move_in(&mut g, id, f);
+        let throws = {
+            let mut g = self.inner.lock().unwrap();
+            self.inventory_move_in(&mut g, id, f)
+        };
+        for (pid, st) in throws {
+            self.throw_item(pid, st, 1.0);
+        }
     }
 
-    /// [`Hub::inventory_move`] with the world already in hand.
+    /// [`Hub::inventory_move`] with the world already in hand; what the
+    /// player drops (items a diagram window gives back that do not fit).
     fn inventory_move_in(
         &self,
         g: &mut Inner,
         id: i32,
         f: impl FnOnce(&mut Inventory, &ItemsView, &inventory::Preferences, Option<i32>),
-    ) {
+    ) -> Vec<(i32, Stack)> {
+        let mut moved = Outgoing::default();
         let Inner {
             players,
             processing,
@@ -2745,7 +2810,7 @@ impl Hub {
             ..
         } = &mut *g;
         let Some(e) = players.get_mut(&id) else {
-            return;
+            return Vec::new();
         };
         let before = e.inv.clone();
         // An open container's slots.
@@ -2774,7 +2839,7 @@ impl Hub {
             .and_then(|w| Some((w.id, w.block.as_ref()?.1, w.bench.clone())));
         let recipes = proc_at
             .as_ref()
-            .map(|(_, _, b)| self.book.processing_recipes(b, 1))
+            .map(|(_, _, b)| self.book.processing_recipes(b, b.level()))
             .unwrap_or_default();
         // A diagram bench's window: its input slots and the output.
         let diag = e.window.as_ref().and_then(|w| {
@@ -2789,7 +2854,7 @@ impl Hub {
             bench: bench.as_ref(),
             processing: proc_bench
                 .as_ref()
-                .and_then(|b| Some((b.processing.as_ref()?, recipes.as_slice()))),
+                .and_then(|b| Some((b.processing.as_ref()?, recipes.as_slice(), b.level()))),
             container: cont_at.is_some(),
             diagram: diag.as_ref().map(|d| d.2.clone()),
         };
@@ -2839,7 +2904,7 @@ impl Hub {
                 crate::processing::Bench {
                     cfg,
                     recipes: &recipes,
-                    tier: 1,
+                    tier: b.level(),
                     items: &pi,
                 }
                 .update_recipe(st);
@@ -2856,8 +2921,8 @@ impl Hub {
                 && d.input != input
             {
                 d.input = input;
-                // What does not fit back is not dropped here yet (spec 09).
-                self.diagram_changed(e, id, &mut Outgoing::default(), inventory_last);
+                // What does not fit back is dropped (spec 09).
+                self.diagram_changed(e, id, &mut moved, inventory_last);
             }
         } else if let Some(wid) = wid {
             let slots = e.inv.detach(wid).unwrap_or_default();
@@ -2888,6 +2953,7 @@ impl Hub {
                 }
             }
         }
+        moved.throws
     }
 
     /// A move that changes the kind of item in the active hotbar slot does
@@ -3200,7 +3266,8 @@ impl Hub {
                 return Ok(true);
             }
         };
-        let w = {
+        let (w, extra) = {
+            let ground = self.ground.lock().unwrap();
             let mut g = self.inner.lock().unwrap();
             let Some(e) = g.players.get_mut(&id) else {
                 return Ok(true);
@@ -3221,9 +3288,15 @@ impl Hub {
                 w.data.set("inventoryHints", json_ints(&hints));
             }
             self.diagram_open(e, &mut w);
-            e.window = Some(w.clone());
+            e.window = Some(w);
             e.pages.replaced();
-            w
+            // The chests near the bench (spec 09).
+            let extra = self.feed_extra(&mut g, &ground, id).unwrap_or_default();
+            let Some(w) = g.players.get_mut(&id).and_then(|e| e.window.as_mut()) else {
+                return Ok(true);
+            };
+            w.data.set("nearbyChestCount", w.chests.len().to_string());
+            (w.clone(), extra)
         };
         self.sound_2d(id, bench.open_sound)?;
         let page = proto::SetPage {
@@ -3237,7 +3310,7 @@ impl Hub {
             window_data: Some(w.data.text()),
             inventory: w.section(),
             extra_resources: Some(proto::ExtraResources {
-                resources: Some(Vec::new()),
+                resources: Some(extra),
             }),
         };
         self.send(id, packet(self::id::OPEN_WINDOW, &o)?);
@@ -4030,8 +4103,12 @@ impl Hub {
         let Some(cfg) = bench.processing.clone() else {
             return Ok(true);
         };
-        let w = {
+        let mut bench = bench;
+        let (w, extra) = {
+            let ground = self.ground.lock().unwrap();
             let mut g = self.inner.lock().unwrap();
+            let tier = self.bench_level(&g, at);
+            bench.tier = tier;
             let Inner {
                 players,
                 processing,
@@ -4045,8 +4122,8 @@ impl Hub {
             }
             let st = processing
                 .entry(at)
-                .or_insert_with(|| crate::processing::State::new(&cfg, 1));
-            let recipes = self.book.processing_recipes(&bench, 1);
+                .or_insert_with(|| crate::processing::State::new(&cfg, tier));
+            let recipes = self.book.processing_recipes(&bench, tier);
             let pi = ProcItems {
                 book: &self.book,
                 keys: &self.keys_by_id,
@@ -4054,7 +4131,7 @@ impl Hub {
             let progress = crate::processing::Bench {
                 cfg: &cfg,
                 recipes: &recipes,
-                tier: 1,
+                tier,
                 items: &pi,
             }
             .progress(st);
@@ -4072,9 +4149,15 @@ impl Hub {
                 "processingFuelSlots",
                 crate::processing::mask(&st.processing_fuel_slots).to_string(),
             );
-            e.window = Some(w.clone());
+            e.window = Some(w);
             e.pages.replaced();
-            w
+            // The chests near the bench (spec 09).
+            let extra = self.feed_extra(&mut g, &ground, id).unwrap_or_default();
+            let Some(w) = g.players.get_mut(&id).and_then(|e| e.window.as_mut()) else {
+                return Ok(true);
+            };
+            w.data.set("nearbyChestCount", w.chests.len().to_string());
+            (w.clone(), extra)
         };
         let page = proto::SetPage {
             page: proto::Page::BENCH,
@@ -4087,7 +4170,7 @@ impl Hub {
             window_data: Some(w.data.text()),
             inventory: w.section(),
             extra_resources: Some(proto::ExtraResources {
-                resources: Some(Vec::new()),
+                resources: Some(extra),
             }),
         };
         self.send(id, packet(self::id::OPEN_WINDOW, &o)?);
@@ -4156,7 +4239,7 @@ impl Hub {
                 .and_then(|k| self.book.bench(k))
                 .and_then(|b| b.processing.as_ref())
             {
-                let mut st = crate::processing::State::new(cfg, 1);
+                let mut st = crate::processing::State::new(cfg, self.bench_level(g, at));
                 st.load(&text);
                 g.processing.insert(at, st);
             }
@@ -4185,7 +4268,8 @@ impl Hub {
                 .block(block)
                 .and_then(|b| b.states.iter().find(|(_, i)| *i == block))
                 .map_or("default".to_owned(), |(n, _)| n.clone());
-            let recipes = self.book.processing_recipes(&bench, 1);
+            let tier = self.bench_level(g, at);
+            let recipes = self.book.processing_recipes(&bench, tier);
             let pi = ProcItems {
                 book: &self.book,
                 keys: &self.keys_by_id,
@@ -4193,7 +4277,7 @@ impl Hub {
             let pb = crate::processing::Bench {
                 cfg,
                 recipes: &recipes,
-                tier: 1,
+                tier,
                 items: &pi,
             };
             let sounds = crate::processing::Sounds {
@@ -4533,7 +4617,8 @@ impl Hub {
                         unknown = Some(recipe);
                         return;
                     }
-                    hub.craft_now(id, e, &w, &recipe, a.quantity, out);
+                    let order = inventory::CRAFTING_ORDER;
+                    hub.craft_now(id, e, &w, &recipe, a.quantity, out, &order);
                     let s = hub.book.sound("SFX_Player_Craft_Item_Inventory");
                     if s > 0
                         && let Ok(p) = sound_2d_packet(s)
@@ -4560,7 +4645,15 @@ impl Hub {
                         }
                         ok
                     } else {
-                        hub.craft_now(id, e, &w, &recipe, a.quantity, out)
+                        // Inputs come from the player, then the chests near
+                        // the bench.
+                        hub.with_chests(g, id, |e, order| {
+                            hub.craft_now(id, e, &w, &recipe, a.quantity, out, order)
+                        })
+                        .unwrap_or(false)
+                    };
+                    let Some(e) = g.players.get_mut(&id) else {
+                        return;
                     };
                     if let Some(w) = e.window.as_mut() {
                         w.extra_dirty = true;
@@ -4601,7 +4694,7 @@ impl Hub {
                     }
                 }
                 (a, Kind::Diagram) => hub.diagram_action(g, ground, id, a, out),
-                (proto::WindowAction::TierUpgradeAction(_), Kind::Simple) => {
+                (proto::WindowAction::TierUpgradeAction(_), Kind::Simple | Kind::Processing) => {
                     hub.tier_upgrade_action(g, ground, id, out)
                 }
                 (proto::WindowAction::SetActiveAction(a), Kind::Processing) => {
@@ -4615,7 +4708,8 @@ impl Hub {
                     let changed = g.processing.get_mut(&at).map(|st| {
                         let c = st.set_active(a.state, cfg);
                         if c {
-                            let recipes = hub.book.processing_recipes(&w.bench, 1);
+                            let tier = w.bench.level();
+                            let recipes = hub.book.processing_recipes(&w.bench, tier);
                             let pi = ProcItems {
                                 book: &hub.book,
                                 keys: &hub.keys_by_id,
@@ -4623,7 +4717,7 @@ impl Hub {
                             crate::processing::Bench {
                                 cfg,
                                 recipes: &recipes,
-                                tier: 1,
+                                tier,
                                 items: &pi,
                             }
                             .update_recipe(st);
@@ -4670,6 +4764,7 @@ impl Hub {
         recipe: &str,
         requested: i32,
         out: &mut Outgoing,
+        order: &[i32],
     ) -> bool {
         let quantity = requested.min(self.book.ceiling(recipe));
         if quantity < 1
@@ -4689,7 +4784,7 @@ impl Hub {
         let before = e.inv.clone();
         if !e.creative {
             for _ in 0..quantity {
-                if self.book.take_unit(&mut e.inv, recipe).is_none() {
+                if self.book.take_unit_in(&mut e.inv, recipe, order).is_none() {
                     e.inv = before;
                     self.missing_ingredient(pid, recipe, out);
                     return false;
@@ -4852,17 +4947,18 @@ impl Hub {
             }
             let mut left_dt = dt;
             let mut emptied = None;
-            {
-                let Some(e) = g.players.get_mut(&pid) else {
-                    continue;
-                };
+            if g.players.get(&pid).is_none_or(|e| e.queue.jobs.is_empty()) {
+                continue;
+            }
+            // Inputs come from the player, then the chests near the bench.
+            self.with_chests(g, pid, |e, order| {
                 while left_dt > 0.0 && !e.queue.jobs.is_empty() {
                     let creative = e.creative;
                     let mut job = e.queue.jobs.pop_front().unwrap();
                     if job.started < job.quantity && job.started <= job.completed {
                         job.started += 1;
                         if !creative {
-                            match self.take_job_unit(e, &job, pid, out) {
+                            match self.take_job_unit(e, &job, pid, out, order) {
                                 Some(t) => job.taken.push(t),
                                 None => {
                                     self.missing_ingredient(pid, &job.recipe.clone(), out);
@@ -4921,7 +5017,7 @@ impl Hub {
                         }
                     }
                 }
-            }
+            });
             if let Some((_, at)) = emptied {
                 self.set_block_state(g, ground, at, "default", out);
             }
@@ -4934,7 +5030,21 @@ impl Hub {
     /// the last one (the official server handles packets after its systems
     /// and sends at the end of that tick), and at its end for the tick's
     /// own changes.
-    fn send_player_updates(&self, g: &mut Inner, out: &mut Outgoing) {
+    fn send_player_updates(&self, g: &mut Inner, ground: &Ground, out: &mut Outgoing) {
+        // Windows whose extra resources go out again look at their chests
+        // first (spec 09).
+        let refresh: Vec<i32> = g
+            .players
+            .iter()
+            .filter(|(_, e)| e.window.as_ref().is_some_and(|w| w.dirty && w.extra_dirty))
+            .map(|(pid, _)| *pid)
+            .collect();
+        let mut extras: HashMap<i32, Vec<proto::ItemQuantity>> = HashMap::new();
+        for pid in refresh {
+            if let Some(list) = self.feed_extra(g, ground, pid) {
+                extras.insert(pid, list);
+            }
+        }
         for (pid, e) in g.players.iter_mut() {
             let pid = *pid;
             // A structural window follows the player's hotbar and storage.
@@ -4968,7 +5078,7 @@ impl Hub {
             {
                 w.dirty = false;
                 let extra = std::mem::take(&mut w.extra_dirty).then(|| proto::ExtraResources {
-                    resources: Some(Vec::new()),
+                    resources: Some(extras.remove(&pid).unwrap_or_default()),
                 });
                 let u = proto::UpdateWindow {
                     id: w.id,
@@ -4991,13 +5101,19 @@ impl Hub {
         job: &crate::crafting::Job,
         pid: i32,
         out: &mut Outgoing,
+        order: &[i32],
     ) -> Option<Vec<(String, i32)>> {
         if job.ordered {
             return self.diagram_take(e, pid, out, &job.recipe);
         }
+        // Taking a unit's inputs sends the window's extra resources again.
+        if let Some(w) = e.window.as_mut() {
+            w.extra_dirty = true;
+            w.dirty = true;
+        }
         if !job.from_input {
             let before = e.inv.clone();
-            let t = self.book.take_unit(&mut e.inv, &job.recipe)?;
+            let t = self.book.take_unit_in(&mut e.inv, &job.recipe, order)?;
             let changed = e.inv.changed_since(&before);
             e.inv_dirty.extend(changed);
             return Some(t);
@@ -5187,6 +5303,10 @@ impl Hub {
         self.save = Some(dir.join("blocks.txt"));
         self.migrate_text_save(&dir)?;
         // Creatures keep their own file for now (spec 47).
+        {
+            let mut g = self.inner.lock().unwrap();
+            self.load_markers(&mut g, &dir);
+        }
         if let Ok(text) = std::fs::read_to_string(dir.join("creatures.txt")) {
             let mut g = self.inner.lock().unwrap();
             g.kept.load(&text);
@@ -8476,10 +8596,12 @@ impl crate::chains::Host for ChainHost<'_> {
     }
 
     fn move_item(&mut self, m: &crate::chains::Move) {
-        self.hub
+        let throws = self
+            .hub
             .inventory_move_in(self.g, self.pid, |inv, items, _, _| {
                 inv.move_to_slot(items, m.from, m.quantity, m.to);
             });
+        self.out.throws.extend(throws);
         if let Some(e) = self.g.players.get(&self.pid)
             && let Ok(p) = packet(id::UPDATE_PLAYER_INVENTORY, &e.inv.packet())
         {
@@ -8817,6 +8939,18 @@ impl Hub {
                 {
                     self.remove_parts(g, ground, at, prev, prev_rot, prev_filler, how, out);
                 }
+                // A block whose cell becomes a part of this one goes with
+                // what it held (two small chests joined into a large one,
+                // spec 21).
+                if g.containers.contains_key(&at) {
+                    self.drop_container(g, ground, at, out);
+                }
+                if g.processing.contains_key(&at) {
+                    self.drop_processing(g, ground, at, out);
+                }
+                if g.benches.contains_key(&at) {
+                    self.drop_bench(g, at, out);
+                }
             }
         }
         Some((old, old_rot))
@@ -9025,7 +9159,7 @@ impl Hub {
         self.world_step(|hub, g, ground, out| {
             hub.time_step(g, dt, out);
             hub.worn_armor_step(g);
-            hub.send_player_updates(g, out);
+            hub.send_player_updates(g, ground, out);
             g.in_tick = true;
             // Effects tick before the chains that may add new ones; their
             // updates go out after.
@@ -9058,7 +9192,7 @@ impl Hub {
             hub.nameplate_step(g);
             hub.movement_step(g);
             hub.items_step(g, ground, dt, out);
-            hub.send_player_updates(g, out);
+            hub.send_player_updates(g, ground, out);
             hub.playerlist_step(g, dt, out);
             g.in_tick = false;
             g.tick += 1;
@@ -9066,6 +9200,7 @@ impl Hub {
                 hub.save_players(g);
                 hub.save_columns(g);
                 hub.save_creatures(g, false);
+                hub.save_markers(g);
             }
         });
         self.death_drops();
@@ -9839,6 +9974,7 @@ impl Hub {
         }
         self.persist_step(g, ground, dt);
         self.spawns_step(g, ground, dt);
+        self.markers_step(g, ground, dt);
         self.npcs_step(g, ground, dt, &mut updates);
         out.to.extend(std::mem::take(&mut g.npc_sends));
         self.npc_stat_updates(g, &mut updates);

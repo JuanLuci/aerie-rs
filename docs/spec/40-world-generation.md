@@ -599,7 +599,9 @@ index `(y * 32 + z) * 32 + x`, y 0..319; names through
 `blocks::block_name` and `blocks::fluid_name`), `env` (the environment of
 every cell, same index, names through `blocks::env_name`), `tints`
 (per column, at `z * 32 + x`, `0xAARRGGBB`) and `spawners` (the cells
-left with a block-spawner table: index and table id, in index order). `info` is a
+left with a block-spawner table: index and table id, in index order) and
+`entities` (the spawn markers and suppressors of the prefabs pasted into
+the chunk, spec 48; the kept columns' file version went to 5). `info` is a
 `capture::CapturedInfo`, made from the block registry with
 `CapturedInfo::from_registry`.
 
@@ -618,6 +620,7 @@ aerie-server worldgen --assets Assets.zip --seed SEED surface CAPTURE CX,CZ... [
 aerie-server worldgen --assets Assets.zip --seed SEED full CAPTURE CX,CZ...
 aerie-server worldgen --assets Assets.zip --seed SEED uniques
 aerie-server worldgen --assets Assets.zip --seed SEED spawners CAPTURE CX0 CZ0 CX1 CZ1
+aerie-server worldgen --assets Assets.zip --seed SEED markers CAPTURE CX0 CZ0 CX1 CZ1
 aerie-server worldgen --assets Assets.zip --seed SEED caveprefabs ZONE#I X0 Z0 X1 Z1
 aerie-server worldgen --assets Assets.zip captured CAPTURE CX CZ
 aerie-server worldgen noise < lines      # noise KIND SEED X Y [Z] per line
@@ -632,7 +635,9 @@ with the caves carved too (the capture gives block properties: what light
 passes through, what needs support); `surface` prints chunks after the
 caves (only the listed `zone#index` types, if given), the biomes'
 surface prefabs and the unique prefabs; `uniques` lists the unique
-prefabs and the spawn points; `spawners` lists the block-spawner cells
+prefabs and the spawn points; `markers` lists the spawn markers and
+suppressors of the chunks in a rectangle as `marker|suppression KEY x y z
+yaw`; `spawners` lists the block-spawner cells
 of the chunks in a rectangle as `x y z rotation table`; `full` prints whole chunks as the world
 gets them, per column `x z tint=AARRGGBB:` then runs over every row as
 `Block[@rotation][^filler][+Fluid~level]/Environment`; `caveprefabs` lists the caves of one type

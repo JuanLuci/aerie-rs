@@ -10,7 +10,9 @@
 //!   parent's fields under its own, should it name one);
 //! - `F key <json>`: a flock definition;
 //! - `B name id id …`: a block set's block indexes;
-//! - `T tag id id …`: the fluids carrying a tag that some rule names.
+//! - `T tag id id …`: the fluids carrying a tag that some rule names;
+//! - `M key <json>`: a spawn marker (spec 46), with its parent's fields;
+//! - `P key <json>`: a spawn suppression.
 
 use std::collections::BTreeSet;
 use std::fmt::Write;
@@ -23,6 +25,8 @@ use crate::ctx::Ctx;
 
 pub const SPAWNS: &str = "NPC/Spawn/World";
 pub const FLOCKS: &str = "NPC/Flocks";
+pub const MARKERS: &str = "NPC/Spawn/Markers";
+pub const SUPPRESSIONS: &str = "NPC/Spawn/Suppression";
 
 pub fn table(ctx: &Ctx) -> Result<String> {
     let mut out = String::new();
@@ -65,6 +69,15 @@ pub fn table(ctx: &Ctx) -> Result<String> {
     for k in flocks.own.keys() {
         if let Some(v) = flocks.assets.get(k) {
             let _ = writeln!(out, "F {k} {v}");
+        }
+    }
+    // Spawn markers and suppressions (spec 46).
+    for (path, tag) in [(MARKERS, 'M'), (SUPPRESSIONS, 'P')] {
+        let store = ctx.store(path)?;
+        for k in store.own.keys() {
+            if let Some(v) = store.assets.get(k) {
+                let _ = writeln!(out, "{tag} {k} {v}");
+            }
         }
     }
     // Block sets, by name.

@@ -536,6 +536,9 @@ pub struct Npc {
     /// The last hit it took (attacker, cause, amount, tick), for its
     /// behaviour's damage sensor (spec 39).
     pub last_damage: Option<crate::damage::Hurt>,
+    /// Seconds since it last took damage (`None`: never), for its stats'
+    /// regeneration (spec 17).
+    pub since_damage: Option<f32>,
     /// Dead: seconds until its corpse is removed.
     pub corpse: Option<f32>,
     /// The entity effects on it (spec 19).

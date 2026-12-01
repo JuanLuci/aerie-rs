@@ -194,8 +194,44 @@ unloads after arriving are the same on both servers.
   place anything in the build tests light (the night "Void" rules weigh 0
   in every moon phase).
 - **missing — the despawn animation** of a despawned world creature, the
-  rejection counts of `/spawning stats`, spawn markers, spawn beacons,
-  spawn suppression, `/spawning populate`.
+  rejection counts of `/spawning stats`, spawn beacons, spawn suppression
+  of world spawning, `/spawning populate`.
+
+### Spawn markers (spec 48)
+
+Compared at a Feran camp, a sand skeleton ruin and a goblin cave (seed
+1796049298795): marker and creature positions, roles of single-role
+markers, first appearance, game time (one day) and real time (420 s)
+respawn after a kill, and coming back after being put away all match.
+
+- **missing — the marker entities themselves** are not sent: the official
+  server shows creative players a marker model (`NPC_Spawn_Marker`) at
+  each marker and each patrol path point (`NPC_Path_Marker`); Aerie sends
+  neither, and keeps no patrol paths, trigger volumes, encounter managers,
+  beacons or creatures that prefabs carry.
+- **timing — the despawn animation**: a creature with a `Despawn`
+  animation plays it before its marker puts it away (dungeon skeletons go
+  0.8–0.9 s after they are placed when no player is within 40 blocks);
+  Aerie takes it out on the next tick, without the animation.
+- **missing — the line search along the marker's facing
+  (`MaxHorizontalSpawnOffset` above 0) and the range search** (10 markers,
+  test and validation markers): Aerie searches the marker's column only.
+  The preferred heights inside a gap for a flyer or diver are not used
+  either (Aerie places them as world spawning does).
+- **missing — what a marker put away is not saved**: after a restart a
+  marker whose creatures were put away places new ones 35 seconds after it
+  works again (the official server keeps them with the marker). The marker
+  state itself is in `spawn-markers.txt`, not in the chunk store.
+- **missing — manual triggers** (objectives, the trigger interaction),
+  `/spawning markers …`, the world setting that turns markers off, and the
+  objectives that count marker kills.
+- **uncompared — suppression of markers** (only the start camp's
+  suppressor, and goblin portal ones, exist in generated prefabs), the
+  35-second lost-creature timeout, five failed attempts removing a marker,
+  and markers whose check fails.
+- **value — a marker's section must be hot** (spec 47) on Aerie the moment
+  it works; the official server keeps a section ticking for 7.5 s after it
+  stops being hot.
 
 ## Combat and damage (#26)
 
@@ -268,6 +304,34 @@ unloads after arriving are the same on both servers.
   equal fuzzy scores, the order is the official asset map's, which Aerie
   does not reproduce (seen with the probe: `ston`, `plnks` and an empty text
   for items; prefix and contain matches are the same).
+
+## Benches and containers (#10, #11)
+
+- **timing — progress updates of a craft, an upgrade or a processing
+  bench** follow the official rule but the tick lengths differ: 17 against
+  18 upgrade updates for the furnace's 3 s, 19 against 20 for a 2 s craft,
+  values differing in the last digits.
+- **value — containers at the same distance from a bench** are used and
+  listed in Aerie's order (x, then y, then z), not in the official spatial
+  tree's (spec 09). Only matters with two containers at the same distance
+  holding the same material.
+- **missing — loot lists**: containers placed by the world generator with a
+  drop list are not filled (Aerie's prefabs place no container data).
+- **missing — the roles' action that turns health regeneration off** (a
+  few bosses): creatures always regenerate (spec 17).
+- **timing — a creature's first health regeneration** came 448 ticks after
+  the hit on Aerie, 461 on the official server (sheep hit once; both are
+  the first 0.5 s check past 15 s, the checks fall elsewhere in the half
+  second).
+- **value — items dropped by a removed chest are picked up later on Aerie**:
+  the official server picked one of three stacks up 14 ticks after the drop
+  with the probe 2 blocks away; Aerie had picked none up 3 s later (item
+  pickup, spec 11).
+- **uncompared — two small chests joined into a large one** (spec 21): the
+  probe cannot place blocks the way a player does.
+- **uncompared — a processing bench upgraded with materials from a
+  container** (the crafting benches' path, compared at the workbench and
+  farming bench).
 
 ## Items
 

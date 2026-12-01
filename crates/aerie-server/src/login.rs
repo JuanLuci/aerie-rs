@@ -549,5 +549,21 @@ async fn setup(
         }
     }
     info!("setup finished for {}", player.username);
+    // The same account already in the world (a connection that has not
+    // timed out yet): refused, as the official server refuses a duplicate
+    // when it adds the player (spec 03).
+    if settings.hub.has_player(player.uuid) {
+        info!(
+            "refusing {}: already connected from another connection",
+            player.username
+        );
+        return g
+            .kick(
+                conn,
+                Message::key("client.general.disconnect.accountAlreadyConnecting"),
+                close::NO_ERROR,
+            )
+            .await;
+    }
     crate::join::run(g, conn, settings, player, view_blocks).await
 }

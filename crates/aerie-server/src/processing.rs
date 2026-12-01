@@ -236,6 +236,15 @@ impl State {
         s
     }
 
+    /// The slots of the bench at a new tier: the input and output slots
+    /// it gains are added at the end, empty.
+    pub fn resize(&mut self, cfg: &Config, tier: i32) {
+        let inputs = cfg.inputs(tier).len().max(self.input.len());
+        let outputs = (cfg.outputs(tier).max(0) as usize).max(self.output.len());
+        self.input.resize(inputs, None);
+        self.output.resize(outputs, None);
+    }
+
     /// The window's slots: fuel, then input, then output.
     pub fn slots(&self) -> Vec<Slot> {
         self.fuel
@@ -975,6 +984,23 @@ mod tests {
             "Furnace",
         )
         .unwrap()
+    }
+
+    #[test]
+    fn a_level_up_adds_empty_slots_and_keeps_the_others() {
+        let mut cfg = furnace();
+        cfg.tiers = vec![(0, 0, 0.0), (1, 2, 0.3)];
+        let mut s = State::new(&cfg, 1);
+        assert_eq!((s.input.len(), s.output.len()), (2, 4));
+        s.input[1] = Some(Stack::new("Ore", 3, 0.0));
+        s.output[3] = Some(Stack::new("Bar", 1, 0.0));
+        s.resize(&cfg, 2);
+        assert_eq!((s.input.len(), s.output.len()), (3, 6));
+        assert_eq!(s.input[1].as_ref().map(|x| x.n), Some(3));
+        assert_eq!(s.output[3].as_ref().map(|x| x.n), Some(1));
+        assert!(s.input[2].is_none() && s.output[5].is_none());
+        // Level 2 takes 30 % off a recipe's time.
+        assert_eq!(cfg.reduction(2), 0.3);
     }
 
     #[test]

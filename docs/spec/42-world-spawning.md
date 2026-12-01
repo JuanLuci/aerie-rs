@@ -4,8 +4,8 @@ How the official server (build 0.7.7) fills the world around players with
 creatures on its own, and takes them away again. Written from reading it
 and from runs of both servers on the same seed; no code. The creature that
 is made is the one of spec 37; what it does once made is spec 41. Spawn
-markers placed by prefabs, spawn beacons and spawn suppression are other
-mechanisms (see "Not done yet").
+markers placed by prefabs and the suppression of markers are spec 48;
+spawn beacons and suppression of world spawning are not done yet.
 
 ## The rules
 
@@ -216,4 +216,5 @@ randomness. See `docs/differences.md` for what is left.
   opaque block, none below) and no block light; no rule that can place
   anything in the build depends on it.
 - No despawn animation; the rejection statistics of `/spawning stats`.
-- Spawn markers, spawn beacons, spawn suppression, `/spawning populate`.
+- Spawn beacons, spawn suppression of world spawning, `/spawning
+  populate` (spawn markers: spec 48).
