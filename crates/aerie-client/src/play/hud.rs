@@ -436,6 +436,9 @@ pub mod tone {
     pub fn gold() -> Color {
         rgba(0xe8a93b, 1.0)
     }
+    pub fn oxygen() -> Color {
+        rgba(0x4fb3e8, 1.0)
+    }
     pub fn health() -> Color {
         rgba(0xd9364f, 1.0)
     }
@@ -614,7 +617,17 @@ fn vitals(ui: &mut Ui<Hit>, p: &Play, x: f32, y: f32, w: f32) {
         ui.fill(Rect::new(back.x + back.w - fw, y, fw, 1.5), white(0.3));
         bolt(ui, (x + w - 4.0, y + h / 2.0), 11.0);
     }
-    let _ = t;
+    // Breath, while it is not full (under water): over the health bar.
+    if let Some(b) = p.stats.get("Oxygen")
+        && b.fraction() < 0.999
+    {
+        let back = Rect::new(x + 13.0, y - h - t, half - 13.0, h);
+        ui.fill(back, black(0.55));
+        let f = b.fraction();
+        ui.fill(Rect::new(back.x, back.y, back.w * f, h), tone::oxygen());
+        ui.fill(Rect::new(back.x, back.y, back.w * f, 1.5), white(0.3));
+        ui.disc((x + 4.0, back.y + h / 2.0), 4.0, tone::oxygen());
+    }
 }
 
 /// A heart centred on `c`, `s` dp across.
