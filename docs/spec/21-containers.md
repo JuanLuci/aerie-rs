@@ -44,33 +44,13 @@ state file of spec 20 (`@ x y z container <slots>`, a `slot` line per
 filled slot); empty ones are not written. Block data comes from the
 asset side: capacity, stay-open flag and the two state sounds.
 
-## Benches reading containers
-
-A bench counts and uses the containers within its search box (spec 09):
-every container block's main cell counts from the moment it is placed,
-opened or not. Taking a bench's inputs from a container changes it as a
-move would: players with it open see its slots change.
-
-## Double chests
-
-Two small chests side by side become one large chest through the
-connected-block rules (spec 23): the placed cell takes the large block
-and the other its second cell. Read in the reference: the official
-placement replaces both cells' block data, so each small chest's container
-goes away and drops what it held (as a removed container does), and the
-large chest starts with an empty container of its own, larger capacity,
-opened from either cell. Aerie does the same through its block changes:
-both small chests' contents drop (the one whose cell becomes the large
-chest's second cell too), and the large chest's container is made at its
-main cell with the large block's capacity. Not compared live: `/block set`
-does not join chests, and the probe places blocks only by command.
-
 ## Not done yet
 
-Loot lists (a container's drop list rolled when the world generator
-places it, a prefab's chests); a container replaced by another one keeping
-its items; a container carried as an item; windows of a player who
-leaves; the slots over a block's new, smaller capacity dropping.
+Sorting (the window's sort action); double chests (two blocks joined by
+connected-block rules sharing a larger container); loot lists filled on
+first opening; a container replaced by another one keeping its items; a
+container carried as an item; windows of a player who leaves; the slots
+over a block's new, smaller capacity dropping.
 
 Opening is a step of the use chain: the page and the window go out while
 the chain runs, so they come before the chain's own answer in the same
@@ -98,10 +78,3 @@ window updates, and chain states.
 A chest and a workbench each opened, then the block set to `Empty`, to
 stone, and the player sent 20 blocks away (`goto`): the window closes on
 both servers, with the same final player state, block states and chat.
-
-A small chest holding 100 and 50 logs and 7 sticks in three slots, removed
-(`/block set … Empty`) with its window open: the window closes and the three
-stacks drop in the same tick at the block's bottom centre, spread by the
-same small random push, on both servers. Reopening a chest after closing
-it switches it back to its open state on both (when the open and the close
-fall in one Aerie tick, only the final state goes out).

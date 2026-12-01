@@ -83,7 +83,7 @@ pub enum FlockSize {
 }
 
 impl FlockSize {
-    fn parse(v: &Value) -> Option<FlockSize> {
+    pub fn parse(v: &Value) -> Option<FlockSize> {
         if let Some(s) = v.get("Size").and_then(Value::as_array) {
             let a = s.first()?.as_f64()? as i32;
             let b = s.get(1).and_then(Value::as_f64).map_or(a, |b| b as i32);

@@ -165,6 +165,7 @@ impl World {
             env: out.env,
             tints,
             spawners,
+            entities: out.entities,
         })
     }
 
@@ -413,6 +414,9 @@ pub struct Generated {
     /// as `cells`) with the table's id, in index order. The world replaces
     /// them when it takes the chunk (`crate::spawners`).
     pub spawners: Vec<(usize, String)>,
+    /// The spawn markers and suppressors placed by the prefabs pasted
+    /// into the chunk (whose column falls in it), world positions.
+    pub entities: Vec<prefabs::Entity>,
 }
 
 /// The generator and the columns worked out so far, for lookups that
@@ -787,6 +791,7 @@ pub fn cli(args: &[String]) -> Result<()> {
             };
             let mut names: HashMap<(u8, u16), String> = HashMap::new();
             let mut gen_time = std::time::Duration::ZERO;
+            let mut placed = 0;
             for &(cx, cz) in &chunks {
                 let t = std::time::Instant::now();
                 let g = w.generate(cx, cz, &info)?;
@@ -808,6 +813,7 @@ pub fn cli(args: &[String]) -> Result<()> {
                 for t in &g.tints {
                     eat(&t.to_le_bytes());
                 }
+                placed += g.entities.len();
             }
             println!(
                 "{} chunks in {:.3} s ({:.1} ms each), hash {h:016x}",
@@ -815,6 +821,7 @@ pub fn cli(args: &[String]) -> Result<()> {
                 gen_time.as_secs_f64(),
                 gen_time.as_secs_f64() * 1000.0 / chunks.len().max(1) as f64
             );
+            println!("{placed} spawn markers and suppressors placed");
         }
         Some("spawners") => {
             // spawners CAPTURE CX0 CZ0 CX1 CZ1: the block-spawner cells the
@@ -842,6 +849,39 @@ pub fn cli(args: &[String]) -> Result<()> {
                             i / 1024,
                             cz * 32 + i / 32 % 32,
                             g.cells[*at].rotation
+                        );
+                    }
+                    w.forget();
+                }
+            }
+        }
+        Some("markers") => {
+            // markers CAPTURE CX0 CZ0 CX1 CZ1: the spawn markers and spawn
+            // suppressors the chunks in the rectangle get, as `marker|
+            // suppression KEY x y z yaw`.
+            let dir = rest
+                .get(1)
+                .ok_or_else(|| anyhow::anyhow!("markers CAPTURE CX0 CZ0 CX1 CZ1"))?;
+            let n: Vec<i32> = rest[2..]
+                .iter()
+                .map(|s| s.parse())
+                .collect::<Result<_, _>>()?;
+            if n.len() < 4 {
+                bail!("markers CAPTURE CX0 CZ0 CX1 CZ1");
+            }
+            let cap = capture::Captured::read(Path::new(dir))?;
+            let info = capture::CapturedInfo::new(&cap);
+            for cx in n[0]..=n[2] {
+                for cz in n[1]..=n[3] {
+                    let g = w.generate(cx, cz, &info)?;
+                    for e in &g.entities {
+                        let (what, key) = match &e.kind {
+                            prefabs::EntityKind::Marker(k) => ("marker", k),
+                            prefabs::EntityKind::Suppression(k) => ("suppression", k),
+                        };
+                        println!(
+                            "{what} {key} {:.3} {:.3} {:.3} {:.3}",
+                            e.pos[0], e.pos[1], e.pos[2], e.yaw
                         );
                     }
                     w.forget();

@@ -9,7 +9,7 @@
 //! (an item gives its resource quantity per item). Creative players craft
 //! without inputs. Outputs go to the inventory; what does not fit drops.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 
 use aerie_protocol::proto;
 use aerie_protocol::wire::Wire;
@@ -69,37 +69,8 @@ pub struct Tier {
     /// The share of a recipe's time a bench at the next level saves.
     pub reduction: f64,
     /// What upgrading from this level takes, and how long it runs.
-    pub materials: Vec<Material>,
+    pub materials: Vec<(String, i32)>,
     pub seconds: f32,
-}
-
-/// A material an upgrade takes: an item, or any items of a resource type
-/// (each giving its quantity of that type).
-#[derive(Clone, Debug, PartialEq)]
-pub struct Material {
-    pub item: Option<String>,
-    pub resource: Option<String>,
-    pub n: i32,
-}
-
-impl Material {
-    /// Its text in the bench table: `item:n`, or `#resource:n`.
-    pub fn parse(text: &str) -> Option<Self> {
-        let (name, n) = text.rsplit_once(':')?;
-        let n = n.parse().ok()?;
-        Some(match name.strip_prefix('#') {
-            Some(r) => Material {
-                item: None,
-                resource: Some(r.to_owned()),
-                n,
-            },
-            None => Material {
-                item: Some(name.to_owned()),
-                resource: None,
-                n,
-            },
-        })
-    }
 }
 
 impl Bench {
@@ -110,7 +81,7 @@ impl Bench {
 
     /// What upgrading the bench from its level takes (nothing: it cannot
     /// be upgraded) and for how long.
-    pub fn upgrade_cost(&self) -> Option<(&[Material], f32)> {
+    pub fn upgrade_cost(&self) -> Option<(&[(String, i32)], f32)> {
         let t = self.tiers.get(usize::try_from(self.level() - 1).ok()?)?;
         (!t.materials.is_empty()).then_some((t.materials.as_slice(), t.seconds))
     }
@@ -129,21 +100,6 @@ impl Bench {
 pub struct Upgrade {
     pub seconds: f32,
     pub done: f32,
-}
-
-/// A processing window's `input` (the icons of its input slots at the
-/// tier) and `outputSlotsCount`.
-fn processing_slots_data(d: &mut Data, cfg: &crate::processing::Config, tier: i32) {
-    let opt = |s: &Option<String>| s.as_ref().map_or("null".into(), |v| json(v));
-    let inputs = cfg.inputs(tier);
-    if !inputs.is_empty() {
-        let v: Vec<String> = inputs
-            .iter()
-            .map(|i| format!("{{\"icon\":{}}}", opt(&i.icon)))
-            .collect();
-        d.set("input", format!("[{}]", v.join(",")));
-    }
-    d.set("outputSlotsCount", cfg.outputs(tier).to_string());
 }
 
 /// `BenchType` numbers.
@@ -223,9 +179,6 @@ pub struct Window {
     /// Progress last sent and when (updates are rate limited).
     pub last_progress: f32,
     pub last_progress_at: Option<std::time::Instant>,
-    /// Bench windows: the containers near the bench whose items count as
-    /// materials (spec 09), in the order they are used.
-    pub chests: Vec<(i32, i32, i32)>,
 }
 
 impl Window {
@@ -254,7 +207,6 @@ impl Window {
             slots,
             last_progress: 0.0,
             last_progress_at: None,
-            chests: Vec::new(),
         }
     }
 
@@ -285,7 +237,6 @@ impl Window {
             slots: Vec::new(),
             last_progress: 0.0,
             last_progress_at: None,
-            chests: Vec::new(),
         }
     }
 
@@ -714,7 +665,13 @@ impl Book {
                         b.tiers.push(Tier {
                             reduction: reduction.parse().unwrap_or(0.0),
                             seconds: seconds.parse().unwrap_or(0.0),
-                            materials: mats.split(',').filter_map(Material::parse).collect(),
+                            materials: mats
+                                .split(',')
+                                .filter_map(|m| {
+                                    let (item, n) = m.split_once(':')?;
+                                    Some((item.to_owned(), n.parse().ok()?))
+                                })
+                                .collect(),
                         });
                     }
                 }
@@ -1138,7 +1095,6 @@ impl Book {
             slots: Vec::new(),
             last_progress: 0.0,
             last_progress_at: None,
-            chests: Vec::new(),
         })
     }
 
@@ -1160,7 +1116,7 @@ impl Book {
         d.set("id", json(&bench.id));
         d.set("name", json(&name));
         d.set("blockItemId", json(block));
-        d.set("tierLevel", bench.level().to_string());
+        d.set("tierLevel", "1".into());
         d.set("grantedAugmentTags", "[]".into());
         d.set("active", state.active.to_string());
         d.set("progress", fmt_f32(progress));
@@ -1183,7 +1139,15 @@ impl Book {
         d.set("progress", fmt_f32(progress));
         d.set("processingFuelSlots", "0".into());
         d.set("processingSlots", "0".into());
-        processing_slots_data(&mut d, cfg, bench.level());
+        let inputs = cfg.inputs(1);
+        if !inputs.is_empty() {
+            let v: Vec<String> = inputs
+                .iter()
+                .map(|i| format!("{{\"icon\":{}}}", opt(&i.icon)))
+                .collect();
+            d.set("input", format!("[{}]", v.join(",")));
+        }
+        d.set("outputSlotsCount", cfg.outputs(1).to_string());
         d.set("worldMemoriesLevel", MEMORIES_LEVEL.to_string());
         d.set("nearbyChestCount", "0".into());
         d.set("maxChestCount", MAX_CHEST_COUNT.to_string());
@@ -1204,16 +1168,7 @@ impl Book {
             slots: state.slots(),
             last_progress: 0.0,
             last_progress_at: None,
-            chests: Vec::new(),
         })
-    }
-
-    /// The slot data of a processing window at a tier (its input icons
-    /// and output count), set again when the bench is upgraded.
-    pub fn processing_tier_data(&self, w: &mut Window) {
-        if let Some(cfg) = w.bench.processing.clone() {
-            processing_slots_data(&mut w.data, &cfg, w.bench.level());
-        }
     }
 
     /// Recipes made at a bench (type and id), by id.
@@ -1390,19 +1345,12 @@ impl Book {
         Ok(())
     }
 
-    /// Takes one unit's inputs from the given sections in order (the
-    /// player's backpack, storage and hotbar, then the chests near the
-    /// bench); what it took.
-    pub fn take_unit_in(
-        &self,
-        inv: &mut Inventory,
-        id: &str,
-        order: &[i32],
-    ) -> Option<Vec<(String, i32)>> {
+    /// Takes one unit's inputs from the player's inventory; what it took.
+    pub fn take_unit(&self, inv: &mut Inventory, id: &str) -> Option<Vec<(String, i32)>> {
         let r = self.recipes.get(id)?;
         let mut after = inv.clone();
         for m in r.inputs.iter().flatten() {
-            if after.take_units_in(order, |item| self.units(m, item), m.quantity) > 0 {
+            if after.take_units(|item| self.units(m, item), m.quantity) > 0 {
                 return None;
             }
         }
@@ -1495,43 +1443,6 @@ impl Book {
         self.fuel_quality.get(item).copied().unwrap_or(1.0)
     }
 
-    /// Units of an upgrade material one `item` gives.
-    pub fn upgrade_units(&self, m: &Material, item: &str) -> Option<i32> {
-        if let Some(id) = &m.item {
-            return (id == item).then_some(1);
-        }
-        self.resource_units(item, m.resource.as_deref()?)
-    }
-
-    /// What a bench's recipes take, as the official bench registry lists
-    /// it: the item ids and the resource types of the inputs of every
-    /// recipe that names the bench (tags are not listed).
-    pub fn bench_materials(&self, bench: &str) -> (HashSet<String>, HashSet<String>) {
-        let (mut items, mut resources) = (HashSet::new(), HashSet::new());
-        for r in self.recipes.values() {
-            if !r.bench_requirement.iter().flatten().any(|b| b.id == bench) {
-                continue;
-            }
-            for m in r.inputs.iter().flatten() {
-                if let Some(i) = &m.item_id {
-                    items.insert(i.clone());
-                }
-                if let Some(t) = &m.resource_type_id {
-                    resources.insert(t.clone());
-                }
-            }
-        }
-        (items, resources)
-    }
-
-    /// The resource types of an item.
-    pub fn resources_of(&self, item: &str) -> Vec<String> {
-        self.items
-            .get(item)
-            .map(|i| i.resources.iter().map(|(r, _)| r.clone()).collect())
-            .unwrap_or_default()
-    }
-
     /// Whether `item` is the material.
     pub fn is_material(&self, m: &proto::MaterialQuantity, item: &str) -> bool {
         self.matches(m, item)
@@ -1555,7 +1466,7 @@ impl Book {
 }
 
 /// Items `before` had that `after` lacks (what a removal took).
-pub fn diff(before: &Inventory, after: &Inventory) -> Vec<(String, i32)> {
+fn diff(before: &Inventory, after: &Inventory) -> Vec<(String, i32)> {
     let mut count: std::collections::BTreeMap<String, i32> = Default::default();
     for (item, n) in before.all() {
         *count.entry(item).or_default() += n;
@@ -1893,27 +1804,25 @@ mod tests {
 
     #[test]
     fn tiers_set_the_upgrade_and_the_time_saved() {
-        let tier = |reduction, mats: &[&str], seconds| Tier {
+        let tier = |reduction, mats: &[(&str, i32)], seconds| Tier {
             reduction,
-            materials: mats.iter().filter_map(|m| Material::parse(m)).collect(),
+            materials: mats.iter().map(|(i, n)| (i.to_string(), *n)).collect(),
             seconds,
         };
         let mut bench = Bench {
             tiers: vec![
-                tier(0.0, &["Bar:30", "#Wood_Trunk:5"], 5.0),
-                tier(0.15, &["Gem:3"], 10.0),
+                tier(0.0, &[("Bar", 30)], 5.0),
+                tier(0.15, &[("Gem", 3)], 10.0),
                 tier(0.3, &[], 0.0),
             ],
             ..Default::default()
         };
         // A bench nobody upgraded is at level 1.
         assert_eq!(bench.level(), 1);
-        let (mats, seconds) = bench.upgrade_cost().unwrap();
-        assert_eq!(seconds, 5.0);
-        assert_eq!(mats[0].item.as_deref(), Some("Bar"));
-        assert_eq!(mats[0].n, 30);
-        assert_eq!(mats[1].resource.as_deref(), Some("Wood_Trunk"));
-        assert_eq!(mats[1].n, 5);
+        assert_eq!(
+            bench.upgrade_cost(),
+            Some((&[("Bar".to_string(), 30)][..], 5.0))
+        );
         assert_eq!(bench.time_saved(), 0.0);
         bench.tier = 2;
         assert_eq!(bench.upgrade_cost().map(|c| c.1), Some(10.0));
@@ -1965,10 +1874,7 @@ mod tests {
         let mut inv = Inventory::default();
         inv.add(&Stack::new("Log", 5, 0.0), 100);
         inv.add(&Stack::new("Rock", 2, 0.0), 100);
-        assert_eq!(
-            b.take_unit_in(&mut inv, "Bench_Recipe", &crate::inventory::CRAFTING_ORDER),
-            None
-        );
+        assert_eq!(b.take_unit(&mut inv, "Bench_Recipe"), None);
         assert_eq!(
             inv.get(-1, 0),
             Some(Stack::new("Log", 5, 0.0)),
@@ -1976,7 +1882,7 @@ mod tests {
         );
         inv.add(&Stack::new("Rock", 1, 0.0), 100);
         assert_eq!(
-            b.take_unit_in(&mut inv, "Bench_Recipe", &crate::inventory::CRAFTING_ORDER),
+            b.take_unit(&mut inv, "Bench_Recipe"),
             Some(vec![("Log".into(), 4), ("Rock".into(), 3)])
         );
         assert_eq!(inv.get(-1, 0), Some(Stack::new("Log", 1, 0.0)));

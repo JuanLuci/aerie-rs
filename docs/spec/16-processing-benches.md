@@ -82,35 +82,10 @@ everything inside at the block's bottom centre (spec 11), with the whole
 seconds of fuel left as `FuelDropItemId` items, and closes the windows
 open on it (`CloseWindow`).
 
-## Levels
-
-A processing bench is upgraded from its window like a crafting bench
-(spec 09, tier upgrades: the same action, materials, time, saved level and
-upgrade items), without the `BenchUpgrading` state. Its level decides:
-
-- its input slots: the asset's `Input` list, then `ExtraInputSlot` more
-  copies of the first entry per level from the second on (the furnace's
-  level 2: three); its output slots: `OutputSlotsCount` plus each level's
-  `ExtraOutputSlot` (the tannery's level 2: three more);
-- its recipe time: the recipe's `TimeSeconds` less that time times the
-  `CraftingTimeReductionModifier` of the entry of its own level (the
-  furnace's level 2: 30 % off, so copper ore takes 7 s instead of 10);
-- which recipes it makes (`RequiredTierLevel`).
-
-When the upgrade ends, the bench keeps what it holds in the same slots and
-gets empty new ones at the end of the input and output lists (fewer slots
-are never made by an upgrade); the window that ran the upgrade gets the
-new `input` icons, `outputSlotsCount` and slots in the same update as the
-new level. At level 2 the block is in its `Tier2` variant, whose own
-`Processing` and `ProcessCompleted` states are used while it works.
-
-The bench's window reads the containers near it (spec 09) for its extra
-resources (materials of its recipes and of its next upgrade), and an
-upgrade takes from them after the player.
-
 ## Not done yet
 
-Time passed while the bench was unloaded.
+Bench contents are not saved across restarts; tier upgrades; chests near
+the bench; time passed while the bench was unloaded.
 
 ## Checked against the official server
 
