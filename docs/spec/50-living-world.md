@@ -154,12 +154,11 @@ a crop lit only by the sun). A watered, lit crop grows 5 times as fast.
 
 ### Harvesting and tending
 
-- **Harvest** (using a grown crop whose block has a `Harvest` drop): its
-  drops go to the player; a crop with `StageSetAfterHarvest` stays and
-  starts again at that set's first stage (wheat goes back to `Stage1`),
-  others go.
-- **Hoe** (`ChangeBlock`): the block becomes the one its `Changes` map
-  names (dirt and grass kinds → `Soil_Dirt_Tilled`); its sound plays.
+- **Harvest** (`HarvestCrop`, spec 22): the drops go to the player; a
+  crop with `StageSetAfterHarvest` stays, shows that set's first stage
+  and its growth starts again in that set (wheat goes back to `Stage1`).
+- **Hoe** (`ChangeBlock`, spec 22): dirt and grass kinds become
+  `Soil_Dirt_Tilled`, which starts its soil state.
 - **Fertilizer** (`FertilizeSoil`) on soil, or on a crop (the soil under
   it): the soil is fertilized.
 - **Watering can** (`UseWateringCan`) on soil or a crop: the soil is
@@ -192,7 +191,7 @@ times can.
 (`aerie_assets::registries::living`: procedures, the blocks carrying each
 spread tag, farming settings, block entity components, growth
 modifiers); `world/living.rs` runs them in the world tick, after the
-processing benches. The farming steps of interaction chains are
+processing benches. Fertilizer and watering cans are the chain steps
 `chains::Farm`.
 
 ## Not done yet

@@ -731,25 +731,12 @@ impl Hub {
         g.living.crops.insert(at, crop);
     }
 
-    /// A grown crop is harvested and its block stays: it starts again
-    /// from the first stage of its set after harvest. False when the
-    /// block does not grow back (it is then taken as before).
-    pub(super) fn regrow(
-        &self,
-        g: &mut Inner,
-        ground: &Ground,
-        at: Pos,
-        out: &mut Outgoing,
-    ) -> bool {
-        let (id, _) = self.cell_at(g, ground, at);
-        let Some(f) = self.farming(id).cloned() else {
-            return false;
-        };
-        let Some(set) = f.after_harvest.clone() else {
-            return false;
-        };
-        let Some(first) = f.sets.get(&set).and_then(|s| s.first()).cloned() else {
-            return false;
+    /// A grown crop was harvested and its block stays (the harvest shows
+    /// the first stage of its set after harvest): its growth starts again
+    /// in that set.
+    pub(super) fn restart_crop(&self, g: &mut Inner, at: Pos, block: i32) {
+        let Some(set) = self.farming(block).and_then(|f| f.after_harvest.clone()) else {
+            return;
         };
         let now = game_now(self);
         let generation = g.living.crops.get(&at).map_or(0, |c| c.generation) + 1;
@@ -763,8 +750,6 @@ impl Hub {
                 next: now,
             },
         );
-        self.apply_stage(g, ground, at, &first, out);
-        true
     }
 
     /// Fertilizer on soil (or on a crop, the soil under it): its crops
