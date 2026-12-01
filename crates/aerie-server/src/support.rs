@@ -222,9 +222,18 @@ pub struct Block {
     pub flip: u8,
     /// A block that holds items (on its default state's block).
     pub container: Option<Container>,
+    /// A crop that grows again after a harvest (on its default state's
+    /// block): the interaction state it goes back to, and the sound of
+    /// that stage.
+    pub regrow: Option<(String, i32)>,
 }
 
 impl Block {
+    /// Whether it carries a tag (by tag index).
+    pub fn has_tag(&self, tag: i32) -> bool {
+        self.tags.contains(&tag)
+    }
+
     pub fn has_rules(&self) -> bool {
         self.support.iter().any(|f| !f.is_empty()) || self.max_distance > 0
     }
@@ -569,6 +578,14 @@ impl Rules {
                             drop_items: drops == "1",
                             collision: collision.parse().unwrap_or(-1),
                         });
+                    }
+                }
+                "HV" => {
+                    let w: Vec<&str> = rest.split_whitespace().collect();
+                    if let [key, state, sound] = w[..]
+                        && let Some(b) = by_key.get(key).and_then(|&i| r.blocks[i].as_mut())
+                    {
+                        b.regrow = Some((state.to_owned(), sound.parse().unwrap_or(0)));
                     }
                 }
                 "D" => {
