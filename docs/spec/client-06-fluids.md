@@ -98,3 +98,26 @@ against screenshots of the official client.
 6. **Fresnel.** Looking straight down: 0.04; at grazing angle: → 1.
 7. **Push.** Every transparent vertex is 0.01 closer to the camera than
    its world position.
+
+## Inside a fluid: FluidFX
+
+When the camera's cell holds a fluid, the client looks up that fluid's
+FluidFX index and uses that entry of the server's FluidFX assets
+(`UpdateFluidFX`). An index out of range is logged and ignored. The
+effect comes from the asset, not from constants in the client:
+
+- **Fog:** `fogMode`, `fogColor`, `fogDistance` (near, far),
+  `fogDepthStart` and `fogDepthFalloff` replace the world fog. They use
+  the same distance and depth fog formulas as above ground (client-07).
+- **Colour:** in post-processing, the scene colour becomes
+  mix(grey, colour, `colorSaturation`) × `colorFilter`; bloom is also
+  multiplied by `colorFilter`. Grey is the colour's luminance.
+- **Distortion:** when `distortionAmplitude` > 0, the screen texture
+  coordinates are offset by (cos(u × f × π + time), sin(v × f × π +
+  time)) × pixel size × amplitude, with f = `distortionFrequency`, and
+  clamped to the screen.
+- **Particles and movement:** `particle` spawns the fluid's ambient
+  particles, and `movementSettings` adjust movement while in the fluid.
+
+This is where the under-water fog colours come from; they differ per
+fluid (water, lava and so on).
