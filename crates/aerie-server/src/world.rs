@@ -18,6 +18,7 @@ mod admin;
 mod beds;
 mod diagram;
 mod environment;
+mod fluid;
 mod hit;
 mod hurt;
 mod npc_chains;
@@ -76,6 +77,9 @@ pub mod id {
     pub const COMMAND_TREE_SYNC: u32 = 238;
     pub const ARG_VALUES_REQUEST: u32 = 239;
     pub const ARG_VALUES_RESPONSE: u32 = 247;
+    pub const SET_FLUIDS: u32 = 136;
+    pub const SERVER_SET_FLUID: u32 = 142;
+    pub const SERVER_SET_FLUIDS: u32 = 143;
 }
 
 /// Network ids of dropped items start here, far from players'.
@@ -397,6 +401,8 @@ pub struct Hub {
     ground: Mutex<Option<(Vec<i32>, Option<crate::terrain::Generator>)>>,
     /// Block support rules and drops (spec 10).
     rules: crate::support::Rules,
+    /// How fluids flow (spec 45).
+    fluid_book: std::sync::Arc<crate::fluids::Book>,
     /// Eye height of the player model (picked-up items fly to a fifth of it).
     eye_height: f64,
     /// The level at which each fluid fills its cell (spec 39).
@@ -621,6 +627,9 @@ struct Inner {
     environment_clock: f32,
     /// Beds claimed as respawn points, by block, with their owner (spec 39).
     beds: BTreeMap<Pos, uuid::Uuid>,
+    /// Fluids changed from the generated terrain and their changes for
+    /// clients (spec 45).
+    fluid: fluid::State,
 }
 
 impl Inner {
@@ -2056,8 +2065,15 @@ impl Hub {
 
     /// Columns a player's client now has (for the loaded count).
     pub fn columns_sent(&self, id: i32, cols: impl IntoIterator<Item = (i32, i32)>) {
-        if let Some(e) = self.inner.lock().unwrap().players.get_mut(&id) {
-            e.columns.extend(cols);
+        let ground = self.ground.lock().unwrap();
+        let mut g = self.inner.lock().unwrap();
+        let cols: Vec<(i32, i32)> = cols.into_iter().collect();
+        if let Some(e) = g.players.get_mut(&id) {
+            e.columns.extend(cols.iter().copied());
+        }
+        // A column now loaded: its fluids flow on (spec 45).
+        for (cx, cz) in cols {
+            Self::fluid_column_loaded(&mut g, &ground, cx, cz);
         }
     }
 
@@ -2071,10 +2087,15 @@ impl Hub {
             }
             e.columns.shrink_to(e.columns.len() * 2);
         }
-        cols.iter()
+        let gone: Vec<(i32, i32)> = cols
+            .iter()
             .copied()
             .filter(|c| !g.players.values().any(|e| e.columns.contains(c)))
-            .collect()
+            .collect();
+        for c in &gone {
+            g.fluid.loaded.remove(c);
+        }
+        gone
     }
 
     /// The view radius in chunks that applies to a player: what its client
@@ -2293,6 +2314,8 @@ impl Hub {
     /// Saves what players carry and where they are, and the block state,
     /// with the same code paths as a player leaving (spec 25).
     pub fn save_all(&self) {
+        // The ground before the world, as every step takes them.
+        let ground = self.ground.lock().unwrap();
         let mut g = self.inner.lock().unwrap();
         for e in g.players.values() {
             self.save_inventory(e.uuid, &e.inv);
@@ -2304,6 +2327,7 @@ impl Hub {
             }
         }
         self.save_states(&mut g);
+        self.save_fluids(&mut g, &ground);
     }
 
     /// The players as the list shows them, in join order.
@@ -2452,7 +2476,16 @@ impl Hub {
     }
 
     pub fn leave(&self, id: i32) {
-        let gone = self.inner.lock().unwrap().players.remove(&id);
+        let gone = {
+            let mut g = self.inner.lock().unwrap();
+            let gone = g.players.remove(&id);
+            // Columns no player has any more stop flowing (spec 45).
+            let Inner { fluid, players, .. } = &mut *g;
+            fluid
+                .loaded
+                .retain(|c| players.values().any(|e| e.columns.contains(c)));
+            gone
+        };
         self.tp.forget(id);
         if let Some(e) = gone {
             self.save_inventory(e.uuid, &e.inv);
@@ -5054,6 +5087,10 @@ impl Hub {
                 }
             }
         }
+        {
+            let mut g = self.inner.lock().unwrap();
+            self.load_fluids(&mut g, &dir);
+        }
         self.save = Some(file);
         Ok(self)
     }
@@ -6259,6 +6296,7 @@ impl Hub {
         match (name, args.as_slice()) {
             ("kick" | "maxplayers" | "stop" | "op", _) => self.admin(id, name, &args),
             ("npc", _) => self.npc_command(id, &args),
+            ("fluid", _) => self.fluid_command(id, &args),
             ("spawning", _) => self.spawning_command(id, &args),
             ("damage", _) => self.damage_command(id, &args),
             ("kill", _) => self.kill_command(id, &args),
@@ -8751,6 +8789,9 @@ impl Hub {
             hub.environment_step(g, ground, dt, out);
             hub.effects_updates(g);
             let todo = std::mem::take(&mut g.ticking);
+            // The marked cells that hold a fluid flow (spec 45); support
+            // checks look at the same marks.
+            hub.fluid_step(g, ground, &todo, out);
             for (sec, index) in todo {
                 hub.check_support(g, ground, block_of(sec, index), out);
             }
@@ -8773,6 +8814,7 @@ impl Hub {
             g.tick += 1;
             if g.tick % 150 == 0 {
                 hub.save_states(g);
+                hub.save_fluids(g, ground);
             }
         });
         self.death_drops();
@@ -9251,6 +9293,7 @@ impl Hub {
                 Err(e) => warn!("block changes not sent: {e:#}"),
             }
         }
+        self.fluid_flush(g, ground, out);
         out.all.append(&mut g.deferred_particles);
         let heights = std::mem::take(&mut g.heights);
         for ((cx, cz), idx) in heights {

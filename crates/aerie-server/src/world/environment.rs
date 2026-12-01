@@ -7,7 +7,7 @@ use super::{Ground, Hub, Inner, View};
 use crate::damage::{self, Damage, Source};
 
 /// The world as breathing reads it: blocks as they are now, fillers, and
-/// the fluids of the generated terrain.
+/// the fluids as they are now (spec 45).
 struct Air<'a> {
     view: View<'a>,
     ground: &'a Ground,
@@ -18,7 +18,7 @@ impl crate::collision::World for Air<'_> {
     fn cell(&self, x: i32, y: i32, z: i32) -> Option<crate::collision::Cell> {
         use crate::support::World;
         let (id, rot) = self.view.block(x, y, z);
-        let (fluid, level) = fluid_cell(self.ground, x, y, z);
+        let (fluid, level) = self.view.g.fluid.at(self.ground, x, y, z);
         Some(crate::collision::Cell {
             id,
             rot,
@@ -69,30 +69,6 @@ impl crate::collision::World for Air<'_> {
             details: if list.len() > 1 { list } else { Vec::new() },
         }
     }
-}
-
-/// A cell's fluid and level, as the generated terrain has it (none in a
-/// column not made yet). The one place breathing reads fluids: when
-/// fluids change in the world, this is what reads them.
-pub(super) fn fluid_cell(ground: &Ground, x: i32, y: i32, z: i32) -> (i32, u8) {
-    let Some((_, Some(gen_))) = ground else {
-        return (0, 0);
-    };
-    if !(0..crate::terrain::SECTIONS * 32).contains(&y) {
-        return (0, 0);
-    }
-    let Some(ex) = crate::terrain::extras(gen_.seed, x >> 5, z >> 5) else {
-        return (0, 0);
-    };
-    let Some((ids, levels)) = ex
-        .fluids
-        .get((y >> 5) as usize)
-        .and_then(|d| crate::chunk::fluid_cells(d))
-    else {
-        return (0, 0);
-    };
-    let i = crate::chunk::index((x & 31) as usize, (y & 31) as usize, (z & 31) as usize);
-    (ids[i], levels[i])
 }
 
 /// The world as collision reads it, fluids included.

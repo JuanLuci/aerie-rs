@@ -828,7 +828,15 @@ fn column_packets(
     let mut out = Vec::with_capacity(1 + 3 * sections.len());
     out.push(head_packet(cx, cz, heightmap, extras)?);
     for (cy, (data, local_light)) in sections.into_iter().enumerate() {
-        out.extend(section_out(cx, cy as i32, cz, data, local_light, extras)?);
+        out.extend(section_out(
+            cx,
+            cy as i32,
+            cz,
+            data,
+            local_light,
+            extras,
+            None,
+        )?);
     }
     Ok(out)
 }
@@ -854,7 +862,9 @@ fn head_packet(
     )
 }
 
-/// One section's packets: its `SetChunk`, its environments and its fluids.
+/// One section's packets: its `SetChunk`, its environments and its fluids
+/// (`changed`: the section's fluids when they changed from the generated
+/// ones, spec 45).
 fn section_out(
     cx: i32,
     cy: i32,
@@ -862,6 +872,7 @@ fn section_out(
     data: Option<Vec<u8>>,
     local_light: Vec<u8>,
     extras: Option<&crate::terrain::Extras>,
+    changed: Option<Vec<u8>>,
 ) -> Result<[Out; 3]> {
     let set_chunk = Out::new(
         id::SET_CHUNK,
@@ -882,6 +893,10 @@ fn section_out(
             x.fluids[cy as usize].iter().map(|&b| b as i8).collect(),
         ),
         None => (vec![0, 0], vec![0, 0]),
+    };
+    let fluids = match changed {
+        Some(f) => f.into_iter().map(|b| b as i8).collect(),
+        None => fluids,
     };
     Ok([
         set_chunk,
@@ -911,6 +926,8 @@ struct Terrain<'a> {
     layers: &'a [i32],
     generator: Option<&'a crate::terrain::Generator>,
     overlay: Overlay<'a>,
+    /// A section's fluids when they changed (spec 45).
+    fluids: &'a dyn Fn(i32, i32, i32) -> Option<Vec<u8>>,
     opaque: &'a dyn Fn(i32) -> bool,
     light: &'a dyn crate::light::Source,
 }
@@ -990,7 +1007,15 @@ impl Terrain<'_> {
                 (kept.unwrap_or_else(|| section.encode()), local_light)
             }
         };
-        section_out(cx, cy, cz, data, local_light, extras.as_deref())
+        section_out(
+            cx,
+            cy,
+            cz,
+            data,
+            local_light,
+            extras.as_deref(),
+            (self.fluids)(cx, cy, cz),
+        )
     }
 }
 
@@ -1702,6 +1727,7 @@ async fn in_world(
                         layers: &layers,
                         generator: generator.as_ref(),
                         overlay: &overlay,
+                        fluids: &|x, y, z| hub.fluids_in(x, y, z),
                         opaque: &|b| hub.opaque(b),
                         light: hub,
                     };
