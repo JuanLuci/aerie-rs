@@ -209,10 +209,11 @@ impl crate::chains::Host for NpcHost<'_> {
         false
     }
 
-    /// A creature holds its weapon in the first hotbar slot.
+    /// A creature holds its weapon in its active hotbar slot (the first
+    /// unless its behaviour changed it).
     fn active_slot(&self, section: i32) -> i32 {
         if section == crate::inventory::HOTBAR {
-            0
+            self.npc().map_or(0, |c| c.hands.active as i32)
         } else {
             -1
         }
@@ -220,7 +221,9 @@ impl crate::chains::Host for NpcHost<'_> {
 
     fn item_at(&self, section: i32, slot: i32) -> Option<String> {
         let c = self.npc()?;
-        (section == crate::inventory::HOTBAR && slot == 0 && c.equipment.1 != "Empty")
+        (section == crate::inventory::HOTBAR
+            && slot == c.hands.active as i32
+            && c.equipment.1 != "Empty")
             .then(|| c.equipment.1.clone())
     }
 

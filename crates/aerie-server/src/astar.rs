@@ -263,6 +263,8 @@ pub struct AStar {
     constraints: u8,
     dirs: Option<Directions>,
     ndirs: usize,
+    /// The probes' segment list, kept between probes.
+    segments: Vec<crate::walk::Segment>,
 }
 
 impl Clone for AStar {
@@ -491,12 +493,15 @@ impl AStar {
                         }
                         let len = dirs.lengths[d];
                         let mut pm = ProbeMove::new(at, dirs.dirs[d], self.constraints);
-                        pm.segments = Some(Vec::new());
+                        pm.segments = Some(std::mem::take(&mut self.segments));
                         let distance = walk.probe(env, &mut pm);
-                        if distance < len * 0.49999995 {
-                            continue;
-                        }
-                        let Some(half) = pm.position_at(len * 0.5) else {
+                        let half = if distance < len * 0.49999995 {
+                            None
+                        } else {
+                            pm.position_at(len * 0.5)
+                        };
+                        self.segments = pm.segments.take().unwrap_or_default();
+                        let Some(half) = half else {
                             continue;
                         };
                         let half_index = self.position_index(half);

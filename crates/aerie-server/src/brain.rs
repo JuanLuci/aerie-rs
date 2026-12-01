@@ -195,6 +195,8 @@ pub trait World {
     /// Spawns particles: on the NPC's model, or (`Sensor` particles) as a
     /// world particle at `at`.
     fn spawn_particles(&mut self, _p: &Particles, _at: [f64; 3]) {}
+    /// Runs an Inventory action on `target` (`None`: the NPC itself).
+    fn inventory(&mut self, _target: Option<u64>, _action: &Inventory) {}
     /// Whether nothing opaque lies between two points.
     fn line_of_sight(&self, _from: [f64; 3], _to: [f64; 3]) -> bool {
         true
@@ -492,6 +494,8 @@ impl Aiming {
 pub struct DamageData {
     pub all: Suffered,
     pub direct: Suffered,
+    /// Entities it killed, and where they were.
+    pub kills: Vec<(u64, [f64; 3])>,
 }
 
 impl DamageData {
@@ -625,6 +629,9 @@ enum SensorKind {
         min: f64,
         range: f64,
     },
+    /// The NPC killed something since the last tick (the entity in the
+    /// slot, if one is given): where it died.
+    Kill(Option<String>),
     /// A sensor type not supported yet: never matches.
     Unsupported(String),
 }
@@ -701,6 +708,8 @@ enum ActionKind {
     AddToHostileMemory,
     /// Makes the path finder compute a new path this tick.
     RecomputePath,
+    /// Changes what the NPC (or its target) holds or carries.
+    Inventory(Inventory),
     /// Starts an attack chain (when no attack runs or pauses).
     Attack {
         attack: Option<String>,
@@ -757,6 +766,59 @@ enum ActionKind {
 }
 
 /// Particles a SpawnParticles action spawns.
+/// An Inventory action's operation.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum InventoryOp {
+    Add,
+    Remove,
+    Equip,
+    ClearHeldItem,
+    RemoveHeldItem,
+    SetHotbar,
+    EquipHotbar,
+    SetOffHand,
+    EquipOffHand,
+}
+
+impl InventoryOp {
+    fn parse(s: &str) -> Option<InventoryOp> {
+        Some(match s {
+            "Add" => InventoryOp::Add,
+            "Remove" => InventoryOp::Remove,
+            "Equip" => InventoryOp::Equip,
+            "ClearHeldItem" => InventoryOp::ClearHeldItem,
+            "RemoveHeldItem" => InventoryOp::RemoveHeldItem,
+            "SetHotbar" => InventoryOp::SetHotbar,
+            "EquipHotbar" => InventoryOp::EquipHotbar,
+            "SetOffHand" => InventoryOp::SetOffHand,
+            "EquipOffHand" => InventoryOp::EquipOffHand,
+            _ => return None,
+        })
+    }
+
+    /// Operations that need no item.
+    fn item_free(self) -> bool {
+        matches!(
+            self,
+            InventoryOp::ClearHeldItem
+                | InventoryOp::RemoveHeldItem
+                | InventoryOp::EquipHotbar
+                | InventoryOp::EquipOffHand
+        )
+    }
+}
+
+/// An Inventory action: what to do, with which item, how many, on whom
+/// (the sensed target or the NPC itself) and in which slot.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Inventory {
+    pub op: InventoryOp,
+    pub item: Option<String>,
+    pub count: i32,
+    pub use_target: bool,
+    pub slot: i8,
+}
+
 #[derive(Clone, Debug)]
 pub struct Particles {
     pub system: String,
@@ -862,6 +924,11 @@ pub struct Brain {
     pub trace: Option<Vec<String>>,
     /// The role's combat balance asset, when it has one.
     pub combat_config: Option<String>,
+    /// The actions that can wait (a timeout or a pick-up delay), by node
+    /// and by transition list, and their place in it: only their delays
+    /// tick.
+    delay_nodes: Vec<(usize, usize)>,
+    delay_lists: Vec<(usize, usize)>,
 }
 
 fn kind_name(k: &SensorKind) -> &'static str {
@@ -1180,6 +1247,12 @@ impl Builder<'_> {
                     .unwrap_or(0.0)
                     .powi(2),
             },
+            "Kill" => SensorKind::Kill(
+                v.get("TargetSlot")
+                    .and_then(Value::as_str)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_owned),
+            ),
             "Damage" => SensorKind::Damage {
                 combat: b(v, "Combat", true),
                 friendly: b(v, "Friendly", false),
@@ -1509,6 +1582,27 @@ impl Builder<'_> {
                     .to_owned(),
                 value: b(v, "SetTo", true),
             },
+            "Inventory" => {
+                let op = v
+                    .get("Operation")
+                    .and_then(Value::as_str)
+                    .unwrap_or("Add")
+                    .to_owned();
+                match InventoryOp::parse(&op) {
+                    Some(op) => ActionKind::Inventory(Inventory {
+                        op,
+                        item: v
+                            .get("Item")
+                            .and_then(Value::as_str)
+                            .filter(|i| !i.is_empty())
+                            .map(str::to_owned),
+                        count: v.get("Count").and_then(Value::as_f64).unwrap_or(1.0) as i32,
+                        use_target: b(v, "UseTarget", true),
+                        slot: v.get("Slot").and_then(Value::as_f64).unwrap_or(0.0) as i8,
+                    }),
+                    None => ActionKind::Unsupported(self.note("action", "Inventory (operation)")),
+                }
+            }
             other => ActionKind::Unsupported(self.note("action", other)),
         };
         Action {
@@ -1731,6 +1825,8 @@ impl Brain {
             cache: Cache::new(rng.next()),
             trace: None,
             combat_config: None,
+            delay_nodes: Vec::new(),
+            delay_lists: Vec::new(),
         };
         brain.states.los_ttl = 0.09 + rng.next() as f32 * 0.02;
         let mut names = Vec::new();
@@ -1839,6 +1935,18 @@ impl Brain {
                 register_action(a, rng);
             }
         }
+        let waiting = |l: &Actions, i: usize| -> Vec<(usize, usize)> {
+            (0..l.list.len())
+                .filter(|&a| l.list[a].can_wait())
+                .map(|a| (i, a))
+                .collect()
+        };
+        self.delay_nodes = (0..self.nodes.len())
+            .flat_map(|i| waiting(&self.nodes[i].actions, i))
+            .collect();
+        self.delay_lists = (0..self.transitions.actions.len())
+            .flat_map(|i| waiting(&self.transitions.actions[i], i))
+            .collect();
     }
 }
 
@@ -2063,7 +2171,12 @@ fn scan_entities(
         .and_then(|s| r.states.marked.get(s.as_str()))
         .copied();
     let cache = r.cache;
-    let own = r.world.role();
+    // Its role only matters when its own kind is left out.
+    let own = if e.exclude_own {
+        r.world.role()
+    } else {
+        String::new()
+    };
     let accept = |r: &mut Run, t: &Seen| -> bool {
         (e.include_dead || !t.dead)
             && !(e.exclude_own && t.role.as_deref() == Some(own.as_str()))
@@ -2140,7 +2253,12 @@ fn collect_target(r: &mut Run, me: [f64; 3], t: &Seen, closest: &mut f64) {
 
 fn sense_entity(e: &EntitySensor, r: &mut Run) -> Option<u64> {
     let me = r.world.position();
-    let own = r.world.role();
+    // Its role only matters when its own kind is left out.
+    let own = if e.exclude_own {
+        r.world.role()
+    } else {
+        String::new()
+    };
     let accept = |r: &mut Run, t: &Seen| -> bool {
         (e.include_dead || !t.dead)
             && !(e.exclude_own && t.role.as_deref() == Some(own.as_str()))
@@ -2622,6 +2740,28 @@ impl Sensor {
                     .as_ref()
                     .is_some_and(|m| !m.hostiles.is_empty())
             }
+            SensorKind::Kill(slot) => {
+                self.info.target = None;
+                self.info.position = None;
+                if !base || r.states.damage.kills.is_empty() {
+                    return false;
+                }
+                let kill = match slot {
+                    Some(s) => r
+                        .states
+                        .marked
+                        .get(s.as_str())
+                        .and_then(|t| r.states.damage.kills.iter().find(|k| k.0 == *t)),
+                    None => r.states.damage.kills.first(),
+                };
+                match kill {
+                    Some(k) => {
+                        self.info.position = Some(k.1);
+                        true
+                    }
+                    None => false,
+                }
+            }
             SensorKind::Damage {
                 combat,
                 friendly,
@@ -2759,6 +2899,10 @@ impl Action {
                 !available.is_empty()
             }
             ActionKind::SetStat { stat, .. } => base && r.world.has_stat(stat),
+            ActionKind::Inventory(i) => {
+                base && (!i.use_target || r.info.as_ref().is_some_and(|i| i.position.is_some()))
+                    && (i.op.item_free() || i.item.is_some())
+            }
             ActionKind::LeaveFlock => base && r.world.flock().is_some(),
             ActionKind::JoinFlock
             | ActionKind::StorePosition(_)
@@ -2974,6 +3118,17 @@ impl Action {
                 }
             }
             ActionKind::RecomputePath => r.states.recompute_path = true,
+            ActionKind::Inventory(i) => {
+                let target = if i.use_target {
+                    match r.info.as_ref().and_then(|i| i.target) {
+                        Some(t) => Some(t),
+                        None => return false,
+                    }
+                } else {
+                    None
+                };
+                r.world.inventory(target, i);
+            }
             ActionKind::AddToHostileMemory => {
                 if let (Some(m), Some(t)) = (
                     r.states.memory.as_mut(),
@@ -3098,6 +3253,16 @@ impl Action {
             }
         }
         true
+    }
+
+    /// Whether the action (or one inside it) has a delay that ticks.
+    fn can_wait(&self) -> bool {
+        match &self.kind {
+            ActionKind::Timeout { .. } | ActionKind::PickUp { .. } => true,
+            ActionKind::Sequence(l) => l.list.iter().any(Action::can_wait),
+            ActionKind::Random { actions, .. } => actions.iter().any(|(_, a)| a.can_wait()),
+            _ => false,
+        }
     }
 
     /// Counts down a running delay (after the behaviour, like the
@@ -3310,8 +3475,9 @@ impl Brain {
                 self.nodes[n].sensor.set_once();
             }
         } else {
-            let children = self.nodes[n].children.clone();
-            for c in children {
+            // The tree does not change: its children are read in place.
+            for i in 0..self.nodes[n].children.len() {
+                let c = self.nodes[n].children[i];
                 if self.matches(c, r) {
                     self.on_matched(c);
                     self.execute(c, r);
@@ -3326,7 +3492,7 @@ impl Brain {
     }
 
     fn execute_random(&mut self, n: usize, mut pick: RandomPick, r: &mut Run) {
-        let children = self.nodes[n].children.clone();
+        let children = &self.nodes[n].children;
         if children.is_empty() {
             return;
         }
@@ -3335,7 +3501,7 @@ impl Brain {
             let sum: f64 = children.iter().map(|c| self.nodes[*c].weight).sum();
             let mut x = r.rng.next().min(0.99999) * sum;
             let mut chosen = None;
-            for c in &children {
+            for c in children {
                 x -= self.nodes[*c].weight;
                 if x <= 9.99999999995449e-6 {
                     chosen = Some(*c);
@@ -3483,20 +3649,11 @@ impl Brain {
         let (next_body, last_body) = (self.next_body, self.last_body);
         self.last_head = self.next_head;
         // Delays tick after the behaviour.
-        for a in self
-            .nodes
-            .iter_mut()
-            .flat_map(|n| n.actions.list.iter_mut())
-        {
-            a.tick_delays(dt);
+        for &(n, a) in &self.delay_nodes {
+            self.nodes[n].actions.list[a].tick_delays(dt);
         }
-        for a in self
-            .transitions
-            .actions
-            .iter_mut()
-            .flat_map(|l| l.list.iter_mut())
-        {
-            a.tick_delays(dt);
+        for &(l, a) in &self.delay_lists {
+            self.transitions.actions[l].list[a].tick_delays(dt);
         }
         self.states = states;
         // Before the motions the navigation state is "at goal": only a
@@ -3682,6 +3839,11 @@ impl Brain {
     }
 
     /// Forgets the damage taken, after the NPC's steering (every tick).
+    /// It killed `victim`, which was at `at`.
+    pub fn killed(&mut self, victim: u64, at: [f64; 3]) {
+        self.states.damage.kills.push((victim, at));
+    }
+
     pub fn clear_damage(&mut self) {
         self.states.damage = DamageData::default();
     }
@@ -4305,6 +4467,97 @@ mod tests {
         );
     }
 
+    /// Inventory actions reach the world with their operation, item and
+    /// slot: on the NPC itself, or on the sensed target (none without
+    /// one). A state change whose transition equips a weapon finishes, so
+    /// the new state's instructions run (intelligent roles were stuck in
+    /// such transitions).
+    #[test]
+    fn inventory_action_and_transition() {
+        #[derive(Default)]
+        struct W(Vec<(Option<u64>, InventoryOp, Option<String>, i8)>);
+        impl World for W {
+            fn inventory(&mut self, t: Option<u64>, a: &Inventory) {
+                self.0.push((t, a.op, a.item.clone(), a.slot));
+            }
+        }
+        let role = json!({"StartState": "Idle",
+            "Instructions": [
+                {"Sensor": {"Type": "State", "State": {"Main": "Idle", "Sub": "Default", "DefaultSub": true}},
+                 "Actions": [{"Type": "Inventory", "Operation": "SetHotbar", "Item": "Weapon_Club", "Slot": 1.0, "UseTarget": false},
+                             {"Type": "State", "State": {"Main": "Combat", "Sub": "Default", "DefaultSub": true}}]},
+                {"Sensor": {"Type": "State", "State": {"Main": "Combat", "Sub": "Default", "DefaultSub": true}},
+                 "Actions": [{"Type": "Inventory", "Operation": "EquipOffHand", "Slot": -1.0}]}],
+            "StateTransitions": [{"States": [{"From": [], "To": ["Combat"]}],
+                "Actions": [{"Type": "Inventory", "Operation": "EquipHotbar", "Slot": 0.0, "UseTarget": false}]}]});
+        let mut rng = Fixed(0.5);
+        let mut brain = Brain::build(&role, &mut rng);
+        assert!(brain.unsupported.is_empty(), "{:?}", brain.unsupported);
+        let mut w = W::default();
+        let env = Flat;
+        let mut walk = Walk::new(Params::default(), PIG, 0.5, [0.0; 3], 0.0);
+        for _ in 0..4 {
+            let (mut body, mut head) = (Steering::default(), Steering::default());
+            let mut cx = Cx {
+                walk: &mut walk,
+                env: &env,
+                leash: [0.0; 3],
+                speed_mult: 1.0,
+                rng: &mut rng,
+                target: None,
+            };
+            brain.tick(1.0 / 30.0, &mut w, &mut cx, &mut body, &mut head);
+        }
+        assert_eq!(brain.states.main, "Combat");
+        // The off-hand action wants a target (UseTarget by default): none.
+        assert_eq!(
+            w.0,
+            vec![
+                (None, InventoryOp::SetHotbar, Some("Weapon_Club".into()), 1),
+                (None, InventoryOp::EquipHotbar, None, 0),
+            ]
+        );
+    }
+
+    /// The Kill sensor matches in the tick after a kill, at the victim's
+    /// place, and no longer once the damage data is cleared.
+    #[test]
+    fn kill_sensor() {
+        let role = json!({"Instructions": [{"Sensor": {"Type": "Kill"},
+            "Actions": [{"Type": "PlayAnimation", "Slot": "Status", "Animation": "Laugh"}]}]});
+        let mut rng = Fixed(0.5);
+        let mut brain = Brain::build(&role, &mut rng);
+        let mut log = Log::default();
+        let env = Flat;
+        let mut walk = Walk::new(Params::default(), PIG, 0.5, [0.0; 3], 0.0);
+        let mut tick = |brain: &mut Brain, log: &mut Log, rng: &mut Fixed| {
+            let (mut body, mut head) = (Steering::default(), Steering::default());
+            let mut cx = Cx {
+                walk: &mut walk,
+                env: &env,
+                leash: [0.0; 3],
+                speed_mult: 1.0,
+                rng,
+                target: None,
+            };
+            brain.tick(1.0 / 30.0, log, &mut cx, &mut body, &mut head);
+            brain.clear_damage();
+        };
+        tick(&mut brain, &mut log, &mut rng);
+        assert!(log.0.is_empty());
+        brain.killed(7, [1.0, 2.0, 3.0]);
+        tick(&mut brain, &mut log, &mut rng);
+        assert_eq!(log.0.len(), 1);
+        assert!(
+            brain
+                .nodes
+                .iter()
+                .any(|n| n.sensor.info.position == Some([1.0, 2.0, 3.0]))
+        );
+        tick(&mut brain, &mut log, &mut rng);
+        assert_eq!(log.0.len(), 1);
+    }
+
     /// The Damage sensor: the attacker that dealt the most is marked; a
     /// disabled group's damage is ignored unless Friendly; causes without
     /// an attacker by kind; damage is sensed until cleared.
@@ -4600,6 +4853,8 @@ mod tests {
             head: (f32, f32),
             /// Where the player looks (pitch, yaw).
             player_head: (f32, f32),
+            /// Where it was spawned (its leash).
+            home: [f64; 3],
         }
         impl World for One {
             fn play_animation(&mut self, slot: &str, a: Option<&str>) {
@@ -4629,6 +4884,9 @@ mod tests {
             }
             fn position(&self) -> [f64; 3] {
                 self.npc
+            }
+            fn leash(&self) -> [f64; 3] {
+                self.home
             }
             fn eye_height(&self) -> f64 {
                 self.eye
@@ -4682,6 +4940,7 @@ mod tests {
             attacking: 0,
             head: (0.0, 0.0),
             player_head: (0.0, 0.0),
+            home: v3(&case["npc"]),
         };
         let mut rng = Fixed(case["phase"].as_f64().unwrap_or(0.0));
         let mut brain = Brain::build(&role, &mut rng);
