@@ -1,23 +1,28 @@
 //! One mesh per 32x32x32 section: a quad for every cube face that can be
-//! seen. Cube shapes only; models are cubes for now.
+//! seen, shaded by the way it faces and darkened in corners (ambient
+//! occlusion), and the quads of every block drawn from its model.
+//!
+//! Indices come in two runs: the opaque faces (solid cubes, drawn without an
+//! alpha test so the GPU can reject hidden pixels early), then the faces with
+//! transparent parts (cutout cubes and models).
 
 use std::collections::HashMap;
 use std::sync::Arc;
 
 use bytemuck::{Pod, Zeroable};
+use glam::{Mat3, Quat, Vec3};
 
 #[cfg(test)]
 use crate::blocks::Blocks;
-use crate::blocks::{BlockInfo, FACES, Kind};
+use crate::blocks::{BlockInfo, FACES, Kind, ModelLook, Spot, TILE};
 use crate::world::{SIZE, VOLUME, World, index};
 
 #[repr(C)]
 #[derive(Clone, Copy, Pod, Zeroable)]
 pub struct Vertex {
     pub pos: [f32; 3],
-    /// Inside the tile, 0 to 1.
+    /// In the atlas, in tiles (the shader divides by the atlas size).
     pub uv: [f32; 2],
-    pub tile: u32,
     /// Face shading times tint, in sRGB; alpha is 255.
     pub color: [u8; 4],
 }
@@ -26,73 +31,142 @@ pub struct Vertex {
 pub struct Mesh {
     pub vertices: Vec<Vertex>,
     pub indices: Vec<u32>,
+    /// The first `opaque` indices are opaque faces, the rest have cutouts.
+    pub opaque: u32,
 }
 
-/// A face: where the neighbour is, the corner the quad starts at, the two
-/// edges it spans (`u` x `v` is the normal) and its brightness.
+/// A face: where the neighbour is, the corner the quad starts at and the two
+/// edges it spans (`u` x `v` is the normal).
 struct Face {
     n: [i32; 3],
-    origin: [f32; 3],
-    u: [f32; 3],
-    v: [f32; 3],
-    shade: f32,
+    origin: [i32; 3],
+    u: [i32; 3],
+    v: [i32; 3],
 }
 
 /// `FACES` order: +X, -X, +Y, -Y, +Z, -Z.
 const QUADS: [Face; FACES] = [
     Face {
         n: [1, 0, 0],
-        origin: [1.0, 0.0, 1.0],
-        u: [0.0, 0.0, -1.0],
-        v: [0.0, 1.0, 0.0],
-        shade: 0.8,
+        origin: [1, 0, 1],
+        u: [0, 0, -1],
+        v: [0, 1, 0],
     },
     Face {
         n: [-1, 0, 0],
-        origin: [0.0, 0.0, 0.0],
-        u: [0.0, 0.0, 1.0],
-        v: [0.0, 1.0, 0.0],
-        shade: 0.8,
+        origin: [0, 0, 0],
+        u: [0, 0, 1],
+        v: [0, 1, 0],
     },
     Face {
         n: [0, 1, 0],
-        origin: [0.0, 1.0, 1.0],
-        u: [1.0, 0.0, 0.0],
-        v: [0.0, 0.0, -1.0],
-        shade: 1.0,
+        origin: [0, 1, 1],
+        u: [1, 0, 0],
+        v: [0, 0, -1],
     },
     Face {
         n: [0, -1, 0],
-        origin: [0.0, 0.0, 0.0],
-        u: [1.0, 0.0, 0.0],
-        v: [0.0, 0.0, 1.0],
-        shade: 0.5,
+        origin: [0, 0, 0],
+        u: [1, 0, 0],
+        v: [0, 0, 1],
     },
     Face {
         n: [0, 0, 1],
-        origin: [0.0, 0.0, 1.0],
-        u: [1.0, 0.0, 0.0],
-        v: [0.0, 1.0, 0.0],
-        shade: 0.65,
+        origin: [0, 0, 1],
+        u: [1, 0, 0],
+        v: [0, 1, 0],
     },
     Face {
         n: [0, 0, -1],
-        origin: [1.0, 0.0, 0.0],
-        u: [-1.0, 0.0, 0.0],
-        v: [0.0, 1.0, 0.0],
-        shade: 0.65,
+        origin: [1, 0, 0],
+        u: [-1, 0, 0],
+        v: [0, 1, 0],
     },
 ];
+
+/// Brightness of a corner by how many of its three neighbours are solid.
+const AO: [f32; 4] = [0.5, 0.68, 0.84, 1.0];
+
+/// Half a texel inside a tile, so neighbouring tiles do not bleed in.
+const INSET: f32 = 0.5 / TILE as f32;
+
+/// The shading of a face by the way it faces: tops full, sides 0.8 (east,
+/// west) and 0.65 (north, south), bottoms half; blended in between.
+fn shade_of(n: Vec3) -> f32 {
+    let up = if n.y > 0.0 { 1.0 } else { 0.5 };
+    n.x * n.x * 0.8 + n.z * n.z * 0.65 + n.y * n.y * up
+}
+
+/// A rotation index (yaw + 4 pitch + 16 roll, quarter turns) as a matrix:
+/// roll about z, then pitch about x, then yaw about y.
+fn rotation(r: u16) -> [[i32; 3]; 3] {
+    fn turn(n: u16, v: [i32; 3], f: fn([i32; 3]) -> [i32; 3]) -> [i32; 3] {
+        (0..n % 4).fold(v, |v, _| f(v))
+    }
+    let yaw = |v: [i32; 3]| [v[2], v[1], -v[0]];
+    let pitch = |v: [i32; 3]| [v[0], -v[2], v[1]];
+    let roll = |v: [i32; 3]| [-v[1], v[0], v[2]];
+    let apply = |v: [i32; 3]| turn(r, turn(r / 4, turn(r / 16, v, roll), pitch), yaw);
+    // Columns are the turned axes.
+    let (x, y, z) = (apply([1, 0, 0]), apply([0, 1, 0]), apply([0, 0, 1]));
+    [[x[0], y[0], z[0]], [x[1], y[1], z[1]], [x[2], y[2], z[2]]]
+}
+
+fn times(m: &[[i32; 3]; 3], v: [i32; 3]) -> [i32; 3] {
+    std::array::from_fn(|i| m[i][0] * v[0] + m[i][1] * v[1] + m[i][2] * v[2])
+}
+
+fn hash(x: i32, y: i32, z: i32) -> u32 {
+    let mut h = (x as u32).wrapping_mul(0x8da6_b343)
+        ^ (y as u32).wrapping_mul(0xd816_3841)
+        ^ (z as u32).wrapping_mul(0xcb1a_b31f);
+    h ^= h >> 15;
+    h = h.wrapping_mul(0x2c1b_3c6d);
+    h ^= h >> 12;
+    h = h.wrapping_mul(0x297a_2d39);
+    h ^ (h >> 15)
+}
+
+/// Picks one of `weights` with `h`.
+fn pick(weights: impl Iterator<Item = f32> + Clone, h: u32) -> usize {
+    let total: f32 = weights.clone().sum();
+    if total <= 0.0 {
+        return 0;
+    }
+    let mut at = (h as f32 / u32::MAX as f32) * total;
+    let mut last = 0;
+    for (i, w) in weights.enumerate() {
+        if at < w {
+            return i;
+        }
+        at -= w;
+        last = i;
+    }
+    last
+}
+
+/// The turn a block of random rotation gets at a place.
+fn random_turn(m: &ModelLook, h: u32) -> Quat {
+    use aerie_protocol::proto::RandomRotation as R;
+    let deg = |k: u32| ((h >> k) % 360) as f32 * std::f32::consts::PI / 180.0;
+    match m.random {
+        R::YAW_STEP1 | R::YAW_STEP1_XZ => Quat::from_rotation_y(deg(0)),
+        R::YAW_STEP90 => Quat::from_rotation_y((h % 4) as f32 * std::f32::consts::FRAC_PI_2),
+        R::YAW_PITCH_ROLL_STEP1 => {
+            let h2 = hash(h as i32, 7, 3);
+            Quat::from_rotation_y(deg(0))
+                * Quat::from_rotation_x(deg(9) + deg(18))
+                * Quat::from_rotation_z((h2 % 360) as f32 * std::f32::consts::PI / 180.0)
+        }
+        _ => Quat::IDENTITY,
+    }
+}
 
 /// Builds the mesh of one section, reading its neighbours from the world;
 /// `None` when nothing in it shows.
 #[cfg(test)]
 pub fn build(world: &World, blocks: &Blocks, key: (i32, i32, i32)) -> Option<Mesh> {
-    let ids = world.sections.get(&key)?.blocks.as_ref()?;
-    let (ox, oy, oz) = (key.0 * SIZE, key.1 * SIZE, key.2 * SIZE);
-    build_with(&blocks.info, key, ids, |x, y, z| {
-        world.block(ox + x, oy + y, oz + z)
-    })
+    Snapshot::take(world, key)?.build(&blocks.info)
 }
 
 /// What one neighbouring section holds, as a mesh job needs it.
@@ -105,150 +179,304 @@ enum Side {
     Blocks(Arc<Vec<u16>>),
 }
 
-/// A section and its six neighbours, cheap to take (shared ids) and complete
+/// A section and the 26 around it, cheap to take (shared ids) and complete
 /// enough to mesh on another thread while the world changes.
 pub struct Snapshot {
     key: (i32, i32, i32),
     ids: Arc<Vec<u16>>,
-    /// In `FACES` order.
-    sides: [Side; FACES],
+    fillers: Option<Arc<Vec<u16>>>,
+    rotations: Option<Arc<Vec<u16>>>,
+    /// By `(dx + 1) + 3 (dy + 1) + 9 (dz + 1)`; the middle one is unused.
+    around: Vec<Side>,
 }
 
 impl Snapshot {
     /// `None` when the section is not loaded or is air (it has no mesh).
     pub fn take(world: &World, key: (i32, i32, i32)) -> Option<Self> {
-        let ids = world.sections.get(&key)?.blocks.clone()?;
-        let sides = std::array::from_fn(|f| {
-            let n = QUADS[f].n;
-            let k = (key.0 + n[0], key.1 + n[1], key.2 + n[2]);
-            match world.sections.get(&k) {
-                None => Side::Missing,
-                Some(s) => s.blocks.clone().map_or(Side::Air, Side::Blocks),
-            }
-        });
-        Some(Self { key, ids, sides })
-    }
-
-    /// What `build` makes from the same world.
-    pub fn build(&self, info: &HashMap<u16, BlockInfo>) -> Option<Mesh> {
-        build_with(info, self.key, &self.ids, |x, y, z| {
-            // One coordinate is out of the section: that decides the side.
-            let f = if x < 0 {
-                1
-            } else if x >= SIZE {
-                0
-            } else if y < 0 {
-                3
-            } else if y >= SIZE {
-                2
-            } else if z < 0 {
-                5
-            } else {
-                4
-            };
-            match &self.sides[f] {
-                Side::Missing => None,
-                Side::Air => Some(0),
-                Side::Blocks(b) => {
-                    Some(b[index(x.rem_euclid(SIZE), y.rem_euclid(SIZE), z.rem_euclid(SIZE))])
+        let s = world.sections.get(&key)?;
+        let ids = s.blocks.clone()?;
+        let around = (0..27)
+            .map(|i| {
+                let k = (key.0 + i % 3 - 1, key.1 + i / 3 % 3 - 1, key.2 + i / 9 - 1);
+                match world.sections.get(&k) {
+                    None => Side::Missing,
+                    Some(s) => s.blocks.clone().map_or(Side::Air, Side::Blocks),
                 }
-            }
+            })
+            .collect();
+        Some(Self {
+            key,
+            ids,
+            fillers: s.fillers.clone(),
+            rotations: s.rotations.clone(),
+            around,
         })
     }
-}
 
-/// The meshing itself. `outside(x, y, z)` is the block at section-local
-/// coordinates just past the section's edge, `None` where nothing is loaded.
-fn build_with(
-    info: &HashMap<u16, BlockInfo>,
-    key: (i32, i32, i32),
-    ids: &[u16],
-    outside: impl Fn(i32, i32, i32) -> Option<u16>,
-) -> Option<Mesh> {
-    debug_assert_eq!(ids.len(), VOLUME);
-    let (ox, oy, oz) = (key.0 * SIZE, key.1 * SIZE, key.2 * SIZE);
-    let mut mesh = Mesh::default();
-    let info = |id: u16| -> Option<&BlockInfo> { info.get(&id) };
-    for y in 0..SIZE {
-        for z in 0..SIZE {
-            for x in 0..SIZE {
-                let id = ids[index(x, y, z)];
-                if id == 0 {
-                    continue;
-                }
-                let Some(b) = info(id) else { continue };
-                if b.kind == Kind::Air {
-                    continue;
-                }
-                for (f, q) in QUADS.iter().enumerate() {
-                    let (nx, ny, nz) = (x + q.n[0], y + q.n[1], z + q.n[2]);
-                    // The neighbour: in this section, or in the next one. What
-                    // is not loaded counts as solid, so no faces face it.
-                    let nid = if (0..SIZE).contains(&nx)
-                        && (0..SIZE).contains(&ny)
-                        && (0..SIZE).contains(&nz)
-                    {
-                        Some(ids[index(nx, ny, nz)])
-                    } else {
-                        outside(nx, ny, nz)
-                    };
-                    let Some(nid) = nid else { continue };
-                    let hidden = match info(nid).map(|n| n.kind) {
-                        Some(Kind::Solid) => true,
-                        Some(Kind::Cutout) => nid == id,
-                        _ => false,
-                    };
-                    if hidden {
-                        continue;
-                    }
-                    let t = b.tint[f];
-                    let color = [
-                        (t[0] as f32 * q.shade) as u8,
-                        (t[1] as f32 * q.shade) as u8,
-                        (t[2] as f32 * q.shade) as u8,
-                        255,
-                    ];
-                    let base = mesh.vertices.len() as u32;
-                    for (cu, cv) in [(0.0, 0.0), (1.0, 0.0), (1.0, 1.0), (0.0, 1.0)] {
-                        let p = |i: usize| {
-                            [ox, oy, oz][i] as f32
-                                + [x, y, z][i] as f32
-                                + q.origin[i]
-                                + q.u[i] * cu
-                                + q.v[i] * cv
-                        };
-                        // Sides read upright: v up is the top of the picture.
-                        let uv = if q.n[1] == 0 {
-                            [cu, 1.0 - cv]
-                        } else {
-                            [cu, cv]
-                        };
-                        mesh.vertices.push(Vertex {
-                            pos: [p(0), p(1), p(2)],
-                            uv,
-                            tile: b.tiles[f],
-                            color,
-                        });
-                    }
-                    mesh.indices
-                        .extend([base, base + 1, base + 2, base, base + 2, base + 3]);
-                }
+    /// The block at section-local coordinates, inside or just past the
+    /// section; `None` where nothing is loaded.
+    fn block(&self, x: i32, y: i32, z: i32) -> Option<u16> {
+        let inside = |v: i32| (0..SIZE).contains(&v);
+        if inside(x) && inside(y) && inside(z) {
+            return Some(self.ids[index(x, y, z)]);
+        }
+        let d = |v: i32| v.div_euclid(SIZE) + 1;
+        match &self.around[(d(x) + 3 * d(y) + 9 * d(z)) as usize] {
+            Side::Missing => None,
+            Side::Air => Some(0),
+            Side::Blocks(b) => {
+                Some(b[index(x.rem_euclid(SIZE), y.rem_euclid(SIZE), z.rem_euclid(SIZE))])
             }
         }
     }
-    (!mesh.indices.is_empty()).then_some(mesh)
+
+    pub fn ids(&self) -> &[u16] {
+        &self.ids
+    }
+
+    /// Meshes the section.
+    pub fn build(&self, info: &HashMap<u16, BlockInfo>) -> Option<Mesh> {
+        debug_assert_eq!(self.ids.len(), VOLUME);
+        let mut b = Builder::default();
+        let kind = |id: Option<u16>| match id {
+            None => None,
+            Some(0) => Some(Kind::Air),
+            Some(id) => Some(info.get(&id).map_or(Kind::Air, |i| i.kind)),
+        };
+        let solid = |x: i32, y: i32, z: i32| kind(self.block(x, y, z)) == Some(Kind::Solid);
+        let (ox, oy, oz) = (self.key.0 * SIZE, self.key.1 * SIZE, self.key.2 * SIZE);
+        for y in 0..SIZE {
+            for z in 0..SIZE {
+                for x in 0..SIZE {
+                    let i = index(x, y, z);
+                    let id = self.ids[i];
+                    if id == 0 {
+                        continue;
+                    }
+                    let Some(bi) = info.get(&id) else { continue };
+                    if bi.kind == Kind::Air {
+                        continue;
+                    }
+                    // A cell that is part of a bigger block: drawn from its own cell.
+                    if self.fillers.as_ref().is_some_and(|f| f[i] != 0) {
+                        continue;
+                    }
+                    let rot = self.rotations.as_ref().map_or(0, |r| r[i]) % 64;
+                    let (wx, wy, wz) = (ox + x, oy + y, oz + z);
+                    let h = hash(wx, wy, wz);
+                    if !bi.cube.is_empty() {
+                        self.cube(
+                            &mut b,
+                            bi,
+                            id,
+                            [x, y, z],
+                            [wx, wy, wz],
+                            rot,
+                            h,
+                            &kind,
+                            &solid,
+                        );
+                    }
+                    if let Some(m) = &bi.model {
+                        // Out of sight when walled in by solid cubes (or, for leaves,
+                        // by more of the same).
+                        let hidden = QUADS.iter().all(|q| {
+                            let n = self.block(x + q.n[0], y + q.n[1], z + q.n[2]);
+                            kind(n) == Some(Kind::Solid) || (bi.hides_own && n == Some(id))
+                        });
+                        if !hidden {
+                            model(&mut b, m, [wx, wy, wz], rot, h);
+                        }
+                    }
+                }
+            }
+        }
+        b.finish()
+    }
+
+    /// The faces of a cube that can be seen.
+    #[allow(clippy::too_many_arguments)]
+    fn cube(
+        &self,
+        b: &mut Builder,
+        bi: &BlockInfo,
+        id: u16,
+        [x, y, z]: [i32; 3],
+        w: [i32; 3],
+        rot: u16,
+        h: u32,
+        kind: &impl Fn(Option<u16>) -> Option<Kind>,
+        solid: &impl Fn(i32, i32, i32) -> bool,
+    ) {
+        let look = &bi.cube[pick(bi.cube.iter().map(|c| c.weight), h)];
+        let m = rotation(rot);
+        let cutout = bi.kind != Kind::Solid;
+        for (f, q) in QUADS.iter().enumerate() {
+            // The face as turned with the block (around its middle).
+            let (n, u, v) = (times(&m, q.n), times(&m, q.u), times(&m, q.v));
+            let o2 = times(&m, q.origin.map(|c| 2 * c - 1)).map(|c| (c + 1) / 2);
+            let nid = self.block(x + n[0], y + n[1], z + n[2]);
+            // What is not loaded counts as solid, so no faces face it.
+            let hidden = match kind(nid) {
+                None | Some(Kind::Solid) => true,
+                Some(Kind::Cutout) => nid == Some(id),
+                _ => false,
+            };
+            if hidden {
+                continue;
+            }
+            let t = bi.tint[f];
+            let shade = shade_of(Vec3::new(n[0] as f32, n[1] as f32, n[2] as f32));
+            let tile = look.tiles[f];
+            let mut pos = [[0.0f32; 3]; 4];
+            let mut uv = [[0.0f32; 2]; 4];
+            let mut light = [0.0f32; 4];
+            let mut ao = [0u8; 4];
+            for (k, (cu, cv)) in [(0, 0), (1, 0), (1, 1), (0, 1)].into_iter().enumerate() {
+                let c: [i32; 3] = std::array::from_fn(|a| o2[a] + u[a] * cu + v[a] * cv);
+                pos[k] = std::array::from_fn(|a| (w[a] + c[a]) as f32);
+                let lu = INSET + (1.0 - 2.0 * INSET) * cu as f32;
+                let lv = INSET + (1.0 - 2.0 * INSET) * (1 - cv) as f32;
+                uv[k] = [tile[0] as f32 + lu, tile[1] as f32 + lv];
+                // The three blocks in front of the face that touch this corner.
+                let (su, sv) = (2 * cu - 1, 2 * cv - 1);
+                let at = |du: i32, dv: i32| {
+                    solid(
+                        x + n[0] + u[0] * du * su + v[0] * dv * sv,
+                        y + n[1] + u[1] * du * su + v[1] * dv * sv,
+                        z + n[2] + u[2] * du * su + v[2] * dv * sv,
+                    )
+                };
+                let (s1, s2, cn) = (at(1, 0), at(0, 1), at(1, 1));
+                let level = if s1 && s2 {
+                    0
+                } else {
+                    3 - s1 as u8 - s2 as u8 - cn as u8
+                };
+                ao[k] = level;
+                light[k] = shade * AO[level as usize];
+            }
+            let colors = light.map(|l| {
+                [
+                    (t[0] as f32 * l) as u8,
+                    (t[1] as f32 * l) as u8,
+                    (t[2] as f32 * l) as u8,
+                    255,
+                ]
+            });
+            // Split along the lighter diagonal, so the shading does not show
+            // a crease across the face.
+            let flip = ao[0] + ao[2] < ao[1] + ao[3];
+            b.quad(pos, uv, colors, cutout, flip);
+        }
+    }
+}
+
+/// The quads of a block's model, placed at world cell `w`.
+fn model(b: &mut Builder, m: &ModelLook, w: [i32; 3], rot: u16, h: u32) {
+    if m.textures.is_empty() || m.shape.quads.is_empty() {
+        return;
+    }
+    let spot: Spot = m.textures[pick(m.textures.iter().map(|t| t.0), h >> 3)].1;
+    let r = rotation(rot);
+    let block_turn = Mat3::from_cols(
+        Vec3::new(r[0][0] as f32, r[1][0] as f32, r[2][0] as f32),
+        Vec3::new(r[0][1] as f32, r[1][1] as f32, r[2][1] as f32),
+        Vec3::new(r[0][2] as f32, r[1][2] as f32, r[2][2] as f32),
+    );
+    let turn = block_turn * Mat3::from_quat(random_turn(m, h));
+    // Models stand on the middle of the cell's bottom and turn about its centre.
+    let pivot = Vec3::new(0.0, 0.5, 0.0);
+    let at = Vec3::new(w[0] as f32 + 0.5, w[1] as f32, w[2] as f32 + 0.5);
+    let t = m.tint;
+    for q in &m.shape.quads {
+        let n = (turn * q.normal).normalize_or_zero();
+        let l = if q.shaded { shade_of(n) } else { 0.9 };
+        let c = [
+            (t[0] as f32 * l) as u8,
+            (t[1] as f32 * l) as u8,
+            (t[2] as f32 * l) as u8,
+            255,
+        ];
+        let pos = q
+            .pos
+            .map(|p| (at + pivot + turn * (p * m.scale - pivot)).to_array());
+        let uv = q.tex.map(|tx| {
+            [
+                spot[0] as f32 + tx[0] / TILE as f32,
+                spot[1] as f32 + tx[1] / TILE as f32,
+            ]
+        });
+        b.quad(pos, uv, [c; 4], true, false);
+    }
+}
+
+#[derive(Default)]
+struct Builder {
+    vertices: Vec<Vertex>,
+    opaque: Vec<u32>,
+    cutout: Vec<u32>,
+}
+
+impl Builder {
+    /// Corners counter-clockwise seen from the front; `flip` splits the quad
+    /// along its other diagonal.
+    fn quad(
+        &mut self,
+        pos: [[f32; 3]; 4],
+        uv: [[f32; 2]; 4],
+        color: [[u8; 4]; 4],
+        cutout: bool,
+        flip: bool,
+    ) {
+        let base = self.vertices.len() as u32;
+        for k in 0..4 {
+            self.vertices.push(Vertex {
+                pos: pos[k],
+                uv: uv[k],
+                color: color[k],
+            });
+        }
+        let idx = if flip {
+            [0, 1, 3, 1, 2, 3]
+        } else {
+            [0, 1, 2, 0, 2, 3]
+        };
+        let out = if cutout {
+            &mut self.cutout
+        } else {
+            &mut self.opaque
+        };
+        out.extend(idx.map(|i| base + i));
+    }
+
+    fn finish(mut self) -> Option<Mesh> {
+        let opaque = self.opaque.len() as u32;
+        self.opaque.append(&mut self.cutout);
+        (!self.opaque.is_empty()).then_some(Mesh {
+            vertices: self.vertices,
+            indices: self.opaque,
+            opaque,
+        })
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::blocks::{CubeLook, Kind};
     use crate::world::Section;
 
     fn solid() -> BlockInfo {
         BlockInfo {
             kind: Kind::Solid,
-            tiles: [0; FACES],
+            cube: vec![CubeLook {
+                weight: 1.0,
+                tiles: [[0, 0]; FACES],
+            }],
             tint: [[255; 3]; FACES],
+            model: None,
+            hides_own: false,
         }
     }
 
@@ -258,12 +486,8 @@ mod tests {
             ids[index(x, y, z)] = 1;
         }
         let mut w = World::default();
-        w.sections.insert(
-            (0, 0, 0),
-            Section {
-                blocks: Some(Arc::new(ids)),
-            },
-        );
+        w.sections
+            .insert((0, 0, 0), Section::of(Some(Arc::new(ids))));
         let mut b = Blocks::new(None);
         b.info.insert(1, solid());
         (w, b)
@@ -276,6 +500,7 @@ mod tests {
         let (w, b) = world_with(&[(5, 5, 5)]);
         let m = build(&w, &b, (0, 0, 0)).unwrap();
         assert_eq!((m.vertices.len(), m.indices.len()), (24, 36));
+        assert_eq!(m.opaque, 36);
     }
 
     #[test]
@@ -283,6 +508,82 @@ mod tests {
         let (w, b) = world_with(&[(5, 5, 5), (6, 5, 5)]);
         let m = build(&w, &b, (0, 0, 0)).unwrap();
         assert_eq!(m.indices.len() / 6, 10);
+    }
+
+    #[test]
+    fn faces_point_out_of_the_cube() {
+        let (w, b) = world_with(&[(5, 5, 5)]);
+        let m = build(&w, &b, (0, 0, 0)).unwrap();
+        for t in m.indices.chunks(3) {
+            let p = |i: u32| Vec3::from(m.vertices[i as usize].pos);
+            let (a, bb, c) = (p(t[0]), p(t[1]), p(t[2]));
+            let n = (bb - a).cross(c - a);
+            let mid = (a + bb + c) / 3.0 - Vec3::splat(5.5);
+            assert!(n.dot(mid) > 0.0, "a triangle faces into the cube");
+        }
+    }
+
+    #[test]
+    fn corners_next_to_walls_are_darker() {
+        // A floor block with a wall block on it, to its +X side: the floor's top
+        // is shaded along the wall.
+        let (w, b) = world_with(&[(5, 4, 5), (6, 5, 5)]);
+        let m = build(&w, &b, (0, 0, 0)).unwrap();
+        let top = m
+            .vertices
+            .chunks(4)
+            .find(|q| {
+                q.iter()
+                    .all(|v| v.pos[1] == 5.0 && v.pos[0] <= 6.0 && v.pos[2] <= 6.0)
+            })
+            .unwrap();
+        let dark = top.iter().filter(|v| v.pos[0] == 6.0).map(|v| v.color[0]);
+        let light = top.iter().filter(|v| v.pos[0] == 5.0).map(|v| v.color[0]);
+        assert!(dark.max().unwrap() < light.min().unwrap());
+    }
+
+    #[test]
+    fn rotations_match_the_server() {
+        // Yaw a quarter: +x goes to -z; pitch: +y goes to +z; roll: +x to +y.
+        assert_eq!(times(&rotation(1), [1, 0, 0]), [0, 0, -1]);
+        assert_eq!(times(&rotation(4), [0, 1, 0]), [0, 0, 1]);
+        assert_eq!(times(&rotation(16), [1, 0, 0]), [0, 1, 0]);
+        // Roll first, then pitch, then yaw.
+        let v = [1, 2, 3];
+        let r = times(&rotation(1), times(&rotation(4), times(&rotation(16), v)));
+        assert_eq!(times(&rotation(1 + 4 + 16), v), r);
+    }
+
+    #[test]
+    fn a_turned_cube_stays_in_its_cell() {
+        let (mut w, b) = world_with(&[(5, 5, 5)]);
+        let s = w.sections.get_mut(&(0, 0, 0)).unwrap();
+        let mut r = vec![0u16; VOLUME];
+        r[index(5, 5, 5)] = 1 + 4 * 3 + 16 * 2;
+        s.rotations = Some(Arc::new(r));
+        let m = build(&w, &b, (0, 0, 0)).unwrap();
+        assert_eq!(m.indices.len(), 36);
+        for v in &m.vertices {
+            assert!(v.pos.iter().all(|&c| c == 5.0 || c == 6.0), "{:?}", v.pos);
+        }
+        for t in m.indices.chunks(3) {
+            let p = |i: u32| Vec3::from(m.vertices[i as usize].pos);
+            let n = (p(t[1]) - p(t[0])).cross(p(t[2]) - p(t[0]));
+            let mid = (p(t[0]) + p(t[1]) + p(t[2])) / 3.0 - Vec3::splat(5.5);
+            assert!(n.dot(mid) > 0.0);
+        }
+    }
+
+    #[test]
+    fn filler_cells_draw_nothing() {
+        let (mut w, b) = world_with(&[(5, 5, 5), (5, 6, 5)]);
+        let s = w.sections.get_mut(&(0, 0, 0)).unwrap();
+        let mut f = vec![0u16; VOLUME];
+        f[index(5, 6, 5)] = 31744;
+        s.fillers = Some(Arc::new(f));
+        let m = build(&w, &b, (0, 0, 0)).unwrap();
+        // The lower cube alone, its top hidden by the (solid) filler cell.
+        assert_eq!(m.indices.len() / 6, 5);
     }
 
     #[test]
@@ -309,13 +610,9 @@ mod tests {
             next[index(0, i, 5)] = 1;
             next[index(0, 3, i)] = 1;
         }
-        w.sections.insert(
-            (-1, 0, 0),
-            Section {
-                blocks: Some(Arc::new(next)),
-            },
-        );
-        w.sections.insert((0, 1, 0), Section { blocks: None });
+        w.sections
+            .insert((-1, 0, 0), Section::of(Some(Arc::new(next))));
+        w.sections.insert((0, 1, 0), Section::of(None));
         let a = build(&w, &b, (0, 0, 0)).unwrap();
         let s = Snapshot::take(&w, (0, 0, 0)).unwrap();
         // The world may change after the snapshot: the snapshot does not.

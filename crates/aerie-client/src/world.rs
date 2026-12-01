@@ -14,26 +14,62 @@ pub fn index(x: i32, y: i32, z: i32) -> usize {
     (y << 10 | z << 5 | x) as usize
 }
 
-/// One section's block ids; `None` is a section of air. Fillers and
-/// rotations are not read yet. The ids are shared (copied on write), so a
-/// mesh worker can read the section while the world goes on.
+/// One section's block ids; `None` is a section of air. The ids are shared
+/// (copied on write), so a mesh worker can read the section while the world
+/// goes on. Fillers and rotations ride along the same way, `None` when every
+/// cell has none.
 pub struct Section {
     pub blocks: Option<Arc<Vec<u16>>>,
+    /// Per cell: the offset to the cell holding the block it is part of
+    /// (spec 08: x, z, y in 5 signed bits each); 0 for the block's own cell.
+    pub fillers: Option<Arc<Vec<u16>>>,
+    /// Per cell: the rotation index (yaw + 4 pitch + 16 roll, quarter turns).
+    pub rotations: Option<Arc<Vec<u16>>>,
 }
 
 impl Section {
+    /// A section of these blocks, with no fillers or rotations.
+    pub fn of(blocks: Option<Arc<Vec<u16>>>) -> Self {
+        Self {
+            blocks,
+            fillers: None,
+            rotations: None,
+        }
+    }
+
     /// From `SetChunk.data`.
     pub fn decode(data: Option<&[u8]>) -> Result<Self> {
         let Some(data) = data else {
-            return Ok(Self { blocks: None });
+            return Ok(Self::of(None));
         };
         let mut p = 0;
         let blocks = unpalette(data, &mut p)?;
-        // Fillers and rotations follow: not used yet.
+        // Older senders stop after the ids: no fillers or rotations then.
+        let mut rest = || -> Result<Option<Arc<Vec<u16>>>> {
+            if p >= data.len() {
+                return Ok(None);
+            }
+            let v = unpalette(data, &mut p)?;
+            Ok(v.iter().any(|&x| x != 0).then(|| Arc::new(v)))
+        };
+        let fillers = rest()?;
+        let rotations = rest()?;
         Ok(Self {
             blocks: Some(Arc::new(blocks)),
+            fillers,
+            rotations,
         })
     }
+}
+
+/// A filler value as the offset (x, y, z) to its block's own cell.
+#[cfg(test)]
+pub fn filler_offset(f: u16) -> [i32; 3] {
+    let s = |n: u16| {
+        let n = (n & 31) as i32;
+        if n & 16 != 0 { n - 32 } else { n }
+    };
+    [s(f), s(f >> 10), s(f >> 5)]
 }
 
 /// One paletted array (spec 08, "`data`: three paletted arrays").
@@ -49,14 +85,20 @@ fn unpalette(data: &[u8], p: &mut usize) -> Result<Vec<u16>> {
     if kind == 0 {
         return Ok(vec![0; VOLUME]);
     }
-    let n = i16::from_le_bytes(take(p, 2)?.try_into()?) as usize;
-    let mut palette = [0u16; 256];
-    let mut seen = [false; 256];
+    let n = i16::from_le_bytes(take(p, 2)?.try_into()?) as u16 as usize;
+    // Type 3 (more than 256 values, as Aerie's server sends for crowded
+    // sections) keys its entries and cells with a u16 LE.
+    let key = if kind == 3 { 2 } else { 1 };
+    let mut palette = vec![0u16; if kind == 3 { 1 << 16 } else { 256 }];
     for _ in 0..n {
-        let e = take(p, 7)?;
-        let v = i32::from_le_bytes(e[1..5].try_into()?);
-        palette[e[0] as usize] = u16::try_from(v).unwrap_or(0);
-        seen[e[0] as usize] = true;
+        let e = take(p, key + 6)?;
+        let i = if kind == 3 {
+            u16::from_le_bytes([e[0], e[1]]) as usize
+        } else {
+            e[0] as usize
+        };
+        let v = i32::from_le_bytes(e[key..key + 4].try_into()?);
+        palette[i] = u16::try_from(v).unwrap_or(0);
     }
     let mut out = Vec::with_capacity(VOLUME);
     match kind {
@@ -69,6 +111,11 @@ fn unpalette(data: &[u8], p: &mut usize) -> Result<Vec<u16>> {
         2 => {
             for &b in take(p, VOLUME)? {
                 out.push(palette[b as usize]);
+            }
+        }
+        3 => {
+            for b in take(p, VOLUME * 2)?.chunks_exact(2) {
+                out.push(palette[u16::from_le_bytes([b[0], b[1]]) as usize]);
             }
         }
         k => bail!("palette type {k} not handled"),
@@ -94,11 +141,30 @@ impl World {
         Some(s.blocks.as_ref().map_or(0, |b| b[index(lx, ly, lz)]))
     }
 
+    #[cfg(test)]
     pub fn set_block(&mut self, x: i32, y: i32, z: i32, id: u16) -> Option<(i32, i32, i32)> {
+        self.set_cell(x, y, z, id, 0, 0)
+    }
+
+    /// Puts a block with its filler and rotation; returns its section.
+    pub fn set_cell(
+        &mut self,
+        x: i32,
+        y: i32,
+        z: i32,
+        id: u16,
+        filler: u16,
+        rotation: u16,
+    ) -> Option<(i32, i32, i32)> {
         let ((sx, lx), (sy, ly), (sz, lz)) = (split(x), split(y), split(z));
         let s = self.sections.get_mut(&(sx, sy, sz))?;
-        Arc::make_mut(s.blocks.get_or_insert_with(|| Arc::new(vec![0; VOLUME])))
-            [index(lx, ly, lz)] = id;
+        let i = index(lx, ly, lz);
+        Arc::make_mut(s.blocks.get_or_insert_with(|| Arc::new(vec![0; VOLUME])))[i] = id;
+        for (v, arr) in [(filler, &mut s.fillers), (rotation, &mut s.rotations)] {
+            if v != 0 || arr.is_some() {
+                Arc::make_mut(arr.get_or_insert_with(|| Arc::new(vec![0; VOLUME])))[i] = v;
+            }
+        }
         Some((sx, sy, sz))
     }
 
@@ -176,6 +242,7 @@ mod tests {
         d.extend([0u8, 0]);
         let s = Section::decode(Some(&d)).unwrap();
         assert!(s.blocks.unwrap().iter().all(|&b| b == 7));
+        assert!(s.fillers.is_none() && s.rotations.is_none());
     }
 
     #[test]
@@ -194,6 +261,39 @@ mod tests {
     }
 
     #[test]
+    fn decodes_a_short_palette() {
+        // 300 values: u16 keys and cells.
+        let mut d = vec![3u8];
+        d.extend(300i16.to_le_bytes());
+        for i in 0..300u16 {
+            d.extend(i.to_le_bytes());
+            d.extend((1000 + i as i32).to_le_bytes());
+            d.extend(1i16.to_le_bytes());
+        }
+        for n in 0..VOLUME {
+            d.extend(((n % 300) as u16).to_le_bytes());
+        }
+        d.extend([0u8, 0]);
+        let b = Section::decode(Some(&d)).unwrap().blocks.unwrap();
+        assert_eq!((b[0], b[299], b[300]), (1000, 1299, 1000));
+    }
+
+    #[test]
+    fn reads_fillers_and_rotations() {
+        let mut d = uniform(7);
+        // Fillers: one entry, 1024 (the block is one cell up).
+        d.extend(uniform(1024));
+        // Rotations: one entry, 5 (yaw 1, pitch 1).
+        d.extend(uniform(5));
+        let s = Section::decode(Some(&d)).unwrap();
+        assert_eq!(s.fillers.unwrap()[3], 1024);
+        assert_eq!(s.rotations.unwrap()[3], 5);
+        assert_eq!(filler_offset(1024), [0, 1, 0]);
+        assert_eq!(filler_offset(31744), [0, -1, 0]);
+        assert_eq!(filler_offset(31 | 1 << 5), [-1, 0, 1]);
+    }
+
+    #[test]
     fn air_sections_have_no_blocks() {
         assert!(Section::decode(None).unwrap().blocks.is_none());
         assert!(Section::decode(Some(&[2, 1])).is_err());
@@ -202,7 +302,7 @@ mod tests {
     #[test]
     fn block_lookup_crosses_sections() {
         let mut w = World::default();
-        w.sections.insert((-1, 0, 0), Section { blocks: None });
+        w.sections.insert((-1, 0, 0), Section::of(None));
         w.set_block(-1, 0, 0, 5).unwrap();
         assert_eq!(w.block(-1, 0, 0), Some(5));
         assert_eq!(w.block(0, 0, 0), None);

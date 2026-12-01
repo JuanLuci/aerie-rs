@@ -20,32 +20,38 @@ struct VOut {
 @vertex
 fn vs_main(
     @location(0) pos: vec3<f32>,
+    // In atlas tiles.
     @location(1) uv: vec2<f32>,
-    @location(2) tile: u32,
-    @location(3) color: vec4<f32>,
+    @location(2) color: vec4<f32>,
 ) -> VOut {
-    let cols = u32(g.atlas.x);
-    let t = vec2<f32>(f32(tile % cols), f32(tile / cols));
     var o: VOut;
     o.clip = g.view_proj * vec4<f32>(pos, 1.0);
-    // Stay half a texel inside the tile so neighbours do not bleed in.
-    let inset = 0.5 / 32.0;
-    let local = mix(vec2<f32>(inset), vec2<f32>(1.0 - inset), uv);
-    o.uv = (t + local) / vec2<f32>(g.atlas.x, g.atlas.y);
+    o.uv = uv / vec2<f32>(g.atlas.x, g.atlas.y);
     o.color = pow(color.rgb, vec3<f32>(2.2));
     o.dist = distance(pos, g.cam.xyz);
     return o;
 }
 
+fn shade(i: VOut, t: vec4<f32>) -> vec4<f32> {
+    let lit = t.rgb * i.color;
+    let f = clamp((i.dist - g.atlas.z) / (g.atlas.w - g.atlas.z), 0.0, 1.0);
+    return vec4<f32>(mix(lit, g.fog_color.rgb, f * f), 1.0);
+}
+
+// Solid cubes: no alpha test, so the GPU can drop hidden pixels early.
 @fragment
-fn fs_main(i: VOut) -> @location(0) vec4<f32> {
+fn fs_opaque(i: VOut) -> @location(0) vec4<f32> {
+    return shade(i, textureSample(atlas_tex, atlas_samp, i.uv));
+}
+
+// Leaves, plants, glass: transparent texels are not drawn.
+@fragment
+fn fs_cutout(i: VOut) -> @location(0) vec4<f32> {
     let t = textureSample(atlas_tex, atlas_samp, i.uv);
     if (t.a < 0.5) {
         discard;
     }
-    let lit = t.rgb * i.color;
-    let f = clamp((i.dist - g.atlas.z) / (g.atlas.w - g.atlas.z), 0.0, 1.0);
-    return vec4<f32>(mix(lit, g.fog_color.rgb, f), 1.0);
+    return shade(i, t);
 }
 
 // The touch controls and the menus: coloured shapes in clip space, each

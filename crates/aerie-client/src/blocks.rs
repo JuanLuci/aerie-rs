@@ -1,13 +1,19 @@
-//! What the client knows about each block type: how it is drawn and which
-//! texture each face uses. The textures come from the player's own
-//! `Assets.zip`, read at run time and packed into one atlas.
+//! What the client knows about each block type: how it is drawn, how it hides
+//! its neighbours and which textures and model it uses. The textures and
+//! models come from the player's own `Assets.zip`, read at run time when a
+//! block first shows up in a section, and packed into one atlas.
 
 use std::collections::HashMap;
+use std::sync::Arc;
 
 use aerie_assets::pack::Pack;
 use aerie_protocol::proto;
 
-/// Textures are 32x32 in the assets; any other size is scaled to it.
+use crate::mips::{self, LEVELS};
+use crate::model::{self, Shape};
+
+/// Atlas tiles are 32x32; block textures are one tile (other sizes are
+/// scaled to it), a model's texture takes as many whole tiles as it covers.
 pub const TILE: u32 = 32;
 pub const ATLAS_COLUMNS: u32 = 32;
 
@@ -20,74 +26,237 @@ pub enum Kind {
     Air,
     /// A full cube that hides what is behind it.
     Solid,
-    /// A cube drawn with transparent parts (leaves, glass): its faces are
-    /// drawn against anything but itself.
+    /// A cube drawn with transparent parts (glass, ice): its faces are drawn
+    /// against anything but itself and solid cubes.
     Cutout,
+    /// Only a model: hides nothing.
+    Model,
+}
+
+/// Where a texture sits in the atlas, in tiles.
+pub type Spot = [u16; 2];
+
+/// One of a cube's texture sets, picked by `weight` (block textures list
+/// several, the block's position chooses).
+#[derive(Clone, Debug)]
+pub struct CubeLook {
+    pub weight: f32,
+    /// Atlas tile of each face (`FACES` order).
+    pub tiles: [Spot; FACES],
+}
+
+/// How a model block is drawn.
+#[derive(Clone, Debug)]
+pub struct ModelLook {
+    pub shape: Arc<Shape>,
+    /// The model's textures (weight, atlas spot of its top-left texel).
+    pub textures: Vec<(f32, Spot)>,
+    pub scale: f32,
+    pub random: proto::RandomRotation,
+    /// Colour the model is multiplied by.
+    pub tint: [u8; 3],
 }
 
 #[derive(Clone, Debug)]
 pub struct BlockInfo {
     pub kind: Kind,
-    /// Atlas tile of each face (`FACES` order).
-    pub tiles: [u32; FACES],
+    /// Cube faces (empty for a model, or until its textures are read).
+    pub cube: Vec<CubeLook>,
     /// Colour each face is multiplied by (the type's tint; white if none).
     pub tint: [[u8; 3]; FACES],
+    pub model: Option<ModelLook>,
+    /// A model that more of the same block hides (leaves inside a canopy).
+    pub hides_own: bool,
+}
+
+impl BlockInfo {
+    pub fn air() -> Self {
+        Self {
+            kind: Kind::Air,
+            cube: Vec::new(),
+            tint: [[255; 3]; FACES],
+            model: None,
+            hides_own: false,
+        }
+    }
+}
+
+/// What a block type needs read from the assets before it can be drawn.
+struct Wanted {
+    /// Each texture set: weight and the six faces' paths (`FACES` order).
+    cube: Vec<(f32, [Option<String>; FACES])>,
+    /// Grayscale picture laid over the sides, tinted like the top.
+    side_mask: Option<String>,
+    model: Option<String>,
+    model_textures: Vec<(f32, String)>,
+}
+
+/// An image placed in the atlas.
+struct Placed {
+    at: Spot,
+    /// Size in tiles.
+    tiles: (u32, u32),
+    px: image::RgbaImage,
 }
 
 pub struct Blocks {
     pub info: HashMap<u16, BlockInfo>,
-    /// The atlas, RGBA8, `ATLAS_COLUMNS` tiles wide.
-    pub atlas: Vec<u8>,
+    /// The atlas and its mip levels (RGBA8, `ATLAS_COLUMNS` tiles wide),
+    /// level 0 first; empty until `build_atlas`.
+    pub levels: Vec<Vec<u8>>,
     pub atlas_size: (u32, u32),
-    names: HashMap<String, u32>,
+    /// How many of `placed` are drawn into `levels`.
+    drawn: usize,
+    wanted: HashMap<u16, Wanted>,
+    /// Images by path (or composed name), `None` when they cannot be read.
+    images: HashMap<String, Option<Spot>>,
+    models: HashMap<String, Option<Arc<Shape>>>,
     pack: Option<Pack>,
-    loaded: Vec<Vec<u8>>,
-    changed: bool,
+    placed: Vec<Placed>,
+    /// Rows of the atlas grid, a bit per taken tile.
+    taken: Vec<u64>,
 }
 
 impl Blocks {
     pub fn new(pack: Option<Pack>) -> Self {
         let mut b = Self {
             info: HashMap::new(),
-            atlas: Vec::new(),
+            levels: Vec::new(),
             atlas_size: (0, 0),
-            names: HashMap::new(),
+            drawn: 0,
+            wanted: HashMap::new(),
+            images: HashMap::new(),
+            models: HashMap::new(),
             pack,
-            loaded: Vec::new(),
-            changed: true,
+            placed: Vec::new(),
+            taken: Vec::new(),
         };
-        // Tile 0: the stand-in for a texture that cannot be read.
-        b.loaded.push(missing_tile());
+        // Tile (0, 0): the stand-in for a texture that cannot be read.
+        b.place(missing_tile());
         b
     }
 
-    /// The atlas tile of a texture path of the assets (`BlockTextures/x.png`).
-    fn tile(&mut self, path: &str) -> u32 {
-        if let Some(&t) = self.names.get(path) {
-            return t;
+    /// Finds room for `w` x `h` tiles, top rows first.
+    fn find_room(&mut self, w: u32, h: u32) -> Spot {
+        let w = w.min(ATLAS_COLUMNS);
+        let mask = if w >= 64 { u64::MAX } else { (1u64 << w) - 1 };
+        let mut y = 0usize;
+        loop {
+            while self.taken.len() < y + h as usize {
+                self.taken.push(0);
+            }
+            for x in 0..=(ATLAS_COLUMNS - w) {
+                let m = mask << x;
+                if (y..y + h as usize).all(|r| self.taken[r] & m == 0) {
+                    for r in y..y + h as usize {
+                        self.taken[r] |= m;
+                    }
+                    return [x as u16, y as u16];
+                }
+            }
+            y += 1;
         }
-        let tile = self
-            .read_tile(path)
-            .map(|px| {
-                self.loaded.push(px);
-                self.changed = true;
-                self.loaded.len() as u32 - 1
-            })
-            .unwrap_or(0);
-        self.names.insert(path.to_owned(), tile);
-        tile
     }
 
-    fn read_tile(&self, path: &str) -> Option<Vec<u8>> {
+    fn place(&mut self, px: image::RgbaImage) -> Spot {
+        let tiles = (px.width().div_ceil(TILE), px.height().div_ceil(TILE));
+        let at = self.find_room(tiles.0, tiles.1);
+        self.placed.push(Placed { at, tiles, px });
+        at
+    }
+
+    fn read_image(&self, path: &str) -> Option<image::RgbaImage> {
         let pack = self.pack.as_ref()?;
         let bytes = pack.read(&format!("Common/{path}")).ok()?;
-        let img = image::load_from_memory(&bytes).ok()?.to_rgba8();
-        let img = if img.dimensions() == (TILE, TILE) {
+        Some(image::load_from_memory(&bytes).ok()?.to_rgba8())
+    }
+
+    /// A block texture as one tile.
+    fn tile_image(&self, path: &str) -> Option<image::RgbaImage> {
+        let img = self.read_image(path)?;
+        Some(if img.dimensions() == (TILE, TILE) {
             img
         } else {
             image::imageops::resize(&img, TILE, TILE, image::imageops::FilterType::Nearest)
+        })
+    }
+
+    /// The atlas tile of a block texture (`BlockTextures/x.png`).
+    fn tile(&mut self, path: &str) -> Spot {
+        if let Some(t) = self.images.get(path) {
+            return t.unwrap_or([0, 0]);
+        }
+        let spot = self.tile_image(path).map(|px| self.place(px));
+        self.images.insert(path.to_owned(), spot);
+        spot.unwrap_or([0, 0])
+    }
+
+    /// A side texture with a grayscale mask laid over it in `tint`.
+    fn masked_tile(&mut self, side: &str, mask: &str, tint: [u8; 3]) -> Spot {
+        let key = format!("{side}|{mask}|{tint:?}");
+        if let Some(t) = self.images.get(&key) {
+            return t.unwrap_or([0, 0]);
+        }
+        let spot = match (self.tile_image(side), self.tile_image(mask)) {
+            (Some(mut base), Some(m)) => {
+                for (p, q) in base.pixels_mut().zip(m.pixels()) {
+                    let a = q[3] as f32 / 255.0;
+                    for c in 0..3 {
+                        let over = q[c] as f32 * tint[c] as f32 / 255.0;
+                        p[c] = (p[c] as f32 * (1.0 - a) + over * a) as u8;
+                    }
+                    p[3] = p[3].max(q[3]);
+                }
+                Some(self.place(base))
+            }
+            (Some(base), None) => Some(self.place(base)),
+            _ => None,
         };
-        Some(img.into_raw())
+        self.images.insert(key, spot);
+        spot.unwrap_or([0, 0])
+    }
+
+    /// A model's texture, whole, in as many tiles as it covers.
+    fn model_texture(&mut self, path: &str) -> Option<Spot> {
+        if let Some(t) = self.images.get(path) {
+            return *t;
+        }
+        let spot = self.read_image(path).map(|px| {
+            // Keep atlas rows within bounds: wider pictures are not used by blocks.
+            if px.width() > ATLAS_COLUMNS * TILE {
+                let h = px.height() * ATLAS_COLUMNS * TILE / px.width();
+                let px = image::imageops::resize(
+                    &px,
+                    ATLAS_COLUMNS * TILE,
+                    h.max(1),
+                    image::imageops::FilterType::Nearest,
+                );
+                self.place(px)
+            } else {
+                self.place(px)
+            }
+        });
+        self.images.insert(path.to_owned(), spot);
+        spot
+    }
+
+    fn model(&mut self, path: &str) -> Option<Arc<Shape>> {
+        if let Some(m) = self.models.get(path) {
+            return m.clone();
+        }
+        let m = self
+            .pack
+            .as_ref()
+            .and_then(|p| p.read(&format!("Common/{path}")).ok())
+            .and_then(|b| match model::parse(&b) {
+                Ok(s) => Some(Arc::new(s)),
+                Err(e) => {
+                    log::warn!("model {path}: {e}");
+                    None
+                }
+            });
+        self.models.insert(path.to_owned(), m.clone());
+        m
     }
 
     /// Takes the block types of an `UpdateBlockTypes` packet in.
@@ -95,108 +264,276 @@ impl Blocks {
         if u.r#type == proto::UpdateType::REMOVE {
             for (id, _) in u.block_types.iter().flatten() {
                 self.info.remove(&(*id as u16));
+                self.wanted.remove(&(*id as u16));
             }
             return;
         }
         for (id, t) in u.block_types.iter().flatten() {
-            let info = self.describe(*id, t);
+            let (info, wanted) = describe(*id, t);
             self.info.insert(*id as u16, info);
-        }
-    }
-
-    fn describe(&mut self, id: i32, t: &proto::BlockType) -> BlockInfo {
-        let air = BlockInfo {
-            kind: Kind::Air,
-            tiles: [0; FACES],
-            tint: [[255; 3]; FACES],
-        };
-        if id == 0 || t.draw_type == proto::DrawType::EMPTY {
-            return air;
-        }
-        let cube = t.draw_type == proto::DrawType::CUBE;
-        // A cube's textures; a model's own texture stands in for them.
-        let faces: Option<[Option<&str>; FACES]> = match t.cube_textures.as_deref() {
-            Some([first, ..]) if cube => Some([
-                first.right.as_deref(),
-                first.left.as_deref(),
-                first.top.as_deref(),
-                first.bottom.as_deref(),
-                first.back.as_deref(),
-                first.front.as_deref(),
-            ]),
-            _ => t
-                .model_texture
-                .as_deref()
-                .and_then(|m| m.first())
-                .and_then(|m| m.texture.as_deref())
-                .map(|p| [Some(p); FACES]),
-        };
-        let any = faces.and_then(|f| f.iter().flatten().next().copied());
-        let mut tiles = [0; FACES];
-        if let Some(f) = faces {
-            for (i, p) in f.iter().enumerate() {
-                if let Some(p) = p.or(any) {
-                    tiles[i] = self.tile(p);
+            match wanted {
+                Some(w) => {
+                    self.wanted.insert(*id as u16, w);
+                }
+                None => {
+                    self.wanted.remove(&(*id as u16));
                 }
             }
         }
-        let mut tint = [[255u8; 3]; FACES];
-        if let Some(c) = &t.tint {
-            let col = |v: i32| [(v >> 16) as u8, (v >> 8) as u8, v as u8];
-            // An unset tint is 0 (black) or all ones: both leave the colour.
-            let set = |v: i32| v != 0 && v != -1;
-            let order = [c.right, c.left, c.top, c.bottom, c.back, c.front];
-            for (i, v) in order.into_iter().enumerate() {
-                if set(v) {
-                    tint[i] = col(v);
+    }
+
+    /// Reads what the blocks among `ids` need to be drawn (textures, models)
+    /// and have not got yet; returns whether anything changed.
+    pub fn load(&mut self, ids: &[u16]) -> bool {
+        let mut seen = vec![false; 65536];
+        let mut todo = Vec::new();
+        for &id in ids {
+            if !seen[id as usize] {
+                seen[id as usize] = true;
+                if self.wanted.contains_key(&id) {
+                    todo.push(id);
                 }
             }
         }
-        let kind = if t.opacity == proto::Opacity::SOLID && cube {
-            Kind::Solid
-        } else {
-            Kind::Cutout
-        };
-        BlockInfo { kind, tiles, tint }
+        for id in &todo {
+            let Some(w) = self.wanted.remove(id) else {
+                continue;
+            };
+            let top_tint = self.info.get(id).map_or([255; 3], |i| i.tint[2]);
+            let mut cube = Vec::new();
+            for (weight, paths) in &w.cube {
+                let any = paths.iter().flatten().next().cloned();
+                let mut tiles = [[0u16; 2]; FACES];
+                for (f, p) in paths.iter().enumerate() {
+                    let Some(p) = p.as_ref().or(any.as_ref()) else {
+                        continue;
+                    };
+                    tiles[f] = match &w.side_mask {
+                        Some(m) if f != 2 && f != 3 => self.masked_tile(p, m, top_tint),
+                        _ => self.tile(p),
+                    };
+                }
+                cube.push(CubeLook {
+                    weight: *weight,
+                    tiles,
+                });
+            }
+            let model = w.model.as_deref().and_then(|m| self.model(m)).map(|shape| {
+                let textures: Vec<(f32, Spot)> = w
+                    .model_textures
+                    .iter()
+                    .filter_map(|(wt, p)| self.model_texture(p).map(|s| (*wt, s)))
+                    .collect();
+                (shape, textures)
+            });
+            let Some(info) = self.info.get_mut(id) else {
+                continue;
+            };
+            info.cube = cube;
+            if let (Some(m), Some((shape, textures))) = (info.model.as_mut(), model) {
+                m.shape = shape;
+                m.textures = textures;
+            }
+        }
+        !todo.is_empty()
     }
 
-    /// Packs the tiles read so far into the atlas; returns whether it changed.
+    /// Draws the images read since the last call into the atlas and its mip
+    /// levels; returns whether it changed. Images keep their place, so the
+    /// atlas only grows and earlier images are not drawn again.
     pub fn build_atlas(&mut self) -> bool {
-        let n = self.loaded.len() as u32;
-        let rows = n.div_ceil(ATLAS_COLUMNS);
-        let (w, h) = (ATLAS_COLUMNS * TILE, rows * TILE);
-        if !self.changed {
+        if self.drawn == self.placed.len() && !self.levels.is_empty() {
             return false;
         }
-        self.changed = false;
-        let mut atlas = vec![0u8; (w * h * 4) as usize];
-        for (i, px) in self.loaded.iter().enumerate() {
-            let (tx, ty) = (i as u32 % ATLAS_COLUMNS, i as u32 / ATLAS_COLUMNS);
-            for row in 0..TILE {
-                let src = (row * TILE * 4) as usize;
-                let dst = (((ty * TILE + row) * w + tx * TILE) * 4) as usize;
-                atlas[dst..dst + (TILE * 4) as usize]
-                    .copy_from_slice(&px[src..src + (TILE * 4) as usize]);
+        let rows = self.taken.len().max(1) as u32;
+        let w = ATLAS_COLUMNS * TILE;
+        // Rows are added at the bottom: each level just gets longer.
+        for l in 0..LEVELS {
+            if self.levels.len() <= l as usize {
+                self.levels.push(Vec::new());
+            }
+            let len = ((w >> l) * ((rows * TILE) >> l) * 4) as usize;
+            self.levels[l as usize].resize(len, 0);
+        }
+        for p in &self.placed[self.drawn..] {
+            // The image in whole tiles, with its own mip levels.
+            let (tw, th) = (p.tiles.0 * TILE, p.tiles.1 * TILE);
+            let mut px = vec![0u8; (tw * th * 4) as usize];
+            let pw = p.px.width().min(tw);
+            for row in 0..p.px.height().min(th) {
+                let src = (row * p.px.width() * 4) as usize;
+                let dst = (row * tw * 4) as usize;
+                px[dst..dst + (pw * 4) as usize]
+                    .copy_from_slice(&p.px.as_raw()[src..src + (pw * 4) as usize]);
+            }
+            for (l, level) in mips::atlas_levels(&px, (tw, th)).iter().enumerate() {
+                let (lw, aw) = ((tw >> l) as usize, (w >> l) as usize);
+                let (x0, y0) = (
+                    (p.at[0] as usize * TILE as usize) >> l,
+                    (p.at[1] as usize * TILE as usize) >> l,
+                );
+                for row in 0..(th >> l) as usize {
+                    let dst = ((y0 + row) * aw + x0) * 4;
+                    self.levels[l][dst..dst + lw * 4]
+                        .copy_from_slice(&level[row * lw * 4..(row + 1) * lw * 4]);
+                }
             }
         }
-        self.atlas = atlas;
-        self.atlas_size = (w, h);
+        self.drawn = self.placed.len();
+        self.atlas_size = (w, rows * TILE);
         true
     }
 }
 
-/// Magenta and black squares.
-fn missing_tile() -> Vec<u8> {
-    let mut v = Vec::with_capacity((TILE * TILE * 4) as usize);
-    for y in 0..TILE {
-        for x in 0..TILE {
-            let on = (x / 8 + y / 8) % 2 == 0;
-            v.extend_from_slice(if on {
-                &[255, 0, 255, 255]
-            } else {
-                &[0, 0, 0, 255]
-            });
+/// The client's view of one block type, and what to read for it later.
+fn describe(id: i32, t: &proto::BlockType) -> (BlockInfo, Option<Wanted>) {
+    use proto::DrawType as D;
+    if id == 0 || matches!(t.draw_type, D::EMPTY | D::GIZMO_CUBE) {
+        return (BlockInfo::air(), None);
+    }
+    let cube = matches!(t.draw_type, D::CUBE | D::CUBE_WITH_MODEL);
+    let with_model = matches!(t.draw_type, D::MODEL | D::CUBE_WITH_MODEL);
+    let mut tint = [[255u8; 3]; FACES];
+    if let Some(c) = &t.tint {
+        let col = |v: i32| [(v >> 16) as u8, (v >> 8) as u8, v as u8];
+        // An unset tint is 0 (black) or all ones: both leave the colour.
+        let set = |v: i32| v != 0 && v != -1;
+        // `FACES` order: east (right), west (left), up, down, south (front), north (back).
+        let order = [c.right, c.left, c.top, c.bottom, c.front, c.back];
+        for (i, v) in order.into_iter().enumerate() {
+            if set(v) {
+                tint[i] = col(v);
+            }
         }
     }
-    v
+    let mut wanted = Wanted {
+        cube: Vec::new(),
+        side_mask: None,
+        model: None,
+        model_textures: Vec::new(),
+    };
+    if cube {
+        for set in t.cube_textures.iter().flatten() {
+            let o = |s: &Option<String>| s.clone();
+            wanted.cube.push((
+                set.weight.max(0.0),
+                [
+                    o(&set.right),
+                    o(&set.left),
+                    o(&set.top),
+                    o(&set.bottom),
+                    o(&set.front),
+                    o(&set.back),
+                ],
+            ));
+        }
+        if wanted.cube.is_empty() {
+            wanted.cube.push((
+                1.0,
+                std::array::from_fn(|_| Some("BlockTextures/Unknown.png".into())),
+            ));
+        }
+        wanted.side_mask = t.cube_side_mask_texture.clone();
+    }
+    let mut model = None;
+    if with_model && let Some(path) = t.model.clone() {
+        wanted.model = Some(path);
+        wanted.model_textures = t
+            .model_texture
+            .iter()
+            .flatten()
+            .filter_map(|m| Some((m.weight.max(0.0), m.texture.clone()?)))
+            .collect();
+        model = Some(ModelLook {
+            shape: Arc::new(Shape::default()),
+            textures: Vec::new(),
+            scale: if t.model_scale > 0.0 {
+                t.model_scale
+            } else {
+                1.0
+            },
+            random: t.random_rotation,
+            tint: tint[2],
+        });
+    }
+    let kind = if cube {
+        if t.opacity == proto::Opacity::SOLID {
+            Kind::Solid
+        } else {
+            Kind::Cutout
+        }
+    } else if model.is_some() {
+        Kind::Model
+    } else {
+        Kind::Air
+    };
+    let hides_own = kind == Kind::Model && t.opacity != proto::Opacity::TRANSPARENT;
+    (
+        BlockInfo {
+            kind,
+            cube: Vec::new(),
+            tint,
+            model,
+            hides_own,
+        },
+        Some(wanted),
+    )
+}
+
+/// Magenta and black squares.
+fn missing_tile() -> image::RgbaImage {
+    image::RgbaImage::from_fn(TILE, TILE, |x, y| {
+        if (x / 8 + y / 8) % 2 == 0 {
+            image::Rgba([255, 0, 255, 255])
+        } else {
+            image::Rgba([0, 0, 0, 255])
+        }
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_atlas_packs_pictures_in_whole_tiles() {
+        let mut b = Blocks::new(None);
+        let big = b.place(image::RgbaImage::new(64, 96));
+        let small = b.place(image::RgbaImage::new(32, 32));
+        let wide = b.place(image::RgbaImage::new(1024, 32));
+        assert_eq!(big, [1, 0]);
+        // Next to it, on the first row.
+        assert_eq!(small, [3, 0]);
+        // A full row: below everything else.
+        assert_eq!(wide, [0, 3]);
+        assert!(b.build_atlas());
+        assert_eq!(b.atlas_size, (1024, 4 * 32));
+        assert!(!b.build_atlas());
+        assert_eq!(b.levels.len() as u32, LEVELS);
+        assert_eq!(b.levels[0].len(), 1024 * 128 * 4);
+        assert_eq!(b.levels[1].len(), 512 * 64 * 4);
+        // The stand-in tile at (0, 0): magenta in the corner, at every level.
+        assert_eq!(&b.levels[0][..4], &[255, 0, 255, 255]);
+        assert_eq!(&b.levels[2][..4], &[255, 0, 255, 255]);
+        // Growing keeps what was drawn.
+        let tall = b.place(image::RgbaImage::from_pixel(
+            32,
+            64,
+            image::Rgba([1, 2, 3, 255]),
+        ));
+        let row = b.place(image::RgbaImage::from_pixel(
+            1024,
+            32,
+            image::Rgba([4, 5, 6, 255]),
+        ));
+        assert_eq!((tall, row), ([4, 0], [0, 4]));
+        assert!(b.build_atlas());
+        assert_eq!(b.atlas_size, (1024, 5 * 32));
+        assert_eq!(&b.levels[0][..4], &[255, 0, 255, 255]);
+        let at = (4 * 32) * 4;
+        assert_eq!(&b.levels[0][at..at + 4], &[1, 2, 3, 255]);
+        let at = (4 * 32 * 1024) * 4;
+        assert_eq!(&b.levels[0][at..at + 4], &[4, 5, 6, 255]);
+        assert_eq!(b.levels[1].len(), 512 * 80 * 4);
+    }
 }

@@ -180,7 +180,11 @@ impl Session {
                 }
                 Event::SetBlock(b) => {
                     log::debug!("block {},{},{} is now {}", b.x, b.y, b.z, b.block_id);
-                    if let Some(k) = self.world.set_block(b.x, b.y, b.z, b.block_id as u16) {
+                    let (filler, rot) = (b.filler as u16 & 0x7fff, b.rotation as u16 & 63);
+                    if let Some(k) =
+                        self.world
+                            .set_cell(b.x, b.y, b.z, b.block_id as u16, filler, rot)
+                    {
                         for n in with_neighbours(k) {
                             self.dirty.add(n);
                         }
@@ -191,7 +195,11 @@ impl Session {
                         let i = c.index as u16 as i32;
                         let (x, z, y) = (i & 31, (i >> 5) & 31, i >> 10);
                         let at = (b.x * 32 + x, b.y * 32 + y, b.z * 32 + z);
-                        if let Some(k) = self.world.set_block(at.0, at.1, at.2, c.block_id as u16) {
+                        let (filler, rot) = (c.filler as u16 & 0x7fff, c.rotation as u16 & 63);
+                        if let Some(k) =
+                            self.world
+                                .set_cell(at.0, at.1, at.2, c.block_id as u16, filler, rot)
+                        {
                             for n in with_neighbours(k) {
                                 self.dirty.add(n);
                             }
@@ -238,6 +246,7 @@ impl Session {
         loop {
             self.collect();
             let mut room = self.jobs.room();
+            let mut snaps = Vec::new();
             while room > 0 {
                 let Some(k) = self.dirty.take_nearest(self.controls.pos) else {
                     break;
@@ -250,13 +259,25 @@ impl Session {
                     }
                     continue;
                 };
+                snaps.push((k, snap));
+                room -= 1;
+            }
+            // Textures and models of blocks seen for the first time.
+            let mut loaded = false;
+            for (_, s) in &snaps {
+                loaded |= self.blocks.load(s.ids());
+            }
+            if loaded {
+                self.info = Arc::new(self.blocks.info.clone());
+                self.atlas_changed = true;
+            }
+            for (k, snap) in snaps {
                 self.next_gen += 1;
                 self.wanted.insert(k, self.next_gen);
                 let d = |s: i32, f: f64| (s as f64 * 32.0 + 16.0 - f).powi(2);
                 let p = self.controls.pos;
                 let dist = (d(k.0, p[0]) + d(k.1, p[1]) + d(k.2, p[2])) as i64;
                 self.jobs.submit(k, self.next_gen, dist, snap, &self.info);
-                room -= 1;
             }
             let waiting = !self.dirty.is_empty() || self.jobs.pending() > 0;
             if !waiting || budget < Duration::from_secs(1) || t.elapsed() >= budget {
@@ -315,11 +336,14 @@ impl Session {
 
     /// Gives the renderer the atlas and the meshes that are ready.
     pub fn upload(&mut self, g: &Gfx, r: &mut Renderer) {
-        if self.atlas_changed && !self.blocks.atlas.is_empty() {
-            r.set_atlas(
+        if self.atlas_changed {
+            self.blocks.build_atlas();
+        }
+        if self.atlas_changed && !self.blocks.levels.is_empty() {
+            r.set_atlas_levels(
                 &g.device,
                 &g.queue,
-                &self.blocks.atlas,
+                &self.blocks.levels,
                 self.blocks.atlas_size,
             );
             self.atlas_changed = false;

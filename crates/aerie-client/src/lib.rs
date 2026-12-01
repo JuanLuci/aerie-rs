@@ -18,6 +18,7 @@ mod menu;
 mod mesh;
 mod meshjobs;
 mod mips;
+mod model;
 mod net;
 mod phone;
 mod platform;
