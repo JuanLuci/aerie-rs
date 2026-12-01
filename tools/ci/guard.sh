@@ -25,7 +25,12 @@ check() { # pattern, message
     echo "$added" | grep -iE "$1" | head -3 | sed 's/^/    /' | cut -c1-160
   fi
 }
-check 'com\.hypixel|hypixel' "the game's own package names (code from elsewhere?)"
+# Package and path forms only, as code has them (lower case): the studio's
+# name in prose is fine.
+if echo "$added" | grep -qE 'com\.hypixel|hypixel[./]|[./]hypixel'; then
+  say "the game's own package names (code from elsewhere?)"
+  echo "$added" | grep -E 'com\.hypixel|hypixel[./]|[./]hypixel' | head -3 | sed 's/^/    /' | cut -c1-160
+fi
 check 'eyJ[A-Za-z0-9_-]{20,}\.[A-Za-z0-9_-]{10,}' "something that looks like a token"
 check '/home/[a-z]+/|C:\\\\Users\\\\|/Users/[A-Za-z]+/' "a local path"
 check '(0x[0-9a-f]{2}, ?){16,}' "a long byte dump (captured data?)"
