@@ -156,6 +156,12 @@ pub struct Ent {
     /// A player's look (`None`: the default pieces).
     pub skin: Option<proto::PlayerSkin>,
     placed: bool,
+    /// The server's last states (spec client-16), and the state of the
+    /// last fixed tick and the one before (frames draw between them).
+    snaps: aerie_game::interp::Snapshots,
+    last_state: Option<aerie_game::interp::State>,
+    prev: Option<aerie_game::interp::State>,
+    cur: Option<aerie_game::interp::State>,
     last_move: f32,
 }
 
@@ -177,12 +183,21 @@ impl Default for Ent {
             hurt: 0.0,
             skin: None,
             placed: false,
+            snaps: Default::default(),
+            last_state: None,
+            prev: None,
+            cur: None,
             last_move: 0.0,
         }
     }
 }
 
 impl Ent {
+    /// The newest state the server gave.
+    fn snaps_last(&self) -> Option<aerie_game::interp::State> {
+        self.last_state
+    }
+
     /// The animation set its state asks for.
     pub fn set_name(&self) -> &'static str {
         let s = &self.states;
@@ -231,6 +246,19 @@ pub struct Entities {
     cosmetics: crate::skin::Cosmetics,
     /// Each player's pieces, worked out once per skin.
     dressed: HashMap<i32, crate::skin::Dressed>,
+    /// The server's tick as estimated here, and the fixed ticks entities
+    /// move on (spec client-16, client-08).
+    clock: Clock,
+    ticker: aerie_game::FixedTicker,
+}
+
+/// The server tick clock, 30 a second until told otherwise.
+struct Clock(aerie_game::interp::TickClock);
+
+impl Default for Clock {
+    fn default() -> Self {
+        Self(aerie_game::interp::TickClock::new(30.0))
+    }
 }
 
 fn v3(p: &proto::Position) -> Vec3 {
@@ -243,6 +271,7 @@ impl Entities {
             self.list.remove(id);
             self.dressed.remove(id);
         }
+        let now = self.clock.0.clock;
         for u in m.updates.iter().flatten() {
             let e = self.list.entry(u.network_id).or_default();
             for r in u.removed.iter().flatten() {
@@ -283,6 +312,34 @@ impl Entities {
                     C::MovementStatesUpdate(s) => e.states = s.movement_states.clone(),
                     C::CombatTextUpdate(_) => e.hurt = HURT,
                     C::TransformUpdate(t) => {
+                        // A snapshot at the server tick it is believed to
+                        // be from.
+                        let last = e.snaps_last();
+                        let dir = |d: &Option<proto::Direction>, old: [f32; 3]| {
+                            d.as_ref().map_or(old, |d| [d.yaw, d.pitch, d.roll])
+                        };
+                        let state = aerie_game::interp::State {
+                            position: t
+                                .transform
+                                .position
+                                .as_ref()
+                                .map_or(last.map_or([0.0; 3], |l| l.position), |p| [p.x, p.y, p.z]),
+                            body: dir(
+                                &t.transform.body_orientation,
+                                last.map_or([0.0; 3], |l| l.body),
+                            ),
+                            look: dir(
+                                &t.transform.look_orientation,
+                                last.map_or([0.0; 3], |l| l.look),
+                            ),
+                        };
+                        e.snaps.push(now, state);
+                        e.last_state = Some(state);
+                        if e.cur.is_none() {
+                            // The first is shown at once.
+                            e.cur = Some(state);
+                            e.prev = Some(state);
+                        }
                         if let Some(p) = &t.transform.position {
                             let to = v3(p);
                             if e.placed {
@@ -315,22 +372,32 @@ impl Entities {
         self.list.clear();
     }
 
-    /// Time passes: drawn positions follow the server's.
+    /// Time passes: on each fixed tick every entity takes its state at the
+    /// render tick (the server's tick a little in the past, spec
+    /// client-16); frames draw between the last two ticks' states.
     pub fn tick(&mut self, dt: f32) {
         let k = 1.0 - (-FOLLOW * dt).exp();
+        let ticks = self.ticker.advance(dt as f64);
+        for _ in 0..ticks {
+            self.clock.0.tick(0.0, 1.0);
+            let r = self.clock.0.render_tick();
+            for e in self.list.values_mut() {
+                e.prev = e.cur;
+                if let Some(s) = e.snaps.sample(r) {
+                    e.cur = Some(s);
+                }
+            }
+        }
+        let alpha = self.ticker.alpha();
         for e in self.list.values_mut() {
             e.clock += dt;
             e.hurt = (e.hurt - dt).max(0.0);
-            if e.at.distance_squared(e.target) > 64.0 {
-                e.at = e.target;
-            } else {
-                e.at += (e.target - e.at) * k;
+            if let (Some(a), Some(b)) = (e.prev, e.cur) {
+                let s = aerie_game::interp::lerp_state(&a, &b, alpha);
+                let p = s.position;
+                e.at = Vec3::new(p[0] as f32, p[1] as f32, p[2] as f32);
+                e.yaw = s.body[0];
             }
-            let mut d = (e.target_yaw - e.yaw).rem_euclid(std::f32::consts::TAU);
-            if d > std::f32::consts::PI {
-                d -= std::f32::consts::TAU;
-            }
-            e.yaw += d * k;
             // Standing still: the speed dies down.
             if e.clock - e.last_move > 0.25 {
                 e.speed *= 1.0 - k;
