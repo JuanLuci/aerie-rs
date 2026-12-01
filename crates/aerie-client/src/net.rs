@@ -78,6 +78,9 @@ pub struct Pose {
 const GAME_PACKETS: &[u32] = &[
     40,  // UpdateBlockTypes (also as `BlockTypes`)
     41,  // UpdateBlockHitboxes
+    45,  // UpdateBlockBreakingDecals
+    117, // UpdateBlockDamages
+    144, // UpdateBlockDamage
     54,  // UpdateItems
     59,  // UpdateResourceTypes
     60,  // UpdateRecipes
@@ -269,7 +272,17 @@ async fn session(
                         loop {
                             match dec.next() {
                                 Ok(Some(f)) => {
-                                    if let Some(e) = chunk_event(f.id, &f.payload)
+                                    // Game packets come this way too (block
+                                    // damage, fluids): passed on like the rest.
+                                    let e = if GAME_PACKETS.contains(&f.id) {
+                                        Some(Event::Packet(f.id, f.payload.clone()))
+                                    } else if crate::particles::Incoming::IDS.contains(&f.id) {
+                                        crate::particles::Incoming::decode(f.id, &f.payload)
+                                            .map(Event::Fx)
+                                    } else {
+                                        chunk_event(f.id, &f.payload)
+                                    };
+                                    if let Some(e) = e
                                         && ev.send(e).is_err()
                                     {
                                         return;

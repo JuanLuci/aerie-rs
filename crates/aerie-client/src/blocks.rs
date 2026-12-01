@@ -185,6 +185,13 @@ impl Blocks {
     }
 
     /// The atlas tile of a block texture (`BlockTextures/x.png`).
+    /// A texture outside the block types (crack stages) in the atlas, and
+    /// whether it was not there yet (the atlas must be built again).
+    pub fn extra_tile(&mut self, path: &str) -> (Spot, bool) {
+        let new = !self.images.contains_key(path);
+        (self.tile(path), new)
+    }
+
     fn tile(&mut self, path: &str) -> Spot {
         if let Some(t) = self.images.get(path) {
             return t.unwrap_or([0, 0]);
@@ -302,6 +309,32 @@ impl Blocks {
 
     /// Reads what the blocks among `ids` need to be drawn (textures, models)
     /// and have not got yet; returns whether anything changed.
+    /// The mean colour of a loaded block's top (or model) texture, tint
+    /// included, and the tint alone, 0..1: what chips of it look like.
+    pub fn dust(&self, id: u16) -> Option<([f32; 3], [f32; 3])> {
+        let info = self.info.get(&id)?;
+        let (spot, tint) = match (&info.model, info.cube.first()) {
+            (Some(m), _) if !m.textures.is_empty() => (m.textures[0].1, m.tint),
+            (_, Some(c)) => (c.tiles[2], info.tint[2]),
+            _ => return None,
+        };
+        let px = &self.placed.iter().find(|p| p.at == spot)?.px;
+        let (mut sum, mut w) = ([0.0f32; 3], 0.0f32);
+        for p in px.pixels() {
+            let a = p[3] as f32 / 255.0;
+            for c in 0..3 {
+                sum[c] += p[c] as f32 * a;
+            }
+            w += a;
+        }
+        if w < 1.0 {
+            return None;
+        }
+        let tint: [f32; 3] = std::array::from_fn(|c| tint[c] as f32 / 255.0);
+        let mean = std::array::from_fn(|c| (sum[c] / w / 255.0 * tint[c]).clamp(0.0, 1.0));
+        Some((mean, tint))
+    }
+
     pub fn load(&mut self, ids: &[u16]) -> bool {
         let mut seen = vec![false; 65536];
         let mut todo = Vec::new();

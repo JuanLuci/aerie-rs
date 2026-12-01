@@ -315,6 +315,9 @@ pub struct Renderer {
     cutout_pipeline: wgpu::RenderPipeline,
     /// Fluid faces: blended over what is drawn, without writing depth.
     fluid_pipeline: wgpu::RenderPipeline,
+    /// Cracks over blocks being broken, and this frame's quads of them.
+    decal_pipeline: wgpu::RenderPipeline,
+    decals: Option<(wgpu::Buffer, wgpu::Buffer, u32)>,
     ui_pipeline: wgpu::RenderPipeline,
     /// The UI atlas: its texture, the group it is bound in and the version
     /// of the pixels that went up.
@@ -642,6 +645,20 @@ impl Renderer {
             wgpu::DepthBiasState::default(),
             Some(wgpu::BlendState::ALPHA_BLENDING),
         );
+        // Cracks over a block being broken: blended, drawn a little toward
+        // the eye so they win over the faces they lie on.
+        let decal_pipeline = terrain(
+            "decals",
+            "vs_main",
+            "fs_decal",
+            None,
+            wgpu::DepthBiasState {
+                constant: -8,
+                slope_scale: -1.0,
+                clamp: 0.0,
+            },
+            Some(wgpu::BlendState::ALPHA_BLENDING),
+        );
         let ui_attrs = wgpu::vertex_attr_array![0 => Float32x2, 1 => Float32x2, 2 => Float32x4];
         let ui_pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
             label: Some("controls"),
@@ -733,6 +750,8 @@ impl Renderer {
             pipeline,
             cutout_pipeline,
             fluid_pipeline,
+            decal_pipeline,
+            decals: None,
             ui_pipeline,
             ui_tex,
             ui_bind,
@@ -850,6 +869,29 @@ impl Renderer {
         }));
         self.atlas_tex = Some(tex);
         self.atlas_dims = (dims.0 / crate::blocks::TILE, dims.1 / crate::blocks::TILE);
+    }
+
+    /// This frame's decal quads (four corners each), or none.
+    pub fn set_decals(&mut self, device: &wgpu::Device, quads: &[Vertex]) {
+        use wgpu::util::DeviceExt;
+        if quads.is_empty() {
+            self.decals = None;
+            return;
+        }
+        let indices: Vec<u32> = (0..quads.len() as u32 / 4)
+            .flat_map(|q| [0, 1, 2, 0, 2, 3].map(|i| q * 4 + i))
+            .collect();
+        let vb = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+            label: Some("decals"),
+            contents: bytemuck::cast_slice(quads),
+            usage: wgpu::BufferUsages::VERTEX,
+        });
+        let ib = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+            label: Some("decal indices"),
+            contents: bytemuck::cast_slice(&indices),
+            usage: wgpu::BufferUsages::INDEX,
+        });
+        self.decals = Some((vb, ib, indices.len() as u32));
     }
 
     pub fn set_mesh(&mut self, device: &wgpu::Device, key: (i32, i32, i32), mesh: Option<&Mesh>) {
@@ -1174,6 +1216,12 @@ impl Renderer {
                     pass.set_vertex_buffer(0, m.vb.slice(..));
                     pass.set_index_buffer(m.ib.slice(..), wgpu::IndexFormat::Uint32);
                     pass.draw_indexed(m.opaque..end, 0, 0..1);
+                }
+                if let Some((vb, ib, n)) = &self.decals {
+                    pass.set_pipeline(&self.decal_pipeline);
+                    pass.set_vertex_buffer(0, vb.slice(..));
+                    pass.set_index_buffer(ib.slice(..), wgpu::IndexFormat::Uint32);
+                    pass.draw_indexed(0..*n, 0, 0..1);
                 }
                 // Fluids last, the farthest sections first, so nearer water
                 // blends over farther water.

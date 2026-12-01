@@ -206,6 +206,9 @@ impl Session {
                 }
                 Event::SetBlock(b) => {
                     log::debug!("block {},{},{} is now {}", b.x, b.y, b.z, b.block_id);
+                    self.play
+                        .predict
+                        .server_set([b.x, b.y, b.z], b.block_id as u16);
                     let (filler, rot) = (b.filler as u16 & 0x7fff, b.rotation as u16 & 63);
                     if let Some(k) =
                         self.world
@@ -222,6 +225,9 @@ impl Session {
                         let (x, z, y) = (i & 31, (i >> 5) & 31, i >> 10);
                         let at = (b.x * 32 + x, b.y * 32 + y, b.z * 32 + z);
                         let (filler, rot) = (c.filler as u16 & 0x7fff, c.rotation as u16 & 63);
+                        self.play
+                            .predict
+                            .server_set([at.0, at.1, at.2], c.block_id as u16);
                         if let Some(k) =
                             self.world
                                 .set_cell(at.0, at.1, at.2, c.block_id as u16, filler, rot)
@@ -409,6 +415,15 @@ impl Session {
             if loaded {
                 self.info = Arc::new(self.blocks.info.clone());
                 self.atlas_changed = true;
+                for (_, s) in &snaps {
+                    for &id in s.ids() {
+                        if !self.particles.dust.contains_key(&id) {
+                            if let Some(c) = self.blocks.dust(id) {
+                                self.particles.dust.insert(id, c);
+                            }
+                        }
+                    }
+                }
             }
             for (k, snap) in snaps {
                 self.next_gen += 1;
@@ -460,9 +475,23 @@ impl Session {
     pub fn step(&mut self, dt: f32, size: (f32, f32)) {
         if self.playing {
             self.play.update(dt, &mut self.controls, &self.world, size);
+            // Breaks and placements shown before the server answers (or
+            // put back when it refused them).
+            for c in self.play.predict.out.drain(..) {
+                let [x, y, z] = c.at;
+                if let Some(k) = self.world.set_cell(x, y, z, c.to.0, c.to.1, c.to.2) {
+                    for n in with_neighbours(k) {
+                        self.dirty.add(n);
+                    }
+                }
+            }
             // What the player did that shows: hits, steps, landings.
-            use crate::particles::event::{RUN, SPRINT};
+            use crate::particles::event::{HIT, RUN, SPRINT};
             for (block, ev, at) in self.play.fx.drain(..) {
+                if ev == HIT {
+                    self.particles.block_hit(block, at);
+                    continue;
+                }
                 // A set without a sprint effect may have one for running.
                 if !self.particles.block_event(block, ev, at) && ev == SPRINT {
                     self.particles.block_event(block, RUN, at);
@@ -489,6 +518,60 @@ impl Session {
         ui
     }
 
+    /// The quads of the cracks on damaged blocks near the camera.
+    fn crack_quads(&mut self) -> Vec<crate::mesh::Vertex> {
+        let eye = self.controls.eye();
+        let mut near: Vec<([i32; 3], f32)> = self
+            .play
+            .cracks
+            .health
+            .iter()
+            .map(|(c, h)| (*c, *h))
+            .filter(|(c, _)| {
+                glam::Vec3::new(c[0] as f32, c[1] as f32, c[2] as f32).distance(eye) < 48.0
+            })
+            .collect();
+        near.sort_by(|a, b| a.1.total_cmp(&b.1));
+        near.truncate(crate::play::cracks::MAX_SHOWN);
+        let mut out = Vec::new();
+        let mut gone = Vec::new();
+        for (cell, health) in near {
+            let [x, y, z] = cell;
+            let id = self.world.block(x, y, z).unwrap_or(0);
+            if id == 0 {
+                gone.push(cell);
+                continue;
+            }
+            let Some(path) = self.play.cracks.stage(id, health).map(str::to_owned) else {
+                continue;
+            };
+            let (spot, new) = self.blocks.extra_tile(&path);
+            self.atlas_changed |= new;
+            let rot = self.world.rotation(x, y, z);
+            for b in self.play.shapes.boxes(id, rot) {
+                let w = [
+                    b[0] + x as f32,
+                    b[1] + y as f32,
+                    b[2] + z as f32,
+                    b[3] + x as f32,
+                    b[4] + y as f32,
+                    b[5] + z as f32,
+                ];
+                for (pos, uv) in crate::play::cracks::faces(w, spot) {
+                    out.push(crate::mesh::Vertex {
+                        pos,
+                        uv,
+                        color: [255; 4],
+                    });
+                }
+            }
+        }
+        for c in gone {
+            self.play.cracks.health.remove(&c);
+        }
+        out
+    }
+
     /// Gives the renderer the atlas and the meshes that are ready.
     pub fn upload(&mut self, g: &Gfx, r: &mut Renderer) {
         if self.atlas_changed {
@@ -505,6 +588,13 @@ impl Session {
         }
         for (k, m) in self.ready.drain(..) {
             r.set_mesh(&g.device, k, m.as_ref());
+        }
+        // The cracks on the blocks being broken.
+        let cracks = self.crack_quads();
+        r.set_decals(&g.device, &cracks);
+        if self.atlas_changed {
+            // A crack stage went into the atlas: up again next frame.
+            self.blocks.build_atlas();
         }
         // The particles as this frame's camera sees them.
         self.particles.build(self.controls.eye());

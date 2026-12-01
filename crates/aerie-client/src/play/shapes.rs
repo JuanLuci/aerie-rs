@@ -42,6 +42,13 @@ impl Shapes {
     }
 
     /// The boxes of block `id` turned by rotation `rot`, in the cell.
+    /// Whether a block of type `id` keeps to its own cell.
+    pub fn one_cell(&self, id: u16) -> bool {
+        self.boxes(id, 0)
+            .iter()
+            .all(|b| b[..3].iter().all(|v| *v >= -1e-3) && b[3..].iter().all(|v| *v <= 1.0 + 1e-3))
+    }
+
     pub fn boxes(&self, id: u16, rot: u16) -> Vec<Box3> {
         let Some(list) = self.hitbox.get(&id).and_then(|h| self.boxes.get(h)) else {
             return vec![UNIT];

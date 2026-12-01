@@ -10,6 +10,7 @@ pub mod atlas;
 pub mod defs;
 pub mod gpu;
 
+use std::collections::HashMap;
 use std::sync::Arc;
 
 use aerie_assets::pack::Pack;
@@ -210,6 +211,11 @@ pub struct Particles {
     missing: std::collections::HashSet<String>,
     /// CPU time of the last update and build, in microseconds.
     pub cost_us: (u32, u32),
+    /// Per block: its texture's mean colour and its tint (`Blocks::dust`).
+    pub dust: HashMap<u16, ([f32; 3], [f32; 3])>,
+    /// Where and when (`clock`) the player's own blows showed.
+    own_hits: Vec<(Vec3, f32)>,
+    clock: f32,
 }
 
 /// Where and how an effect is started.
@@ -221,6 +227,8 @@ pub struct Place {
     pub tint: [f32; 3],
     /// Seconds after which it stops (0: its own life).
     pub max: f32,
+    /// Share of the effect's particles started (1: all).
+    pub amount: f32,
 }
 
 impl Place {
@@ -231,6 +239,7 @@ impl Place {
             scale: 1.0,
             tint: [1.0; 3],
             max: 0.0,
+            amount: 1.0,
         }
     }
 }
@@ -253,6 +262,9 @@ impl Particles {
             scratch: Vec::with_capacity(cap),
             missing: Default::default(),
             cost_us: (0, 0),
+            dust: HashMap::new(),
+            own_hits: Vec::new(),
+            clock: 0.0,
         }
     }
 
@@ -294,6 +306,7 @@ impl Particles {
                         scale: if m.scale > 0.0 { m.scale } else { 1.0 },
                         tint: defs::tint(m.color.as_ref()),
                         max: m.max_duration.max(0.0),
+                        amount: 1.0,
                     },
                 );
             }
@@ -301,7 +314,18 @@ impl Particles {
                 let at = m.position.as_ref().map_or(Vec3::ZERO, |p| {
                     Vec3::new(p.x as f32, p.y as f32, p.z as f32)
                 });
-                let ok = self.block_event(m.block_id as u16, m.particle_type.0 as usize, at);
+                let ev = m.particle_type.0 as usize;
+                // The player's own blows already showed, smaller.
+                let now = self.clock;
+                if ev == event::HIT
+                    && self
+                        .own_hits
+                        .iter()
+                        .any(|(p, t)| now - t < 0.5 && p.distance(at) < 1.5)
+                {
+                    return;
+                }
+                let ok = self.block_event(m.block_id as u16, ev, at);
                 log::debug!(
                     "server block effect {} of block {} at {at}: {}",
                     m.particle_type.0,
@@ -315,6 +339,19 @@ impl Particles {
 
     /// A block's effect for `event` (`event::*`) at `at`.
     pub fn block_event(&mut self, block: u16, event: usize, at: Vec3) -> bool {
+        self.block_effect(block, event, at, 1.0, 1.0)
+    }
+
+    /// A blow of the player on a block: a few small chips, not the full
+    /// burst (that is for the block breaking).
+    pub fn block_hit(&mut self, block: u16, at: Vec3) -> bool {
+        let now = self.clock;
+        self.own_hits.retain(|(_, t)| now - t < 1.0);
+        self.own_hits.push((at, now));
+        self.block_effect(block, event::HIT, at, 0.55, 0.3)
+    }
+
+    fn block_effect(&mut self, block: u16, event: usize, at: Vec3, size: f32, amount: f32) -> bool {
         let Some((set, color)) = self.lib.blocks.get(&block) else {
             return false;
         };
@@ -327,9 +364,17 @@ impl Particles {
         let place = Place {
             at: at + Vec3::from(set.offset),
             rot: Quat::IDENTITY,
-            scale: set.scale,
-            tint: color.or(set.color).unwrap_or([1.0; 3]),
+            scale: set.scale * size,
+            // The block's tint colours its chips (grass ones are green, not
+            // white); without a colour of its own its texture gives one.
+            tint: match (color.or(set.color), self.dust.get(&block)) {
+                (Some(c), Some((_, t))) => std::array::from_fn(|i| c[i] * t[i]),
+                (Some(c), None) => c,
+                (None, Some((d, _))) => *d,
+                (None, None) => [1.0; 3],
+            },
             max: 0.0,
+            amount,
         };
         // The name is cloned only to end the borrow of the library.
         let system = system.clone();
@@ -364,7 +409,7 @@ impl Particles {
             1.0
         } else {
             (1.0 - (dist - 24.0) / (cull - 24.0).max(1.0) * 0.7).clamp(0.3, 1.0)
-        };
+        } * place.amount.clamp(0.05, 1.0);
         let name_hash = name_hash(name);
         let mut started = false;
         for (gi, g) in sys.groups.iter().enumerate() {
@@ -476,6 +521,7 @@ impl Particles {
         let began = std::time::Instant::now();
         self.eye = eye;
         let dt = dt.clamp(0.0, 0.1);
+        self.clock += dt;
         // Fewer new particles as the budget fills.
         let load = self.particles.len() as f32 / self.cap.max(1) as f32;
         let pressure = if load < 0.6 {

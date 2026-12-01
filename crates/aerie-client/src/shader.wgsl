@@ -76,6 +76,15 @@ fn fs_cutout(i: VOut) -> @location(0) vec4<f32> {
     return shade(i, t);
 }
 
+// Decals over blocks (the cracks of one being broken): blended with the
+// texture's alpha, fogged like the terrain.
+@fragment
+fn fs_decal(i: VOut) -> @location(0) vec4<f32> {
+    let t = textureSample(atlas_tex, atlas_samp, i.uv);
+    let c = shade(i, t);
+    return vec4<f32>(c.rgb, t.a);
+}
+
 // Fluids: the texture repeats once a block and drifts slowly; blended
 // with its own alpha times the vertex's.
 @fragment

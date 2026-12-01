@@ -6,10 +6,12 @@
 
 pub mod act;
 pub mod body;
+pub mod cracks;
 pub mod craft;
 pub mod hud;
 pub mod icons;
 pub mod items;
+pub mod predict;
 pub mod ray;
 pub mod script;
 pub mod shapes;
@@ -68,6 +70,9 @@ pub struct Play {
     usable: HashMap<u16, Usable>,
     /// Block shapes (hitboxes) for the outline.
     pub shapes: shapes::Shapes,
+    /// Damaged blocks and their crack decals.
+    pub cracks: cracks::Cracks,
+    pub predict: predict::Predict,
     /// The boxes of the block aimed at, in world coordinates (the outline).
     pub target_boxes: Vec<[f32; 6]>,
     /// What the block aimed at can be used for (shown under the crosshair).
@@ -147,6 +152,8 @@ impl Play {
             kinds: HashMap::new(),
             usable: HashMap::new(),
             shapes: shapes::Shapes::default(),
+            cracks: cracks::Cracks::default(),
+            predict: predict::Predict::default(),
             target_boxes: Vec::new(),
             hint: None,
             use_tapped: false,
@@ -338,6 +345,8 @@ impl Play {
                         };
                         self.kinds.insert(*i as u16, kind);
                         self.shapes.set_block_hitbox(*i as u16, b.hitbox);
+                        self.cracks
+                            .set_block_decal(*i as u16, b.block_breaking_decal_id.as_deref());
                         let uses = b
                             .interactions
                             .iter()
@@ -374,6 +383,26 @@ impl Play {
                 228 => self
                     .crafting
                     .update_known(&proto::UpdateKnownRecipes::decode(p, 0)?.0),
+                45 => self
+                    .cracks
+                    .update_decals(&proto::UpdateBlockBreakingDecals::decode(p, 0)?.0),
+                117 => {
+                    let m = proto::UpdateBlockDamages::decode(p, 0)?.0;
+                    for c in &m.cmds {
+                        let i = c.index as u16 as i32;
+                        let (x, z, y) = (i & 31, (i >> 5) & 31, i >> 10);
+                        let at = [m.x * 32 + x, m.y * 32 + y, m.z * 32 + z];
+                        self.predict.damage(at, c.damage, c.delta);
+                    }
+                    self.cracks.damages(&m);
+                }
+                144 => {
+                    let m = proto::UpdateBlockDamage::decode(p, 0)?.0;
+                    if let Some(b) = &m.block_position {
+                        self.predict.damage([b.x, b.y, b.z], m.damage, m.delta);
+                    }
+                    self.cracks.damage(&m);
+                }
                 41 => self
                     .shapes
                     .update_hitboxes(&proto::UpdateBlockHitboxes::decode(p, 0)?.0),
@@ -671,11 +700,29 @@ impl Play {
         if self.placed {
             self.body_fx(dt, &i, world);
         }
+        // Placements show before the server answers.
+        for (p, id) in self.actor.places.drain(..) {
+            let id = id as u16;
+            let Some(was) = world.block(p.0, p.1, p.2) else {
+                continue;
+            };
+            if self.shapes.one_cell(id) && world.filler(p.0, p.1, p.2) == 0 {
+                let rot = world.rotation(p.0, p.1, p.2);
+                self.predict.place([p.0, p.1, p.2], (was, 0, rot), id);
+            }
+        }
+        let held = self.items.held().map(|s| s.id.clone());
         // Each blow of a breaking chain on a block shows on the face aimed at.
         for cell in self.actor.hits.drain(..) {
             let Some(id) = world.block(cell.0, cell.1, cell.2).filter(|&b| b != 0) else {
                 continue;
             };
+            let at = [cell.0, cell.1, cell.2];
+            if self.shapes.one_cell(id) && world.filler(cell.0, cell.1, cell.2) == 0 {
+                let health = self.cracks.health.get(&at).copied().unwrap_or(1.0);
+                let rot = world.rotation(cell.0, cell.1, cell.2);
+                self.predict.hit(at, (id, 0, rot), held.clone(), health);
+            }
             let centre = Vec3::new(
                 cell.0 as f32 + 0.5,
                 cell.1 as f32 + 0.5,
@@ -690,6 +737,7 @@ impl Play {
             };
             self.fx.push((id, crate::particles::event::HIT, at));
         }
+        self.predict.tick(dt, |a| world.block(a[0], a[1], a[2]));
     }
 
     /// The hotbar slot the keys, the wheel or a tap chose.

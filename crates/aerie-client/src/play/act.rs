@@ -55,6 +55,8 @@ pub struct Actor {
     started: (i32, Option<String>),
     /// Blocks the chain struck since the game last looked (their effects).
     pub hits: Vec<Pos>,
+    /// Blocks the chain placed since the game last looked: where, which.
+    pub places: Vec<(Pos, i32)>,
 }
 
 impl Actor {
@@ -152,8 +154,16 @@ impl Actor {
             view,
             placement: self.placement,
             hits: &mut self.hits,
+            placed: std::cell::Cell::new(false),
         };
         self.manager.tick(book, &mut host, dt);
+        // The chain placed the block: shown at once, the server settles it.
+        if host.placed.get()
+            && let Some((at, id, _)) = self.placement
+            && self.places.len() < 8
+        {
+            self.places.push((at, id));
+        }
         let mut p = self.manager.take_packet()?;
         for c in &mut p.updates {
             let top = c.forked_id.is_none();
@@ -233,6 +243,8 @@ struct ClientHost<'a, 'b> {
     view: &'a View<'b>,
     placement: Option<(Pos, i32, proto::BlockFace)>,
     hits: &'a mut Vec<Pos>,
+    /// The chain reported the placement.
+    placed: std::cell::Cell<bool>,
 }
 
 impl Host for ClientHost<'_, '_> {
@@ -251,6 +263,7 @@ impl Host for ClientHost<'_, '_> {
         self.view.movement.clone()
     }
     fn client_placement(&self) -> Option<(Pos, proto::BlockRotation, i32, proto::BlockFace)> {
+        self.placed.set(self.placement.is_some());
         self.placement
             .map(|(at, id, face)| (at, proto::BlockRotation::default(), id, face))
     }
