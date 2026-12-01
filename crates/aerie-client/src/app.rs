@@ -98,6 +98,9 @@ impl Session {
             .ok()
             .and_then(|b| serde_json::from_slice::<aerie_auth::account::Saved>(&b).ok())
             .map(|s| s.profile);
+        let profile_name = profile
+            .as_ref()
+            .map_or_else(|| cfg.name.clone(), |p| p.username.clone());
         let (rx, out) = net::start(
             net::Options {
                 server,
@@ -113,7 +116,12 @@ impl Session {
         let icons = assets
             .as_ref()
             .and_then(|_| open_assets(cfg, &data_dir(cfg)));
-        let mut play = Play::new(out, icons, feet);
+        // And the interface documents (a third handle).
+        let ui_pack = assets
+            .as_ref()
+            .and_then(|_| open_assets(cfg, &data_dir(cfg)));
+        let mut play = Play::new(out, icons, ui_pack, feet);
+        play.name = profile_name.clone();
         // `--at`: the body starts there, before the server says anything.
         play.placed = cfg.at.is_some();
         Ok(Self {
@@ -330,7 +338,11 @@ impl Session {
         } else {
             Vec::new()
         };
-        ui.extend(self.controls.ui(size));
+        // A screen over the world (inventory, a page) hides the touch
+        // controls; it takes the taps itself.
+        if !(self.playing && self.play.wants_pointer()) {
+            ui.extend(self.controls.ui(size));
+        }
         ui
     }
 
@@ -1106,12 +1118,13 @@ impl App {
                     s.controls.touch_seen = true;
                 }
                 s.controls.update(dt, fsize, window.scale_factor() as f32);
-                let open = s.play.inventory_open;
                 s.step(dt, fsize);
-                if open != s.play.inventory_open && !s.controls.touch_seen {
-                    // The inventory wants the pointer; closing it gives the
-                    // mouse back to the camera.
-                    let close = open;
+                let want = s.play.wants_pointer();
+                if want != s.play.pointer_shown && !s.controls.touch_seen {
+                    // The inventory or a page wants the pointer; closing it
+                    // gives the mouse back to the camera.
+                    let close = !want;
+                    s.play.pointer_shown = want;
                     let w = window.clone();
                     if close {
                         let ok = w.set_cursor_grab(CursorGrabMode::Locked).is_ok()
@@ -1289,7 +1302,12 @@ impl ApplicationHandler for App {
                 let down = event.state == ElementState::Pressed;
                 if let Some(s) = self.session.as_mut() {
                     if let PhysicalKey::Code(code) = event.physical_key {
-                        if code == KeyCode::Escape && down {
+                        if code == KeyCode::Escape && down && s.play.page.is_some() {
+                            s.play.dismiss_page();
+                        } else if code == KeyCode::Escape && down && s.play.inventory_open {
+                            s.play.inventory_open = false;
+                            s.play.picked = None;
+                        } else if code == KeyCode::Escape && down {
                             self.grab(false);
                             if let Some(p) = self.phone.as_mut() {
                                 for (phase, id, at) in p.lift_all() {

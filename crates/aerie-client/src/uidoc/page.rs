@@ -17,6 +17,8 @@ pub struct Binding {
     /// The control, as a path of child indices from the page's top.
     pub path: Vec<usize>,
     pub data: Option<String>,
+    /// The page waits for the server's answer (not honoured yet).
+    #[allow(dead_code)]
     pub locks: bool,
 }
 
@@ -57,6 +59,17 @@ impl Page {
         self.can_dismiss = m.lifetime != proto::CustomPageLifetime::CANT_CLOSE;
         for c in m.commands.iter().flatten() {
             self.command(lib, c);
+        }
+        // A page the player may close shows its container's close button
+        // (a phone has no escape key).
+        if self.can_dismiss {
+            fn show(n: &mut Node) {
+                if n.id.as_deref() == Some("CloseButton") {
+                    n.set("Visible", Val::Word("true".into()));
+                }
+                n.children.iter_mut().for_each(show);
+            }
+            self.roots.iter_mut().for_each(show);
         }
         for b in m.event_bindings.iter().flatten() {
             let Some(path) = b

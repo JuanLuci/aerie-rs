@@ -78,13 +78,24 @@ pub struct Play {
     pub chat_lines: Vec<(String, std::time::Instant)>,
     /// The hotbar slot last drawn and since when (the held item's name shows a moment).
     pub hud_slot: (i32, Option<std::time::Instant>),
+    /// The game's interface documents, pictures and texts (from the assets).
+    pub ui: crate::uidoc::Library,
+    /// The inventory screen, built for the slot counts it was made for.
+    pub inventory_screen: Option<(crate::uidoc::page::Page, (i32, i32))>,
+    /// A page the server opened (spec 33), and its controls' paths by hit.
+    pub page: Option<crate::uidoc::page::Page>,
+    pub page_paths: Vec<Vec<usize>>,
+    /// The player's name (the inventory's title).
+    pub name: String,
+    /// The pointer was last given to a screen (not the camera).
+    pub pointer_shown: bool,
 }
 
 /// How many chat lines are kept.
 const CHAT_KEPT: usize = 100;
 
 impl Play {
-    pub fn new(out: Outbox, pack: Option<Pack>, feet: [f64; 3]) -> Self {
+    pub fn new(out: Outbox, pack: Option<Pack>, ui_pack: Option<Pack>, feet: [f64; 3]) -> Self {
         Self {
             body: Body::new(feet),
             items: Items::default(),
@@ -105,6 +116,12 @@ impl Play {
             stats: stats::Stats::default(),
             chat_lines: Vec::new(),
             hud_slot: (-1, None),
+            ui: crate::uidoc::Library::new(ui_pack),
+            inventory_screen: None,
+            page: None,
+            page_paths: Vec::new(),
+            name: String::new(),
+            pointer_shown: false,
         }
     }
 
@@ -115,6 +132,29 @@ impl Play {
             }
             Err(e) => log::warn!("packet {id} not sent: {e}"),
         }
+    }
+
+    /// Tells the server about its page: an acknowledgement, a control's
+    /// data, or that the player closed it.
+    pub fn page_event(&self, t: proto::CustomPageEventType, data: Option<String>) {
+        self.send(219, &proto::CustomPageEvent { r#type: t, data });
+    }
+
+    /// Closes the server's page, when it lets the player.
+    pub fn dismiss_page(&mut self) -> bool {
+        match &self.page {
+            Some(p) if p.can_dismiss => {
+                self.page = None;
+                self.page_event(proto::CustomPageEventType::DISMISS, None);
+                true
+            }
+            _ => false,
+        }
+    }
+
+    /// A screen over the world wants the pointer (inventory, a page).
+    pub fn wants_pointer(&self) -> bool {
+        self.inventory_open || self.page.is_some()
     }
 
     /// Says `text` in the chat (a command when it starts with `/`).
@@ -183,13 +223,31 @@ impl Play {
                 210 => {
                     let m = proto::ServerMessage::decode(p, 0)?.0;
                     if let Some(m) = &m.message {
-                        let text = message_text(m);
+                        let text = message_text(&self.ui, m);
                         log::info!("server says: {text}");
                         self.chat_lines.push((text, std::time::Instant::now()));
                         if self.chat_lines.len() > CHAT_KEPT {
                             self.chat_lines.remove(0);
                         }
                     }
+                }
+                216 => {
+                    let m = proto::SetPage::decode(p, 0)?.0;
+                    log::debug!("server: page {:?}", m.page);
+                    if m.page != proto::Page::CUSTOM {
+                        self.page = None;
+                    }
+                }
+                218 => {
+                    let m = proto::CustomPage::decode(p, 0)?.0;
+                    if m.is_initial || self.page.is_none() {
+                        self.page = Some(crate::uidoc::page::Page::default());
+                    }
+                    if let Some(page) = self.page.as_mut() {
+                        page.apply(&self.ui, &m);
+                    }
+                    self.inventory_open = false;
+                    self.page_event(proto::CustomPageEventType::ACKNOWLEDGE, None);
                 }
                 290 => {
                     let m = proto::SyncInteractionChains::decode(p, 0)?.0;
@@ -260,7 +318,7 @@ impl Play {
         c.playing = true;
         c.touch.flying = self.body.flying;
         let i = c.take_actions();
-        if i.inventory {
+        if i.inventory && self.page.is_none() {
             self.inventory_open = !self.inventory_open;
             self.picked = None;
         }
@@ -270,7 +328,7 @@ impl Play {
         }
         self.select(&i);
         if self.placed {
-            let wish = if self.inventory_open {
+            let wish = if self.wants_pointer() {
                 Wish {
                     yaw: c.yaw as f64,
                     ..Wish::default()
@@ -357,7 +415,7 @@ impl Play {
         at: Option<[f32; 2]>,
         size: (f32, f32),
     ) -> Option<Hit> {
-        if !self.placed || self.inventory_open {
+        if !self.placed || self.wants_pointer() {
             return None;
         }
         let dir = match at {
@@ -418,7 +476,7 @@ impl Play {
             }
             self.pending_slot = None;
         }
-        if !self.actor.busy() && !self.inventory_open {
+        if !self.actor.busy() && !self.wants_pointer() {
             if let Some(target) = self.queued_place.take() {
                 self.since_place = 0.0;
                 if let Some(t) = target {
@@ -496,13 +554,10 @@ impl Play {
     }
 }
 
-/// A chat line as text: its words or its message key, with the parameters.
-fn message_text(m: &proto::FormattedMessage) -> String {
-    let mut s = m
-        .raw_text
-        .clone()
-        .or_else(|| m.message_id.clone())
-        .unwrap_or_default();
+/// A chat line as text: its words, or its message key translated with the
+/// game's texts and its parameters filled in.
+fn message_text(lib: &crate::uidoc::Library, m: &proto::FormattedMessage) -> String {
+    let mut params: Vec<(String, String)> = Vec::new();
     for (k, v) in m.params.iter().flatten() {
         let v = match v {
             proto::ParamValue::StringParamValue(v) => v.value.clone().unwrap_or_default(),
@@ -511,10 +566,26 @@ fn message_text(m: &proto::FormattedMessage) -> String {
             proto::ParamValue::IntParamValue(v) => v.value.to_string(),
             proto::ParamValue::LongParamValue(v) => v.value.to_string(),
         };
-        s += &format!(" {k}={v}");
+        params.push((k.clone(), v));
     }
+    for (k, v) in m.message_params.iter().flatten() {
+        params.push((k.clone(), message_text(lib, v)));
+    }
+    let mut s = match (&m.raw_text, &m.message_id) {
+        (Some(t), _) => t.clone(),
+        (None, Some(k)) if lib.has_text(k) => lib.text(k, &params),
+        (None, Some(k)) => {
+            // Not translated: the key and its parameters, as they came.
+            let mut s = k.clone();
+            for (k, v) in &params {
+                s += &format!(" {k}={v}");
+            }
+            s
+        }
+        (None, None) => String::new(),
+    };
     for c in m.children.iter().flatten() {
-        s += &message_text(c);
+        s += &message_text(lib, c);
     }
     s
 }

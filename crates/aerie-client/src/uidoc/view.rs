@@ -278,6 +278,8 @@ fn measure(lib: &Library, n: &Node, avail: f32) -> (f32, f32) {
 /// A drawn page: the shapes, and where each control that takes a click is.
 pub struct Drawn {
     pub hits: Vec<(Bx, Vec<usize>)>,
+    /// Where each control with an id was drawn (pixels).
+    pub boxes: Vec<(Bx, String)>,
 }
 
 /// What an item slot (`ItemSlot`, its `Section` and `Index`) shows.
@@ -304,6 +306,7 @@ struct Pass<'a, H> {
     s: f32,
     cursor: Option<(f32, f32)>,
     hits: Vec<(Bx, Vec<usize>)>,
+    boxes: Vec<(Bx, String)>,
 }
 
 /// Draws `roots` over the whole screen of `size` pixels.
@@ -323,6 +326,7 @@ pub fn draw<H>(
         s,
         cursor,
         hits: Vec::new(),
+        boxes: Vec::new(),
     };
     let screen = Bx {
         x: 0.0,
@@ -340,7 +344,10 @@ pub fn draw<H>(
         p.node(r, b, &mut path);
         path.pop();
     }
-    Drawn { hits: p.hits }
+    Drawn {
+        hits: p.hits,
+        boxes: p.boxes,
+    }
 }
 
 /// Where a child goes in `inner` by its anchors alone (`Full`), or centred
@@ -385,6 +392,9 @@ impl<H> Pass<'_, H> {
     fn node(&mut self, n: &Node, b: Bx, path: &mut Vec<usize>) {
         let pb = self.px(b);
         let hovered = self.cursor.is_some_and(|c| pb.contains(c));
+        if let Some(id) = &n.id {
+            self.boxes.push((pb, id.clone()));
+        }
         // The look: a button's state, else its own background.
         let bg = match n.kind.as_str() {
             "TextButton" | "Button" | "TabButton" => {

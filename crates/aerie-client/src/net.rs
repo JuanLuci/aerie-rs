@@ -72,6 +72,8 @@ const GAME_PACKETS: &[u32] = &[
     161, // EntityUpdates (the player's own stats)
     177, // SetActiveSlot
     210, // ServerMessage
+    216, // SetPage
+    218, // CustomPage
     290, // SyncInteractionChains
 ];
 

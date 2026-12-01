@@ -24,6 +24,8 @@ pub enum Hit {
     Close,
     /// The inventory panel itself (a tap there does nothing).
     Panel,
+    /// A control of the server's page (an index into `Play::page_paths`).
+    Page(usize),
 }
 
 fn white(a: f32) -> Color {
@@ -36,24 +38,138 @@ fn black(a: f32) -> Color {
 pub fn draw(p: &mut Play, size: (f32, f32), c: &Controls) -> Vec<UiVertex> {
     let mut ui: Ui<Hit> = Ui::new(size, false);
     ui.set_insets(crate::platform::safe_insets());
-    if !p.inventory_open {
+    if !p.inventory_open && p.page.is_none() {
         if let Some(t) = p.target {
             outline(&mut ui, size, c, t.cell);
         }
         crosshair(&mut ui);
     }
-    hotbar(&mut ui, p);
+    let fsize = size;
+    if !p.inventory_open {
+        hotbar(&mut ui, p);
+    }
     if p.inventory_open {
-        inventory(&mut ui, p);
+        if !inventory_doc(&mut ui, p, fsize) {
+            hotbar(&mut ui, p);
+            inventory(&mut ui, p);
+        }
     } else {
         chat(&mut ui, p, false);
         if !c.touch_seen {
             hints(&mut ui, &[("Inventory", "TAB")]);
         }
     }
+    if p.page.is_some() {
+        page(&mut ui, p, fsize);
+    }
     let (verts, hits) = ui.finish();
     p.hud_hits = hits;
     verts
+}
+
+/// What an inventory slot shows, for the interface documents.
+fn slot_view(p: &Play, section: i32, index: i32) -> crate::uidoc::view::SlotView {
+    use crate::uidoc::view::SlotView;
+    let lit = p.picked == Some((section, index))
+        || (section == HOTBAR && index == p.shown_slot() && p.picked.is_none());
+    let Some(stack) = p.items.stack(section, index) else {
+        return SlotView {
+            lit,
+            ..Default::default()
+        };
+    };
+    let icon = p
+        .items
+        .types
+        .get(&stack.id)
+        .and_then(|t| t.icon.clone())
+        .map(|i| format!("Common/{}", i.trim_start_matches('/')));
+    let wear = (stack.max_durability > 0.0 && stack.durability < stack.max_durability)
+        .then(|| (stack.durability / stack.max_durability).clamp(0.0, 1.0) as f32);
+    SlotView {
+        icon,
+        name: Some(display_name(&stack.id)),
+        quantity: stack.quantity,
+        lit,
+        wear,
+    }
+}
+
+/// The inventory screen drawn from its document (`uidoc::inventory`); false
+/// when the documents are not there (no assets).
+fn inventory_doc(ui: &mut Ui<Hit>, p: &mut Play, size: (f32, f32)) -> bool {
+    use crate::uidoc::inventory;
+    let counts = (
+        p.items.sections.get(&STORAGE).map_or(36, |s| s.capacity),
+        p.items.hotbar_size(),
+    );
+    if p.inventory_screen.as_ref().map(|s| s.1) != Some(counts) {
+        p.inventory_screen = inventory::page(&p.ui, counts.0, counts.1, 0).map(|pg| (pg, counts));
+    }
+    let Some((mut page, _)) = p.inventory_screen.take() else {
+        return false;
+    };
+    inventory::set_text(&mut page, "Name", &p.name);
+    for (id, stat, pct) in [
+        ("Health", "Health", false),
+        ("Stamina", "Stamina", false),
+        ("Mana", "Mana", false),
+    ] {
+        let _ = pct;
+        if let Some(b) = p.stats.get(stat) {
+            inventory::set_text(&mut page, id, &format!("{:.0}/{:.0}", b.value, b.max));
+        }
+    }
+    let items = |sec: i32, i: i32| slot_view(p, sec, i);
+    let drawn = crate::uidoc::view::draw(&p.ui, ui, &page.roots, size, None, &items);
+    for (b, path) in &drawn.hits {
+        let n = node_at(&page, path);
+        let num = |k: &str| {
+            n.and_then(|n| n.get(k))
+                .and_then(|v| v.num())
+                .unwrap_or(0.0) as i32
+        };
+        if n.is_some_and(|n| n.kind == "ItemSlot") && num("Section") > inventory::RECIPES {
+            ui.hit(px_rect(ui, *b), Hit::Slot(num("Section"), num("Index")));
+        }
+    }
+    for (b, id) in &drawn.boxes {
+        if matches!(id.as_str(), "Character" | "Crafting" | "Storage") {
+            ui.hit(px_rect(ui, *b), Hit::Panel);
+        }
+    }
+    p.inventory_screen = Some((page, counts));
+    true
+}
+
+fn node_at<'a>(
+    page: &'a crate::uidoc::page::Page,
+    path: &[usize],
+) -> Option<&'a crate::uidoc::eval::Node> {
+    page.node(path)
+}
+
+/// A box in pixels as the toolkit's rectangle (dp).
+fn px_rect(ui: &Ui<Hit>, b: crate::uidoc::view::Bx) -> Rect {
+    let s = ui.scale();
+    Rect::new(b.x / s, b.y / s, b.w / s, b.h / s)
+}
+
+/// The server's page over everything, its buttons hits.
+fn page(ui: &mut Ui<Hit>, p: &mut Play, size: (f32, f32)) {
+    let Some(page) = p.page.take() else { return };
+    let items = |sec: i32, i: i32| slot_view(p, sec, i);
+    let drawn = crate::uidoc::view::draw(&p.ui, ui, &page.roots, size, None, &items);
+    p.page_paths.clear();
+    // Everything under the page is covered: a tap there goes nowhere.
+    let s = ui.scale();
+    ui.hit(Rect::new(0.0, 0.0, size.0 / s, size.1 / s), Hit::Panel);
+    for (b, path) in drawn.hits {
+        let i = p.page_paths.len();
+        p.page_paths.push(path);
+        ui.hit(px_rect(ui, b), Hit::Page(i));
+    }
+    p.page = Some(page);
 }
 
 fn crosshair(ui: &mut Ui<Hit>) {
@@ -148,12 +264,6 @@ pub mod tone {
     }
     pub fn edge() -> Color {
         rgba(0x3c4d63, 0.95)
-    }
-    pub fn panel() -> Color {
-        rgba(0x121a26, 0.94)
-    }
-    pub fn title() -> Color {
-        rgba(0x1d2839, 1.0)
     }
     pub fn label() -> Color {
         rgba(0x96a9be, 1.0)
@@ -469,6 +579,21 @@ impl Play {
             .iter()
             .find(|(r, _)| r.contains(at))
             .map(|h| h.1);
+        if let Some(page) = &self.page {
+            if let Some(Hit::Page(i)) = hit
+                && let Some(path) = self.page_paths.get(i).cloned()
+            {
+                let close = page
+                    .node(&path)
+                    .is_some_and(|n| n.id.as_deref() == Some("CloseButton"));
+                if close {
+                    self.dismiss_page();
+                } else if let Some(data) = page.activate(&path) {
+                    self.page_event(aerie_protocol::proto::CustomPageEventType::DATA, Some(data));
+                }
+            }
+            return true;
+        }
         if !self.inventory_open {
             // Only the hotbar takes taps; the world gets the rest.
             if let Some(Hit::Slot(HOTBAR, i)) = hit {
@@ -492,7 +617,7 @@ impl Play {
                 self.inventory_open = false;
                 self.picked = None;
             }
-            Some(Hit::Panel) => {}
+            Some(Hit::Panel) | Some(Hit::Page(_)) => {}
         }
         true
     }
@@ -505,7 +630,7 @@ mod tests {
 
     fn play() -> Play {
         let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
-        let mut p = Play::new(tx, None, [0.0; 3]);
+        let mut p = Play::new(tx, None, None, [0.0; 3]);
         p.items.types.insert(
             "Rock_Stone".into(),
             ItemType {

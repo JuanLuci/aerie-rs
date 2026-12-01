@@ -144,7 +144,7 @@ pub fn eval(e: &Expr, ctx: &Rc<Ctx>) -> Val {
         },
         Expr::Tuple(entries) => {
             let mut out: Vec<(String, Val)> = Vec::new();
-            let mut put = |k: String, v: Val, out: &mut Vec<(String, Val)>| {
+            let put = |k: String, v: Val, out: &mut Vec<(String, Val)>| {
                 out.retain(|(n, _)| *n != k);
                 out.push((k, v));
             };
