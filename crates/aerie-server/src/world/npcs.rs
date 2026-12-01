@@ -26,6 +26,22 @@ impl Hub {
                 crate::messages::Msg::key("server.commands.parsing.error.noPermissionForCommand"),
             ),
             Some((&"spawn", rest)) => self.npc_spawn(id, rest),
+            Some((&"clean", rest)) => {
+                // Every creature of the world goes, without a word; the
+                // command is refused without `--confirm`.
+                if !rest.contains(&"--confirm") {
+                    self.tell_msg(
+                        id,
+                        crate::messages::Msg::key("server.commands.parsing.error.attemptedUnsafe"),
+                    );
+                    return;
+                }
+                let mut g = self.inner.lock().unwrap();
+                let ids: Vec<i32> = g.npcs.keys().copied().collect();
+                for n in ids {
+                    self.remove_npc(&mut g, n);
+                }
+            }
             _ => self.tell(id, "That form of the command is not available in Aerie yet"),
         }
     }
@@ -237,6 +253,7 @@ impl Hub {
             ai,
             role,
             last_damage: None,
+            since_damage: None,
             corpse: None,
             effects: Default::default(),
             hands,

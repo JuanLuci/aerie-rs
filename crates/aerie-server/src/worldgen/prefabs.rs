@@ -98,6 +98,27 @@ pub struct Prefab {
     /// Cells that name a block-spawner table (by its id), relative to the
     /// anchor like `cells`.
     pub spawners: HashMap<(i32, i32, i32), String>,
+    /// The entities it places that the world acts on (spawn markers and
+    /// spawn suppressors), relative to the anchor.
+    pub entities: Vec<Entity>,
+}
+
+/// What an entity of a prefab is, as far as the world cares.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum EntityKind {
+    /// A spawn marker, by its marker asset's key.
+    Marker(String),
+    /// A spawn suppressor, by its suppression asset's key.
+    Suppression(String),
+}
+
+/// An entity of a prefab: what it is, where (relative to the anchor, or
+/// in the world once placed) and its yaw (radians).
+#[derive(Clone, Debug, PartialEq)]
+pub struct Entity {
+    pub kind: EntityKind,
+    pub pos: [f64; 3],
+    pub yaw: f32,
 }
 
 /// A block that spawns another prefab where it stands.
@@ -326,20 +347,46 @@ struct RawEntity {
 struct RawEntityComponents {
     #[serde(rename = "Transform")]
     transform: Option<RawTransform>,
+    #[serde(rename = "SpawnMarkerComponent")]
+    marker: Option<RawMarker>,
+    #[serde(rename = "SpawnSuppression")]
+    suppression: Option<RawSuppression>,
 }
 
 #[derive(serde::Deserialize)]
 struct RawTransform {
     #[serde(rename = "Position")]
     position: Option<RawPosition>,
+    #[serde(rename = "Rotation")]
+    rotation: Option<RawRotation>,
 }
 
 #[derive(serde::Deserialize)]
 struct RawPosition {
     #[serde(rename = "X")]
     x: Option<serde_json::Number>,
+    #[serde(rename = "Y")]
+    y: Option<serde_json::Number>,
     #[serde(rename = "Z")]
     z: Option<serde_json::Number>,
+}
+
+#[derive(serde::Deserialize)]
+struct RawRotation {
+    #[serde(rename = "Yaw")]
+    yaw: Option<serde_json::Number>,
+}
+
+#[derive(serde::Deserialize)]
+struct RawMarker {
+    #[serde(rename = "SpawnMarker")]
+    id: Option<String>,
+}
+
+#[derive(serde::Deserialize)]
+struct RawSuppression {
+    #[serde(rename = "SpawnSuppression")]
+    id: Option<String>,
 }
 
 fn int(n: &Option<serde_json::Number>, d: i64) -> i64 {
@@ -461,16 +508,42 @@ impl Prefab {
             built.insert(k);
         }
         let mut entity_cols = IntTable::new();
+        let mut entities = Vec::new();
         for e in &v.entities {
-            let pos = e
-                .components
-                .as_ref()
-                .and_then(|c| c.transform.as_ref())
-                .and_then(|t| t.position.as_ref());
-            let (px, pz) = pos.map_or((0.0, 0.0), |p| (float(&p.x), float(&p.z)));
+            let comps = e.components.as_ref();
+            let transform = comps.and_then(|c| c.transform.as_ref());
+            let pos = transform.and_then(|t| t.position.as_ref());
+            let (px, py, pz) =
+                pos.map_or((0.0, 0.0, 0.0), |p| (float(&p.x), float(&p.y), float(&p.z)));
             let ex = super::java::floor(px - anchor[0] as f64) & 0xFFFF;
             let ez = super::java::floor(pz - anchor[2] as f64) & 0xFFFF;
             entity_cols.insert(pack(ex, ez));
+            let kind = comps.and_then(|c| {
+                c.marker
+                    .as_ref()
+                    .and_then(|m| m.id.clone())
+                    .map(EntityKind::Marker)
+                    .or_else(|| {
+                        c.suppression
+                            .as_ref()
+                            .and_then(|s| s.id.clone())
+                            .map(EntityKind::Suppression)
+                    })
+            });
+            if let Some(kind) = kind {
+                let yaw = transform
+                    .and_then(|t| t.rotation.as_ref())
+                    .map_or(0.0, |r| float(&r.yaw)) as f32;
+                entities.push(Entity {
+                    kind,
+                    pos: [
+                        px - anchor[0] as f64,
+                        py - anchor[1] as f64,
+                        pz - anchor[2] as f64,
+                    ],
+                    yaw,
+                });
+            }
         }
         let mut entity_only = Vec::new();
         for k in entity_cols.order() {
@@ -532,6 +605,7 @@ impl Prefab {
             max,
             children,
             spawners: tables,
+            entities,
         })
     }
 }
@@ -904,6 +978,44 @@ impl State<'_, '_> {
             self.out
                 .set_fluid_level(ux, by, uz, self.how.priority, put.fluid, put.level);
             self.out.set_env(ux, by, uz, self.how.env);
+        }
+        // The entities of the columns in this chunk, turned about the
+        // middle of the anchor's cell, with the column's height offset.
+        for e in &p.entities {
+            let (ex, ez) = (super::java::floor(e.pos[0]), super::java::floor(e.pos[2]));
+            let (rx, rz) = (self.turn.x(ex, ez), self.turn.z(ex, ez));
+            if !(0..32).contains(&(rx + lx0)) || !(0..32).contains(&(rz + lz0)) {
+                continue;
+            }
+            let off = if self.fit {
+                let (w, h0) = (self.world, self.origin_h);
+                let height = &mut self.height;
+                *offsets
+                    .entry((rx, rz))
+                    .or_insert_with(|| height(w[0] + rx, w[2] + rz) - h0)
+            } else {
+                0
+            };
+            let (dx, dz) = (e.pos[0] - 0.5, e.pos[2] - 0.5);
+            let (tx, tz) = match self.turn.0 & 3 {
+                0 => (dx, dz),
+                1 => (dz, -dx),
+                2 => (-dx, -dz),
+                _ => (-dz, dx),
+            };
+            let y = e.pos[1] + (self.world[1] + off) as f64;
+            if !(0.0..HEIGHT as f64).contains(&y) {
+                continue;
+            }
+            self.out.entities.push(Entity {
+                kind: e.kind.clone(),
+                pos: [
+                    tx + 0.5 + self.world[0] as f64,
+                    y,
+                    tz + 0.5 + self.world[2] as f64,
+                ],
+                yaw: e.yaw + self.turn.0 as f32 * std::f32::consts::FRAC_PI_2,
+            });
         }
         for c in &p.children {
             if self.depth >= 10 {

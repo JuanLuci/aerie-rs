@@ -70,6 +70,20 @@ delay stat is 0 and the player is not sprinting, gliding or blocking;
 mana 1 every 0.3 s; health only for creatures (after 15 s unhurt) and in
 creative.
 
+Creatures run the same rules each tick as players (with "is a player"
+false, their health regeneration enabled, never creative, sprinting or
+gliding). Their time since the last damage starts at their last hit taken
+(never hit: the condition holds). So a hurt creature gets 5 % of its
+health range back every 0.5 s once 15 s have passed since it was last
+hurt, until full; a dead one (a corpse) gets nothing. The update goes to
+those who see it with its other stat changes (spec 37). The roles' action
+that turns health regeneration off (some bosses) is not read: it stays on.
+
+Checked: a frozen sheep (81 health) hit once by the probe's fist (1
+damage) and left alone: one `Add 4.05` health update 448 ticks after the
+hit on Aerie, 461 on the official server (each is the first 0.5 s check
+past 15 s; where the checks fall in the half second differs).
+
 ## Sprinting
 
 Sprinting costs stamina through a rule of the stamina stat itself (0.1

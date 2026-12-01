@@ -33,6 +33,7 @@ mod join;
 mod light;
 mod living;
 mod login;
+mod markers;
 mod messages;
 mod meta;
 mod motions;
@@ -549,6 +550,13 @@ pub async fn run(args: Vec<String>, stop: impl std::future::Future<Output = ()>)
                         .map_or(&[][..], |(_, b)| b.as_slice()),
                 )
                 .with_spawns(
+                    &extras
+                        .iter()
+                        .find(|(n, _)| n == spawning::TABLE)
+                        .map(|(_, b)| String::from_utf8_lossy(b).into_owned())
+                        .unwrap_or_default(),
+                )
+                .with_markers(
                     &extras
                         .iter()
                         .find(|(n, _)| n == spawning::TABLE)
