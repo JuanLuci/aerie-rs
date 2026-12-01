@@ -29,11 +29,9 @@ pub fn list(zip: &Path) -> Result<Vec<AssetRef>> {
         .collect();
     let mut out = Vec::with_capacity(names.len());
     for n in &names {
-        let bytes = pack.read(n)?;
-        let hash: String = Sha256::digest(&bytes)
-            .iter()
-            .map(|b| format!("{b:02x}"))
-            .collect();
+        let mut h = Sha256::new();
+        pack.read_chunks(n, |b| h.update(b))?;
+        let hash: String = h.finalize().iter().map(|b| format!("{b:02x}")).collect();
         out.push(AssetRef {
             hash,
             name: n[PREFIX.len()..].to_owned(),

@@ -81,8 +81,12 @@ pub struct Book {
     models: HashMap<String, proto::Model>,
     /// The root interaction every creature is used with.
     use_npc: Option<i32>,
-    /// Behaviour trees by role (lowercase key).
-    brains: HashMap<String, Value>,
+    /// Behaviour trees by role (lowercase key), as their JSON text: most
+    /// roles never spawn, and the parsed trees of all of them take over a
+    /// hundred megabytes. A tree is parsed when its role first spawns.
+    brains: HashMap<String, Box<str>>,
+    /// The trees parsed so far.
+    parsed_brains: std::sync::Mutex<HashMap<String, std::sync::Arc<Value>>>,
     /// Target memory seconds by combat balance asset.
     memory: HashMap<String, f32>,
     /// The attack tags' indexes.
@@ -176,9 +180,7 @@ impl Book {
                     }
                 }
                 (Some("B"), Some(key), Some(j)) => {
-                    if let Ok(v) = serde_json::from_str::<Value>(j) {
-                        b.brains.insert(key.to_lowercase(), v);
-                    }
+                    b.brains.insert(key.to_lowercase(), j.into());
                 }
                 (Some("R"), Some(key), Some(j)) => {
                     let Ok(v) = serde_json::from_str::<Value>(j) else {
@@ -329,8 +331,15 @@ impl Book {
     }
 
     /// A role's behaviour tree.
-    pub fn brain(&self, name: &str) -> Option<&Value> {
-        self.brains.get(&name.to_lowercase())
+    pub fn brain(&self, name: &str) -> Option<std::sync::Arc<Value>> {
+        let key = name.to_lowercase();
+        let mut parsed = self.parsed_brains.lock().unwrap();
+        if let Some(v) = parsed.get(&key) {
+            return Some(v.clone());
+        }
+        let v = std::sync::Arc::new(serde_json::from_str::<Value>(self.brains.get(&key)?).ok()?);
+        parsed.insert(key, v.clone());
+        Some(v)
     }
 
     /// The names of the roles that can be spawned.

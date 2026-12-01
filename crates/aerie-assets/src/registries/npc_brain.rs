@@ -18,11 +18,12 @@
 //!   "DefaultState", "ResetOnStateChange"}`.
 //!   Disabled instructions (`"Enabled": false`) are dropped.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::HashMap;
 
 use serde_json::{Map, Value, json};
 
 use crate::npc_expr::{self, Random, Scope as ExprScope, Value as EV};
+use crate::store::Values;
 
 /// Default sub-state name.
 const DEFAULT_SUB: &str = "Default";
@@ -62,7 +63,7 @@ enum States {
 }
 
 struct Ctx<'a> {
-    files: &'a BTreeMap<String, Value>,
+    files: &'a Values,
     next_component: usize,
     errors: Vec<String>,
     /// Whether the object being read sits in a sensor slot (a `State`
@@ -405,7 +406,7 @@ fn set_param(scope: &mut Scope, k: &str, v: &Value, caller: &Scope) {
 }
 
 /// The role `key` as one tree, with any problems found.
-pub fn expand_role(files: &BTreeMap<String, Value>, key: &str) -> Option<(Value, Vec<String>)> {
+pub fn expand_role(files: &Values, key: &str) -> Option<(Value, Vec<String>)> {
     let mut ctx = Ctx {
         files,
         next_component: 0,
@@ -471,7 +472,7 @@ mod tests {
 
     #[test]
     fn inlines_components_and_resolves_states() {
-        let mut files = BTreeMap::new();
+        let mut files = Values::default();
         files.insert(
             "Base".to_string(),
             json!({"Type": "Abstract", "StartState": "Idle",
