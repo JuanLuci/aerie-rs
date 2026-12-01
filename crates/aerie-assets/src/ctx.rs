@@ -2,8 +2,8 @@
 //! asset folders, and each registry's key → index map (registries refer to
 //! each other by index).
 
-use std::collections::HashMap;
-use std::sync::{Arc, Mutex};
+use std::collections::{HashMap, HashSet};
+use std::sync::{Arc, Mutex, Weak};
 
 use serde_json::Value;
 
@@ -12,11 +12,10 @@ use crate::{Error, Result, pack::Pack, schema, store::Store};
 
 pub struct Ctx {
     pub pack: Pack,
-    /// Folders with their file assets only.
-    files: Mutex<HashMap<String, Arc<Store>>>,
+    /// The loaded folders.
+    loaded: Mutex<Loaded>,
     /// Contained assets by store path, found once (spec 07).
     contained: std::sync::OnceLock<HashMap<String, Vec<Contained>>>,
-    stores: Mutex<HashMap<String, Arc<Store>>>,
     indexes: Mutex<HashMap<String, Arc<HashMap<String, i32>>>>,
     /// Asset tag name → index, in first-seen order unless pinned.
     tags: Mutex<(HashMap<String, i32>, i32)>,
@@ -30,9 +29,8 @@ impl Ctx {
     pub fn new(pack: Pack) -> Self {
         Self {
             pack,
-            files: Mutex::default(),
+            loaded: Mutex::default(),
             contained: std::sync::OnceLock::new(),
-            stores: Mutex::default(),
             indexes: Mutex::default(),
             tags: Mutex::default(),
             pinned_tags: Mutex::default(),
@@ -44,8 +42,8 @@ impl Ctx {
     /// of that type (spec 07). A path may end in `|.ext` to load files with
     /// another extension (`Particles|.particlesystem`).
     pub fn store(&self, path: &str) -> Result<Arc<Store>> {
-        if let Some(s) = self.stores.lock().unwrap().get(path) {
-            return Ok(s.clone());
+        if let Some(s) = self.loaded.lock().unwrap().get(path, FULL) {
+            return Ok(s);
         }
         let base = self.file_store(path)?;
         let extra = self
@@ -53,64 +51,80 @@ impl Ctx {
             .get(path)
             .map(Vec::as_slice)
             .unwrap_or(&[]);
-        let s = Arc::new(base.with_contained(extra)?);
-        self.stores.lock().unwrap().insert(path.into(), s.clone());
+        // Without contained assets the folder is its file store itself.
+        let s = if extra.is_empty() {
+            base
+        } else {
+            Arc::new(base.with_contained(extra)?)
+        };
+        self.loaded.lock().unwrap().keep(path, FULL, &s);
         Ok(s)
     }
 
     /// A folder's file assets only.
     pub fn file_store(&self, path: &str) -> Result<Arc<Store>> {
-        if let Some(s) = self.files.lock().unwrap().get(path) {
-            return Ok(s.clone());
+        if let Some(s) = self.loaded.lock().unwrap().get(path, FILES) {
+            return Ok(s);
         }
-        let s = Arc::new(match path.split_once('|') {
-            Some((dir, ext)) => Store::load_ext(&self.pack, dir, ext)?,
-            None => Store::load(&self.pack, path)?,
-        });
-        self.files.lock().unwrap().insert(path.into(), s.clone());
+        let s = Arc::new(load(&self.pack, path)?);
+        self.loaded.lock().unwrap().keep(path, FILES, &s);
         Ok(s)
     }
 
     /// Every contained asset, by the store path of its type.
+    ///
+    /// Every asset type is walked, most of which no registry reads: each
+    /// type's folder is loaded while it is walked and dropped after (unless
+    /// it was already loaded), and loaded again if a registry asks for it.
+    /// Reading the files twice costs far less time than holding them all.
     pub fn contained(&self) -> Result<&HashMap<String, Vec<Contained>>> {
         if let Some(c) = self.contained.get() {
             return Ok(c);
         }
-        let mut files = Vec::new();
-        let mut paths = HashMap::new();
-        for t in schema::get().asset_types() {
-            if !t.ext.ends_with(".json") && !t.ext.starts_with(".particle") {
-                continue;
-            }
-            let sp = t.store_path();
-            let s = self.file_store(&sp)?;
-            // Walked in index order: owners join the official loader's maps
-            // in that order.
+        let types: Vec<(String, String)> = schema::get()
+            .asset_types()
+            .into_iter()
+            .filter(|t| t.ext.ends_with(".json") || t.ext.starts_with(".particle"))
+            .map(|t| (t.name.to_owned(), t.store_path()))
+            .collect();
+        // Walked in index order: owners join the official loader's maps
+        // in that order.
+        let walk_order = |s: &Store| {
             let mut keys: Vec<String> = s.own.keys().cloned().collect();
             keys.sort_by_key(|k| (s.parents.contains_key(k), s.files.get(k).cloned()));
-            let assets = keys
-                .into_iter()
-                .filter_map(|k| s.own.get(&k).map(|v| (k, v)))
-                .map(|(k, v)| {
-                    let k = &k;
-                    let mut v = v.clone();
-                    let p = s.parents.get(k).cloned();
-                    if let (Value::Object(m), Some(p)) = (&mut v, &p) {
-                        m.insert("Parent".into(), Value::String(p.clone()));
-                    }
-                    let f = s.files.get(k).cloned().unwrap_or_default();
-                    (k.clone(), p, v, f)
-                })
-                .collect();
-            paths.insert(t.name.to_owned(), sp);
-            files.push((t.name.to_owned(), assets));
+            keys
+        };
+        let mut d = contained::Discovery::new();
+        let mut interactions = HashSet::new();
+        for (name, path) in &types {
+            let s = self.load_once(path)?;
+            d.class(name);
+            for k in walk_order(&s) {
+                if let Some(v) = s.own.get(&k) {
+                    d.know(name, &k, s.parents.get(&k).map(String::as_str), v);
+                }
+            }
+            if name == "Interaction" {
+                interactions.extend(s.own.keys().map(|k| k.to_lowercase()));
+            }
         }
+        for (name, path) in &types {
+            let s = self.load_once(path)?;
+            for k in walk_order(&s) {
+                if let Some(v) = s.own.get(&k) {
+                    let p = s.parents.get(&k).map(String::as_str);
+                    let f = s.files.get(&k).cloned().unwrap_or_default();
+                    d.walk_file(name, &k, p, v, f);
+                }
+            }
+        }
+        let paths: HashMap<String, String> = types.into_iter().collect();
         let mut by_path: HashMap<String, Vec<Contained>> = HashMap::new();
-        let (mut found, named) = contained::discover_named(&files);
+        let (mut found, named) = d.finish();
         found.extend(contained::legacy_music(
             &*self.file_store("Audio/AmbienceFX")?,
         ));
-        let unknown = contained::unknown_interactions(&files, &found, &named);
+        let unknown = contained::unknown_interactions_of(interactions, &found, &named);
         found.extend(unknown);
         for c in found {
             if let Some(p) = paths.get(&c.class) {
@@ -118,6 +132,15 @@ impl Ctx {
             }
         }
         Ok(self.contained.get_or_init(|| by_path))
+    }
+
+    /// A folder's file assets: the loaded ones, or else loaded without
+    /// keeping them.
+    fn load_once(&self, path: &str) -> Result<Arc<Store>> {
+        if let Some(s) = self.loaded.lock().unwrap().peek(path, FILES) {
+            return Ok(s);
+        }
+        Ok(Arc::new(load(&self.pack, path)?))
     }
 
     /// Lower-cased key → index for an indexed registry (spec 07, "Indexes").
@@ -238,6 +261,74 @@ impl Ctx {
             .get(&key.to_lowercase())
             .copied()
             .unwrap_or(fallback))
+    }
+}
+
+/// `Loaded` slots: a folder's file assets only, and with its contained assets.
+const FILES: usize = 0;
+const FULL: usize = 1;
+
+/// Size of the files of the folders kept loaded when nothing holds them, in
+/// bytes (their JSON takes about eight times that in memory)...
+const KEEP_BYTES: usize = 16 << 20;
+/// ...but never fewer than this many folders, the most recently used:
+/// registries read a few folders over and over while they are built.
+const KEEP_MIN: usize = 6;
+
+/// The loaded folders. Registries ask for the same folders again and again,
+/// so they stay loaded, but not all of them: every folder at once took
+/// hundreds of megabytes, and a folder read again costs little. The most
+/// recently used are kept, up to `KEEP_BYTES`; the others are dropped once
+/// nothing holds them, and loaded again when asked for. A folder still held
+/// elsewhere is found again rather than loaded twice.
+#[derive(Default)]
+struct Loaded {
+    /// Every folder loaded, by store path, while something holds it.
+    all: HashMap<String, [Weak<Store>; 2]>,
+    /// The folders kept loaded, least recently used first.
+    kept: Vec<(String, [Option<Arc<Store>>; 2])>,
+}
+
+impl Loaded {
+    /// A loaded folder, if any (without marking it used).
+    fn peek(&self, path: &str, slot: usize) -> Option<Arc<Store>> {
+        self.all.get(path)?[slot].upgrade()
+    }
+
+    /// A loaded folder, marked used.
+    fn get(&mut self, path: &str, slot: usize) -> Option<Arc<Store>> {
+        let s = self.peek(path, slot)?;
+        self.keep(path, slot, &s);
+        Some(s)
+    }
+
+    /// Keeps a folder, as the most recently used.
+    fn keep(&mut self, path: &str, slot: usize, s: &Arc<Store>) {
+        self.all.entry(path.to_owned()).or_default()[slot] = Arc::downgrade(s);
+        let mut e = match self.kept.iter().position(|(p, _)| p == path) {
+            Some(i) => self.kept.remove(i),
+            None => (path.to_owned(), [None, None]),
+        };
+        e.1[slot] = Some(s.clone());
+        self.kept.push(e);
+        let size = |e: &(String, [Option<Arc<Store>>; 2])| {
+            e.1.iter().flatten().map(|s| s.bytes).max().unwrap_or(0)
+        };
+        let mut total: usize = self.kept.iter().map(size).sum();
+        while total > KEEP_BYTES && self.kept.len() > KEEP_MIN {
+            total -= size(&self.kept[0]);
+            self.kept.remove(0);
+        }
+        self.all
+            .retain(|_, w| w.iter().any(|w| w.strong_count() > 0));
+    }
+}
+
+/// Loads `Server/<path>` (`dir|.ext` for files with another extension).
+fn load(pack: &Pack, path: &str) -> Result<Store> {
+    match path.split_once('|') {
+        Some((dir, ext)) => Store::load_ext(pack, dir, ext),
+        None => Store::load(pack, path),
     }
 }
 

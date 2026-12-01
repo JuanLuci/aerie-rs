@@ -20,6 +20,7 @@
 //! its schema, then walking each contained asset the same way.
 
 use std::collections::{HashMap, HashSet, VecDeque};
+use std::sync::Arc;
 
 use serde_json::Value;
 
@@ -32,8 +33,9 @@ pub struct Contained {
     pub class: String,
     pub key: String,
     pub parent: Option<String>,
-    /// The asset's JSON as written (it may still name a `Parent`).
-    pub value: Value,
+    /// The asset's JSON as written (it may still name a `Parent`), shared
+    /// with the store it joins.
+    pub value: Arc<Value>,
     /// Pack path of the file the outermost owner came from.
     pub file: String,
     /// The asset it was written in: type and key.
@@ -68,9 +70,9 @@ struct Owner<'a> {
     parent: Option<&'a str>,
 }
 
-struct Walker<'a> {
+struct Walker {
     schema: &'static Schema,
-    known: &'a mut Known,
+    known: Known,
     found: Vec<Contained>,
     seen: HashSet<(String, String)>,
     file: String,
@@ -90,7 +92,7 @@ fn json_type(v: &Value) -> &'static str {
     }
 }
 
-impl Walker<'_> {
+impl Walker {
     /// Whether a schema node can describe `v` (by JSON type only).
     fn fits(&self, file: &str, node: &Value, v: &Value, depth: usize) -> bool {
         let (file, node) = self.schema.deref(file, node);
@@ -333,7 +335,7 @@ impl Walker<'_> {
             class: class.to_owned(),
             key,
             parent,
-            value: v.clone(),
+            value: Arc::new(v.clone()),
             file: self.file.clone(),
             owner_class: owner.class.to_owned(),
             owner: owner.key.to_owned(),
@@ -344,8 +346,23 @@ impl Walker<'_> {
 
 /// Finds every contained asset. `files` holds each asset type's file assets
 /// (type name → key → JSON), in the order they should be walked.
-/// Each file asset is (key, parent, JSON, pack path).
-pub type FileAssets = Vec<(String, Vec<(String, Option<String>, Value, String)>)>;
+/// Each file asset is (key, parent, JSON, pack path); the JSON has no
+/// `Parent` of its own (it is shared with the store): the parent is put back
+/// into a copy while the asset is walked.
+pub type FileAssets = Vec<(String, Vec<(String, Option<String>, Arc<Value>, String)>)>;
+
+/// A file asset's JSON with its `Parent` put back: borrowed when it names
+/// none, else a copy.
+fn with_parent<'a>(v: &'a Value, parent: Option<&str>) -> std::borrow::Cow<'a, Value> {
+    match (v, parent) {
+        (Value::Object(m), Some(p)) => {
+            let mut m = m.clone();
+            m.insert("Parent".into(), Value::String(p.to_owned()));
+            std::borrow::Cow::Owned(Value::Object(m))
+        }
+        _ => std::borrow::Cow::Borrowed(v),
+    }
+}
 
 pub fn discover(files: &FileAssets) -> Vec<Contained> {
     discover_named(files).0
@@ -354,76 +371,138 @@ pub fn discover(files: &FileAssets) -> Vec<Contained> {
 /// Like `discover`, also returning the assets named by key in fields that may
 /// hold one, as (type, key).
 pub fn discover_named(files: &FileAssets) -> (Vec<Contained>, Vec<(String, String)>) {
-    let schema = schema::get();
-    let mut known: Known = HashMap::new();
+    let mut d = Discovery::new();
     for (class, assets) in files {
-        let m = known.entry(class.clone()).or_default();
-        for (k, _, v, _) in assets {
-            m.insert(k.to_lowercase(), slim(v));
+        d.class(class);
+        for (k, p, v, _) in assets {
+            d.know(class, k, p.as_deref(), v);
         }
     }
-    let mut w = Walker {
-        schema,
-        known: &mut known,
-        found: Vec::new(),
-        seen: HashSet::new(),
-        file: String::new(),
-        root_class: String::new(),
-        named: Vec::new(),
-    };
-    // Breadth first: the file assets, then what they contain, and so on.
-    // The contained ones wait as their place in `found` (not copies).
-    let mut queue: VecDeque<usize> = VecDeque::new();
-    let mut visit = |w: &mut Walker,
-                     queue: &mut VecDeque<usize>,
-                     class: &str,
-                     key: &str,
-                     parent: Option<&str>,
-                     v: &Value,
-                     file: String,
-                     root: String| {
-        w.file = file;
-        w.root_class = root;
-        let Some((file, root)) = schema.root(class) else {
-            return;
-        };
-        let before = w.found.len();
-        let owner = Owner { class, key, parent };
-        if class == "NPCRole" {
-            w.npc_role(v, &mut Vec::new(), &owner);
-        } else {
-            w.walk(file, root, v, &mut Vec::new(), &owner);
-        }
-        queue.extend(before..w.found.len());
-    };
     for (class, assets) in files {
         for (k, p, v, f) in assets {
-            visit(
-                &mut w,
-                &mut queue,
-                class,
-                k,
-                p.as_deref(),
-                v,
-                f.clone(),
-                class.clone(),
-            );
+            d.walk_file(class, k, p.as_deref(), v, f.clone());
         }
     }
-    while let Some(i) = queue.pop_front() {
-        let c = w.found[i].clone();
-        visit(
-            &mut w,
-            &mut queue,
-            &c.class,
-            &c.key,
-            c.parent.as_deref(),
-            &c.value,
-            c.file,
-            c.root_class,
+    d.finish()
+}
+
+/// Contained assets found one asset type at a time, so that every type's
+/// assets need not be in memory at once: first every file asset is made
+/// known (`know`), then each is walked (`walk_file`), in the same order;
+/// `finish` walks what they contain. `discover_named` does all three.
+pub struct Discovery {
+    w: Walker,
+    /// Breadth first: the file assets, then what they contain, and so on.
+    /// The contained ones wait as their place in `found` (not copies).
+    queue: VecDeque<usize>,
+}
+
+impl Default for Discovery {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl Discovery {
+    pub fn new() -> Self {
+        Self {
+            w: Walker {
+                schema: schema::get(),
+                known: HashMap::new(),
+                found: Vec::new(),
+                seen: HashSet::new(),
+                file: String::new(),
+                root_class: String::new(),
+                named: Vec::new(),
+            },
+            queue: VecDeque::new(),
+        }
+    }
+
+    /// An asset type, before its assets are made known.
+    pub fn class(&mut self, class: &str) {
+        self.w.known.entry(class.to_owned()).or_default();
+    }
+
+    /// A file asset (its JSON without `Parent`; `parent` is its parent key).
+    pub fn know(&mut self, class: &str, key: &str, parent: Option<&str>, v: &Value) {
+        let mut s = slim(v);
+        if let (Value::Object(m), Some(p)) = (&mut s, parent) {
+            m.insert("Parent".into(), Value::String(p.to_owned()));
+        }
+        self.w
+            .known
+            .entry(class.to_owned())
+            .or_default()
+            .insert(key.to_lowercase(), s);
+    }
+
+    /// Walks a file asset (its JSON without `Parent`), once every file asset
+    /// is known.
+    pub fn walk_file(
+        &mut self,
+        class: &str,
+        key: &str,
+        parent: Option<&str>,
+        v: &Value,
+        file: String,
+    ) {
+        let v = with_parent(v, parent);
+        self.w.visit(
+            &mut self.queue,
+            class,
+            key,
+            parent,
+            &v,
+            file,
+            class.to_owned(),
         );
     }
-    (w.found, w.named)
+
+    pub fn finish(mut self) -> (Vec<Contained>, Vec<(String, String)>) {
+        let w = &mut self.w;
+        while let Some(i) = self.queue.pop_front() {
+            let c = w.found[i].clone();
+            w.visit(
+                &mut self.queue,
+                &c.class,
+                &c.key,
+                c.parent.as_deref(),
+                &c.value,
+                c.file,
+                c.root_class,
+            );
+        }
+        (self.w.found, self.w.named)
+    }
+}
+
+impl Walker {
+    #[allow(clippy::too_many_arguments)]
+    fn visit(
+        &mut self,
+        queue: &mut VecDeque<usize>,
+        class: &str,
+        key: &str,
+        parent: Option<&str>,
+        v: &Value,
+        file: String,
+        root: String,
+    ) {
+        self.file = file;
+        self.root_class = root;
+        let Some((file, root)) = self.schema.root(class) else {
+            return;
+        };
+        let before = self.found.len();
+        let owner = Owner { class, key, parent };
+        if class == "NPCRole" {
+            self.npc_role(v, &mut Vec::new(), &owner);
+        } else {
+            self.walk(file, root, v, &mut Vec::new(), &owner);
+        }
+        queue.extend(before..self.found.len());
+    }
 }
 
 /// Every contained asset of an installation, in the order found.
@@ -472,7 +551,7 @@ pub fn legacy_music(ambience: &crate::store::Store) -> Vec<Contained> {
             class: "MusicContainer".into(),
             key,
             parent: None,
-            value,
+            value: Arc::new(value),
             file: ambience.files.get(k).cloned().unwrap_or_default(),
             owner_class: "AmbienceFX (legacy music)".into(),
             owner: k.clone(),
@@ -503,6 +582,15 @@ pub fn unknown_interactions(
             known.extend(assets.iter().map(|a| a.0.to_lowercase()));
         }
     }
+    unknown_interactions_of(known, found, named)
+}
+
+/// `unknown_interactions`, given the file interactions' lower-cased keys.
+pub fn unknown_interactions_of(
+    mut known: HashSet<String>,
+    found: &[Contained],
+    named: &[(String, String)],
+) -> Vec<Contained> {
     known.extend(
         found
             .iter()
@@ -531,7 +619,7 @@ pub fn unknown_interactions(
             class: "Interaction".into(),
             key: k.clone(),
             parent: None,
-            value: serde_json::json!({"$Unknown": true}),
+            value: Arc::new(serde_json::json!({"$Unknown": true})),
             file: String::new(),
             owner_class: "(unknown)".into(),
             owner: k.clone(),
