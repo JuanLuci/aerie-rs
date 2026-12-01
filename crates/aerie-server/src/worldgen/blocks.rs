@@ -673,6 +673,9 @@ pub struct Chunk {
     /// Cells a prefab gave a block-spawner table, by index: any later
     /// block written there takes it away.
     pub spawners: HashMap<usize, String>,
+    /// The spawn markers and suppressors the prefabs placed (world
+    /// positions), in the order placed.
+    pub entities: Vec<super::prefabs::Entity>,
 }
 
 pub const SIZE: usize = 32;
@@ -701,6 +704,7 @@ impl Chunk {
             env: vec![0; SIZE * SIZE * HEIGHT],
             used: [false; HEIGHT / SIZE],
             spawners: HashMap::new(),
+            entities: Vec::new(),
         }
     }
 

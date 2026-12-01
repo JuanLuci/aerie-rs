@@ -31,7 +31,10 @@ for k,i,name,t in cap.packets(d,(100,210,161,162,213,218,216,452,109,281,112)):
     if not started: continue
     f=flat(t)
     if i==162:
-        e=re.search(r'entity_id: (-?\d+)',f).group(1)
+        e=re.search(r'entity_id: (-?\d+)',f)
+        # A packet the dump cannot read (another entity's) is skipped.
+        if not e: continue
+        e=e.group(1)
         a=re.search(r'animation_id: (Some\( "([^"]*)" \)|None)',f)
         s=re.search(r'slot: AnimationSlot\( (\d+)',f).group(1)
         # Only the probe's own: creatures around play theirs all the time.

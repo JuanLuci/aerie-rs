@@ -179,6 +179,10 @@ pub struct Block {
     /// `Opacity` of the block (0 solid … 3 transparent) and the colour it
     /// lights (spec 37).
     pub opacity: u8,
+    /// Material `Empty` (air, plants a body walks through).
+    pub empty: bool,
+    /// Draw type `Cube` or `CubeWithModel`.
+    pub cube: bool,
     pub light: [u8; 3],
     pub unknown: bool,
     pub hitbox: i32,
@@ -222,9 +226,18 @@ pub struct Block {
     pub flip: u8,
     /// A block that holds items (on its default state's block).
     pub container: Option<Container>,
+    /// A crop that grows again after a harvest (on its default state's
+    /// block): the interaction state it goes back to, and the sound of
+    /// that stage.
+    pub regrow: Option<(String, i32)>,
 }
 
 impl Block {
+    /// Whether it carries a tag (by tag index).
+    pub fn has_tag(&self, tag: i32) -> bool {
+        self.tags.contains(&tag)
+    }
+
     pub fn has_rules(&self) -> bool {
         self.support.iter().any(|f| !f.is_empty()) || self.max_distance > 0
     }
@@ -311,6 +324,16 @@ impl Rules {
     /// Whether block `id` is in the named block set.
     pub fn in_set(&self, set: &str, id: i32) -> bool {
         self.sets.get(set).is_some_and(|s| s.contains(&id))
+    }
+
+    /// Rules with only these blocks (by id), for tests.
+    #[cfg(test)]
+    pub fn of_blocks(blocks: Vec<Option<Block>>) -> Self {
+        Rules {
+            blocks,
+            connecting: connecting(),
+            ..Default::default()
+        }
     }
 
     pub fn new(registries: &[(u32, Vec<u8>)], table: &str) -> Self {
@@ -423,6 +446,9 @@ impl Rules {
                         .as_ref()
                         .map_or([0; 3], |l| [l.red as u8, l.green as u8, l.blue as u8]),
                     solid: b.material == proto::BlockMaterial::SOLID,
+                    empty: b.material == proto::BlockMaterial::EMPTY,
+                    cube: b.draw_type == proto::DrawType::CUBE
+                        || b.draw_type == proto::DrawType::CUBE_WITH_MODEL,
                     states: b.states.clone().unwrap_or_default(),
                     connected: b.connected_block_rule_set.clone(),
                     unknown: b.unknown,
@@ -569,6 +595,14 @@ impl Rules {
                             drop_items: drops == "1",
                             collision: collision.parse().unwrap_or(-1),
                         });
+                    }
+                }
+                "HV" => {
+                    let w: Vec<&str> = rest.split_whitespace().collect();
+                    if let [key, state, sound] = w[..]
+                        && let Some(b) = by_key.get(key).and_then(|&i| r.blocks[i].as_mut())
+                    {
+                        b.regrow = Some((state.to_owned(), sound.parse().unwrap_or(0)));
                     }
                 }
                 "D" => {

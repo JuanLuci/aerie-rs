@@ -791,6 +791,7 @@ mod tests {
             max: [3, 5, 4],
             children: vec![],
             spawners: Default::default(),
+            entities: vec![],
         };
         assert_eq!(p.turned(Turn(0)), [-2, -1, 3, 4]);
         // (x, z) -> (z, -x): corners (-1, 2) and (4, -3).

@@ -4,8 +4,8 @@ How the official server (build 0.7.7) fills the world around players with
 creatures on its own, and takes them away again. Written from reading it
 and from runs of both servers on the same seed; no code. The creature that
 is made is the one of spec 37; what it does once made is spec 41. Spawn
-markers placed by prefabs, spawn beacons and spawn suppression are other
-mechanisms (see "Not done yet").
+markers placed by prefabs and the suppression of markers are spec 48;
+spawn beacons and suppression of world spawning are not done yet.
 
 ## The rules
 
@@ -176,7 +176,9 @@ environment (counted > expected × 1.25 + 4) or, with spawning on, when the
 clock is in its rule's despawn ranges. Otherwise it stays: day animals stay
 through the night. The overpopulation check is what clears creatures out
 when players move on, as the expected count drops with the chunks that
-stop being hot. Creatures are saved with their chunk and come back with it.
+stop being hot. Creatures are saved with their chunk and come back with it
+(spec 47): they stop counting for their environment and role while away,
+and the chunks' counts are saved with the chunks.
 
 `/spawning disable` and `/spawning enable` stop and restart new jobs (and
 the despawn ranges). `/spawning stats --environments` writes to the
@@ -210,13 +212,9 @@ randomness. See `docs/differences.md` for what is left.
 
 ## Not done yet
 
-- Creatures are not saved with their chunk: a creature whose chunk is no
-  longer within any player's view radius is removed, and new ones are
-  placed when players come back.
-- Creatures between the hot radius and the view radius keep thinking
-  (the official server freezes them with their chunk).
 - The light test uses the sky only (full above the column's highest
   opaque block, none below) and no block light; no rule that can place
   anything in the build depends on it.
 - No despawn animation; the rejection statistics of `/spawning stats`.
-- Spawn markers, spawn beacons, spawn suppression, `/spawning populate`.
+- Spawn beacons, spawn suppression of world spawning, `/spawning
+  populate` (spawn markers: spec 48).

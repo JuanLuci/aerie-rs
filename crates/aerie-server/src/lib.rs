@@ -3,6 +3,7 @@
 //! the device it runs on).
 
 mod account;
+mod aim;
 mod astar;
 mod block_spawners;
 mod brain;
@@ -11,6 +12,7 @@ mod cache;
 pub mod chains;
 mod changes;
 mod chunk;
+mod chunkstore;
 mod collision;
 mod commands;
 mod common;
@@ -31,7 +33,9 @@ mod inventory;
 mod items;
 mod join;
 mod light;
+mod living;
 mod login;
+mod markers;
 mod messages;
 mod meta;
 mod motions;
@@ -48,6 +52,7 @@ mod probe;
 mod processing;
 mod projectile;
 mod proxy;
+mod respawn;
 mod sense;
 mod spawning;
 mod stats;
@@ -458,6 +463,19 @@ pub async fn run(args: Vec<String>, stop: impl std::future::Future<Output = ()>)
             .and_then(|(_, b)| effects::Book::build(b, &table).ok())
             .unwrap_or_default()
     };
+    // How full each fluid's cells get, for what is at a player's eyes
+    // (spec 39).
+    let fluid_levels: std::collections::HashMap<i32, u8> = registries
+        .iter()
+        .find(|(i, _)| *i == 83)
+        .and_then(|(_, b)| {
+            <aerie_protocol::proto::UpdateFluids as aerie_protocol::wire::Wire>::decode(b, 0).ok()
+        })
+        .and_then(|(f, _)| f.fluids)
+        .into_iter()
+        .flatten()
+        .map(|(i, f)| (i, f.max_fluid_level.clamp(1, 15) as u8))
+        .collect();
     // Who may run which command (spec 25): `permissions.json` next to the
     // config file, as on the official server.
     let access = if args.first().map(String::as_str) == Some("check") {
@@ -515,6 +533,7 @@ pub async fn run(args: Vec<String>, stop: impl std::future::Future<Output = ()>)
                     )
                 })
                 .with_book(book)
+                .with_fluid_levels(fluid_levels)
                 .with_chains(chain_book)
                 .with_projectiles(projectile_book)
                 .with_effects(effect_book)
@@ -539,9 +558,23 @@ pub async fn run(args: Vec<String>, stop: impl std::future::Future<Output = ()>)
                         .map(|(_, b)| String::from_utf8_lossy(b).into_owned())
                         .unwrap_or_default(),
                 )
+                .with_markers(
+                    &extras
+                        .iter()
+                        .find(|(n, _)| n == spawning::TABLE)
+                        .map(|(_, b)| String::from_utf8_lossy(b).into_owned())
+                        .unwrap_or_default(),
+                )
                 .with_npc_spawning(!args.iter().any(|a| a == "--no-npc-spawning"))
                 .with_rules(rules)
                 .with_fluids(fluid_book.clone())
+                .with_living(
+                    &extras
+                        .iter()
+                        .find(|(n, _)| n == living::TABLE)
+                        .map(|(_, b)| String::from_utf8_lossy(b).into_owned())
+                        .unwrap_or_default(),
+                )
                 .with_eye_height(eye_height);
             // Changed blocks are kept on disk (`--world DIR`, default `aerie-world`).
             let dir = PathBuf::from(arg(&args, "--world").unwrap_or_else(|| "aerie-world".into()));
@@ -863,6 +896,11 @@ fn build_registries(assets: Option<String>, capture: Option<&[(u32, Vec<u8>)]>) 
     match registries::builder_tools::table(&ctx) {
         Ok(t) => extras.push(("tools".to_string(), t.into_bytes())),
         Err(e) => warn!("tools table not built: {e}"),
+    }
+    // Random block ticks and farming (spec 50).
+    match registries::living::table(&ctx) {
+        Ok(t) => extras.push((living::TABLE.to_string(), t.into_bytes())),
+        Err(e) => warn!("living world table not built: {e}"),
     }
     // Block support: drop types, physics drops, drop lists.
     match registries::physics::table(&ctx) {

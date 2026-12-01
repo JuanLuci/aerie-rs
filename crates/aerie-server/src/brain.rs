@@ -84,6 +84,15 @@ pub trait World {
     fn nav(&self) -> (u8, f64, f64) {
         (crate::walk::nav::INIT, 0.0, 0.0)
     }
+    /// Sends a beacon message to a creature, about `target`, lasting
+    /// `age` seconds.
+    fn beacon(&mut self, _to: u64, _message: &str, _target: u64, _age: f64) {}
+    /// What aiming needs of the projectile the attack throws (the first
+    /// step of its chain tagged as the aiming reference), for the named
+    /// root interaction or else the held weapon's of the type (spec 51).
+    fn ballistic(&self, _attack: Option<&str>, _ty: &str) -> Option<crate::aim::Ballistic> {
+        None
+    }
     /// Starts an attack: the named root interaction (else the held
     /// weapon's of the type), charging for `charge_for` seconds, then no
     /// new attack for `pause` seconds.
@@ -195,6 +204,8 @@ pub trait World {
     /// Spawns particles: on the NPC's model, or (`Sensor` particles) as a
     /// world particle at `at`.
     fn spawn_particles(&mut self, _p: &Particles, _at: [f64; 3]) {}
+    /// Runs an Inventory action on `target` (`None`: the NPC itself).
+    fn inventory(&mut self, _target: Option<u64>, _action: &Inventory) {}
     /// Whether nothing opaque lies between two points.
     fn line_of_sight(&self, _from: [f64; 3], _to: [f64; 3]) -> bool {
         true
@@ -317,6 +328,8 @@ pub struct States {
     pub los: HashMap<u64, bool>,
     /// Inverse line of sight results (from the entity to the NPC).
     pub los_back: HashMap<u64, bool>,
+    /// Whether a friend stands in the line to a target, kept as long.
+    pub friend_in_line: HashMap<u64, bool>,
     /// A RecomputePath action ran this tick.
     pub recompute_path: bool,
     pub los_ttl: f32,
@@ -453,21 +466,56 @@ impl TargetMemory {
 /// What an Aim head motion tells the attacks of its instruction: the
 /// orientation to aim at, whether it is a solution (towards a target),
 /// the target, and the charge distance and hit angle an attack asked for.
+///
+/// A ranged attack whose projectile falls (spec 51) aims with two
+/// solutions, the flatter and the higher arc (`yaws`, `pitches`, flatter
+/// first), and uses one (`flat`).
 #[derive(Clone, Debug, Default)]
 pub struct Aiming {
-    pub yaw: f32,
-    pub pitch: f32,
+    pub yaws: [f32; 2],
+    pub pitches: [f32; 2],
     pub have_orientation: bool,
     pub have_solution: bool,
     pub target: Option<u64>,
     pub charge_distance: f64,
     pub hit_angle: f64,
     pub have_attacked: bool,
+    /// The projectile of the attack that claimed it, when it throws one.
+    pub ballistic: Option<crate::aim::Ballistic>,
+    /// The flatter arc is used (else the higher one).
+    pub flat: bool,
+    /// How far forward the projectile starts, taken off the horizontal
+    /// distance unless the offset turns with the pitch.
+    depth_offset: f64,
+    pitch_adjust_offset: bool,
+    /// The target aimed at last, and the random point picked on it (or
+    /// the miss), kept until the next shot.
+    last_target: Option<u64>,
+    target_offset: [f64; 3],
+    spread_offset: [f64; 3],
 }
 
 impl Aiming {
     fn oriented(&self) -> bool {
         self.have_orientation || self.have_solution
+    }
+
+    fn arc(&self) -> usize {
+        if self.flat { 0 } else { 1 }
+    }
+
+    pub fn yaw(&self) -> f32 {
+        self.yaws[self.arc()]
+    }
+
+    pub fn pitch(&self) -> f32 {
+        self.pitches[self.arc()]
+    }
+
+    fn set_orientation(&mut self, yaw: f32, pitch: f32) {
+        self.yaws = [yaw; 2];
+        self.pitches = [pitch; 2];
+        self.have_orientation = true;
     }
 
     fn clear_solution(&mut self) {
@@ -476,14 +524,70 @@ impl Aiming {
         self.target = None;
     }
 
-    /// Whether a melee attack facing `yaw` is within `hit_angle` of the
-    /// aim.
-    fn on_target(&self, yaw: f32, hit_angle: f64) -> bool {
+    /// Aims with a projectile: a new solution is needed.
+    fn require_ballistic(&mut self, b: crate::aim::Ballistic) {
+        self.ballistic = Some(b);
+        self.have_solution = false;
+        self.have_orientation = false;
+    }
+
+    fn require_close_combat(&mut self) {
+        self.ballistic = None;
+        self.have_solution = false;
+        self.have_orientation = false;
+    }
+
+    fn set_depth_offset(&mut self, depth: f64, pitch_adjust: bool) {
+        self.depth_offset = depth;
+        self.pitch_adjust_offset = depth != 0.0 && pitch_adjust;
+    }
+
+    /// The orientation towards (x, y, z) from the start: straight at it,
+    /// or the two arcs that land on it with a projectile. None when the
+    /// projectile cannot reach (or the target is where it starts).
+    fn compute_solution(&mut self, mut x: f64, y: f64, mut z: f64) -> bool {
+        let mut xxzz = x * x + z * z;
+        if xxzz + y * y < 1.0e-4 {
+            self.have_solution = false;
+            return false;
+        }
+        let Some(b) = self.ballistic else {
+            self.yaws = [crate::trig::normalize_turn(crate::trig::heading_from(x, z)); 2];
+            self.pitches = [crate::trig::pitch_from(x, y, z); 2];
+            self.have_solution = true;
+            return true;
+        };
+        if !self.pitch_adjust_offset && xxzz > self.depth_offset * self.depth_offset {
+            let len = xxzz.sqrt();
+            let scale = (len - self.depth_offset) / len;
+            x *= scale;
+            z *= scale;
+            xxzz = (len - self.depth_offset) * (len - self.depth_offset);
+        }
+        match crate::aim::pitches(xxzz.sqrt(), y, b.muzzle, b.gravity) {
+            Some(p) => {
+                self.pitches = p;
+                self.yaws = [crate::trig::normalize_turn(crate::trig::heading_from(x, z)); 2];
+                self.have_solution = true;
+            }
+            None => self.have_solution = false,
+        }
+        self.have_solution
+    }
+
+    /// Whether an attack facing `yaw` and `pitch` is on target: a melee
+    /// one within `hit_angle` of the aim's yaw, a ranged one within 0.1
+    /// of its yaw and pitch.
+    fn on_target(&self, yaw: f32, pitch: f32, hit_angle: f64) -> bool {
         if !self.oriented() {
             return false;
         }
-        let d = crate::trig::turn_angle(yaw, self.yaw) as f64;
-        -hit_angle <= d && d <= hit_angle
+        let d = crate::trig::turn_angle(yaw, self.yaw()) as f64;
+        if self.ballistic.is_none() {
+            return -hit_angle <= d && d <= hit_angle;
+        }
+        let dp = crate::trig::turn_angle(pitch, self.pitch()) as f64;
+        (-0.1..=0.1).contains(&dp) && (-0.1..=0.1).contains(&d)
     }
 }
 
@@ -492,6 +596,8 @@ impl Aiming {
 pub struct DamageData {
     pub all: Suffered,
     pub direct: Suffered,
+    /// Entities it killed, and where they were.
+    pub kills: Vec<(u64, [f64; 3])>,
 }
 
 impl DamageData {
@@ -625,6 +731,9 @@ enum SensorKind {
         min: f64,
         range: f64,
     },
+    /// The NPC killed something since the last tick (the entity in the
+    /// slot, if one is given): where it died.
+    Kill(Option<String>),
     /// A sensor type not supported yet: never matches.
     Unsupported(String),
 }
@@ -701,6 +810,8 @@ enum ActionKind {
     AddToHostileMemory,
     /// Makes the path finder compute a new path this tick.
     RecomputePath,
+    /// Changes what the NPC (or its target) holds or carries.
+    Inventory(Inventory),
     /// Starts an attack chain (when no attack runs or pauses).
     Attack {
         attack: Option<String>,
@@ -714,6 +825,12 @@ enum ActionKind {
         cone: f64,
         charge_distance: f64,
         line_of_sight: bool,
+        /// Holds fire while a friend stands in the line to the target.
+        avoid_friendly_fire: bool,
+        /// Which arc a ranged attack uses, and whether its last was the
+        /// flatter one.
+        ballistic_mode: crate::aim::Mode,
+        ballistic_short: bool,
         ready: bool,
         aiming_left: f64,
     },
@@ -753,10 +870,74 @@ enum ActionKind {
         to_self: bool,
         leader_only: bool,
     },
+    /// Sends a message to the creatures of some groups within range (all,
+    /// or `count` of them picked at random), about the entity in a slot
+    /// (the sender itself without one).
+    Beacon {
+        message: String,
+        range: f64,
+        groups: Vec<String>,
+        slot: Option<String>,
+        age: f64,
+        count: i64,
+    },
     Unsupported(String),
 }
 
 /// Particles a SpawnParticles action spawns.
+/// An Inventory action's operation.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum InventoryOp {
+    Add,
+    Remove,
+    Equip,
+    ClearHeldItem,
+    RemoveHeldItem,
+    SetHotbar,
+    EquipHotbar,
+    SetOffHand,
+    EquipOffHand,
+}
+
+impl InventoryOp {
+    fn parse(s: &str) -> Option<InventoryOp> {
+        Some(match s {
+            "Add" => InventoryOp::Add,
+            "Remove" => InventoryOp::Remove,
+            "Equip" => InventoryOp::Equip,
+            "ClearHeldItem" => InventoryOp::ClearHeldItem,
+            "RemoveHeldItem" => InventoryOp::RemoveHeldItem,
+            "SetHotbar" => InventoryOp::SetHotbar,
+            "EquipHotbar" => InventoryOp::EquipHotbar,
+            "SetOffHand" => InventoryOp::SetOffHand,
+            "EquipOffHand" => InventoryOp::EquipOffHand,
+            _ => return None,
+        })
+    }
+
+    /// Operations that need no item.
+    fn item_free(self) -> bool {
+        matches!(
+            self,
+            InventoryOp::ClearHeldItem
+                | InventoryOp::RemoveHeldItem
+                | InventoryOp::EquipHotbar
+                | InventoryOp::EquipOffHand
+        )
+    }
+}
+
+/// An Inventory action: what to do, with which item, how many, on whom
+/// (the sensed target or the NPC itself) and in which slot.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Inventory {
+    pub op: InventoryOp,
+    pub item: Option<String>,
+    pub count: i32,
+    pub use_target: bool,
+    pub slot: i8,
+}
+
 #[derive(Clone, Debug)]
 pub struct Particles {
     pub system: String,
@@ -814,6 +995,10 @@ pub enum Head {
     /// and deflection only matter for ranged (ballistic) attacks.
     Aim {
         relative_turn_speed: f64,
+        /// How far a missed shot may go (a ranged attack's).
+        spread: f64,
+        /// The chance a ranged shot is aimed at the target's box.
+        hit_probability: f64,
     },
     Unsupported(String),
 }
@@ -862,6 +1047,11 @@ pub struct Brain {
     pub trace: Option<Vec<String>>,
     /// The role's combat balance asset, when it has one.
     pub combat_config: Option<String>,
+    /// The actions that can wait (a timeout or a pick-up delay), by node
+    /// and by transition list, and their place in it: only their delays
+    /// tick.
+    delay_nodes: Vec<(usize, usize)>,
+    delay_lists: Vec<(usize, usize)>,
 }
 
 fn kind_name(k: &SensorKind) -> &'static str {
@@ -1180,6 +1370,12 @@ impl Builder<'_> {
                     .unwrap_or(0.0)
                     .powi(2),
             },
+            "Kill" => SensorKind::Kill(
+                v.get("TargetSlot")
+                    .and_then(Value::as_str)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_owned),
+            ),
             "Damage" => SensorKind::Damage {
                 combat: b(v, "Combat", true),
                 friendly: b(v, "Friendly", false),
@@ -1410,6 +1606,30 @@ impl Builder<'_> {
                     },
                 }
             }
+            "Beacon" => ActionKind::Beacon {
+                message: v
+                    .get("Message")
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .to_owned(),
+                range: v.get("Range").and_then(Value::as_f64).unwrap_or(64.0),
+                groups: v
+                    .get("TargetGroups")
+                    .and_then(Value::as_array)
+                    .into_iter()
+                    .flatten()
+                    .filter_map(|g| g.as_str().map(str::to_owned))
+                    .collect(),
+                slot: v
+                    .get("SendTargetSlot")
+                    .and_then(Value::as_str)
+                    .map(str::to_owned),
+                age: v
+                    .get("ExpirationTime")
+                    .and_then(Value::as_f64)
+                    .unwrap_or(1.0),
+                count: v.get("SendCount").and_then(Value::as_i64).unwrap_or(-1),
+            },
             "FlockBeacon" => ActionKind::FlockBeacon {
                 message: v
                     .get("Message")
@@ -1480,6 +1700,11 @@ impl Builder<'_> {
                     .and_then(Value::as_f64)
                     .unwrap_or(0.0),
                 line_of_sight: b(v, "LineOfSight", false),
+                avoid_friendly_fire: b(v, "AvoidFriendlyFire", true),
+                ballistic_mode: crate::aim::Mode::parse(
+                    v.get("BallisticMode").and_then(Value::as_str),
+                ),
+                ballistic_short: false,
                 ready: false,
                 aiming_left: 0.0,
             },
@@ -1509,6 +1734,27 @@ impl Builder<'_> {
                     .to_owned(),
                 value: b(v, "SetTo", true),
             },
+            "Inventory" => {
+                let op = v
+                    .get("Operation")
+                    .and_then(Value::as_str)
+                    .unwrap_or("Add")
+                    .to_owned();
+                match InventoryOp::parse(&op) {
+                    Some(op) => ActionKind::Inventory(Inventory {
+                        op,
+                        item: v
+                            .get("Item")
+                            .and_then(Value::as_str)
+                            .filter(|i| !i.is_empty())
+                            .map(str::to_owned),
+                        count: v.get("Count").and_then(Value::as_f64).unwrap_or(1.0) as i32,
+                        use_target: b(v, "UseTarget", true),
+                        slot: v.get("Slot").and_then(Value::as_f64).unwrap_or(0.0) as i8,
+                    }),
+                    None => ActionKind::Unsupported(self.note("action", "Inventory (operation)")),
+                }
+            }
             other => ActionKind::Unsupported(self.note("action", other)),
         };
         Action {
@@ -1565,6 +1811,11 @@ impl Builder<'_> {
                     .get("RelativeTurnSpeed")
                     .and_then(Value::as_f64)
                     .unwrap_or(1.0),
+                spread: v.get("Spread").and_then(Value::as_f64).unwrap_or(1.0),
+                hit_probability: v
+                    .get("HitProbability")
+                    .and_then(Value::as_f64)
+                    .unwrap_or(0.33),
             },
             _ => Head::Unsupported(self.note("head motion", ty)),
         })
@@ -1731,6 +1982,8 @@ impl Brain {
             cache: Cache::new(rng.next()),
             trace: None,
             combat_config: None,
+            delay_nodes: Vec::new(),
+            delay_lists: Vec::new(),
         };
         brain.states.los_ttl = 0.09 + rng.next() as f32 * 0.02;
         let mut names = Vec::new();
@@ -1839,6 +2092,18 @@ impl Brain {
                 register_action(a, rng);
             }
         }
+        let waiting = |l: &Actions, i: usize| -> Vec<(usize, usize)> {
+            (0..l.list.len())
+                .filter(|&a| l.list[a].can_wait())
+                .map(|a| (i, a))
+                .collect()
+        };
+        self.delay_nodes = (0..self.nodes.len())
+            .flat_map(|i| waiting(&self.nodes[i].actions, i))
+            .collect();
+        self.delay_lists = (0..self.transitions.actions.len())
+            .flat_map(|i| waiting(&self.transitions.actions[i], i))
+            .collect();
     }
 }
 
@@ -1965,6 +2230,36 @@ fn sees(r: &mut Run, t: &Seen) -> bool {
     v
 }
 
+/// Whether a player or creature this NPC must not hurt (its flock, or a
+/// group its role takes no damage from) stands in the straight line from
+/// its eyes to the target's eyes (spec 51).
+fn friend_in_the_line(r: &mut Run, t: &Seen) -> bool {
+    if let Some(&v) = r.states.friend_in_line.get(&t.id) {
+        return v;
+    }
+    let me = r.world.position();
+    let from = [me[0], me[1] + r.world.eye_height(), me[2]];
+    let to = [t.position[0], t.position[1] + t.eye_height, t.position[2]];
+    let dir = [to[0] - from[0], to[1] - from[1], to[2] - from[2]];
+    let len2 = dir[0] * dir[0] + dir[1] * dir[1] + dir[2] * dir[2];
+    let mut v = false;
+    if len2 >= 1.0e-6 {
+        let reach = len2.sqrt();
+        let near = [r.world.near(reach, true), r.world.near(reach, false)].concat();
+        v = near.iter().any(|e| {
+            crate::sense::dist2(e.position, me) < len2
+                && (e.same_flock
+                    || r.states
+                        .disable_damage_groups
+                        .iter()
+                        .any(|g| r.world.in_group(g, e)))
+                && crate::aim::in_the_line(from, dir, e.position, e.hit_box)
+        });
+    }
+    r.states.friend_in_line.insert(t.id, v);
+    v
+}
+
 /// The NPC's attitude towards `t`: an override, else what the world says
 /// (lineage, attitude group), else the role's default for players or NPCs.
 /// Kept for 0.1 s.
@@ -2063,7 +2358,12 @@ fn scan_entities(
         .and_then(|s| r.states.marked.get(s.as_str()))
         .copied();
     let cache = r.cache;
-    let own = r.world.role();
+    // Its role only matters when its own kind is left out.
+    let own = if e.exclude_own {
+        r.world.role()
+    } else {
+        String::new()
+    };
     let accept = |r: &mut Run, t: &Seen| -> bool {
         (e.include_dead || !t.dead)
             && !(e.exclude_own && t.role.as_deref() == Some(own.as_str()))
@@ -2140,7 +2440,12 @@ fn collect_target(r: &mut Run, me: [f64; 3], t: &Seen, closest: &mut f64) {
 
 fn sense_entity(e: &EntitySensor, r: &mut Run) -> Option<u64> {
     let me = r.world.position();
-    let own = r.world.role();
+    // Its role only matters when its own kind is left out.
+    let own = if e.exclude_own {
+        r.world.role()
+    } else {
+        String::new()
+    };
     let accept = |r: &mut Run, t: &Seen| -> bool {
         (e.include_dead || !t.dead)
             && !(e.exclude_own && t.role.as_deref() == Some(own.as_str()))
@@ -2622,6 +2927,28 @@ impl Sensor {
                     .as_ref()
                     .is_some_and(|m| !m.hostiles.is_empty())
             }
+            SensorKind::Kill(slot) => {
+                self.info.target = None;
+                self.info.position = None;
+                if !base || r.states.damage.kills.is_empty() {
+                    return false;
+                }
+                let kill = match slot {
+                    Some(s) => r
+                        .states
+                        .marked
+                        .get(s.as_str())
+                        .and_then(|t| r.states.damage.kills.iter().find(|k| k.0 == *t)),
+                    None => r.states.damage.kills.first(),
+                };
+                match kill {
+                    Some(k) => {
+                        self.info.position = Some(k.1);
+                        true
+                    }
+                    None => false,
+                }
+            }
             SensorKind::Damage {
                 combat,
                 friendly,
@@ -2759,7 +3086,16 @@ impl Action {
                 !available.is_empty()
             }
             ActionKind::SetStat { stat, .. } => base && r.world.has_stat(stat),
+            ActionKind::Inventory(i) => {
+                base && (!i.use_target || r.info.as_ref().is_some_and(|i| i.position.is_some()))
+                    && (i.op.item_free() || i.item.is_some())
+            }
             ActionKind::LeaveFlock => base && r.world.flock().is_some(),
+            ActionKind::Beacon { slot, .. } => {
+                base && slot
+                    .as_ref()
+                    .is_none_or(|s| r.states.marked.contains_key(s.as_str()))
+            }
             ActionKind::JoinFlock
             | ActionKind::StorePosition(_)
             | ActionKind::OverrideAttitude { .. }
@@ -2914,6 +3250,9 @@ impl Action {
                 cone,
                 charge_distance,
                 line_of_sight,
+                avoid_friendly_fire,
+                ballistic_mode,
+                ballistic_short,
                 ready,
                 aiming_left,
             } => {
@@ -2925,14 +3264,32 @@ impl Action {
                     } else {
                         0.0
                     };
-                    // With an Aim head motion: aim first (close combat).
-                    if !*skip_aiming && let Some(aim) = r.states.aims.get_mut(&node) {
-                        if *charge_distance > 0.0 {
-                            aim.charge_distance = *charge_distance;
-                            aim.hit_angle = *cone;
+                    // With an Aim head motion: aim first, with the arc of
+                    // the projectile the attack throws (spec 51), else for
+                    // close combat.
+                    if !*skip_aiming && r.states.aims.contains_key(&node) {
+                        let ballistic = r.world.ballistic(attack.as_deref(), ty);
+                        let random = r.rng.next() < 0.5;
+                        let aim = r.states.aims.get_mut(&node).unwrap();
+                        match ballistic {
+                            Some(b) => {
+                                aim.require_ballistic(b);
+                                *ballistic_short = match ballistic_mode {
+                                    crate::aim::Mode::Short => true,
+                                    crate::aim::Mode::Long => false,
+                                    crate::aim::Mode::Alternate => !*ballistic_short,
+                                    crate::aim::Mode::Random => random,
+                                };
+                                aim.flat = *ballistic_short;
+                            }
+                            None => {
+                                if *charge_distance > 0.0 {
+                                    aim.charge_distance = *charge_distance;
+                                    aim.hit_angle = *cone;
+                                }
+                                aim.require_close_combat();
+                            }
                         }
-                        aim.have_solution = false;
-                        aim.have_orientation = false;
                         return false;
                     }
                 }
@@ -2941,10 +3298,10 @@ impl Action {
                     .aims
                     .get(&node)
                     .is_some_and(|a| a.charge_distance > 0.0);
-                let yaw = if charging {
-                    r.world.rotation().1
+                let (yaw, pitch) = if charging {
+                    (r.world.rotation().1, r.world.rotation().0)
                 } else {
-                    r.world.head_yaw()
+                    (r.world.head_yaw(), r.world.head_pitch())
                 };
                 let has_time = if *aiming_left > 0.0 {
                     *aiming_left -= r.dt;
@@ -2954,7 +3311,7 @@ impl Action {
                 };
                 if has_time
                     && let Some(aim) = r.states.aims.get_mut(&node)
-                    && !aim.on_target(yaw, *cone)
+                    && !aim.on_target(yaw, pitch, *cone)
                 {
                     aim.clear_solution();
                     return false;
@@ -2962,7 +3319,28 @@ impl Action {
                 let target = r.states.aims.get(&node).and_then(|a| a.target);
                 let seen = target.and_then(|t| r.world.entity(t));
                 if !*line_of_sight || seen.as_ref().is_some_and(|s| sees(r, s)) {
+                    // A friend in the line to the target: no shot this time.
+                    if *avoid_friendly_fire
+                        && let Some(s) = &seen
+                        && friend_in_the_line(r, s)
+                    {
+                        tracing::debug!("attack {:?}: a friend is in the line", attack);
+                        if let Some(aim) = r.states.aims.get_mut(&node) {
+                            aim.clear_solution();
+                        }
+                        return true;
+                    }
                     let p = pause[0] + r.rng.next() * (pause[1] - pause[0]);
+                    tracing::debug!(
+                        "attack {:?}: target {:?}, aim {:?}",
+                        attack,
+                        target,
+                        r.states.aims.get(&node).map(|a| (
+                            a.yaw(),
+                            a.pitch(),
+                            a.ballistic.is_some()
+                        ))
+                    );
                     r.world
                         .attack(attack.as_deref(), ty, *charge_for, p, *friendly);
                     if let Some(aim) = r.states.aims.get_mut(&node) {
@@ -2974,6 +3352,17 @@ impl Action {
                 }
             }
             ActionKind::RecomputePath => r.states.recompute_path = true,
+            ActionKind::Inventory(i) => {
+                let target = if i.use_target {
+                    match r.info.as_ref().and_then(|i| i.target) {
+                        Some(t) => Some(t),
+                        None => return false,
+                    }
+                } else {
+                    None
+                };
+                r.world.inventory(target, i);
+            }
             ActionKind::AddToHostileMemory => {
                 if let (Some(m), Some(t)) = (
                     r.states.memory.as_mut(),
@@ -3003,6 +3392,42 @@ impl Action {
                 };
                 r.world
                     .flock_beacon(message, target, *age, *to_self, *leader_only);
+            }
+            ActionKind::Beacon {
+                message,
+                range,
+                groups,
+                slot,
+                age,
+                count,
+            } => {
+                let me = r.world.id();
+                let target = match slot {
+                    Some(s) => r.states.marked.get(s.as_str()).copied(),
+                    None => None,
+                }
+                .unwrap_or(me);
+                let mut to: Vec<u64> = r
+                    .world
+                    .near(*range, false)
+                    .into_iter()
+                    .filter(|e| groups.iter().any(|g| r.world.in_group(g, e)))
+                    .map(|e| e.id)
+                    .collect();
+                // A random few: reservoir sampling.
+                if *count > 0 && to.len() > *count as usize {
+                    let n = *count as usize;
+                    for i in n..to.len() {
+                        let j = (r.rng.next() * (i + 1) as f64) as usize;
+                        if j < n {
+                            to.swap(i, j);
+                        }
+                    }
+                    to.truncate(n);
+                }
+                for id in to {
+                    r.world.beacon(id, message, target, *age);
+                }
             }
             ActionKind::PickUp {
                 range,
@@ -3098,6 +3523,16 @@ impl Action {
             }
         }
         true
+    }
+
+    /// Whether the action (or one inside it) has a delay that ticks.
+    fn can_wait(&self) -> bool {
+        match &self.kind {
+            ActionKind::Timeout { .. } | ActionKind::PickUp { .. } => true,
+            ActionKind::Sequence(l) => l.list.iter().any(Action::can_wait),
+            ActionKind::Random { actions, .. } => actions.iter().any(|(_, a)| a.can_wait()),
+            _ => false,
+        }
     }
 
     /// Counts down a running delay (after the behaviour, like the
@@ -3310,8 +3745,9 @@ impl Brain {
                 self.nodes[n].sensor.set_once();
             }
         } else {
-            let children = self.nodes[n].children.clone();
-            for c in children {
+            // The tree does not change: its children are read in place.
+            for i in 0..self.nodes[n].children.len() {
+                let c = self.nodes[n].children[i];
                 if self.matches(c, r) {
                     self.on_matched(c);
                     self.execute(c, r);
@@ -3326,7 +3762,7 @@ impl Brain {
     }
 
     fn execute_random(&mut self, n: usize, mut pick: RandomPick, r: &mut Run) {
-        let children = self.nodes[n].children.clone();
+        let children = &self.nodes[n].children;
         if children.is_empty() {
             return;
         }
@@ -3335,7 +3771,7 @@ impl Brain {
             let sum: f64 = children.iter().map(|c| self.nodes[*c].weight).sum();
             let mut x = r.rng.next().min(0.99999) * sum;
             let mut chosen = None;
-            for c in &children {
+            for c in children {
                 x -= self.nodes[*c].weight;
                 if x <= 9.99999999995449e-6 {
                     chosen = Some(*c);
@@ -3483,20 +3919,11 @@ impl Brain {
         let (next_body, last_body) = (self.next_body, self.last_body);
         self.last_head = self.next_head;
         // Delays tick after the behaviour.
-        for a in self
-            .nodes
-            .iter_mut()
-            .flat_map(|n| n.actions.list.iter_mut())
-        {
-            a.tick_delays(dt);
+        for &(n, a) in &self.delay_nodes {
+            self.nodes[n].actions.list[a].tick_delays(dt);
         }
-        for a in self
-            .transitions
-            .actions
-            .iter_mut()
-            .flat_map(|l| l.list.iter_mut())
-        {
-            a.tick_delays(dt);
+        for &(l, a) in &self.delay_lists {
+            self.transitions.actions[l].list[a].tick_delays(dt);
         }
         self.states = states;
         // Before the motions the navigation state is "at goal": only a
@@ -3551,6 +3978,7 @@ impl Brain {
             self.states.los_ttl = 0.09 + cx.rng.next() as f32 * 0.02;
             self.states.los.clear();
             self.states.los_back.clear();
+            self.states.friend_in_line.clear();
         }
         if let Some(n) = self.next_head
             && let Some(h) = &self.nodes[n].head
@@ -3585,17 +4013,23 @@ impl Brain {
                 }
                 Head::Aim {
                     relative_turn_speed,
+                    spread,
+                    hit_probability,
                 } => {
                     let info = &self.nodes[n].sensor.info;
                     let aim = self.states.aims.entry(n).or_default();
                     match info.position {
                         Some(p) => {
                             let me = world.position();
-                            let start = [me[0], me[1] + world.eye_height(), me[2]];
+                            let mut start = [me[0], me[1] + world.eye_height(), me[2]];
+                            let (look_yaw, look_pitch) = (world.head_yaw(), world.head_pitch());
                             let mut t = p;
-                            // At its own height within the target's box.
-                            if let Some(s) = info.target.and_then(|id| world.entity(id)) {
-                                let (lo, hi) = (t[1] + s.box_y[0], t[1] + s.box_y[1]);
+                            let seen = info.target.and_then(|id| world.entity(id));
+                            let bx = seen.as_ref().map_or([0.0; 6], |s| s.hit_box);
+                            // Close combat: at its own height within the
+                            // target's box.
+                            if aim.ballistic.is_none() && seen.is_some() {
+                                let (lo, hi) = (t[1] + bx[1], t[1] + bx[4]);
                                 t[1] = if lo > start[1] {
                                     lo
                                 } else if hi < start[1] {
@@ -3604,29 +4038,93 @@ impl Brain {
                                     start[1]
                                 };
                             }
-                            let (x, y, z) = (t[0] - start[0], t[1] - start[1], t[2] - start[2]);
-                            let xz = x * x + z * z;
-                            let d2 = xz + y * y;
-                            if d2 >= 1.0e-4 {
-                                aim.yaw =
-                                    crate::trig::normalize_turn(crate::trig::heading_from(x, z));
-                                aim.pitch = crate::trig::pitch_from(x, y, z);
-                                aim.have_solution = true;
+                            let near = crate::sense::dist2(start, t) <= 16.0;
+                            if let Some(b) = aim.ballistic {
+                                // A projectile: from where it leaves, at a
+                                // point of the target's box picked for each
+                                // shot (or beside it, a miss).
+                                aim.set_depth_offset(b.depth, b.pitch_adjust);
+                                let off = if near {
+                                    [0.0; 3]
+                                } else {
+                                    crate::aim::start_offset(&b, look_yaw, look_pitch)
+                                };
+                                if info.target.is_some() && info.target != aim.last_target {
+                                    aim.last_target = info.target;
+                                    aim.have_attacked = true;
+                                }
+                                if aim.have_attacked {
+                                    aim.spread_offset = [0.0; 3];
+                                    aim.target_offset = [0.0; 3];
+                                    if *spread > 0.0 && cx.rng.next() > *hit_probability {
+                                        let s2 =
+                                            2.0 * spread * crate::sense::dist2(start, t).sqrt()
+                                                / 10.0;
+                                        for a in 0..3 {
+                                            aim.spread_offset[a] = (cx.rng.next() - 0.5) * s2;
+                                        }
+                                    } else {
+                                        for a in 0..3 {
+                                            let f = 0.1 + 0.8 * cx.rng.next();
+                                            aim.target_offset[a] = bx[a] + (bx[a + 3] - bx[a]) * f;
+                                        }
+                                    }
+                                    aim.have_attacked = false;
+                                }
+                                for a in 0..3 {
+                                    t[a] += aim.spread_offset[a] + aim.target_offset[a];
+                                    start[a] += off[a];
+                                }
+                            } else {
+                                aim.set_depth_offset(0.0, false);
+                            }
+                            let (mut x, mut y, mut z) =
+                                (t[0] - start[0], t[1] - start[1], t[2] - start[2]);
+                            if near && let Some(b) = aim.ballistic {
+                                // Close by: straight at it, from the side
+                                // the projectile leaves.
+                                let mut yaw = look_yaw;
+                                let mut pitch = look_pitch;
+                                let xz = x * x + z * z;
+                                if xz >= 1.0e-4 {
+                                    yaw = crate::trig::normalize_turn(crate::trig::heading_from(
+                                        x, z,
+                                    ));
+                                    let inv = 1.0 / xz.sqrt();
+                                    let mut h = b.horizontal;
+                                    if b.depth != 0.0 && !b.pitch_adjust {
+                                        h += b.depth;
+                                    }
+                                    let (dx, dy, dz) = (h * x * inv, -b.vertical, h * z * inv);
+                                    x -= dx;
+                                    y -= dy;
+                                    z -= dz;
+                                }
+                                if xz + y * y >= 1.0e-4 {
+                                    pitch = crate::trig::pitch_from(x, y, z);
+                                }
+                                aim.set_orientation(yaw, pitch);
+                                aim.target = info.target;
+                            } else if aim.compute_solution(x, y, z) {
                                 aim.target = info.target;
                             } else {
-                                aim.have_solution = false;
-                                aim.yaw = if xz >= 1.0e-4 {
+                                let xz = x * x + z * z;
+                                let yaw = if xz >= 1.0e-4 {
                                     crate::trig::normalize_turn(crate::trig::heading_from(x, z))
                                 } else {
-                                    world.head_yaw()
+                                    look_yaw
                                 };
-                                aim.pitch = world.head_pitch();
-                                aim.have_orientation = true;
+                                let pitch = if xz + y * y >= 1.0e-4 {
+                                    crate::trig::pitch_from(x, y, z)
+                                } else {
+                                    look_pitch
+                                };
+                                aim.set_orientation(yaw, pitch);
                                 aim.target = None;
                             }
                             head.clear_translation();
-                            head.set_yaw(aim.yaw);
-                            head.set_pitch(aim.pitch);
+                            head.set_yaw(aim.yaw());
+                            head.set_pitch(aim.pitch());
                             head.relative_turn_speed = *relative_turn_speed;
                             head.has_relative_turn_speed = true;
                         }
@@ -3682,6 +4180,11 @@ impl Brain {
     }
 
     /// Forgets the damage taken, after the NPC's steering (every tick).
+    /// It killed `victim`, which was at `at`.
+    pub fn killed(&mut self, victim: u64, at: [f64; 3]) {
+        self.states.damage.kills.push((victim, at));
+    }
+
     pub fn clear_damage(&mut self) {
         self.states.damage = DamageData::default();
     }
@@ -4305,6 +4808,97 @@ mod tests {
         );
     }
 
+    /// Inventory actions reach the world with their operation, item and
+    /// slot: on the NPC itself, or on the sensed target (none without
+    /// one). A state change whose transition equips a weapon finishes, so
+    /// the new state's instructions run (intelligent roles were stuck in
+    /// such transitions).
+    #[test]
+    fn inventory_action_and_transition() {
+        #[derive(Default)]
+        struct W(Vec<(Option<u64>, InventoryOp, Option<String>, i8)>);
+        impl World for W {
+            fn inventory(&mut self, t: Option<u64>, a: &Inventory) {
+                self.0.push((t, a.op, a.item.clone(), a.slot));
+            }
+        }
+        let role = json!({"StartState": "Idle",
+            "Instructions": [
+                {"Sensor": {"Type": "State", "State": {"Main": "Idle", "Sub": "Default", "DefaultSub": true}},
+                 "Actions": [{"Type": "Inventory", "Operation": "SetHotbar", "Item": "Weapon_Club", "Slot": 1.0, "UseTarget": false},
+                             {"Type": "State", "State": {"Main": "Combat", "Sub": "Default", "DefaultSub": true}}]},
+                {"Sensor": {"Type": "State", "State": {"Main": "Combat", "Sub": "Default", "DefaultSub": true}},
+                 "Actions": [{"Type": "Inventory", "Operation": "EquipOffHand", "Slot": -1.0}]}],
+            "StateTransitions": [{"States": [{"From": [], "To": ["Combat"]}],
+                "Actions": [{"Type": "Inventory", "Operation": "EquipHotbar", "Slot": 0.0, "UseTarget": false}]}]});
+        let mut rng = Fixed(0.5);
+        let mut brain = Brain::build(&role, &mut rng);
+        assert!(brain.unsupported.is_empty(), "{:?}", brain.unsupported);
+        let mut w = W::default();
+        let env = Flat;
+        let mut walk = Walk::new(Params::default(), PIG, 0.5, [0.0; 3], 0.0);
+        for _ in 0..4 {
+            let (mut body, mut head) = (Steering::default(), Steering::default());
+            let mut cx = Cx {
+                walk: &mut walk,
+                env: &env,
+                leash: [0.0; 3],
+                speed_mult: 1.0,
+                rng: &mut rng,
+                target: None,
+            };
+            brain.tick(1.0 / 30.0, &mut w, &mut cx, &mut body, &mut head);
+        }
+        assert_eq!(brain.states.main, "Combat");
+        // The off-hand action wants a target (UseTarget by default): none.
+        assert_eq!(
+            w.0,
+            vec![
+                (None, InventoryOp::SetHotbar, Some("Weapon_Club".into()), 1),
+                (None, InventoryOp::EquipHotbar, None, 0),
+            ]
+        );
+    }
+
+    /// The Kill sensor matches in the tick after a kill, at the victim's
+    /// place, and no longer once the damage data is cleared.
+    #[test]
+    fn kill_sensor() {
+        let role = json!({"Instructions": [{"Sensor": {"Type": "Kill"},
+            "Actions": [{"Type": "PlayAnimation", "Slot": "Status", "Animation": "Laugh"}]}]});
+        let mut rng = Fixed(0.5);
+        let mut brain = Brain::build(&role, &mut rng);
+        let mut log = Log::default();
+        let env = Flat;
+        let mut walk = Walk::new(Params::default(), PIG, 0.5, [0.0; 3], 0.0);
+        let mut tick = |brain: &mut Brain, log: &mut Log, rng: &mut Fixed| {
+            let (mut body, mut head) = (Steering::default(), Steering::default());
+            let mut cx = Cx {
+                walk: &mut walk,
+                env: &env,
+                leash: [0.0; 3],
+                speed_mult: 1.0,
+                rng,
+                target: None,
+            };
+            brain.tick(1.0 / 30.0, log, &mut cx, &mut body, &mut head);
+            brain.clear_damage();
+        };
+        tick(&mut brain, &mut log, &mut rng);
+        assert!(log.0.is_empty());
+        brain.killed(7, [1.0, 2.0, 3.0]);
+        tick(&mut brain, &mut log, &mut rng);
+        assert_eq!(log.0.len(), 1);
+        assert!(
+            brain
+                .nodes
+                .iter()
+                .any(|n| n.sensor.info.position == Some([1.0, 2.0, 3.0]))
+        );
+        tick(&mut brain, &mut log, &mut rng);
+        assert_eq!(log.0.len(), 1);
+    }
+
     /// The Damage sensor: the attacker that dealt the most is marked; a
     /// disabled group's damage is ignored unless Friendly; causes without
     /// an attacker by kind; damage is sensed until cleared.
@@ -4600,6 +5194,8 @@ mod tests {
             head: (f32, f32),
             /// Where the player looks (pitch, yaw).
             player_head: (f32, f32),
+            /// Where it was spawned (its leash).
+            home: [f64; 3],
         }
         impl World for One {
             fn play_animation(&mut self, slot: &str, a: Option<&str>) {
@@ -4629,6 +5225,9 @@ mod tests {
             }
             fn position(&self) -> [f64; 3] {
                 self.npc
+            }
+            fn leash(&self) -> [f64; 3] {
+                self.home
             }
             fn eye_height(&self) -> f64 {
                 self.eye
@@ -4682,6 +5281,7 @@ mod tests {
             attacking: 0,
             head: (0.0, 0.0),
             player_head: (0.0, 0.0),
+            home: v3(&case["npc"]),
         };
         let mut rng = Fixed(case["phase"].as_f64().unwrap_or(0.0));
         let mut brain = Brain::build(&role, &mut rng);

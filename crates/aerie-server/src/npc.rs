@@ -154,6 +154,7 @@ impl Book {
                             "Attack=Melee" => b.combat_tags.melee = Some(i),
                             "Attack=Ranged" => b.combat_tags.ranged = Some(i),
                             "Attack=Block" => b.combat_tags.block = Some(i),
+                            "AimingReference" => b.combat_tags.aiming = Some(i),
                             _ => {}
                         }
                     }
@@ -377,8 +378,39 @@ impl Book {
         Some((f.min, f.max))
     }
 
-    /// The role's model at a scale, with its random attachments picked by
-    /// `pick` (given the weights of a set, the index chosen).
+    /// Which entry of each random attachment set a model of the role
+    /// shows, in the order `model` picks them: given back to `model`, they
+    /// make the same model again (a creature loaded with its chunk).
+    pub fn picks(&self, role: &Role, m: &proto::Model) -> Vec<usize> {
+        let Some(f) = self.facts.get(&role.model.to_lowercase()) else {
+            return Vec::new();
+        };
+        let shown = m.attachments.as_deref().unwrap_or(&[]);
+        let mut sets: Vec<&(String, Vec<Choice>)> = f.sets.iter().collect();
+        sets.sort_by(|a, b| a.0.cmp(&b.0));
+        sets.into_iter()
+            .filter(|(_, list)| !list.is_empty())
+            .map(|(_, list)| {
+                list.iter()
+                    .position(|c| {
+                        c.model.is_some()
+                            && c.texture.is_some()
+                            && shown.iter().any(|a| {
+                                a.model == c.model
+                                    && a.texture == c.texture
+                                    && a.gradient_set == c.gradient_set
+                                    && a.gradient_id == c.gradient_id
+                            })
+                    })
+                    .or_else(|| {
+                        list.iter()
+                            .position(|c| c.model.is_none() || c.texture.is_none())
+                    })
+                    .unwrap_or(0)
+            })
+            .collect()
+    }
+
     /// A model's mass and drag coefficient at a scale.
     pub fn physics(&self, model: &str, scale: f32) -> (f64, f64) {
         let s = scale as f64;
@@ -387,6 +419,8 @@ impl Book {
             .map_or((68.0 * s, 0.5 * s), |f| (f.mass * s, f.drag * s))
     }
 
+    /// The role's model at a scale, with its random attachments picked by
+    /// `pick` (given the weights of a set, the index chosen).
     pub fn model(
         &self,
         role: &Role,
@@ -503,10 +537,15 @@ pub struct Npc {
     /// The last hit it took (attacker, cause, amount, tick), for its
     /// behaviour's damage sensor (spec 39).
     pub last_damage: Option<crate::damage::Hurt>,
+    /// Seconds since it last took damage (`None`: never), for its stats'
+    /// regeneration (spec 17).
+    pub since_damage: Option<f32>,
     /// Dead: seconds until its corpse is removed.
     pub corpse: Option<f32>,
     /// The entity effects on it (spec 19).
     pub effects: crate::effects::Controller,
+    /// What it holds, for its behaviour's Inventory actions.
+    pub hands: Hands,
 }
 
 impl Npc {
@@ -518,6 +557,17 @@ impl Npc {
                 .into_iter()
                 .fold(0.0f32, f32::max) as f64
         })
+    }
+
+    /// Puts what its hands hold into its equipment; whether that changed.
+    pub fn hands_to_equipment(&mut self) -> bool {
+        let main = self.hands.main().unwrap_or("Empty").to_owned();
+        let off = self.hands.off().unwrap_or("Empty").to_owned();
+        let changed =
+            (main.as_str(), off.as_str()) != (self.equipment.1.as_str(), self.equipment.2.as_str());
+        self.equipment.1 = main;
+        self.equipment.2 = off;
+        changed
     }
 
     pub fn equipment_update(&self) -> proto::ComponentUpdate {
@@ -601,6 +651,12 @@ pub struct Spawn {
     pub facing_rotation: bool,
     pub random_rotation: bool,
     pub non_random: bool,
+    /// How many (`--count`, 1 by default), and how far apart on x and z
+    /// when more than one (`--radius`, 8 by default).
+    pub count: i32,
+    pub radius: f64,
+    /// Several are put on the ground rather than dropped (`--spawnOnGround`).
+    pub on_ground: bool,
 }
 
 fn vec3<T: std::str::FromStr + Copy + Default>(s: &str) -> Option<[T; 3]> {
@@ -621,7 +677,11 @@ fn vec3<T: std::str::FromStr + Copy + Default>(s: &str) -> Option<[T; 3]> {
 impl Spawn {
     /// Reads the words after `spawn`; the error is the reply to give.
     pub fn parse(words: &[&str]) -> Result<Spawn, String> {
-        let mut s = Spawn::default();
+        let mut s = Spawn {
+            count: 1,
+            radius: 8.0,
+            ..Default::default()
+        };
         let mut it = words.iter();
         let next_value = |it: &mut std::slice::Iter<&str>, inline: Option<&str>| {
             inline
@@ -645,6 +705,17 @@ impl Spawn {
                 "facingrotation" => s.facing_rotation = true,
                 "randomrotation" => s.random_rotation = true,
                 "bypassscalelimits" => s.bypass_scale_limits = true,
+                "spawnonground" => s.on_ground = true,
+                "count" => {
+                    s.count = next_value(&mut it, inline)
+                        .and_then(|v| v.parse().ok())
+                        .ok_or("Invalid count: must be a whole number")?
+                }
+                "radius" => {
+                    s.radius = next_value(&mut it, inline)
+                        .and_then(|v| v.parse().ok())
+                        .ok_or("Invalid radius: must be a number")?
+                }
                 "scale" => s.scale = next_value(&mut it, inline).and_then(|v| v.parse().ok()),
                 "position" => {
                     s.position =
@@ -677,6 +748,209 @@ impl Spawn {
     }
 }
 
+/// What a creature with a behaviour holds: its hotbar (the weapon slots,
+/// item and count) with the active slot, and its off-hand slots with the
+/// active one (-1: none). Changed by its behaviour's Inventory actions
+/// (spec 41).
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Hands {
+    pub hotbar: Vec<Option<(String, i32)>>,
+    pub active: i8,
+    pub offhand: Vec<Option<(String, i32)>>,
+    pub off_active: i8,
+}
+
+impl Hands {
+    /// `size` hotbar slots (3 to 8) and `off_slots` off-hand slots (up to
+    /// 4) holding the role's items, by slot (an item that is not known,
+    /// `None`, leaves its slot empty).
+    pub fn new(
+        size: usize,
+        off_slots: usize,
+        hotbar: &[Option<String>],
+        offhand: &[Option<String>],
+        off_active: i32,
+    ) -> Hands {
+        let fill = |n: usize, items: &[Option<String>]| -> Vec<Option<(String, i32)>> {
+            (0..n)
+                .map(|i| items.get(i).cloned().flatten().map(|k| (k, 1)))
+                .collect()
+        };
+        let offhand = fill(off_slots.min(4), offhand);
+        Hands {
+            hotbar: fill(size.clamp(3, 8), hotbar),
+            active: 0,
+            off_active: if (0..offhand.len() as i32).contains(&off_active) {
+                off_active as i8
+            } else {
+                -1
+            },
+            offhand,
+        }
+    }
+
+    /// The item in the main hand.
+    pub fn main(&self) -> Option<&str> {
+        self.slot(&self.hotbar, self.active)
+    }
+
+    /// The item in the off hand.
+    pub fn off(&self) -> Option<&str> {
+        self.slot(&self.offhand, self.off_active)
+    }
+
+    fn slot<'a>(&self, l: &'a [Option<(String, i32)>], i: i8) -> Option<&'a str> {
+        l.get(usize::try_from(i).ok()?)?
+            .as_ref()
+            .map(|(k, _)| k.as_str())
+    }
+
+    fn hotbar_slot(&self, slot: i8) -> Option<usize> {
+        usize::try_from(slot)
+            .ok()
+            .filter(|&s| s < self.hotbar.len())
+    }
+
+    /// An off-hand slot may also be -1 (none).
+    fn off_slot(&self, slot: i8) -> bool {
+        slot >= -1 && (slot as i32) < self.offhand.len() as i32
+    }
+
+    /// Runs an Inventory action on its own hands. `given`: the action
+    /// names an item; `item`: that item's key when it is known (an
+    /// unknown item changes nothing). Armor is not equipped.
+    pub fn run(
+        &mut self,
+        op: crate::brain::InventoryOp,
+        item: Option<&str>,
+        given: bool,
+        count: i32,
+        slot: i8,
+    ) {
+        use crate::brain::InventoryOp as Op;
+        match op {
+            Op::ClearHeldItem => {
+                if self.main().is_none() {
+                    return;
+                }
+                if let Some(e) = self.hotbar.iter().position(Option::is_none) {
+                    self.active = e as i8;
+                    return;
+                }
+                self.hotbar[0] = None;
+                self.active = 0;
+            }
+            Op::RemoveHeldItem => {
+                if let Some(s) = self.hotbar_slot(self.active)
+                    && let Some((_, n)) = &mut self.hotbar[s]
+                {
+                    *n -= count;
+                    if *n <= 0 {
+                        self.hotbar[s] = None;
+                    }
+                }
+            }
+            Op::EquipHotbar if !given => {
+                if self.active != slot && self.hotbar_slot(slot).is_some() {
+                    self.active = slot;
+                }
+            }
+            Op::EquipOffHand if !given => {
+                if self.off_active != slot && self.off_slot(slot) {
+                    self.off_active = slot;
+                }
+            }
+            _ => {
+                let Some(key) = item else {
+                    return;
+                };
+                let stack = Some((key.to_owned(), count));
+                match op {
+                    Op::Add => {
+                        if count <= 0 {
+                            return;
+                        }
+                        if let Some(Some((_, n))) = self
+                            .hotbar
+                            .iter_mut()
+                            .find(|s| s.as_ref().is_some_and(|(k, _)| k == key))
+                        {
+                            *n += count;
+                        } else if let Some(e) = self.hotbar.iter_mut().find(|s| s.is_none()) {
+                            *e = stack;
+                        }
+                    }
+                    Op::Remove => {
+                        let mut left = count;
+                        for s in &mut self.hotbar {
+                            if left <= 0 {
+                                break;
+                            }
+                            if let Some((k, n)) = s
+                                && k == key
+                            {
+                                let take = left.min(*n);
+                                *n -= take;
+                                left -= take;
+                                if *n <= 0 {
+                                    *s = None;
+                                }
+                            }
+                        }
+                    }
+                    Op::Equip => {
+                        if self.main() == Some(key) {
+                            return;
+                        }
+                        if let Some(i) = self
+                            .hotbar
+                            .iter()
+                            .position(|s| s.as_ref().is_some_and(|(k, _)| k == key))
+                        {
+                            self.active = i as i8;
+                            return;
+                        }
+                        let i = self.hotbar.iter().position(Option::is_none).unwrap_or(0);
+                        self.hotbar[i] = Some((key.to_owned(), 1));
+                        self.active = i as i8;
+                    }
+                    Op::SetHotbar => {
+                        if let Some(s) = self.hotbar_slot(slot) {
+                            self.hotbar[s] = stack;
+                        }
+                    }
+                    Op::EquipHotbar => {
+                        if let Some(s) = self.hotbar_slot(slot) {
+                            self.hotbar[s] = stack;
+                            self.active = slot;
+                        }
+                    }
+                    Op::SetOffHand => {
+                        if let Some(s) = usize::try_from(slot)
+                            .ok()
+                            .filter(|&s| s < self.offhand.len())
+                        {
+                            self.offhand[s] = stack;
+                        }
+                    }
+                    Op::EquipOffHand => {
+                        if let Some(s) = usize::try_from(slot)
+                            .ok()
+                            .filter(|&s| s < self.offhand.len())
+                        {
+                            self.offhand[s] = stack;
+                        }
+                        if self.off_slot(slot) {
+                            self.off_active = slot;
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -689,6 +963,9 @@ mod tests {
         assert!(s.frozen);
         assert_eq!(s.scale, Some(1.5));
         assert_eq!(s.position, Some([1.0, 2.5, -3.0]));
+        assert_eq!((s.count, s.radius, s.on_ground), (1, 8.0, false));
+        let s = Spawn::parse(&["Pig", "--count=3", "--radius", "2.5", "--spawnOnGround"]).unwrap();
+        assert_eq!((s.count, s.radius, s.on_ground), (3, 2.5, true));
         let bad = Spawn::parse(&["Pig", "--position=1,2"]);
         assert!(bad.unwrap_err().starts_with("Invalid Vector3d"));
     }
@@ -731,5 +1008,39 @@ mod tests {
         assert_eq!(m.scale, 0.5);
         assert_eq!(m.eye_height, 0.25);
         assert_eq!(m.hitbox.unwrap().max_y, 0.4);
+    }
+
+    /// A creature's hands under Inventory actions: equipping a hotbar or
+    /// off-hand slot, setting a slot, removing and clearing what it holds.
+    #[test]
+    fn hands_follow_inventory_actions() {
+        use crate::brain::InventoryOp as Op;
+        let mut h = Hands::new(
+            3,
+            1,
+            &[Some("Bow".into()), None],
+            &[Some("Torch".into())],
+            -1,
+        );
+        assert_eq!((h.main(), h.off()), (Some("Bow"), None));
+        h.run(Op::EquipOffHand, None, false, 1, 0);
+        assert_eq!(h.off(), Some("Torch"));
+        h.run(Op::EquipOffHand, None, false, 1, -1);
+        assert_eq!(h.off(), None);
+        h.run(Op::SetHotbar, Some("Club"), true, 1, 1);
+        assert_eq!(h.main(), Some("Bow"));
+        h.run(Op::EquipHotbar, None, false, 1, 1);
+        assert_eq!(h.main(), Some("Club"));
+        // A slot past the hotbar is refused; an unknown item changes nothing.
+        h.run(Op::EquipHotbar, None, false, 1, 5);
+        h.run(Op::SetHotbar, None, true, 1, 0);
+        assert_eq!((h.active, h.main()), (1, Some("Club")));
+        h.run(Op::RemoveHeldItem, None, false, 1, 0);
+        assert_eq!(h.main(), None);
+        h.run(Op::Equip, Some("Bow"), true, 1, 0);
+        assert_eq!((h.active, h.main()), (0, Some("Bow")));
+        // Clearing the hand goes to an empty slot.
+        h.run(Op::ClearHeldItem, None, false, 1, 0);
+        assert_eq!((h.active, h.main()), (1, None));
     }
 }

@@ -15,12 +15,19 @@ use crate::inventory::{self, Inventory, Stack};
 use crate::messages::Msg;
 
 mod admin;
+mod beds;
+mod chests;
+mod columns;
 mod diagram;
+mod environment;
 mod fluid;
 mod hit;
 mod hurt;
+mod living;
+mod markers;
 mod npc_chains;
 mod npcs;
+mod persist;
 mod projectiles;
 mod spawns;
 mod tier;
@@ -221,6 +228,8 @@ struct Entry {
     tracked: std::collections::BTreeSet<i32>,
     /// Its death, fall and spawn protection (spec 39).
     life: crate::damage::Life,
+    /// The beds it claimed (spec 39).
+    respawn_points: Vec<crate::respawn::Point>,
 }
 
 /// A block placement a client reports in an interaction chain (spec 15).
@@ -239,10 +248,11 @@ struct ItemsView<'a> {
     book: &'a crate::crafting::Book,
     rules: &'a crate::support::Rules,
     bench: Option<&'a crate::crafting::Bench>,
-    /// An open processing bench: its asset and recipes (spec 16).
+    /// An open processing bench: its asset, recipes and tier (spec 16).
     processing: Option<(
         &'a crate::processing::Config,
         &'a [crate::processing::Recipe],
+        i32,
     )>,
     /// An open container: every slot takes and gives anything.
     container: bool,
@@ -323,7 +333,7 @@ impl inventory::Items for ItemsView<'_> {
                 .copied()
                 .unwrap_or(false);
         }
-        if let Some((cfg, recipes)) = self.processing {
+        if let Some((cfg, recipes, tier)) = self.processing {
             let pi = ProcItems {
                 book: self.book,
                 keys: &HashMap::new(),
@@ -331,11 +341,11 @@ impl inventory::Items for ItemsView<'_> {
             let b = crate::processing::Bench {
                 cfg,
                 recipes,
-                tier: 1,
+                tier,
                 items: &pi,
             };
             let fuel = cfg.fuel.as_ref().map_or(0, Vec::len) as i32;
-            let input = cfg.inputs(1).len() as i32;
+            let input = cfg.inputs(tier).len() as i32;
             return if slot < fuel {
                 b.fuel_takes(slot as usize, item)
             } else if slot < fuel + input {
@@ -357,8 +367,8 @@ impl inventory::Items for ItemsView<'_> {
         self.container || self.processing.is_some() || slot == 0
     }
     fn output_start(&self) -> i32 {
-        self.processing.map_or(0, |(cfg, _)| {
-            cfg.fuel.as_ref().map_or(0, Vec::len) as i32 + cfg.inputs(1).len() as i32
+        self.processing.map_or(0, |(cfg, _, tier)| {
+            cfg.fuel.as_ref().map_or(0, Vec::len) as i32 + cfg.inputs(tier).len() as i32
         })
     }
 }
@@ -376,8 +386,11 @@ pub struct Hub {
     blocks: HashMap<String, i32>,
     /// Lower-cased block key → the key as written (item ids are exact).
     names: HashMap<String, String>,
-    /// Where changed blocks are saved (`--world DIR`), if anywhere.
+    /// A file in the world's folder (`--world DIR`), if it is saved
+    /// anywhere: the players' files go next to it.
     save: Option<std::path::PathBuf>,
+    /// Where the columns' changes are kept (spec 49), with a world folder.
+    store: Option<std::sync::Arc<crate::chunkstore::Store>>,
     /// Block damage and drops.
     gather: crate::gather::Table,
     /// The gameplay configuration the world is set to (spec 15, 28).
@@ -399,8 +412,12 @@ pub struct Hub {
     rules: crate::support::Rules,
     /// How fluids flow (spec 45).
     fluid_book: std::sync::Arc<crate::fluids::Book>,
+    /// Random block ticks and farming (spec 50).
+    living: std::sync::Arc<crate::living::Book>,
     /// Eye height of the player model (picked-up items fly to a fifth of it).
     eye_height: f64,
+    /// The level at which each fluid fills its cell (spec 39).
+    fluid_levels: HashMap<i32, u8>,
     /// When the last world tick ran.
     last_tick: Mutex<Option<std::time::Instant>>,
     /// The world clock (spec 37).
@@ -427,6 +444,8 @@ pub struct Hub {
     projectiles: crate::projectile::Book,
     /// World spawning's rules (spec 42).
     spawn_book: crate::spawning::Book,
+    /// Spawn markers and suppressions (spec 48).
+    marker_book: crate::markers::Book,
     /// Creatures appear around players on their own (`--no-npc-spawning`
     /// and `/spawning disable` turn it off).
     npc_spawning: std::sync::atomic::AtomicBool,
@@ -457,6 +476,33 @@ enum Audience {
     All,
 }
 
+/// What stat regeneration asks about a creature.
+struct NpcWho {
+    alive: bool,
+    since_damage: Option<f32>,
+}
+
+impl crate::stats::Who for NpcWho {
+    fn alive(&self) -> bool {
+        self.alive
+    }
+    fn is_player(&self) -> bool {
+        false
+    }
+    fn since_damage(&self) -> Option<f32> {
+        self.since_damage
+    }
+    fn creative(&self) -> bool {
+        false
+    }
+    fn sprinting(&self) -> bool {
+        false
+    }
+    fn gliding(&self) -> bool {
+        false
+    }
+}
+
 /// What stat regeneration asks about a player.
 struct StatWho {
     /// It holds a guard (a wielding step): whether that guard is left out
@@ -467,6 +513,8 @@ struct StatWho {
     gliding: bool,
     alive: bool,
     since_damage: Option<f32>,
+    /// Out of air (spec 39).
+    suffocating: bool,
 }
 
 impl crate::stats::Who for StatWho {
@@ -487,6 +535,9 @@ impl crate::stats::Who for StatWho {
     }
     fn wielding(&self) -> Option<bool> {
         self.wielding
+    }
+    fn suffocating(&self) -> bool {
+        self.suffocating
     }
 }
 
@@ -535,8 +586,8 @@ struct Inner {
     /// Block state read from the world save, until its block is first
     /// ticked (spec 20).
     saved_states: BTreeMap<Pos, String>,
-    /// The block state as last written to the save.
-    states_written: String,
+    /// The columns whose changes are in memory (spec 49).
+    cols: columns::Columns,
     next_id: i32,
     players: BTreeMap<i32, Entry>,
     /// Blocks changed since the server started, sent to whoever joins.
@@ -595,6 +646,9 @@ struct Inner {
     npc_anims: Vec<proto::PlayAnimation>,
     /// Creatures' landings this tick (id, damage), for the damage stage.
     npc_falls: Vec<(i32, i32)>,
+    /// Kills by creatures (killer, victim, where), for their behaviour's
+    /// Kill sensors.
+    npc_kills: Vec<(i32, i32, [f64; 3])>,
     /// What players' deaths dropped, waiting for the world to be unlocked.
     death_drops: Vec<(Vec<Stack>, [f64; 3])>,
     /// Death animations of creatures killed this tick, played at the
@@ -612,9 +666,20 @@ struct Inner {
     npc_sends: Vec<(i32, Packet)>,
     /// World spawning's counts and jobs (spec 42).
     spawner: spawns::Spawner,
+    /// Creatures out of the world with their section or column, and the
+    /// columns' saved creatures (spec 47).
+    kept: persist::Kept,
+    /// Time since breathing and the void were last looked at (spec 39).
+    environment_clock: f32,
+    /// Beds claimed as respawn points, by block, with their owner (spec 39).
+    beds: BTreeMap<Pos, uuid::Uuid>,
+    /// The spawn markers of the chunks read so far (spec 48).
+    spawn_markers: markers::Markers,
     /// Fluids changed from the generated terrain and their changes for
     /// clients (spec 45).
     fluid: fluid::State,
+    /// Crops, tilled soil and random block ticks (spec 50).
+    living: living::State,
 }
 
 impl Inner {
@@ -665,6 +730,11 @@ impl Hub {
             keys_by_id,
             ..Default::default()
         }
+    }
+
+    pub fn with_fluid_levels(mut self, levels: HashMap<i32, u8>) -> Self {
+        self.fluid_levels = levels;
+        self
     }
 
     pub fn with_book(mut self, b: crate::crafting::Book) -> Self {
@@ -1578,6 +1648,7 @@ impl Hub {
             look: f(&e.look),
             position: e.position.as_ref().map(|p| [p.x, p.y, p.z]),
             effects: e.effects.saved(&self.effects),
+            respawn_points: e.respawn_points.clone(),
         }
     }
 
@@ -1641,6 +1712,19 @@ impl Hub {
     /// Stats for one tick (spec 17): regeneration, then each player's
     /// pending updates are set aside for the tick's entity updates.
     fn stats_step(&self, g: &mut Inner, dt: f32) {
+        // Creatures regenerate by the same rules: a creature's health comes
+        // back once it has not been hurt for a while (spec 17).
+        for c in g.npcs.values_mut() {
+            if let Some(s) = c.since_damage.as_mut() {
+                *s += dt;
+            }
+            let who = NpcWho {
+                alive: c.corpse.is_none(),
+                since_damage: c.since_damage,
+            };
+            let invulnerable = c.role.invulnerable || c.effects.invulnerable;
+            c.stats.regenerate(&self.stat_types, &who, dt, invulnerable);
+        }
         for (pid, e) in g.players.iter_mut() {
             let who = StatWho {
                 wielding: self.wielding_of(e),
@@ -1649,6 +1733,7 @@ impl Hub {
                 gliding: e.gliding,
                 alive: e.life.dead.is_none(),
                 since_damage: e.life.since_damage,
+                suffocating: e.life.breath.suffocating,
             };
             self.recalculate_modifiers(e);
             // Creative players are invulnerable.
@@ -2073,6 +2158,8 @@ impl Hub {
         for c in &gone {
             g.fluid.loaded.remove(c);
         }
+        // Their changes are written and leave memory (spec 49).
+        self.unload_columns(&mut g, &gone.iter().copied().collect());
         gone
     }
 
@@ -2257,6 +2344,7 @@ impl Hub {
                         ),
                     tracked: Default::default(),
                     life: Default::default(),
+                    respawn_points: data.respawn_points.clone(),
                     inv_dirty: Default::default(),
                 },
             );
@@ -2276,6 +2364,16 @@ impl Hub {
     }
 
     /// How many players are in the world.
+    /// Whether a player with this account id is connected.
+    pub fn has_player(&self, uuid: uuid::Uuid) -> bool {
+        self.inner
+            .lock()
+            .unwrap()
+            .players
+            .values()
+            .any(|e| e.uuid == uuid)
+    }
+
     pub fn player_count(&self) -> usize {
         self.inner.lock().unwrap().players.len()
     }
@@ -2288,11 +2386,9 @@ impl Hub {
         }
     }
 
-    /// Saves what players carry and where they are, and the block state,
-    /// with the same code paths as a player leaving (spec 25).
+    /// Saves what players carry and where they are, and the columns'
+    /// changes, with the same code paths as a player leaving (spec 25).
     pub fn save_all(&self) {
-        // The ground before the world, as every step takes them.
-        let ground = self.ground.lock().unwrap();
         let mut g = self.inner.lock().unwrap();
         for e in g.players.values() {
             self.save_inventory(e.uuid, &e.inv);
@@ -2303,8 +2399,17 @@ impl Hub {
                 self.save_position(e.uuid, p);
             }
         }
-        self.save_states(&mut g);
-        self.save_fluids(&mut g, &ground);
+        self.save_players(&mut g);
+        self.save_columns(&mut g);
+        self.save_creatures(&mut g, true);
+        self.save_markers(&mut g);
+        drop(g);
+        // Written now, not by the store's thread: the server is stopping.
+        if let Some(store) = &self.store
+            && let Err(e) = store.flush()
+        {
+            warn!("saving the world failed: {e:#}");
+        }
     }
 
     /// The players as the list shows them, in join order.
@@ -2685,17 +2790,24 @@ impl Hub {
         id: i32,
         f: impl FnOnce(&mut Inventory, &ItemsView, &inventory::Preferences, Option<i32>),
     ) {
-        let mut g = self.inner.lock().unwrap();
-        self.inventory_move_in(&mut g, id, f);
+        let throws = {
+            let mut g = self.inner.lock().unwrap();
+            self.inventory_move_in(&mut g, id, f)
+        };
+        for (pid, st) in throws {
+            self.throw_item(pid, st, 1.0);
+        }
     }
 
-    /// [`Hub::inventory_move`] with the world already in hand.
+    /// [`Hub::inventory_move`] with the world already in hand; what the
+    /// player drops (items a diagram window gives back that do not fit).
     fn inventory_move_in(
         &self,
         g: &mut Inner,
         id: i32,
         f: impl FnOnce(&mut Inventory, &ItemsView, &inventory::Preferences, Option<i32>),
-    ) {
+    ) -> Vec<(i32, Stack)> {
+        let mut moved = Outgoing::default();
         let Inner {
             players,
             processing,
@@ -2703,7 +2815,7 @@ impl Hub {
             ..
         } = &mut *g;
         let Some(e) = players.get_mut(&id) else {
-            return;
+            return Vec::new();
         };
         let before = e.inv.clone();
         // An open container's slots.
@@ -2732,7 +2844,7 @@ impl Hub {
             .and_then(|w| Some((w.id, w.block.as_ref()?.1, w.bench.clone())));
         let recipes = proc_at
             .as_ref()
-            .map(|(_, _, b)| self.book.processing_recipes(b, 1))
+            .map(|(_, _, b)| self.book.processing_recipes(b, b.level()))
             .unwrap_or_default();
         // A diagram bench's window: its input slots and the output.
         let diag = e.window.as_ref().and_then(|w| {
@@ -2747,7 +2859,7 @@ impl Hub {
             bench: bench.as_ref(),
             processing: proc_bench
                 .as_ref()
-                .and_then(|b| Some((b.processing.as_ref()?, recipes.as_slice()))),
+                .and_then(|b| Some((b.processing.as_ref()?, recipes.as_slice(), b.level()))),
             container: cont_at.is_some(),
             diagram: diag.as_ref().map(|d| d.2.clone()),
         };
@@ -2797,7 +2909,7 @@ impl Hub {
                 crate::processing::Bench {
                     cfg,
                     recipes: &recipes,
-                    tier: 1,
+                    tier: b.level(),
                     items: &pi,
                 }
                 .update_recipe(st);
@@ -2814,8 +2926,8 @@ impl Hub {
                 && d.input != input
             {
                 d.input = input;
-                // What does not fit back is not dropped here yet (spec 09).
-                self.diagram_changed(e, id, &mut Outgoing::default(), inventory_last);
+                // What does not fit back is dropped (spec 09).
+                self.diagram_changed(e, id, &mut moved, inventory_last);
             }
         } else if let Some(wid) = wid {
             let slots = e.inv.detach(wid).unwrap_or_default();
@@ -2846,6 +2958,7 @@ impl Hub {
                 }
             }
         }
+        moved.throws
     }
 
     /// A move that changes the kind of item in the active hotbar slot does
@@ -3158,7 +3271,8 @@ impl Hub {
                 return Ok(true);
             }
         };
-        let w = {
+        let (w, extra) = {
+            let ground = self.ground.lock().unwrap();
             let mut g = self.inner.lock().unwrap();
             let Some(e) = g.players.get_mut(&id) else {
                 return Ok(true);
@@ -3179,9 +3293,15 @@ impl Hub {
                 w.data.set("inventoryHints", json_ints(&hints));
             }
             self.diagram_open(e, &mut w);
-            e.window = Some(w.clone());
+            e.window = Some(w);
             e.pages.replaced();
-            w
+            // The chests near the bench (spec 09).
+            let extra = self.feed_extra(&mut g, &ground, id).unwrap_or_default();
+            let Some(w) = g.players.get_mut(&id).and_then(|e| e.window.as_mut()) else {
+                return Ok(true);
+            };
+            w.data.set("nearbyChestCount", w.chests.len().to_string());
+            (w.clone(), extra)
         };
         self.sound_2d(id, bench.open_sound)?;
         let page = proto::SetPage {
@@ -3195,7 +3315,7 @@ impl Hub {
             window_data: Some(w.data.text()),
             inventory: w.section(),
             extra_resources: Some(proto::ExtraResources {
-                resources: Some(Vec::new()),
+                resources: Some(extra),
             }),
         };
         self.send(id, packet(self::id::OPEN_WINDOW, &o)?);
@@ -3332,6 +3452,222 @@ impl Hub {
             self.mark_area(g, at.0, at.1, at.2, block, rot);
         }
         self.connect(g, ground, at, false, out);
+        self.give_harvest(g, pid, own_item, drop, center, out);
+        if sound > 0 {
+            self.sound_near(g, sound, center, out);
+        }
+        true
+    }
+
+    /// A crop harvested by use (spec 22): its harvest drops go to the
+    /// player; a crop that grows again goes back to the state of its
+    /// first stage after a harvest, with that stage's sound at the cell's
+    /// corner; any other block goes. False when it has no harvest drop
+    /// or gathering is not allowed.
+    fn harvest_crop(
+        &self,
+        g: &mut Inner,
+        ground: &Ground,
+        out: &mut Outgoing,
+        pid: i32,
+        at: Pos,
+    ) -> bool {
+        use crate::support::World;
+        if !self.gameplay.lock().unwrap().rules().gathering {
+            return false;
+        }
+        let (block, rot) = View {
+            g,
+            ground,
+            hub_rules: &self.rules,
+        }
+        .block(at.0, at.1, at.2);
+        let Some(b) = self.rules.block(block) else {
+            return false;
+        };
+        let Some(drop) = b.harvest_drop.clone() else {
+            return false;
+        };
+        let own_item = b.item.clone();
+        let center = self.block_center(block, rot, at);
+        let regrow = self.rules.base(block).and_then(|b| b.regrow.clone());
+        self.give_harvest(g, pid, own_item, drop, center, out);
+        match regrow {
+            Some((state, sound)) => {
+                // Its growth starts again in its set after harvest (spec
+                // 50), before the block shows that set's first stage.
+                self.restart_crop(g, at, block);
+                if sound > 0 {
+                    let corner = [at.0 as f64, at.1 as f64, at.2 as f64];
+                    self.sound_near(g, sound, corner, out);
+                }
+                self.set_block_state(g, ground, at, &state, out);
+            }
+            None => {
+                let how = How {
+                    physics: true,
+                    ..Default::default()
+                };
+                if self.change(g, ground, at, 0, 0, how, out).is_some() {
+                    self.mark_area(g, at.0, at.1, at.2, block, rot);
+                }
+                self.connect(g, ground, at, false, out);
+            }
+        }
+        true
+    }
+
+    /// A change state step (spec 22): the block switches to the state its
+    /// current one maps to, keeping its rotation, and the new state's
+    /// interaction sound plays at the cell's middle for everyone.
+    fn change_state(
+        &self,
+        g: &mut Inner,
+        ground: &Ground,
+        out: &mut Outgoing,
+        at: Pos,
+        changes: &[(String, String)],
+    ) -> bool {
+        use crate::support::World;
+        let (block, rot) = View {
+            g,
+            ground,
+            hub_rules: &self.rules,
+        }
+        .block(at.0, at.1, at.2);
+        let Some(b) = self.rules.block(block) else {
+            return false;
+        };
+        let current = self.rules.state_of(block);
+        let Some((_, wanted)) = changes.iter().find(|(from, _)| from == current) else {
+            return false;
+        };
+        let Some(&(_, to)) = b.states.iter().find(|(n, _)| n == wanted) else {
+            return false;
+        };
+        if self.rules.block(to).is_none() {
+            return false;
+        }
+        let sound = self.rules.base(block).map_or(0, |base| {
+            let of = |n: &str| base.state_sounds.iter().find(|s| s.0 == n).map(|s| s.1);
+            of(wanted).or_else(|| of("default")).unwrap_or(0)
+        });
+        let how = How {
+            quiet: true,
+            ..Default::default()
+        };
+        self.change(g, ground, at, to, rot, how, out);
+        if sound > 0 {
+            let c = [at.0 as f64 + 0.5, at.1 as f64 + 0.5, at.2 as f64 + 0.5];
+            self.sound_near(g, sound, c, out);
+        }
+        true
+    }
+
+    /// A change block step (spec 22): the block becomes the one it maps
+    /// to, keeping its rotation; the step's sound plays at the new block's
+    /// middle for everyone but the player (whose client plays it). What
+    /// the cell holds then.
+    fn change_block(
+        &self,
+        g: &mut Inner,
+        ground: &Ground,
+        out: &mut Outgoing,
+        pid: i32,
+        at: Pos,
+        changes: &HashMap<i32, i32>,
+        sound: i32,
+    ) -> Option<(i32, i32)> {
+        use crate::support::World;
+        let (block, rot) = View {
+            g,
+            ground,
+            hub_rules: &self.rules,
+        }
+        .block(at.0, at.1, at.2);
+        let to = *changes.get(&block)?;
+        self.rules.block(to)?;
+        let how = How {
+            physics: true,
+            ..Default::default()
+        };
+        if self.change(g, ground, at, to, rot, how, out).is_some() {
+            self.mark_area(g, at.0, at.1, at.2, block, rot);
+        }
+        if sound > 0 {
+            let c = self.block_center(to, rot, at);
+            let reach = self.rules.sound_distance(sound) as f64;
+            if let Ok(p) = sound_3d_packet(sound, proto::SoundCategory::SFX, c) {
+                for (&other, e) in &g.players {
+                    if other != pid
+                        && let Some(q) = &e.position
+                        && dist2([q.x, q.y, q.z], c) <= reach * reach
+                    {
+                        out.to.push((other, p.clone()));
+                    }
+                }
+            }
+        }
+        Some((to, rot))
+    }
+
+    /// Whether the block matches one of a block condition's matchers
+    /// (spec 22): the face used (turned with the block unless the matcher
+    /// says its face is static), the block's item, its interaction state
+    /// and a tag. A block without an item never matches.
+    fn block_matches(
+        &self,
+        g: &Inner,
+        ground: &Ground,
+        at: Pos,
+        matchers: &[proto::BlockMatcher],
+        face: proto::BlockFace,
+    ) -> bool {
+        use crate::support::World;
+        let (block, rot) = View {
+            g,
+            ground,
+            hub_rules: &self.rules,
+        }
+        .block(at.0, at.1, at.2);
+        let Some(b) = self.rules.block(block) else {
+            return false;
+        };
+        let Some(item) = &b.item else {
+            return false;
+        };
+        let state = self.rules.state_of(block);
+        matchers.iter().any(|m| {
+            if m.face != proto::BlockFace(0) {
+                let want = if m.static_face {
+                    m.face
+                } else {
+                    turn_face(m.face, rot % 4, rot / 4 % 4)
+                };
+                if want != face {
+                    return false;
+                }
+            }
+            let Some(id) = &m.block else {
+                return true;
+            };
+            id.id.as_ref().is_none_or(|i| i == item)
+                && id.state.as_ref().is_none_or(|s| s == state)
+                && (id.tag_index == i32::MIN || b.has_tag(id.tag_index))
+        })
+    }
+
+    /// Gives a harvest's drops to a player, as it picks them up (spec 12):
+    /// what does not fit is thrown.
+    fn give_harvest(
+        &self,
+        g: &mut Inner,
+        pid: i32,
+        own_item: Option<String>,
+        drop: crate::support::Drop,
+        center: [f64; 3],
+        out: &mut Outgoing,
+    ) {
         let stacks = if drop.item.is_none() && drop.list.is_none() {
             own_item.map(|i| vec![(i, 1)]).unwrap_or_default()
         } else {
@@ -3380,10 +3716,6 @@ impl Hub {
                 out.throws.push((pid, st.with_n(left)));
             }
         }
-        if sound > 0 {
-            self.sound_near(g, sound, center, out);
-        }
-        true
     }
 
     /// Whether a door at `at` could stand as its interaction state
@@ -3779,8 +4111,12 @@ impl Hub {
         let Some(cfg) = bench.processing.clone() else {
             return Ok(true);
         };
-        let w = {
+        let mut bench = bench;
+        let (w, extra) = {
+            let ground = self.ground.lock().unwrap();
             let mut g = self.inner.lock().unwrap();
+            let tier = self.bench_level(&g, at);
+            bench.tier = tier;
             let Inner {
                 players,
                 processing,
@@ -3794,8 +4130,8 @@ impl Hub {
             }
             let st = processing
                 .entry(at)
-                .or_insert_with(|| crate::processing::State::new(&cfg, 1));
-            let recipes = self.book.processing_recipes(&bench, 1);
+                .or_insert_with(|| crate::processing::State::new(&cfg, tier));
+            let recipes = self.book.processing_recipes(&bench, tier);
             let pi = ProcItems {
                 book: &self.book,
                 keys: &self.keys_by_id,
@@ -3803,7 +4139,7 @@ impl Hub {
             let progress = crate::processing::Bench {
                 cfg: &cfg,
                 recipes: &recipes,
-                tier: 1,
+                tier,
                 items: &pi,
             }
             .progress(st);
@@ -3821,9 +4157,15 @@ impl Hub {
                 "processingFuelSlots",
                 crate::processing::mask(&st.processing_fuel_slots).to_string(),
             );
-            e.window = Some(w.clone());
+            e.window = Some(w);
             e.pages.replaced();
-            w
+            // The chests near the bench (spec 09).
+            let extra = self.feed_extra(&mut g, &ground, id).unwrap_or_default();
+            let Some(w) = g.players.get_mut(&id).and_then(|e| e.window.as_mut()) else {
+                return Ok(true);
+            };
+            w.data.set("nearbyChestCount", w.chests.len().to_string());
+            (w.clone(), extra)
         };
         let page = proto::SetPage {
             page: proto::Page::BENCH,
@@ -3836,7 +4178,7 @@ impl Hub {
             window_data: Some(w.data.text()),
             inventory: w.section(),
             extra_resources: Some(proto::ExtraResources {
-                resources: Some(Vec::new()),
+                resources: Some(extra),
             }),
         };
         self.send(id, packet(self::id::OPEN_WINDOW, &o)?);
@@ -3905,7 +4247,7 @@ impl Hub {
                 .and_then(|k| self.book.bench(k))
                 .and_then(|b| b.processing.as_ref())
             {
-                let mut st = crate::processing::State::new(cfg, 1);
+                let mut st = crate::processing::State::new(cfg, self.bench_level(g, at));
                 st.load(&text);
                 g.processing.insert(at, st);
             }
@@ -3934,7 +4276,8 @@ impl Hub {
                 .block(block)
                 .and_then(|b| b.states.iter().find(|(_, i)| *i == block))
                 .map_or("default".to_owned(), |(n, _)| n.clone());
-            let recipes = self.book.processing_recipes(&bench, 1);
+            let tier = self.bench_level(g, at);
+            let recipes = self.book.processing_recipes(&bench, tier);
             let pi = ProcItems {
                 book: &self.book,
                 keys: &self.keys_by_id,
@@ -3942,7 +4285,7 @@ impl Hub {
             let pb = crate::processing::Bench {
                 cfg,
                 recipes: &recipes,
-                tier: 1,
+                tier,
                 items: &pi,
             };
             let sounds = crate::processing::Sounds {
@@ -4282,7 +4625,8 @@ impl Hub {
                         unknown = Some(recipe);
                         return;
                     }
-                    hub.craft_now(id, e, &w, &recipe, a.quantity, out);
+                    let order = inventory::CRAFTING_ORDER;
+                    hub.craft_now(id, e, &w, &recipe, a.quantity, out, &order);
                     let s = hub.book.sound("SFX_Player_Craft_Item_Inventory");
                     if s > 0
                         && let Ok(p) = sound_2d_packet(s)
@@ -4309,7 +4653,15 @@ impl Hub {
                         }
                         ok
                     } else {
-                        hub.craft_now(id, e, &w, &recipe, a.quantity, out)
+                        // Inputs come from the player, then the chests near
+                        // the bench.
+                        hub.with_chests(g, id, |e, order| {
+                            hub.craft_now(id, e, &w, &recipe, a.quantity, out, order)
+                        })
+                        .unwrap_or(false)
+                    };
+                    let Some(e) = g.players.get_mut(&id) else {
+                        return;
                     };
                     if let Some(w) = e.window.as_mut() {
                         w.extra_dirty = true;
@@ -4350,7 +4702,7 @@ impl Hub {
                     }
                 }
                 (a, Kind::Diagram) => hub.diagram_action(g, ground, id, a, out),
-                (proto::WindowAction::TierUpgradeAction(_), Kind::Simple) => {
+                (proto::WindowAction::TierUpgradeAction(_), Kind::Simple | Kind::Processing) => {
                     hub.tier_upgrade_action(g, ground, id, out)
                 }
                 (proto::WindowAction::SetActiveAction(a), Kind::Processing) => {
@@ -4364,7 +4716,8 @@ impl Hub {
                     let changed = g.processing.get_mut(&at).map(|st| {
                         let c = st.set_active(a.state, cfg);
                         if c {
-                            let recipes = hub.book.processing_recipes(&w.bench, 1);
+                            let tier = w.bench.level();
+                            let recipes = hub.book.processing_recipes(&w.bench, tier);
                             let pi = ProcItems {
                                 book: &hub.book,
                                 keys: &hub.keys_by_id,
@@ -4372,7 +4725,7 @@ impl Hub {
                             crate::processing::Bench {
                                 cfg,
                                 recipes: &recipes,
-                                tier: 1,
+                                tier,
                                 items: &pi,
                             }
                             .update_recipe(st);
@@ -4419,6 +4772,7 @@ impl Hub {
         recipe: &str,
         requested: i32,
         out: &mut Outgoing,
+        order: &[i32],
     ) -> bool {
         let quantity = requested.min(self.book.ceiling(recipe));
         if quantity < 1
@@ -4438,7 +4792,7 @@ impl Hub {
         let before = e.inv.clone();
         if !e.creative {
             for _ in 0..quantity {
-                if self.book.take_unit(&mut e.inv, recipe).is_none() {
+                if self.book.take_unit_in(&mut e.inv, recipe, order).is_none() {
                     e.inv = before;
                     self.missing_ingredient(pid, recipe, out);
                     return false;
@@ -4601,17 +4955,18 @@ impl Hub {
             }
             let mut left_dt = dt;
             let mut emptied = None;
-            {
-                let Some(e) = g.players.get_mut(&pid) else {
-                    continue;
-                };
+            if g.players.get(&pid).is_none_or(|e| e.queue.jobs.is_empty()) {
+                continue;
+            }
+            // Inputs come from the player, then the chests near the bench.
+            self.with_chests(g, pid, |e, order| {
                 while left_dt > 0.0 && !e.queue.jobs.is_empty() {
                     let creative = e.creative;
                     let mut job = e.queue.jobs.pop_front().unwrap();
                     if job.started < job.quantity && job.started <= job.completed {
                         job.started += 1;
                         if !creative {
-                            match self.take_job_unit(e, &job, pid, out) {
+                            match self.take_job_unit(e, &job, pid, out, order) {
                                 Some(t) => job.taken.push(t),
                                 None => {
                                     self.missing_ingredient(pid, &job.recipe.clone(), out);
@@ -4670,7 +5025,7 @@ impl Hub {
                         }
                     }
                 }
-            }
+            });
             if let Some((_, at)) = emptied {
                 self.set_block_state(g, ground, at, "default", out);
             }
@@ -4683,7 +5038,21 @@ impl Hub {
     /// the last one (the official server handles packets after its systems
     /// and sends at the end of that tick), and at its end for the tick's
     /// own changes.
-    fn send_player_updates(&self, g: &mut Inner, out: &mut Outgoing) {
+    fn send_player_updates(&self, g: &mut Inner, ground: &Ground, out: &mut Outgoing) {
+        // Windows whose extra resources go out again look at their chests
+        // first (spec 09).
+        let refresh: Vec<i32> = g
+            .players
+            .iter()
+            .filter(|(_, e)| e.window.as_ref().is_some_and(|w| w.dirty && w.extra_dirty))
+            .map(|(pid, _)| *pid)
+            .collect();
+        let mut extras: HashMap<i32, Vec<proto::ItemQuantity>> = HashMap::new();
+        for pid in refresh {
+            if let Some(list) = self.feed_extra(g, ground, pid) {
+                extras.insert(pid, list);
+            }
+        }
         for (pid, e) in g.players.iter_mut() {
             let pid = *pid;
             // A structural window follows the player's hotbar and storage.
@@ -4717,7 +5086,7 @@ impl Hub {
             {
                 w.dirty = false;
                 let extra = std::mem::take(&mut w.extra_dirty).then(|| proto::ExtraResources {
-                    resources: Some(Vec::new()),
+                    resources: Some(extras.remove(&pid).unwrap_or_default()),
                 });
                 let u = proto::UpdateWindow {
                     id: w.id,
@@ -4740,13 +5109,19 @@ impl Hub {
         job: &crate::crafting::Job,
         pid: i32,
         out: &mut Outgoing,
+        order: &[i32],
     ) -> Option<Vec<(String, i32)>> {
         if job.ordered {
             return self.diagram_take(e, pid, out, &job.recipe);
         }
+        // Taking a unit's inputs sends the window's extra resources again.
+        if let Some(w) = e.window.as_mut() {
+            w.extra_dirty = true;
+            w.dirty = true;
+        }
         if !job.from_input {
             let before = e.inv.clone();
-            let t = self.book.take_unit(&mut e.inv, &job.recipe)?;
+            let t = self.book.take_unit_in(&mut e.inv, &job.recipe, order)?;
             let changed = e.inv.changed_since(&before);
             e.inv_dirty.extend(changed);
             return Some(t);
@@ -4926,144 +5301,104 @@ impl Hub {
         Ok(())
     }
 
-    /// Keeps changed blocks in `<world>/blocks.txt`, one line per change
-    /// (`x y z key`; the last line for a position wins). Blocks are saved
-    /// by key, since ids move when the assets change.
+    /// Keeps the world in `dir`: the columns' changes in the chunk store
+    /// (`chunks/`, spec 49), warps and players' files next to it. A world
+    /// saved before the chunk store is moved into it first.
     pub fn with_world(mut self, dir: std::path::PathBuf) -> Result<Self> {
         std::fs::create_dir_all(&dir)?;
         self.tp.open(dir.join("warps.txt"));
-        let file = dir.join("blocks.txt");
-        if let Ok(text) = std::fs::read_to_string(&file) {
-            let mut n = 0;
-            let mut g = self.inner.lock().unwrap();
-            for line in text.lines() {
-                let w: Vec<&str> = line.split_whitespace().collect();
-                let (x, y, z, key, rot, filler) = match w[..] {
-                    [x, y, z, key] => (x, y, z, key, 0, 0),
-                    [x, y, z, key, r] => (x, y, z, key, r.parse().unwrap_or(0), 0),
-                    [x, y, z, key, r, f] => {
-                        (x, y, z, key, r.parse().unwrap_or(0), f.parse().unwrap_or(0))
-                    }
-                    _ => continue,
-                };
-                let (Ok(x), Ok(y), Ok(z)) = (x.parse(), y.parse(), z.parse()) else {
-                    continue;
-                };
-                let id = if key == "air" {
-                    Some(0)
-                } else {
-                    self.blocks.get(&key.to_lowercase()).copied()
-                };
-                if let Some(id) = id {
-                    g.placed.insert((x, y, z), id);
-                    if rot != 0 {
-                        g.rotations.insert((x, y, z), rot);
-                    } else {
-                        g.rotations.remove(&(x, y, z));
-                    }
-                    if filler != 0 {
-                        g.fillers.insert((x, y, z), filler);
-                    } else {
-                        g.fillers.remove(&(x, y, z));
-                    }
-                    n += 1;
-                }
-            }
-            drop(g);
-            info!("loaded {n} block changes from {}", file.display());
-        }
-        if let Ok(text) = std::fs::read_to_string(dir.join("block-state.txt")) {
-            let mut g = self.inner.lock().unwrap();
-            let mut at = None;
-            let mut chest: Option<Pos> = None;
-            let mut bench: Option<Pos> = None;
-            for l in text.lines() {
-                let w: Vec<&str> = l.split_whitespace().collect();
-                if let ["@", x, y, z, "container", n] = w[..] {
-                    at = None;
-                    bench = None;
-                    chest = match (x.parse(), y.parse(), z.parse()) {
-                        (Ok(x), Ok(y), Ok(z)) => Some((x, y, z)),
-                        _ => None,
-                    };
-                    if let Some(c) = chest {
-                        g.containers.insert(c, vec![None; n.parse().unwrap_or(0)]);
-                    }
-                } else if let (Some(c), ["slot", i, item, n, d, m]) = (chest, &w[..]) {
-                    if let (Ok(i), Ok(n), Some(slots)) =
-                        (i.parse::<usize>(), n.parse(), g.containers.get_mut(&c))
-                        && i < slots.len()
-                    {
-                        slots[i] = Some(Stack {
-                            durability: d.parse().unwrap_or(0.0),
-                            max: m.parse().unwrap_or(0.0),
-                            quality: self.book.quality_of(item),
-                            ..Stack::new(item, n, 0.0)
-                        });
-                    }
-                } else if let ["@", x, y, z, "bench"] = w[..] {
-                    chest = None;
-                    at = None;
-                    bench = match (x.parse(), y.parse(), z.parse()) {
-                        (Ok(x), Ok(y), Ok(z)) => Some((x, y, z)),
-                        _ => None,
-                    };
-                    if let Some(b) = bench {
-                        g.benches.insert(
-                            b,
-                            tier::BenchBlock {
-                                level: 1,
-                                items: Vec::new(),
-                            },
-                        );
-                    }
-                } else if let (Some(b), ["level" | "item", ..]) = (bench, &w[..]) {
-                    if let Some(st) = g.benches.get_mut(&b) {
-                        st.load(l);
-                    }
-                } else if l.is_empty() {
-                    chest = None;
-                    at = None;
-                    bench = None;
-                } else if let ["@", x, y, z, "processing"] = w[..] {
-                    chest = None;
-                    bench = None;
-                    at = match (x.parse(), y.parse(), z.parse()) {
-                        (Ok(x), Ok(y), Ok(z)) => Some((x, y, z)),
-                        _ => None,
-                    };
-                } else if l.is_empty() {
-                    at = None;
-                } else if let Some(at) = at {
-                    let e: &mut String = g.saved_states.entry(at).or_default();
-                    e.push_str(l);
-                    e.push('\n');
-                }
-            }
-            g.states_written = text;
-        }
-        if let Ok(text) = std::fs::read_to_string(dir.join("support.txt")) {
-            let mut g = self.inner.lock().unwrap();
-            for line in text.lines() {
-                let w: Vec<&str> = line.split_whitespace().collect();
-                if let [x, y, z, v] = w[..]
-                    && let (Ok(x), Ok(y), Ok(z), Ok(v)) =
-                        (x.parse(), y.parse(), z.parse(), v.parse::<u8>())
-                {
-                    if v == 0 {
-                        g.support.remove(&(x, y, z));
-                    } else {
-                        g.support.insert((x, y, z), v);
-                    }
-                }
-            }
-        }
+        self.store = Some(crate::chunkstore::Store::open(&dir.join("chunks"))?);
+        self.save = Some(dir.join("blocks.txt"));
+        self.migrate_text_save(&dir)?;
+        // Creatures keep their own file for now (spec 47).
         {
             let mut g = self.inner.lock().unwrap();
-            self.load_fluids(&mut g, &dir);
+            self.load_markers(&mut g, &dir);
         }
-        self.save = Some(file);
+        if let Ok(text) = std::fs::read_to_string(dir.join("creatures.txt")) {
+            let mut g = self.inner.lock().unwrap();
+            g.kept.load(&text);
+            let (n, columns) = g.kept.counts();
+            info!("{n} creatures saved in {columns} columns");
+        }
         Ok(self)
+    }
+
+    /// Block state as the save writes it (see [`Hub::states_by_column`]),
+    /// put back in the world.
+    fn read_states(&self, g: &mut Inner, text: &str) {
+        let mut at = None;
+        let mut chest: Option<Pos> = None;
+        let mut bench: Option<Pos> = None;
+        for l in text.lines() {
+            let w: Vec<&str> = l.split_whitespace().collect();
+            if let ["@", x, y, z, "bed", owner] = w[..] {
+                if let (Ok(x), Ok(y), Ok(z), Ok(o)) =
+                    (x.parse(), y.parse(), z.parse(), owner.parse())
+                {
+                    g.beds.insert((x, y, z), o);
+                }
+            } else if let ["@", x, y, z, "container", n] = w[..] {
+                at = None;
+                bench = None;
+                chest = match (x.parse(), y.parse(), z.parse()) {
+                    (Ok(x), Ok(y), Ok(z)) => Some((x, y, z)),
+                    _ => None,
+                };
+                if let Some(c) = chest {
+                    g.containers.insert(c, vec![None; n.parse().unwrap_or(0)]);
+                }
+            } else if let (Some(c), ["slot", i, item, n, d, m]) = (chest, &w[..]) {
+                if let (Ok(i), Ok(n), Some(slots)) =
+                    (i.parse::<usize>(), n.parse(), g.containers.get_mut(&c))
+                    && i < slots.len()
+                {
+                    slots[i] = Some(Stack {
+                        durability: d.parse().unwrap_or(0.0),
+                        max: m.parse().unwrap_or(0.0),
+                        quality: self.book.quality_of(item),
+                        ..Stack::new(item, n, 0.0)
+                    });
+                }
+            } else if let ["@", x, y, z, "bench"] = w[..] {
+                chest = None;
+                at = None;
+                bench = match (x.parse(), y.parse(), z.parse()) {
+                    (Ok(x), Ok(y), Ok(z)) => Some((x, y, z)),
+                    _ => None,
+                };
+                if let Some(b) = bench {
+                    g.benches.insert(
+                        b,
+                        tier::BenchBlock {
+                            level: 1,
+                            items: Vec::new(),
+                        },
+                    );
+                }
+            } else if let (Some(b), ["level" | "item", ..]) = (bench, &w[..]) {
+                if let Some(st) = g.benches.get_mut(&b) {
+                    st.load(l);
+                }
+            } else if l.is_empty() {
+                chest = None;
+                at = None;
+                bench = None;
+            } else if let ["@", x, y, z, "processing"] = w[..] {
+                chest = None;
+                bench = None;
+                at = match (x.parse(), y.parse(), z.parse()) {
+                    (Ok(x), Ok(y), Ok(z)) => Some((x, y, z)),
+                    _ => None,
+                };
+            } else if l.is_empty() {
+                at = None;
+            } else if let Some(at) = at {
+                let e: &mut String = g.saved_states.entry(at).or_default();
+                e.push_str(l);
+                e.push('\n');
+            }
+        }
     }
 
     /// Where a player was when it last left (`<world>/players.txt`, one
@@ -5104,31 +5439,11 @@ impl Hub {
         }
     }
 
-    fn save_change(&self, x: i32, y: i32, z: i32, block: i32, rot: i32, filler: i32) {
-        let Some(file) = &self.save else { return };
-        let key = if block == 0 {
-            "air".to_owned()
-        } else {
-            match self.keys_by_id.get(&block) {
-                Some(k) => k.clone(),
-                None => return,
-            }
-        };
-        let line = if filler != 0 {
-            format!("{x} {y} {z} {key} {rot} {filler}")
-        } else if rot != 0 {
-            format!("{x} {y} {z} {key} {rot}")
-        } else {
-            format!("{x} {y} {z} {key}")
-        };
-        append_line(file, &line);
-    }
-
-    /// The state blocks carry (spec 20), written whole to `block-state.txt`
-    /// next to `blocks.txt` when it changed: `@ x y z kind`, the state's
-    /// lines, an empty line.
-    fn save_states(&self, g: &mut Inner) {
-        let Some(file) = &self.save else { return };
+    /// What players carry, their stats and data, written when it changed.
+    fn save_players(&self, g: &mut Inner) {
+        if self.save.is_none() {
+            return;
+        }
         // What players carry, so that a server that stops without
         // warning loses a few seconds at most.
         for e in g.players.values_mut() {
@@ -5148,57 +5463,70 @@ impl Hub {
                 e.saved_data = data;
             }
         }
-        let mut text = String::new();
+    }
+
+    /// The state blocks carry (spec 20), as text per column: `@ x y z
+    /// kind`, the state's lines, an empty line. Only the blocks `keep`
+    /// takes.
+    fn states_by_column(
+        &self,
+        g: &Inner,
+        keep: impl Fn(columns::Col) -> bool,
+    ) -> HashMap<columns::Col, String> {
+        fn text_of<'a>(
+            out: &'a mut HashMap<columns::Col, String>,
+            keep: &impl Fn(columns::Col) -> bool,
+            at: &Pos,
+        ) -> Option<&'a mut String> {
+            let c = (at.0.div_euclid(32), at.2.div_euclid(32));
+            keep(c).then(|| out.entry(c).or_default())
+        }
+        let mut out: HashMap<columns::Col, String> = HashMap::new();
         for (at, st) in &g.processing {
-            text += &format!(
-                "@ {} {} {} processing\n{}\n",
-                at.0,
-                at.1,
-                at.2,
-                st.to_text()
-            );
+            if let Some(text) = text_of(&mut out, &keep, at) {
+                *text += &format!(
+                    "@ {} {} {} processing\n{}\n",
+                    at.0,
+                    at.1,
+                    at.2,
+                    st.to_text()
+                );
+            }
         }
         for (at, st) in &g.saved_states {
-            text += &format!("@ {} {} {} processing\n{}\n", at.0, at.1, at.2, st);
+            if let Some(text) = text_of(&mut out, &keep, at) {
+                *text += &format!("@ {} {} {} processing\n{}\n", at.0, at.1, at.2, st);
+            }
         }
         for (at, b) in &g.benches {
-            text += &format!("@ {} {} {} bench\n{}\n", at.0, at.1, at.2, b.to_text());
+            if let Some(text) = text_of(&mut out, &keep, at) {
+                *text += &format!("@ {} {} {} bench\n{}\n", at.0, at.1, at.2, b.to_text());
+            }
         }
         for (at, slots) in &g.containers {
             if slots.iter().all(Option::is_none) {
                 continue;
             }
-            text += &format!("@ {} {} {} container {}\n", at.0, at.1, at.2, slots.len());
+            let Some(text) = text_of(&mut out, &keep, at) else {
+                continue;
+            };
+            *text += &format!("@ {} {} {} container {}\n", at.0, at.1, at.2, slots.len());
             for (i, st) in slots.iter().enumerate() {
                 if let Some(st) = st {
-                    text += &format!(
+                    *text += &format!(
                         "slot {i} {} {} {} {}\n",
                         st.item, st.n, st.durability, st.max
                     );
                 }
             }
-            text += "\n";
+            *text += "\n";
         }
-        if text == g.states_written {
-            return;
+        for (at, owner) in &g.beds {
+            if let Some(text) = text_of(&mut out, &keep, at) {
+                *text += &format!("@ {} {} {} bed {owner}\n\n", at.0, at.1, at.2);
+            }
         }
-        let path = file.with_file_name("block-state.txt");
-        let tmp = file.with_file_name("block-state.txt.tmp");
-        match std::fs::write(&tmp, &text).and_then(|_| std::fs::rename(&tmp, &path)) {
-            Ok(()) => g.states_written = text,
-            Err(e) => warn!("saving to {} failed: {e}", path.display()),
-        }
-    }
-
-    /// Support values that are not 0 (decoration), in `support.txt` next
-    /// to `blocks.txt`.
-    fn save_support(&self, x: i32, y: i32, z: i32, v: u8) {
-        if let Some(file) = &self.save {
-            append_line(
-                &file.with_file_name("support.txt"),
-                &format!("{x} {y} {z} {v}"),
-            );
-        }
+        out
     }
 
     pub fn names(&self) -> Vec<String> {
@@ -5348,6 +5676,7 @@ impl Hub {
                 gliding: e.gliding,
                 alive: e.life.dead.is_none(),
                 since_damage: e.life.since_damage,
+                suffocating: e.life.breath.suffocating,
             };
             self.recalculate_modifiers(e);
             e.stats
@@ -5453,6 +5782,9 @@ impl Hub {
         let mut theirs = Vec::new();
         let mut falling = Vec::new();
         let mut items = Vec::new();
+        // Only what is sent here counts as known: creatures and
+        // projectiles in view are sent by the next tick, as arrivals.
+        let mut sent = Vec::new();
         for n in &in_sight {
             if let Some(o) = g.players.get(n) {
                 theirs.extend(self.player_spawn(o, *n));
@@ -5460,12 +5792,15 @@ impl Hub {
                 falling.push(falling_entity(*n, f));
             } else if let Some(d) = g.items.get(n) {
                 items.push(item_entity(*n, &d.stack(), d.pos));
+            } else {
+                continue;
             }
+            sent.push(*n);
         }
         theirs.extend(falling);
         theirs.extend(items);
         if let Some(e) = g.players.get_mut(&id) {
-            e.tracked.extend(in_sight);
+            e.tracked.extend(sent);
         }
         if !theirs.is_empty() {
             let p = packet(
@@ -5880,7 +6215,6 @@ impl Hub {
             hub.connect(g, ground, p.pos, true, out);
             if no_physics || b.deco_when_placed {
                 g.support.insert(p.pos, crate::support::DECO);
-                hub.save_support(x, y, z, crate::support::DECO);
             }
         }
     }
@@ -5930,12 +6264,12 @@ impl Hub {
         cy: i32,
         cz: i32,
     ) -> Vec<(usize, usize, usize, i32, i32, i32)> {
-        let g = self.inner.lock().unwrap();
+        let mut g = self.inner.lock().unwrap();
+        self.ensure_column(&mut g, (cx, cz));
+        // The column's x range of the changes, then its y and z.
         g.placed
-            .iter()
-            .filter(|((x, y, z), _)| {
-                x.div_euclid(32) == cx && y.div_euclid(32) == cy && z.div_euclid(32) == cz
-            })
+            .range((cx * 32, i32::MIN, i32::MIN)..(cx * 32 + 32, i32::MIN, i32::MIN))
+            .filter(|((_, y, z), _)| y.div_euclid(32) == cy && z.div_euclid(32) == cz)
             .map(|(&(x, y, z), &b)| {
                 (
                     x.rem_euclid(32) as usize,
@@ -5949,9 +6283,11 @@ impl Hub {
             .collect()
     }
 
-    /// A block changed since start, if any.
+    /// A block players changed, if any.
     pub fn block_at(&self, x: i32, y: i32, z: i32) -> Option<i32> {
-        self.inner.lock().unwrap().placed.get(&(x, y, z)).copied()
+        let mut g = self.inner.lock().unwrap();
+        self.ensure_column(&mut g, (x.div_euclid(32), z.div_euclid(32)));
+        g.placed.get(&(x, y, z)).copied()
     }
 
     /// Moves a player (a `ClientTeleport` with a new id).
@@ -6001,6 +6337,9 @@ impl Hub {
             match hit {
                 Some((crate::pages::Active::Warps, data)) => self.tp.page_event(self, id, &data),
                 Some((crate::pages::Active::Respawn, data)) => self.respawn_page_event(id, &data),
+                Some((crate::pages::Active::Bed { at, replaces }, data)) => {
+                    self.bed_page_event(id, at, replaces, &data)
+                }
                 _ => {}
             }
         }
@@ -6200,7 +6539,14 @@ impl Hub {
             packet(id::SET_GAME_MODE, &proto::SetGameMode { game_mode })?,
         );
         let change = self.gamemodes.on_change(creative);
-        self.inner.lock().unwrap().markers.push((target, creative));
+        {
+            let mut g = self.inner.lock().unwrap();
+            g.markers.push((target, creative));
+            // Breathing is looked at again at once (spec 39).
+            if let Some(e) = g.players.get_mut(&target) {
+                e.life.breath.recheck = true;
+            }
+        }
         // The movement of the world's gameplay configuration now in effect
         // (spec 15).
         let movement = self.gameplay.lock().unwrap().movement(creative);
@@ -7700,6 +8046,19 @@ mod save_tests {
     use super::*;
 
     #[test]
+    fn faces_turn_with_the_block() {
+        let f = proto::BlockFace;
+        // A quarter turn of yaw takes north to west (counter-clockwise
+        // from above), up stays up; a static face does not turn.
+        assert_eq!(turn_face(f(3), 1, 0), f(6));
+        assert_eq!(turn_face(f(1), 1, 0), f(1));
+        assert_eq!(turn_face(f(3), 0, 0), f(3));
+        assert_eq!(turn_face(f(0), 2, 1), f(0));
+        // A half turn of yaw: east to west.
+        assert_eq!(turn_face(f(5), 2, 0), f(6));
+    }
+
+    #[test]
     fn changes_survive_a_restart() {
         let dir = std::env::temp_dir().join(format!("aerie-world-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
@@ -7711,6 +8070,7 @@ mod save_tests {
         hub.set_block(1, 2, 3, 7).unwrap();
         hub.set_block(4, 5, 6, 7).unwrap();
         hub.set_block(4, 5, 6, 0).unwrap();
+        hub.save_all();
         let again = Hub::with_names(blocks, names)
             .with_world(dir.clone())
             .unwrap();
@@ -7720,20 +8080,28 @@ mod save_tests {
     }
 }
 
-fn append_line(file: &std::path::Path, line: &str) {
-    use std::io::Write;
-    let r = std::fs::OpenOptions::new()
-        .create(true)
-        .append(true)
-        .open(file)
-        .and_then(|mut f| writeln!(f, "{line}"));
-    if let Err(e) = r {
-        warn!("saving to {} failed: {e}", file.display());
-    }
-}
-
 /// The ground under the changes, as the hub keeps it.
 type Ground = Option<(Vec<i32>, Option<crate::terrain::Generator>)>;
+
+/// A block face turned by a block's yaw and pitch (quarter turns).
+fn turn_face(face: proto::BlockFace, yaw: i32, pitch: i32) -> proto::BlockFace {
+    // Up, down, north, south, east, west, as the protocol numbers them.
+    const DIRS: [[i32; 3]; 6] = [
+        [0, 1, 0],
+        [0, -1, 0],
+        [0, 0, -1],
+        [0, 0, 1],
+        [1, 0, 0],
+        [-1, 0, 0],
+    ];
+    let Some(&d) = usize::try_from(face.0 - 1).ok().and_then(|i| DIRS.get(i)) else {
+        return face;
+    };
+    let t = crate::support::rotate(d, yaw, pitch, 0);
+    DIRS.iter()
+        .position(|&x| x == t)
+        .map_or(face, |i| proto::BlockFace((i + 1) as _))
+}
 
 fn ground_block(ground: &Ground, x: i32, y: i32, z: i32) -> i32 {
     match ground {
@@ -7936,7 +8304,7 @@ impl crate::chains::Host for ChainHost<'_> {
         pos: Pos,
         ctx: &crate::chains::Ctx,
         harvest: bool,
-        _soft_only: bool,
+        soft_only: bool,
         tool: Option<&str>,
         match_tool: bool,
     ) -> bool {
@@ -7955,6 +8323,16 @@ impl crate::chains::Host for ChainHost<'_> {
                 .hub
                 .harvest(self.g, self.ground, self.out, self.pid, pos);
         }
+        // "Soft only": a block that is not soft takes nothing, and the
+        // step does not fail.
+        if soft_only
+            && self
+                .block(pos)
+                .and_then(|b| self.hub.rules.block(b))
+                .is_none_or(|b| b.soft_drop.is_none())
+        {
+            return true;
+        }
         self.hub.hit_in(
             self.g,
             self.ground,
@@ -7972,13 +8350,81 @@ impl crate::chains::Host for ChainHost<'_> {
             .use_door(self.g, self.ground, self.out, self.pid, pos, horizontal)
     }
 
+    fn change_state(&mut self, pos: Pos, changes: &[(String, String)], placement: bool) -> bool {
+        if placement && !self.hub.gameplay.lock().unwrap().rules().placement {
+            return false;
+        }
+        self.hub
+            .change_state(self.g, self.ground, self.out, pos, changes)
+    }
+
+    fn change_block(
+        &mut self,
+        pos: Pos,
+        changes: &HashMap<i32, i32>,
+        sound: i32,
+    ) -> Option<(i32, proto::BlockRotation)> {
+        let (id, rot) =
+            self.hub
+                .change_block(self.g, self.ground, self.out, self.pid, pos, changes, sound)?;
+        Some((
+            id,
+            proto::BlockRotation {
+                rotation_yaw: proto::Rotation((rot % 4) as _),
+                rotation_pitch: proto::Rotation((rot / 4 % 4) as _),
+                rotation_roll: proto::Rotation((rot / 16 % 4) as _),
+            },
+        ))
+    }
+
+    fn block_matches(
+        &self,
+        pos: Pos,
+        matchers: &[proto::BlockMatcher],
+        face: proto::BlockFace,
+    ) -> bool {
+        self.hub
+            .block_matches(self.g, self.ground, pos, matchers, face)
+    }
+
+    fn harvest_crop(&mut self, pos: Pos) -> bool {
+        self.hub
+            .harvest_crop(self.g, self.ground, self.out, self.pid, pos)
+    }
+
+    fn held_broken(&self, ctx: &crate::chains::Ctx) -> bool {
+        self.player()
+            .and_then(|e| e.inv.get(ctx.section, ctx.slot))
+            .is_some_and(|s| s.broken())
+    }
+
     fn damage_entity(&mut self, damage: &serde_json::Value, ctx: &crate::chains::Ctx) -> usize {
         self.hub.melee(self.g, self.pid, damage, ctx, self.out)
+    }
+
+    fn farm(&mut self, farm: &crate::chains::Farm, ctx: &crate::chains::Ctx) -> bool {
+        use crate::chains::Farm;
+        let Some(at) = ctx.target_block else {
+            return false;
+        };
+        match farm {
+            Farm::Fertilize => self.hub.fertilize(self.g, self.ground, at),
+            Farm::Water(secs) => self.hub.water(self.g, self.ground, at, *secs),
+        }
     }
 
     fn other(&mut self, ty: &str, ctx: &crate::chains::Ctx) -> bool {
         if ty == "LearnRecipe" {
             return self.learn_recipe(ctx);
+        }
+        // Beds (spec 39): naming one as a respawn point, and only its
+        // owner may break a claimed one.
+        if let Some(at) = ctx.target_block {
+            match ty {
+                "Bed" => self.hub.use_bed(self.g, self.pid, at, &mut self.out.to),
+                "CanBreakRespawnPoint" => return self.hub.may_break_bed(self.g, self.pid, at),
+                _ => {}
+            }
         }
         // A block's own interaction that opens something: benches.
         if ty.starts_with("Open")
@@ -8175,10 +8621,12 @@ impl crate::chains::Host for ChainHost<'_> {
     }
 
     fn move_item(&mut self, m: &crate::chains::Move) {
-        self.hub
+        let throws = self
+            .hub
             .inventory_move_in(self.g, self.pid, |inv, items, _, _| {
                 inv.move_to_slot(items, m.from, m.quantity, m.to);
             });
+        self.out.throws.extend(throws);
         if let Some(e) = self.g.players.get(&self.pid)
             && let Ok(p) = packet(id::UPDATE_PLAYER_INVENTORY, &e.inv.packet())
         {
@@ -8444,6 +8892,7 @@ impl Hub {
         how: How,
         out: &mut Outgoing,
     ) -> Option<(i32, i32)> {
+        self.ensure_column(g, (x.div_euclid(32), z.div_euclid(32)));
         let old_filler = g.filler_at((x, y, z));
         let (old, old_rot) = self.set_cell(g, ground, (x, y, z), id, rot, 0, how, out)?;
         // A processing bench replaced by anything but one of its own
@@ -8467,6 +8916,11 @@ impl Hub {
             if item(id).is_none() || item(id) != item(old) {
                 self.drop_bench(g, (x, y, z), out);
             }
+        }
+        // A claimed bed replaced by another block: its owner loses the
+        // point (spec 39).
+        if id != old && g.beds.contains_key(&(x, y, z)) {
+            self.bed_gone(g, (x, y, z));
         }
         // A container replaced by anything but one of its own states
         // drops what it held (spec 21).
@@ -8509,6 +8963,18 @@ impl Hub {
                     && prev != 0
                 {
                     self.remove_parts(g, ground, at, prev, prev_rot, prev_filler, how, out);
+                }
+                // A block whose cell becomes a part of this one goes with
+                // what it held (two small chests joined into a large one,
+                // spec 21).
+                if g.containers.contains_key(&at) {
+                    self.drop_container(g, ground, at, out);
+                }
+                if g.processing.contains_key(&at) {
+                    self.drop_processing(g, ground, at, out);
+                }
+                if g.benches.contains_key(&at) {
+                    self.drop_bench(g, at, out);
                 }
             }
         }
@@ -8569,6 +9035,7 @@ impl Hub {
         if !(0..crate::support::WORLD_HEIGHT).contains(&y) {
             return None;
         }
+        self.ensure_column(g, (x.div_euclid(32), z.div_euclid(32)));
         let (old, old_rot) = View {
             g,
             ground,
@@ -8656,7 +9123,9 @@ impl Hub {
         if how.physics && filler == 0 {
             self.mark_area(g, x, y, z, id, rot);
         }
-        self.save_change(x, y, z, id, rot, filler);
+        if filler == 0 {
+            self.living_set(g, (x, y, z), old, id);
+        }
         Some((old, old_rot))
     }
 
@@ -8718,7 +9187,7 @@ impl Hub {
         self.world_step(|hub, g, ground, out| {
             hub.time_step(g, dt, out);
             hub.worn_armor_step(g);
-            hub.send_player_updates(g, out);
+            hub.send_player_updates(g, ground, out);
             g.in_tick = true;
             // Effects tick before the chains that may add new ones; their
             // updates go out after.
@@ -8729,6 +9198,7 @@ impl Hub {
             hub.chains_step(g, ground, dt, out);
             hub.npc_chains_step(g, ground, dt, out);
             hub.hurt_step(g, dt, out);
+            hub.environment_step(g, ground, dt, out);
             hub.effects_updates(g);
             let todo = std::mem::take(&mut g.ticking);
             // The marked cells that hold a fluid flow (spec 45); support
@@ -8740,6 +9210,8 @@ impl Hub {
             // Before the flush: a bench's new block state goes out with
             // this tick's block changes, ahead of its window.
             hub.processing_step(g, ground, dt, out);
+            // Random block ticks, crops and soil (spec 50).
+            hub.living_step(g, ground, out);
             hub.falling_step(g, ground, dt, out);
             // The queues too: a bench's block state they change goes out
             // with the tick's block changes.
@@ -8750,13 +9222,15 @@ impl Hub {
             hub.nameplate_step(g);
             hub.movement_step(g);
             hub.items_step(g, ground, dt, out);
-            hub.send_player_updates(g, out);
+            hub.send_player_updates(g, ground, out);
             hub.playerlist_step(g, dt, out);
             g.in_tick = false;
             g.tick += 1;
             if g.tick % 150 == 0 {
-                hub.save_states(g);
-                hub.save_fluids(g, ground);
+                hub.save_players(g);
+                hub.save_columns(g);
+                hub.save_creatures(g, false);
+                hub.save_markers(g);
             }
         });
         self.death_drops();
@@ -8787,6 +9261,7 @@ impl Hub {
             gliding: e.gliding,
             alive: e.life.dead.is_none(),
             since_damage: e.life.since_damage,
+            suffocating: e.life.breath.suffocating,
         };
         let Entry { effects, stats, .. } = e;
         let mut changes = Vec::new();
@@ -9527,7 +10002,9 @@ impl Hub {
             }
             g.flights.insert(fid, f);
         }
+        self.persist_step(g, ground, dt);
         self.spawns_step(g, ground, dt);
+        self.markers_step(g, ground, dt);
         self.npcs_step(g, ground, dt, &mut updates);
         out.to.extend(std::mem::take(&mut g.npc_sends));
         self.npc_stat_updates(g, &mut updates);

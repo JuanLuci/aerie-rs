@@ -1,6 +1,6 @@
 //! Fluids in the world (spec 45): the cells changed from the generated
 //! terrain, the tick's step over the marked cells, what clients are sent,
-//! the `/fluid` command and the `fluids.txt` save. The rules are
+//! the `/fluid` command and the column store's fluids. The rules are
 //! `crate::fluids`.
 
 use std::cell::RefCell;
@@ -55,8 +55,6 @@ pub(super) struct State {
     activated: HashSet<(i32, i32)>,
     /// Marked fluid cells by the tick of their turn.
     due: std::collections::BTreeMap<u64, BTreeSet<(Pos, i32)>>,
-    /// Changed since `fluids.txt` was written.
-    dirty: bool,
 }
 
 fn generator(ground: &Ground) -> Option<&crate::terrain::Generator> {
@@ -129,7 +127,7 @@ impl State {
     }
 
     /// A cell's fluid now.
-    fn at(&self, ground: &Ground, x: i32, y: i32, z: i32) -> (i32, u8) {
+    pub(super) fn at(&self, ground: &Ground, x: i32, y: i32, z: i32) -> (i32, u8) {
         let (sec, i) = section_of(x, y, z);
         if let Some(v) = self.diff.get(&sec).and_then(|d| d.get(&(i as u16))) {
             return *v;
@@ -147,8 +145,45 @@ impl State {
         self.diff.entry(sec).or_default().insert(i as u16, v);
         self.changes.entry(sec).or_default().add(tick, i);
         self.touched.insert(sec);
-        self.dirty = true;
         true
+    }
+}
+
+/// A column's fluids as the chunk store keeps them (spec 49).
+impl State {
+    /// The cells changed from the generated terrain: (section, cell,
+    /// (fluid, level)).
+    pub(super) fn cells(&self) -> impl Iterator<Item = (Pos, u16, (i32, u8))> + '_ {
+        self.diff
+            .iter()
+            .flat_map(|(&sec, d)| d.iter().map(move |(&i, &v)| (sec, i, v)))
+    }
+
+    /// Cells marked for later: waiting for a column, or due at a tick.
+    pub(super) fn marks(&self) -> impl Iterator<Item = (Pos, i32)> + '_ {
+        self.waiting
+            .iter()
+            .chain(self.due.values().flatten())
+            .copied()
+    }
+
+    /// A changed cell read back from the store.
+    pub(super) fn restore(&mut self, sec: Pos, i: u16, v: (i32, u8)) {
+        self.diff.entry(sec).or_default().entry(i).or_insert(v);
+    }
+
+    /// What these columns hold leaves memory (they were written).
+    pub(super) fn forget(&mut self, cols: &HashSet<(i32, i32)>) {
+        let gone = |s: &Pos| cols.contains(&(s.0, s.2));
+        self.diff.retain(|s, _| !gone(s));
+        let touched = &self.touched;
+        self.changes.retain(|s, _| !gone(s) || touched.contains(s));
+        self.waiting.retain(|(s, _)| !gone(s));
+        for due in self.due.values_mut() {
+            due.retain(|(s, _)| !gone(s));
+        }
+        self.due.retain(|_, d| !d.is_empty());
+        self.base.borrow_mut().retain(|s, _| !gone(s));
     }
 }
 
@@ -602,45 +637,10 @@ impl Hub {
         })
     }
 
-    /// `fluids.txt` next to `blocks.txt`: the cells changed from the
-    /// generated terrain (`x y z fluid level`, `Empty 0` for one emptied)
-    /// and the fluid cells marked or waiting (`mark x y z`), written whole
-    /// when it changed.
-    pub(super) fn save_fluids(&self, g: &mut Inner, ground: &Ground) {
-        let Some(file) = &self.save else { return };
-        if !g.fluid.dirty {
-            return;
-        }
-        let book = &self.fluid_book;
-        let mut text = String::new();
-        let mut cells: Vec<(Pos, (i32, u8))> = g
-            .fluid
-            .diff
-            .iter()
-            .flat_map(|(&sec, d)| d.iter().map(move |(&i, &v)| (block_of(sec, i as i32), v)))
-            .collect();
-        cells.sort();
-        for ((x, y, z), (f, l)) in cells {
-            let key = book.kind(f).map_or("Empty", |k| k.key.as_str());
-            text += &format!("{x} {y} {z} {key} {l}\n");
-        }
-        let mut marks: BTreeSet<(Pos, i32)> = g.ticking.union(&g.fluid.waiting).copied().collect();
-        marks.extend(g.fluid.due.values().flatten().copied());
-        for (sec, i) in marks {
-            let (x, y, z) = block_of(sec, i);
-            if g.fluid.at(ground, x, y, z).0 != 0 {
-                text += &format!("mark {x} {y} {z}\n");
-            }
-        }
-        let path = file.with_file_name("fluids.txt");
-        let tmp = file.with_file_name("fluids.txt.tmp");
-        match std::fs::write(&tmp, &text).and_then(|_| std::fs::rename(&tmp, &path)) {
-            Ok(()) => g.fluid.dirty = false,
-            Err(e) => tracing::warn!("saving to {} failed: {e}", path.display()),
-        }
-    }
-
-    /// Reads `fluids.txt` back (see [`Hub::save_fluids`]).
+    /// Reads `fluids.txt`, the fluids of a world saved before the chunk
+    /// store (spec 49): the cells changed from the generated terrain (`x
+    /// y z fluid level`, `Empty 0` for one emptied) and the fluid cells
+    /// marked or waiting (`mark x y z`).
     pub(super) fn load_fluids(&self, g: &mut Inner, dir: &std::path::Path) {
         let Ok(text) = std::fs::read_to_string(dir.join("fluids.txt")) else {
             return;

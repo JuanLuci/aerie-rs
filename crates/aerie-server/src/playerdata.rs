@@ -21,6 +21,8 @@ pub struct PlayerData {
     /// seconds at most.
     pub position: Option<[f64; 3]>,
     pub effects: Vec<SavedEffect>,
+    /// The beds it claimed (spec 39).
+    pub respawn_points: Vec<crate::respawn::Point>,
 }
 
 fn facing(w: &[&str]) -> Option<Facing> {
@@ -28,6 +30,48 @@ fn facing(w: &[&str]) -> Option<Facing> {
         [a, b, c] => Some([a.parse().ok()?, b.parse().ok()?, c.parse().ok()?]),
         _ => None,
     }
+}
+
+/// An effect as a save keeps it, on one line (also used for creatures,
+/// spec 47). Names and icons hold no spaces; the icon is last.
+pub fn effect_text(e: &SavedEffect) -> String {
+    format!(
+        "{} {} {} {} {} {} {} {} {}",
+        e.name,
+        e.initial,
+        e.remaining,
+        e.since_cycle,
+        e.cycled as u8,
+        e.infinite as u8,
+        e.debuff as u8,
+        e.invulnerable as u8,
+        e.icon
+            .as_deref()
+            .map_or("-", |i| if i.is_empty() { "." } else { i }),
+    )
+}
+
+/// The words of `effect_text`.
+pub fn parse_effect(w: &[&str]) -> Option<SavedEffect> {
+    let [name, init, rem, since, cycled, inf, debuff, inv, icon] = w else {
+        return None;
+    };
+    let f = |s: &str| s.parse::<f32>().ok();
+    Some(SavedEffect {
+        name: (*name).to_owned(),
+        initial: f(init)?,
+        remaining: f(rem)?,
+        since_cycle: f(since)?,
+        cycled: *cycled == "1",
+        infinite: *inf == "1",
+        debuff: *debuff == "1",
+        icon: match *icon {
+            "-" => None,
+            "." => Some(String::new()),
+            i => Some(i.to_owned()),
+        },
+        invulnerable: *inv == "1",
+    })
 }
 
 impl PlayerData {
@@ -49,21 +93,11 @@ impl PlayerData {
             t.push_str(&format!("position {x} {y} {z}\n"));
         }
         for e in &self.effects {
-            // Names and icons hold no spaces; the icon is last and optional.
-            t.push_str(&format!(
-                "effect {} {} {} {} {} {} {} {} {}\n",
-                e.name,
-                e.initial,
-                e.remaining,
-                e.since_cycle,
-                e.cycled as u8,
-                e.infinite as u8,
-                e.debuff as u8,
-                e.invulnerable as u8,
-                e.icon
-                    .as_deref()
-                    .map_or("-", |i| if i.is_empty() { "." } else { i }),
-            ));
+            t.push_str(&format!("effect {}\n", effect_text(e)));
+        }
+        for p in &self.respawn_points {
+            t.push_str(&p.line());
+            t.push('\n');
         }
         t
     }
@@ -81,40 +115,8 @@ impl PlayerData {
                         d.position = Some([x, y, z]);
                     }
                 }
-                [
-                    "effect",
-                    name,
-                    init,
-                    rem,
-                    since,
-                    cycled,
-                    inf,
-                    debuff,
-                    inv,
-                    icon,
-                ] => {
-                    let f = |s: &str| s.parse::<f32>().ok();
-                    let (Some(initial), Some(remaining), Some(since_cycle)) =
-                        (f(init), f(rem), f(since))
-                    else {
-                        continue;
-                    };
-                    d.effects.push(SavedEffect {
-                        name: (*name).to_owned(),
-                        initial,
-                        remaining,
-                        since_cycle,
-                        cycled: *cycled == "1",
-                        infinite: *inf == "1",
-                        debuff: *debuff == "1",
-                        icon: match *icon {
-                            "-" => None,
-                            "." => Some(String::new()),
-                            i => Some(i.to_owned()),
-                        },
-                        invulnerable: *inv == "1",
-                    });
-                }
+                ["effect", rest @ ..] => d.effects.extend(parse_effect(rest)),
+                ["respawn", ..] => d.respawn_points.extend(crate::respawn::Point::parse(l)),
                 _ => {}
             }
         }
@@ -157,6 +159,12 @@ mod tests {
                     invulnerable: true,
                 },
             ],
+            respawn_points: vec![crate::respawn::Point {
+                block: [-8000, 121, 8000],
+                at: [-7999.5, 121.15000000596046, 8000.975000023842],
+                name: "Bed by the sea".into(),
+                yaw: 0.0,
+            }],
         };
         assert_eq!(PlayerData::parse(&d.text()), d);
     }

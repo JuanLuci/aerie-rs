@@ -3,6 +3,7 @@
 //! drop and `Gathering.UseDefaultDropWhenPlaced`; and every drop list.
 //!
 //! Falling blocks (spec 24) add `F key impact dropItems collision`.
+//! Crops that grow again after a harvest (spec 22) add `HV key state sound`.
 //! Connected block templates (spec 23) add `CT template <json>` (the
 //! template's shapes in the order the official server walks them),
 //! `CB key owner template <json>` (a block's shape → blocks map; `owner`
@@ -254,6 +255,34 @@ pub fn table(ctx: &Ctx) -> Result<String> {
             if sound > 0 {
                 out += &format!("S {k} {state} {sound}\n");
             }
+        }
+        // The block's own interaction sound, which its states without one
+        // of their own keep: `S key default sound`.
+        if a.obj("State").is_some() {
+            let sound =
+                super::sound_events::index(ctx, a.str_at("InteractionSoundEventId").as_deref())?;
+            if sound > 0 {
+                out += &format!("S {k} default {sound}\n");
+            }
+        }
+        // A crop that grows again once harvested: the interaction state
+        // the first stage after a harvest sets, and that stage's sound:
+        // `HV key state sound`.
+        if let Some(f) = a.obj("Farming")
+            && let Some(stages) = f.obj("Stages")
+            && let Some(after) = f.str_at("StageSetAfterHarvest")
+            && f.str_at("StartingStageSet")
+                .is_some_and(|s| stages.get(s.as_str()).is_some())
+            && let Some(first) = stages
+                .get(after.as_str())
+                .and_then(Value::as_array)
+                .and_then(|l| l.first())
+            && first.str_at("Type").as_deref() == Some("BlockState")
+            && let Some(state) = first.str_at("State")
+            && !state.contains(char::is_whitespace)
+        {
+            let sound = super::sound_events::index(ctx, first.str_at("SoundEventId").as_deref())?;
+            out += &format!("HV {k} {state} {sound}\n");
         }
         // A block that holds items: `K key capacity stayOpenWhenEmpty
         // openSound closeSound` (the sounds of its window states).

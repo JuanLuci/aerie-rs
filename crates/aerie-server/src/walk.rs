@@ -1170,39 +1170,7 @@ impl Walk {
 
     /// Material (solid?) and fluid where a point is.
     fn material_at(&self, w: &dyn Env, x: f64, y: f64, z: f64) -> (bool, i32) {
-        let (bx, by, bz) = (x.floor() as i32, y.floor() as i32, z.floor() as i32);
-        let Some(c) = w.cell(bx, by, bz) else {
-            return (false, 0);
-        };
-        let mut fluid = c.fluid;
-        if fluid != 0 {
-            let f = w.fluid(fluid);
-            if y - by as f64 > c.level as f64 / f.max_level as f64 {
-                fluid = 0;
-            }
-        }
-        if c.id == 0 {
-            return (false, fluid);
-        }
-        let facts = w.block(c.id);
-        if facts.unknown || !facts.solid {
-            return (false, fluid);
-        }
-        let boxes = w.boxes(c.id, c.rot);
-        let (dx, dy, dz) = if c.filler != 0 {
-            let f = collision::unpack_filler(c.filler);
-            (f[0] as f64, f[1] as f64, f[2] as f64)
-        } else {
-            (0.0, 0.0, 0.0)
-        };
-        let p = [x - bx as f64 + dx, y - by as f64 + dy, z - bz as f64 + dz];
-        let inside = |b: &Aabb| (0..3).all(|a| p[a] >= b[a] && p[a] <= b[a + 3]);
-        let hit = if boxes.details.len() > 1 {
-            boxes.details.iter().any(inside)
-        } else {
-            inside(&boxes.overall)
-        };
-        (hit, fluid)
+        collision::material_at(w, x, y, z)
     }
 
     fn could_breathe_at(&self, w: &dyn Env, x: f64, y: f64, z: f64) -> bool {

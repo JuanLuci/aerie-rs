@@ -64,6 +64,17 @@ impl Lit {
         self.0.contains(&(cx, cy, cz))
     }
 
+    /// A section whose light is worked out from its blocks.
+    pub fn mark(&mut self, cx: i32, cy: i32, cz: i32) {
+        self.0.insert((cx, cy, cz));
+    }
+
+    /// Columns that left memory (spec 49): marked again when they come
+    /// back.
+    pub fn forget_columns(&mut self, cols: &std::collections::HashSet<(i32, i32)>) {
+        self.0.retain(|&(x, _, z)| !cols.contains(&(x, z)));
+    }
+
     /// A block changed at `(x, y, z)`; the column's highest opaque block
     /// was at `old_top` and is now at `new_top` (`i32::MIN`: none). The
     /// changed section is lit again, and so are the sections between the

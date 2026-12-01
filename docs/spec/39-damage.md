@@ -244,9 +244,51 @@ the killing hit put on is listed, then taken away the same tick).
   distance only grows while the player moves down without being on the
   ground, climbing, flying, gliding or in fluid, and is cleared at a
   landing. The same rule holds for creatures, with their own velocity.
-- **The void**: below height 0, 50 every second; below −32 death at once.
-- **Breathing**: out of air, 10 a second drowning in fluid, 20 suffocating
-  in blocks.
+- **The void** and **breathing**: below, "The world's own harm".
+
+### The world's own harm
+
+Three checks run once a second, together, on one clock of the world's
+(not per entity), in this order:
+
+1. **What each entity breathes.** The point looked at is the eyes: the
+   feet plus the model's eye height. There the server reads two things.
+   The fluid of that cell, unless the point is above the fluid's surface
+   in it (higher in the cell than its level over the fluid's full level;
+   a source block of the generated sea is level 1 of 1, so full). And
+   whether the point is inside a solid block: a block whose material is
+   solid, the point inside its hitbox as turned (inside any of its detail
+   boxes when it has several; edges count as inside); for a filler cell
+   the box of the block it belongs to, measured from that block's origin.
+   An unknown block type, or one that is not solid, is empty. Only when
+   one of the two changed since the last check (or at the first) does the
+   entity's state change: it is *out of air* unless it is invulnerable (a
+   creative player) or nothing solid and no fluid is at its eyes. A
+   change of game mode looks again at once, whatever changed. A dead
+   player is still looked at.
+2. **Out of air.** An entity out of air whose oxygen is at its minimum is
+   hit: 10 of cause `Drowning` when the fluid at its eyes is not none,
+   else 20 of cause `Suffocation`. Both causes inherit from `Environment`
+   (no resistance applies, armor wears, no stamina loss) and have their
+   own death messages (`server.general.deathCause.drowning`,
+   `.suffocation`). The hit has no source: the hurt animation plays (the
+   cause names none, so `Hurt`), no hit indicator or shake.
+3. **The void.** An entity whose feet are below height 0 is hit with 50
+   of cause `OutOfWorld` (`server.general.deathCause.outOfWorld`); below
+   −32 it dies at once instead, without a hit (no hurt animation; health
+   set to 0, as `/kill`), even in creative. A world whose generator and
+   loader stack sections without end has no void.
+
+The oxygen stat itself does the rest by its asset (spec 17): its
+regeneration rules are, every half second while alive, +25 when not out
+of air, −3 when out of air, and +1 % for a creative player. So a player
+under water loses 3 every half second (each sent as an add of −3, the
+last one too, though it stops at 0): 34 of them from 100, about 17 s,
+then 10 health a second; from full health the 10th hit kills. The
+client shows the oxygen bar from the stat. After a respawn the stats are
+reset, but what the player breathes is only looked at again at the next
+check: a player that drowned can lose 3 more (once or twice) at the
+world's spawn before regaining 25.
 
 ### Commands
 
@@ -310,11 +352,65 @@ several stacks is (one straight up at 3.25, several spread on a circle of
 speed 3 from a random angle) from one block above where the creature lay.
 The item entities appear in the next tick's updates.
 
+### Respawn points
+
+Beds (block types whose `Use` interaction is the `Bed` type; their block
+entity carries a respawn-block part with an owner) are respawn points.
+A player using a bed:
+
+- its own bed: it lies down (sleeping is its own system);
+- another player's: it is told `server.customUI.respawnPointClaimed`;
+- a bed nobody owns: a page opens. When the player has points closer
+  than the gameplay configuration's `RadiusLimitRespawnPoint` (500) to the
+  bed, measured across (x and z only), the page that replaces them
+  (`Pages/OverrideNearbyRespawnPointPage.ui`): its label
+  (`server.customUI.overrideNearbyRespawnPoint.label` with
+  `respawnPointCount` and `minDistance`), then per nearby point a button
+  (`Pages/OverrideRespawnPointButton.ui` appended to `#RespawnPointList`),
+  disabled, with its name, its distance across rounded down
+  (`server.customUI.respawnPointDistance`) and an icon angle (degrees:
+  the direction from the bed to it, plus the player's head yaw, plus
+  90); the name box holds `server.customUI.defaultRespawnPointName` with
+  the player's name; `#ConfirmButton` sends `{"@RespawnPointName":
+  "#NameInput.Value"}` and `#CancelButton` `{"Action": "Cancel"}`, both
+  locking the interface. Otherwise, when the player has
+  `MaxRespawnPointsPerPlayer` (3) points already, a page to pick the one
+  to give up. Otherwise `Pages/NameRespawnPointPage.ui`: the name box
+  (the point's name if this bed is already one of the player's, else the
+  default name) and the same bindings on `#SetButton` and `#CancelButton`.
+  A page opened by a `Use` can be dismissed or closed by interacting.
+
+A name sent back is trimmed; empty, it shows `#Error` with
+`server.customUI.needToSetName`; longer than 32,
+`server.customUI.respawnNameTooLong` with `maxLength`. Then, unless
+another player claimed the bed meanwhile (told as above, page closed),
+the replaced points are dropped (their beds lose their owner), the bed
+becomes the player's, and the point is kept: the bed's block, where to
+come back (the bed's hitbox for its rotation: the middle of the box
+across, its height above the block, so a bedroll of height 0.15 puts the
+player at y + 0.15) and a yaw of 0. A name for a bed that already is one
+of the player's points (and not replacing) renames it,
+`server.customUI.updatedRespawnPointName`; else
+`server.customUI.respawnPointSet` with the name. Either way the page
+closes (a `SetPage` for no page). Points are kept per player and per
+world. A claimed bed that is removed takes its point from its owner when
+the owner is in the world. Breaking a bed (its `Primary` interaction
+checks first) fails for anyone but its owner.
+
 ### Respawn
 
 From the death screen's button (the page is first changed to disable the
-button) or `/player respawn`: the player is moved to its respawn point
-(its home or the world's spawn), then death ends: the page closes (a
+button) or `/player respawn`: the player is moved to its respawn point,
+then death ends. Its points are tried nearest first (across, from where it
+died): a point is free when the player's hitbox fits there (no solid
+block overlaps it); else the 24 places around the bed's block (its centre
+at the block's height, one then two blocks out, ring by ring: the near and
+far rows along z first, then the sides along x) are tried in turn. The
+player faces the point's yaw (head and body; pitch and roll 0). A point
+with no room tells `server.general.respawnPointObstructed` with its name;
+with none left, `server.general.allRespawnPointsObstructed`, and the
+world's spawn facing straight ahead. With no points, the world's spawn
+point, facing its way. Then: the page closes (a
 `SetPage` for no page), the voice settings are sent again, every stat is
 reset (each to its maximum or its initial value, sent as resets), effects
 are cleared, chains end, the 3 s spawn protection starts again, and a
@@ -354,6 +450,17 @@ player who still carries a broken item is told
   enhancements) and `X weapon`; the stats table `E` lines (camera effects'
   shakes) and `T` lines (the reticle events' tag indexes).
 
+- `world/environment.rs`: the world's own harm (breathing, drowning,
+  suffocation, the void) once a second, and what is at a point (the
+  blocks as they are, the generated terrain's fluids: the one place that
+  reads fluids, `fluid_cell`). `damage::Breath` keeps what a player
+  breathes; the oxygen regeneration reads it as its `Suffocating`
+  condition.
+- `world/beds.rs` and `respawn.rs`: beds as respawn points, their pages,
+  where a respawn goes; the points are kept in the player's data file
+  (`respawn` lines), claimed beds with their column's block state in the chunk store
+  (`bed` entries, spec 49); a respawn reads the beds' columns in first.
+
 ## Not done yet
 
 - A guard broken by stamina running out (the stamina stat's minimum
@@ -363,13 +470,16 @@ player who still carries a broken item is told
   attributes; the forks of the blocks a player's swing sweeps.
 - `UseFixedKnockback` roles' knockback; armor of creatures wears,
   invisibly, on the official server, not here.
-- The void, drowning, suffocation; creatures' falls.
+- Creatures' breathing (their roles say what they breathe); a creature
+  far below the void takes a hit that kills rather than dying without one.
+- Sleeping in one's own bed, the page that picks which point to give up
+  once a player has three far apart, the respawn markers on the map.
 - A creature's death interaction; the items it picked up (dropped on
   death with `PickupDropOnDeath`); the role's rule on who may hurt it; the
   combat settings that turn damage off.
 - Chains and effects ended by death are not cancelled on the client;
   death markers on the map; hardcore lives and game mode types on death;
-  homes as respawn points.
+  homes set by command.
 - The death screen's page key is Aerie's own.
 - Creatures' stats are sent only when they change, to those who see them.
 
@@ -471,4 +581,31 @@ amounts and directions, and the first height off by 1.2e-7 (the item
 flight, spec 11).
 
 The test at y 120 first went through blocks on the official world, where
-breathing (not done in Aerie) took oxygen: the script falls from y 200.
+breathing took oxygen: the script falls from y 200.
+
+The world's own harm (`tools/diff/environment.txt`, area around x −8000,
+z 8000, a sea 96 deep whose surface is at 114): the probe standing at
+y 100 in it; at y 150 with stone set at its eyes; at y −10 then −40; then
+respawned with `/player respawn`. Same on both (`damage.py`): 34 oxygen
+adds of −3 at half-second steps, then the hurt animation and −10 health
+a second, the 10th hit killing (the drowning death line), the respawn's
+resets, one more −3 and +25; in stone the same −3s, then −20 a second,
+the 5th killing (suffocation); in the void one −50 with its hurt
+animation then the death, and below −32 the death without a hit (health
+set to 0), both with the out-of-world death line. Timings: the first −3
+came 1.5 s later on Aerie in one run (the checks' phase), the drowning
+lasted 16.8 s against 17.1 s, the hits 1.0 s apart on both.
+
+Beds (same script): a `Furniture_Crude_Bed` set on stone, used, the page
+acknowledged and `Home` sent; then a second bed four blocks away, used
+(the replacing page, with `Home` 4 blocks away), `Two` sent; the second bed
+covered with stone; `/kill`, `/player respawn`; then everything around it
+covered and the bed removed, `/kill`, `/player respawn`. Same on both:
+the naming page and its bindings, `respawnPointSet` with each name, the
+replacing page's commands, the respawn beside the covered bed at the
+first place around it (x −0.5, z −0.5 from the block's corner), facing
+yaw 0; after the bed was removed, the world's spawn without any message.
+The first test's respawn on the bed itself: (−7999.5, 121.15000000596046,
+8000.975000023842) on both. Left: using one's own bed (the official
+server lies the player down: sleep state, mount and animation), and
+whether an oxygen tick falls between a respawn and the next check.

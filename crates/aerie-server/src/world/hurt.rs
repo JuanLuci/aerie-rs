@@ -202,9 +202,9 @@ impl Hub {
         self.respawn(id);
     }
 
-    /// A dead player comes back at the world's spawn: its death screen
-    /// closes, its stats are reset, its effects cleared, and it is safe
-    /// from harm for a moment.
+    /// A dead player comes back at its nearest free bed, else at the
+    /// world's spawn: its death screen closes, its stats are reset, its
+    /// effects cleared, and it is safe from harm for a moment.
     fn respawn(&self, id: i32) {
         let dead = self
             .inner
@@ -216,11 +216,8 @@ impl Hub {
         if !dead {
             return;
         }
-        crate::teleport::Host::move_to(
-            self,
-            id,
-            &crate::teleport::Move::facing(crate::teleport::SPAWN, crate::teleport::SPAWN_HEAD),
-        );
+        let to = self.respawn_move(id);
+        crate::teleport::Host::move_to(self, id, &to);
         self.close_page(id);
         let broken = {
             let mut g = self.inner.lock().unwrap();
@@ -393,6 +390,14 @@ impl Hub {
             Vec::new()
         };
         let at = e.position.as_ref().map(|p| [p.x, p.y + 1.0, p.z]);
+        if let Source::Entity(a) = d.source
+            && let Some(p) = e.position.as_ref()
+        {
+            g.npc_kills.push((a, pid, [p.x, p.y, p.z]));
+        }
+        let Some(e) = g.players.get_mut(&pid) else {
+            return;
+        };
         let states = e.movement.clone();
         let name = e.name.clone();
         let cause = book.cause(&d.cause);
@@ -531,7 +536,18 @@ impl Hub {
         if let Some(e) = g.players.get(&id) {
             return Some(Msg::raw(&e.name));
         }
-        g.npcs.get(&id).map(|c| Msg::raw(&c.role.key))
+        // A creature by its role's name key, else its role.
+        g.npcs.get(&id).map(|c| {
+            self.npc_book
+                .brain(&c.role.key)
+                .and_then(|t| {
+                    t.get("NameTranslationKey")
+                        .and_then(serde_json::Value::as_str)
+                        .filter(|k| !k.is_empty())
+                        .map(Msg::key)
+                })
+                .unwrap_or_else(|| Msg::raw(&c.role.key))
+        })
     }
 
     /// A hit on a creature: its health, the hurt animation, what its
@@ -570,6 +586,7 @@ impl Hub {
             amount,
             tick,
         });
+        c.since_damage = Some(0.0);
         if let Some(ai) = c.ai.as_mut() {
             ai.brain
                 .suffer(&d.cause, seen_attacker, amount as f64, false);
@@ -590,6 +607,10 @@ impl Hub {
                 c.stats
                     .set(&self.stat_types, h, 0.0, crate::stats::Predictable::None);
                 c.corpse = Some(c.role.corpse);
+                let at = c.position;
+                if let Source::Entity(a) = d.source {
+                    g.npc_kills.push((a, nid, at));
+                }
             }
             // Played once the tick's chains ran.
             let ids = damage::animation_ids(&cause.death_animation, "Death", &states);
@@ -1261,9 +1282,36 @@ mod tests {
             frozen: true,
             ai: None,
             last_damage: None,
+            since_damage: None,
             corpse: None,
             effects: Default::default(),
+            hands: Default::default(),
         }
+    }
+
+    #[test]
+    fn a_creature_in_view_at_join_is_sent_by_the_next_tick() {
+        let hub = Hub::default().with_stats(crate::stats::Types::parse(TABLE));
+        let pig = 5000;
+        hub.inner
+            .lock()
+            .unwrap()
+            .npcs
+            .insert(pig, creature([0.0, 70.0, 0.0]));
+        let (a, mut rx) = hub.join("Ana", uuid::Uuid::from_u128(1));
+        let view = proto::EntityUpdate {
+            network_id: a,
+            removed: None,
+            updates: Some(Vec::new()),
+        };
+        hub.enter_world(a, view).unwrap();
+        // Not sent with the join: not known yet.
+        let known = |hub: &Hub| hub.inner.lock().unwrap().players[&a].tracked.contains(&pig);
+        assert!(!known(&hub));
+        ids(&mut rx);
+        hub.tick();
+        assert!(known(&hub));
+        assert!(ids(&mut rx).contains(&id::ENTITY_UPDATES));
     }
 
     #[test]
@@ -1421,5 +1469,32 @@ mod tests {
         });
         hub.tick();
         assert_eq!(health(&hub, a), 85.0);
+    }
+
+    #[test]
+    fn the_void_hurts_then_kills() {
+        let (hub, a, mut rx) = hub();
+        let go = |y| {
+            let m = proto::ClientMovement {
+                absolute_position: Some(proto::Position { x: 0.0, y, z: 0.0 }),
+                ..Default::default()
+            };
+            hub.movement(a, &packet(id::CLIENT_MOVEMENT, &m).unwrap().1)
+                .unwrap();
+        };
+        let second =
+            || hub.world_step(|hub, g, ground, out| hub.environment_step(g, ground, 1.0, out));
+        go(-10.0);
+        second();
+        assert_eq!(health(&hub, a), 50.0);
+        ids(&mut rx);
+        go(-40.0);
+        second();
+        assert_eq!(health(&hub, a), 0.0);
+        assert!(ids(&mut rx).contains(&KILL_FEED_MESSAGE));
+        // Back at the spawn, out of the void.
+        hub.respawn_command(a, &[]);
+        second();
+        assert_eq!(health(&hub, a), 100.0);
     }
 }

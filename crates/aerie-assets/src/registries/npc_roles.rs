@@ -645,8 +645,15 @@ pub fn build(ctx: &Ctx) -> Result<(String, Vec<u8>)> {
             out += &format!("X playerbox {lo} {hi}\n");
         }
     }
-    // The attack tags creatures read running chains by.
-    for t in ["Attack", "Attack=Melee", "Attack=Ranged", "Attack=Block"] {
+    // The attack tags creatures read running chains by, and the tag of
+    // the step they aim a ranged attack by.
+    for t in [
+        "Attack",
+        "Attack=Melee",
+        "Attack=Ranged",
+        "Attack=Block",
+        "AimingReference",
+    ] {
         if let Some(i) = ctx.tag_known(t) {
             out += &format!("X tag {t} {i}\n");
         }

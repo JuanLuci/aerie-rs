@@ -118,6 +118,9 @@ pub struct Extras {
     /// Per section, the fluid cells left marked after settling (spec 45):
     /// they flow on once the world has the columns around.
     pub ticking: Vec<Vec<u16>>,
+    /// The spawn markers and suppressors the column's prefabs placed
+    /// (spec 46).
+    pub entities: Vec<crate::worldgen::prefabs::Entity>,
 }
 
 type ExtrasMap = Mutex<HashMap<(u64, i32, i32), Arc<Extras>>>;
@@ -410,6 +413,7 @@ fn empty_column() -> Column {
             fluids: none(SECTIONS as usize),
             envs: none(SECTIONS as usize),
             ticking: vec![Vec::new(); SECTIONS as usize],
+            entities: Vec::new(),
         },
     )
 }
@@ -575,6 +579,7 @@ impl Mapper {
                     .collect(),
                 envs,
                 ticking,
+                entities: g.entities.clone(),
             },
         )
     }
@@ -582,11 +587,12 @@ impl Mapper {
 
 /// The version of the kept columns' files: raise it when the generator's
 /// output changes, so worlds make their columns again.
-const STORE_VERSION: u32 = 4;
+const STORE_VERSION: u32 = 5;
 
 /// A column as a file: its tint bytes, then per section its block data,
-/// fluids, environments and fluid cells left marked (u16 indexes), each
-/// with a u32 length; all compressed.
+/// fluids, environments and fluid cells left marked (u16 indexes), then
+/// the spawn markers and suppressors as text lines (`M|S key x y z yaw`),
+/// each with a u32 length; all compressed.
 fn write_column(c: &Column) -> Vec<u8> {
     let mut out = Vec::new();
     let mut put = |b: &[u8]| {
@@ -604,6 +610,16 @@ fn write_column(c: &Column) -> Vec<u8> {
             .collect();
         put(&marks);
     }
+    let mut ents = String::new();
+    for e in &c.1.entities {
+        use crate::worldgen::prefabs::EntityKind;
+        let (t, k) = match &e.kind {
+            EntityKind::Marker(k) => ('M', k),
+            EntityKind::Suppression(k) => ('S', k),
+        };
+        ents += &format!("{t} {k} {} {} {} {}\n", e.pos[0], e.pos[1], e.pos[2], e.yaw);
+    }
+    put(ents.as_bytes());
     zstd::bulk::compress(&out, 3).unwrap_or_default()
 }
 
@@ -631,6 +647,7 @@ fn read_column(bytes: &[u8]) -> Option<Column> {
                 .collect(),
         );
     }
+    let entities = read_entities(&String::from_utf8(take()?).ok()?)?;
     Some((
         data,
         Extras {
@@ -639,8 +656,32 @@ fn read_column(bytes: &[u8]) -> Option<Column> {
             fluids,
             envs,
             ticking,
+            entities,
         },
     ))
+}
+
+/// The entity lines of a column's file (see `write_column`).
+fn read_entities(text: &str) -> Option<Vec<crate::worldgen::prefabs::Entity>> {
+    use crate::worldgen::prefabs::{Entity, EntityKind};
+    let mut out = Vec::new();
+    for l in text.lines() {
+        let w: Vec<&str> = l.split(' ').collect();
+        let [t, k, x, y, z, yaw] = w[..] else {
+            return None;
+        };
+        let kind = match t {
+            "M" => EntityKind::Marker(k.to_owned()),
+            "S" => EntityKind::Suppression(k.to_owned()),
+            _ => return None,
+        };
+        out.push(Entity {
+            kind,
+            pos: [x.parse().ok()?, y.parse().ok()?, z.parse().ok()?],
+            yaw: yaw.parse().ok()?,
+        });
+    }
+    Some(out)
 }
 
 /// Block ids the generator uses (from the BlockTypes registry).
@@ -852,6 +893,24 @@ impl Generator {
             Cached::Encoded(d) => Some(Some(d.clone())),
             _ => None,
         }
+    }
+
+    /// The blocks section (cx, cy, cz) may hold, without decoding it when
+    /// the game's generator made it.
+    pub fn section_palette(&self, cx: i32, cy: i32, cz: i32) -> Vec<i32> {
+        if real().is_some() {
+            let data = match sections().lock().unwrap().get((self.seed, cx, cy, cz)) {
+                Some(Cached::Encoded(d)) => Some(d.clone()),
+                _ => None,
+            };
+            if let Some(p) = data.and_then(|d| crate::chunk::PackedSection::parse(d).ok()) {
+                return p.block_palette().to_vec();
+            }
+        }
+        let mut out: Vec<i32> = self.section(cx, cy, cz).blocks.to_vec();
+        out.sort_unstable();
+        out.dedup();
+        out
     }
 
     /// Section (cx, cy, cz).

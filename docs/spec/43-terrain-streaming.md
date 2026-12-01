@@ -122,7 +122,8 @@ Aerie's) always has all ten, and the probe never saw it.
 
 Sections within 8 sections of the player (or its radius, if smaller) are
 "hot": the server ticks them (block updates, fluids). Farther sections are
-sent but not ticked. This changes no packet. A column stays loaded on the
+sent but not ticked. For terrain this changes no packet; the creatures of
+sections that stay out of it are taken out of the world (spec 47). A column stays loaded on the
 server while some player has it within its radius (at least 2).
 
 ## In Aerie
@@ -163,6 +164,9 @@ for each player 30 times a second and writes what it returns.
   extras leave the terrain cache at once (not only when the cache is full,
   `--terrain-cache`), except the spawn area. The generator reads it back
   from the world's files when someone comes back.
+- The players' changes in such a column are written to the chunk store
+  and leave memory too (spec 49); they are read back before the column's
+  `SetColumn` when someone comes back.
 
 ## Comparing
 

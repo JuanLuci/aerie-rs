@@ -292,8 +292,9 @@ failed) and, after its own logic, jumps to label 0 when it failed.
   unit was used. Later runs: the step takes the client's state.
 - **Break block** (a block type): harvest mode picks the block up when
   gathering is allowed and the block is picked up by interaction; else,
-  when breaking the block is allowed (and, with "soft only", the block is
-  soft): in creative the block breaks, otherwise it takes one hit with the
+  when breaking the block is allowed (else failed) — and, with "soft
+  only", when the block is soft (one that is not takes nothing, and the
+  step does not fail): in creative the block breaks, otherwise it takes one hit with the
   held item (spec 12), over the tool's break shape when it has one. Every
   tick the step's state carries the target position and what the cell
   holds.
@@ -342,6 +343,36 @@ failed) and, after its own logic, jumps to label 0 when it failed.
   Percent costs compare the stat's fill.
 - **Apply effect**, **effect condition**, **clear effect**: spec 19.
 - **Door**: spec 22.
+- **Change state**, **change block**, **block condition**, **harvest
+  crop** (block types): spec 22.
+- **First click** (waits for the client): compiles to itself, the click
+  branch, a jump over the held branch, then the held branch at label 0.
+  A failed client state fails the step and jumps to the held branch (the
+  button was held); any other ends it finished (a click).
+- **Apply force** (waits for the client): the client pushes itself, so
+  the server only follows the outcome. Compiled as three labelled
+  branches (next, ground, collision; an absent ground or collision
+  branch is next again), each with a jump to the end. Its first run is
+  not finished whatever its run time; afterwards the client's state says
+  how the push ended: by its timer (label 0), on the ground (label 1),
+  against an entity (label 2), or still waiting (not finished).
+- **Trigger cooldown**, **reset cooldown** (instant): the cooldown is the
+  one the step names, else the one the chain's first root names (with
+  its time, when above 0, its charge times and its interrupt flag), else
+  one named after the first root's id. A cooldown that already exists
+  gives its time, charges and flag; the step's own time (above 0),
+  charge times and interrupt flag win over those. The cooldown is made if
+  missing, takes that time and those charges (keeping the charges it has,
+  at most the new count), then: trigger takes a charge (when one is left,
+  resetting the recharge timer when it interrupts recharging) and starts
+  the time over; reset starts the time over and refills every charge.
+- **Cooldown condition** (instant): fails while the named cooldown runs
+  (time left, or no charge left); passes when it does not exist.
+- **Increment cooldown** (instant): on the named cooldown (else the
+  current root's cooldown id), when it exists: adds time (kept between 0
+  and its maximum), adds charges (kept between 0 and its count; the
+  recharge timer restarts when asked) and adds recharge time to the
+  charge being refilled (only with several charges). Finished.
 - **Use entity** (instant, waits for the client): the root the target
   entity gives the chain's type is entered; no entity, out of reach or no
   such root: failed.
@@ -352,11 +383,10 @@ parent's when the fork has none; slot 0 when neither has), the target
 entity, the hit location and detail, and the raw target block.
 
 Layouts of the types with a layout of their own, beyond the ones above:
-first click (click, then held at label 0); charging and wielding (a jump
+charging and wielding (a jump
 to the end right after the operation, then one branch per charge time in
 ascending order, then the failed branch at the last label); memories
-condition (the same, by ascending level); apply force (next, ground,
-collision: three labelled branches, each with its jump); movement
+condition (the same, by ascending level); movement
 condition (failed, forward, back, left, right and the four diagonals: nine
 labelled branches); damage entity (failed, next, blocked, then one branch
 per angle and per target in key order, an absent one being the next
@@ -367,8 +397,8 @@ branch again; every branch ends with a jump to the end).
 Every other type keeps its layout and its place in the chain, with a
 stand-in for its logic:
 
-- A **block type** (a door, a bench page, a block condition, changing a
-  block or its state…) checks its target like any block type and ends by
+- A **block type** without logic of its own here (a bench page, placing
+  a fluid, cycling a block group…) checks its target like any block type and ends by
   its run time; when the client's state for the step has already ended
   the step takes that verdict.
 - Any **other type** follows the client: it waits for the client's state
@@ -412,7 +442,11 @@ its type says instead of following the client.
 - Tags are the ones the registry packets carry (roots: with their
   inherited tags).
 - Chaining's "unexpected index" check (the official server only logs it).
-- "Soft only" breaking.
+- A trigger cooldown step that takes an ability's cooldown (abilities
+  are not run): it uses the step's own cooldown.
+- Apply force for an entity without a client (a creature): the push
+  itself, and the ground and collision checks, are not run; such a step
+  ends by its run time on the timer's branch.
 - Each type listed under "Types the server does not run yet".
 
 ## Checked against the official server

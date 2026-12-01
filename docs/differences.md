@@ -42,10 +42,6 @@ server).
 
 ## Fluids (#29, spec 45)
 
-- **missing — grass under fluids.** The official server turns
-  `Soil_Grass` covered by a fluid into `Soil_Dirt` a while later (its
-  random tick, `SpreadTo`); Aerie has no random block ticks yet. Seen in
-  every flow scenario (19 blocks around one water source in 3 s).
 - **missing — buckets and fluid items.** `PlaceFluid` (the `Fluid_*`
   items, a filled bucket) and `RefillContainer` (an empty bucket, mugs,
   watering cans) are not run: fluids are placed with `/fluid` only.
@@ -62,6 +58,29 @@ server).
   does not start a flow on either server (the command marks nothing);
   breaking it by hand marks its area on both, but the probe cannot break
   blocks yet.
+
+## The living world (#29, spec 50)
+
+- **timing — random ticks are random.** Which cell a random tick picks
+  cannot match between two servers; the rate does. 144 grass blocks
+  covered with stone, 300 s: the official server turned 96 into dirt
+  (quartiles 85 / 146 / 235 s), Aerie 97 (73 / 150 / 213 s); the rule
+  gives 98.
+- **value — light for grass and crops.** Aerie takes the sky light as
+  full above a column's highest opaque block and none below, and the
+  block light as none: grass under an overhang or a lamp, and crops lit
+  by lamps, differ.
+- **missing — rain.** No weather yet, so the water growth modifier never
+  sees rain; weather itself (per environment, changing by the hour) is
+  not sent beyond the join's packet.
+- **value — water for crops.** Water placed beside the soil of a
+  growing wheat did not speed it up on the official server (it grew like
+  a dry one: `Stage1` 292 s, `Stage2` 597 s); on Aerie it does from the
+  crop's next check (`Stage2` at 292 s, grown at 576 s). The dry crop
+  matches within 0.2 s.
+- **missing — saplings and spreading plants** (`Prefab` and `Spread`
+  farming stages), coops and capture crates, `ChangeFarmingStage`, areas
+  that stop random ticks.
 
 ## Terrain by view radius (#18)
 
@@ -85,7 +104,9 @@ unloads after arriving are the same on both servers.
   official server skips a player's terrain tick while the client's chunk
   stream cannot take more; Aerie's write waits instead.
 - **missing — hot radius.** The official server ticks only sections within
-  8 of a player; Aerie has no section ticking to limit (no packets change).
+  8 of a player; Aerie freezes the creatures beyond it as the official
+  server does (spec 47) but has no other section ticking to limit (no
+  packets change).
 - **uncompared — LAN and remote rates** (1280 and 360 sections a second):
   the probe only connects over loopback. A radius beyond the server's limit
   was checked on Aerie only (`--max-view-radius 3`): the official test
@@ -101,6 +122,37 @@ unloads after arriving are the same on both servers.
 - **uncompared — breaking a block bigger than one cell that the generator
   placed.** The probe has no step to break blocks.
 
+## Blocks that change when used (#9, spec 22)
+
+- **missing — crops do not grow.** A harvested berry bush (or any crop)
+  goes back to its bare state and stays so: farming stages, their
+  durations, growth modifiers and the regrowth after a harvest are not
+  run. Only a first stage that sets an interaction state is followed after
+  a harvest (block and prefab stages are not).
+- **missing — the change state step's "update block state" setting** is
+  not read (it only matters for blocks with block entities).
+- **timing — a crop's state after a harvest.** The official server
+  changes the cell in a world task run after the step; Aerie changes it
+  at once. Not seen in a comparison (the sound and the block change travel
+  on different streams, so their order is not compared).
+- **uncompared — change block, block condition.** Both run on the server
+  (a hoe tilling soil; a crystal recolouring a lantern), but the probe's
+  secondary step does not aim at a block, so they were not run against
+  the official server.
+
+## Chain step types (#1, spec 18)
+
+- **uncompared — first click, apply force, cooldown steps.** They run on
+  the server as the official server runs them, driven by the client's
+  states (first click, apply force) or by the cooldowns (trigger, reset,
+  condition, increment; a unit test covers trigger and condition), but no
+  probe step makes a client send those states, so they were not compared.
+- **missing — ability cooldowns.** A trigger cooldown step that asks for
+  its ability's cooldown uses its own (abilities are not run).
+- **missing — apply force for creatures.** The push, and the ground and
+  collision checks a creature's own step makes, are not run: the step
+  ends by its run time.
+
 ## Creatures (#24, #27)
 
 - **timing — Wolf_Black backs away 5 ticks later** (official tick 75 after
@@ -114,11 +166,42 @@ unloads after arriving are the same on both servers.
 - **uncompared — the killing blow's push on a dead body**, `SetStat` and
   the Self sensor's `Stat` filter live (unit tested), `PickupDropOnDeath`,
   nested drop lists and drop conditions, creature-on-creature hits.
-- **missing — friendly-fire avoidance, ballistic aiming, aim claiming.**
-- **missing — world-spawned creatures are not saved with their chunk**
-  (spec 42). Aerie removes one once its chunk is outside every player's
-  view radius and places new ones when a player comes back; the official
-  server saves them with the chunk and brings the same ones back.
+- **missing — friendly-fire avoidance and ballistic aiming** of an
+  Attack action whose own instruction aims (`AvoidFriendlyFire`,
+  `BallisticMode`: goblin lobbers and burners, elite skeletons). The
+  skeleton scout, goblin scrapper and trork warrior do not use them (their
+  aiming instruction is not their attack's), and match the official
+  server: in the live comparison (night, probe 7 blocks from a scout, 5
+  from a scrapper and a warrior, spec 46) the alert, the first shot or
+  swing, the damage (13 an arrow, 23 an axe swing, 11–13 a club swing,
+  15–17 the club combo's fourth, overhead swing) and the kill after 8
+  arrows, 7–9 club hits or 5 axe swings are the same; arrows came every
+  1.74 s against 1.76 s on average over one run, 2.02 s against 1.76 s
+  over another (a strafing scout waits longer). Strafing and wandering
+  sides are random on both.
+- **missing — Inventory actions on a player** (`UseTarget` on a player:
+  milking, harvesting, giving) change nothing; a creature's own hotbar and
+  off hand follow them (spec 46). A hotbar drop list entry is not rolled.
+- **missing — the creature sensors and actions not supported yet** that
+  intelligent roles hold in idle states: `Animation`, `AdjustPosition`,
+  `Block`, `BlockType`, `ApplyEntityEffect`, `EntityEffect` filters,
+  `ResetBlockSensors`, `PlaySound`, `Notify`, `MatchLook` body and
+  `Observe` head motions. They never match or run; the combat states do
+  not need them. (`Beacon` to a group is done: without it a goblin with
+  another goblin near stayed in its rally step and never fought.)
+- **value — what an unloaded creature comes back with** (spec 47). The
+  official server writes a section's creatures only when the section was
+  marked for saving (a creature entering, leaving, added or removed), so a
+  creature read back has the health and position of that moment: a cow hit
+  from 103 to 83 came back with 103 after its column was unloaded, and
+  wandering skeletons came back a few blocks off. Aerie writes the latest
+  state (83). A creature only frozen comes back as it was on both.
+- **value — a server stopped without warning** brings back, on Aerie, the
+  creatures of a loaded column as they were when it was last unloaded (or
+  none if it never was); the official server saves sections soon after
+  they change.
+- **missing — `/npc spawn --flock`**, and the time a creature was made and
+  its behaviour's saved parameters, which the official save keeps.
 - **timing — the first world-spawned creatures after a teleport come up
   to 10 seconds later** than on the official server (probe in creative,
   seed 1796049298795, three fresh places): Aerie's hot chunks only take
@@ -126,16 +209,66 @@ unloads after arriving are the same on both servers.
   hot chunks, every environment's segments and expected count (113.14 in
   all) are the same, the counted creatures 109 against 113 after 3
   minutes, and the creatures the probe sees settle at 64 against 65.
-- **value — world-spawned creatures between the hot radius (8 chunks) and
-  the view radius keep thinking**; the official server freezes them with
-  their chunk.
 - **value — the spawn light test** reads only the sky (full above the
   column's highest opaque block) and no block light. No rule that can
   place anything in the build tests light (the night "Void" rules weigh 0
   in every moon phase).
 - **missing — the despawn animation** of a despawned world creature, the
-  rejection counts of `/spawning stats`, spawn markers, spawn beacons,
-  spawn suppression, `/spawning populate`.
+  rejection counts of `/spawning stats`, spawn beacons, spawn suppression
+  of world spawning, `/spawning populate`.
+
+### Spawn markers (spec 48)
+
+Compared at a Feran camp, a sand skeleton ruin and a goblin cave (seed
+1796049298795): marker and creature positions, roles of single-role
+markers, first appearance, game time (one day) and real time (420 s)
+respawn after a kill, and coming back after being put away all match.
+
+- **missing — the marker entities themselves** are not sent: the official
+  server shows creative players a marker model (`NPC_Spawn_Marker`) at
+  each marker and each patrol path point (`NPC_Path_Marker`); Aerie sends
+  neither, and keeps no patrol paths, trigger volumes, encounter managers,
+  beacons or creatures that prefabs carry.
+- **timing — the despawn animation**: a creature with a `Despawn`
+  animation plays it before its marker puts it away (dungeon skeletons go
+  0.8–0.9 s after they are placed when no player is within 40 blocks);
+  Aerie takes it out on the next tick, without the animation.
+- **missing — the line search along the marker's facing
+  (`MaxHorizontalSpawnOffset` above 0) and the range search** (10 markers,
+  test and validation markers): Aerie searches the marker's column only.
+  The preferred heights inside a gap for a flyer or diver are not used
+  either (Aerie places them as world spawning does).
+- **missing — what a marker put away is not saved**: after a restart a
+  marker whose creatures were put away places new ones 35 seconds after it
+  works again (the official server keeps them with the marker). The marker
+  state itself is in `spawn-markers.txt`, not in the chunk store.
+- **missing — manual triggers** (objectives, the trigger interaction),
+  `/spawning markers …`, the world setting that turns markers off, and the
+  objectives that count marker kills.
+- **uncompared — suppression of markers** (only the start camp's
+  suppressor, and goblin portal ones, exist in generated prefabs), the
+  35-second lost-creature timeout, five failed attempts removing a marker,
+  and markers whose check fails.
+
+### Creature aiming (spec 51)
+
+Goblin lobbers compared on both servers (seed 1796049298795, flat plains,
+the probe 10 blocks away): bombs leave at 13–27° on Aerie and 16–23° on
+the official server, peak 0.3–1 block above the start, land 0.6–1 block in
+front of the probe after 0.9–1.2 s on both.
+
+- **missing — leading a moving target** (`Deflection`): the aim solves
+  for a still target. Almost no game role leads (the dungeon spectator
+  goblin does).
+- **uncompared — holding fire live**: with a ring of frozen goblins around
+  the probe, Aerie's lobber kept aiming and held fire for 40 s (5 throws
+  before the ring, none after). The official runs were not clean (lobbers
+  left from earlier runs, the probe killed by explosions, lobbers that
+  never noticed the probe); in one, official lobbers threw 6 bombs after
+  the ring was complete. The ring boxes may have been lower on the
+  official server (the line from eye to eye passes near their tops).
+- **missing — explosions** (spec 44): a lobber's bomb does not hurt on
+  Aerie, so the probe lives through what kills it on the official server.
 
 ## Combat and damage (#26)
 
@@ -167,17 +300,37 @@ unloads after arriving are the same on both servers.
   floating), piercing, spectral and ground-following projectiles,
   directional hit boxes, impact modifiers, the older kind's explosions,
   and a config's projectile-spawn root (spec 44).
-- **missing — ballistic aiming** of ranged creatures. Creature launches
-  work through the same steps (a creature's chain launches from its eyes
-  along its look), but intelligent roles (skeleton scouts, goblins) do not
-  reach their attack in Aerie yet, so creature shots are uncompared: on the
-  official server a skeleton scout shot an arrow at the probe every 4 s.
+- **missing — ballistic aiming** of ranged creatures whose attack aims
+  (see Creatures). A skeleton scout's arrows spawn 2.47 blocks in front of
+  it at the same height on both servers and kill the probe in 8 hits.
 - **uncompared — the end of a miss chain** (the arrow's removal 5 s after
   it lands): neither server removed it within the probe's 7 s, the probe's
   miss chain is still running then.
 - **uncompared — player against player, multi-target hits, attacker
   armor enhancements, charged sword branches, a shield in the utility
   slot, attacks from behind** (the angle rule is unit tested).
+
+## Breathing, the void and beds (#25)
+
+- **timing — an oxygen tick between a respawn and the next breathing
+  check.** What a player breathes is looked at once a second on a world
+  clock; a player respawned after drowning or suffocating may lose 3
+  oxygen (once or twice) before that check on either server, depending on
+  the clocks' phase. Seen on both, not always in the same run.
+- **timing — the first oxygen tick under water** came 1.5 s later on
+  Aerie in one run (the checks' phase); each later step lines up.
+- **missing — sleeping**: using one's own bed lies the player down on the
+  official server (sleep state, mount, animation); Aerie does nothing.
+- **missing — the page that picks which respawn point to give up** once a
+  player has three far apart (more than 500 blocks), and respawn markers
+  on the world map.
+- **missing — creatures' breathing** (their roles say what they breathe);
+  a creature below −32 takes a killing hit instead of dying without one.
+- **value — the bed pages' key** is Aerie's own, like the death screen's
+  (`damage.py` leaves keys out).
+- **uncompared — breathing in a fluid that is not full** (flowing water's
+  lower levels), and a bed's point when another player claimed the bed
+  meanwhile.
 
 ## Commands (#16)
 
@@ -188,6 +341,34 @@ unloads after arriving are the same on both servers.
   equal fuzzy scores, the order is the official asset map's, which Aerie
   does not reproduce (seen with the probe: `ston`, `plnks` and an empty text
   for items; prefix and contain matches are the same).
+
+## Benches and containers (#10, #11)
+
+- **timing — progress updates of a craft, an upgrade or a processing
+  bench** follow the official rule but the tick lengths differ: 17 against
+  18 upgrade updates for the furnace's 3 s, 19 against 20 for a 2 s craft,
+  values differing in the last digits.
+- **value — containers at the same distance from a bench** are used and
+  listed in Aerie's order (x, then y, then z), not in the official spatial
+  tree's (spec 09). Only matters with two containers at the same distance
+  holding the same material.
+- **missing — loot lists**: containers placed by the world generator with a
+  drop list are not filled (Aerie's prefabs place no container data).
+- **missing — the roles' action that turns health regeneration off** (a
+  few bosses): creatures always regenerate (spec 17).
+- **timing — a creature's first health regeneration** came 448 ticks after
+  the hit on Aerie, 461 on the official server (sheep hit once; both are
+  the first 0.5 s check past 15 s, the checks fall elsewhere in the half
+  second).
+- **value — items dropped by a removed chest are picked up later on Aerie**:
+  the official server picked one of three stacks up 14 ticks after the drop
+  with the probe 2 blocks away; Aerie had picked none up 3 s later (item
+  pickup, spec 11).
+- **uncompared — two small chests joined into a large one** (spec 21): the
+  probe cannot place blocks the way a player does.
+- **uncompared — a processing bench upgraded with materials from a
+  container** (the crafting benches' path, compared at the workbench and
+  farming bench).
 
 ## Items
 

@@ -86,6 +86,10 @@ dependencies = [
 ]
 
 [[package]]
+name = "aerie-game"
+version = "0.0.0"
+
+[[package]]
 name = "aerie-protocol"
 version = "0.0.0"
 dependencies = [
@@ -104,6 +108,7 @@ dependencies = [
  "aerie-auth",
  "aerie-protocol",
  "anyhow",
+ "crc32fast",
  "memory-stats",
  "quinn",
  "rand 0.8.8",
