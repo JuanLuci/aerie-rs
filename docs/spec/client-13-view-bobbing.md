@@ -19,6 +19,38 @@ Each noise (`NoiseConfig`) has a `seed`, a `type` (sin, cos, random and
 so on), a `frequency`, an `amplitude` and a clamp. A channel's value at
 time t is the sum of its noises at t.
 
+## How a noise is evaluated
+
+Each `NoiseConfig` becomes a chain, evaluated at time t:
+
+1. **Source**, by `type`:
+   - `Sin`: sin(x); `Cos`: cos(x);
+   - `Random`: an integer hash of (seed, x truncated to an integer),
+     read as a signed 32-bit value × 2⁻³¹, clamped to [-1, 1];
+   - `Perlin_Linear`, `Perlin_Hermite`, `Perlin_Quintic`: 1D gradient
+     noise. With i = floor(x) and f = x − i, take gradients g0 and g1
+     from a table of 32 values (index = hash(seed, i) & 31 and
+     hash(seed, i+1) & 31). With w = fade(f), the value is
+     2 × (w × (f − 1) × g1 + f × g0 × (1 − w)), clamped to [-1, 1]. The
+     fade is f (linear), f²(3 − 2f) (Hermite) or f³(f(6f − 15) + 10)
+     (quintic).
+
+   The hash of (seed, i) is: x = i × 0x653 XOR seed;
+   h = x³ × 0xec4d (32-bit wrapping); result h XOR (h >> 13)
+   (arithmetic shift). The 32 gradients are drawn once per run from an
+   unseeded random generator and spread to exactly [-1, 1], so Perlin
+   bobbing differs slightly from run to run, even in the official client.
+2. **Seed:** the config's `seed`, or, when it is 0, a value derived from
+   the system clock when the shake is built.
+3. **Clamp:** when the clamp is not the default [-1, 1] and min < max,
+   the value is clamped to [min, max]. With `normalize`, it is then
+   mapped back to [-1, 1]: (v − min) × 2 / (max − min) − 1.
+4. **Scale:** the chain is evaluated at x = t × `frequency` and the
+   result multiplied by `amplitude`. A config with zero frequency or
+   zero amplitude contributes nothing.
+
+A channel's value is the sum of its configs.
+
 ## Choosing the profile
 
 Each frame the client maps the player's movement state to a
