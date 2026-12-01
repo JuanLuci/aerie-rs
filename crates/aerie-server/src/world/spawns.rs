@@ -241,12 +241,30 @@ impl Cache {
 /// The world as the search reads it: blocks as they are now (changed ones
 /// first, else the generated terrain), fluids and heights from the
 /// generated terrain.
-struct World<'a> {
+pub(super) struct World<'a> {
     g: &'a Inner,
     gen_: &'a crate::terrain::Generator,
     rules: &'a crate::support::Rules,
     seed: u64,
     cache: RefCell<Cache>,
+}
+
+impl<'a> World<'a> {
+    /// The world as it is now, with nothing read yet.
+    pub(super) fn new(
+        g: &'a Inner,
+        gen_: &'a crate::terrain::Generator,
+        rules: &'a crate::support::Rules,
+        seed: u64,
+    ) -> Self {
+        World {
+            g,
+            gen_,
+            rules,
+            seed,
+            cache: RefCell::new(Cache::default()),
+        }
+    }
 }
 
 /// A cell of a column whose terrain is not in memory: treated as solid,
@@ -1160,9 +1178,47 @@ impl Hub {
         let min_y = model.hitbox.as_ref().map_or(0.0, |h| h.min_y) as f64;
         let first = self.make_npc(g, role, model, at, dir.clone(), dir, false);
         let lc = role_key.to_lowercase();
+        let facts = if size > 1 {
+            self.spawn_facts(s, role_key).unwrap_or_default()
+        } else {
+            sp::Facts::default()
+        };
+        let members = self.flock_around(g, &facts, role_key, first, at, yaw, min_y, size);
+        let chunk = ((at[0].floor() as i32) >> 5, (at[2].floor() as i32) >> 5);
+        for m in members {
+            s.track(&self.spawn_book, env, &lc, 1, moon);
+            s.spread(chunk, env, 1.0);
+            s.tracked.insert(
+                m,
+                Tracked {
+                    env,
+                    role: lc.clone(),
+                    rule,
+                    check: rng.gen_range(1.0..5.0),
+                    chunk,
+                },
+            );
+        }
+    }
+
+    /// The other members of a flock of `size` made around its first
+    /// creature `first` (standing at `at`, its box starting `min_y` below
+    /// its feet), all joined in one flock; the members, the first first.
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn flock_around(
+        &self,
+        g: &mut Inner,
+        facts: &sp::Facts,
+        role_key: &str,
+        first: i32,
+        at: [f64; 3],
+        yaw: f32,
+        min_y: f64,
+        size: i32,
+    ) -> Vec<i32> {
+        let mut rng = rand::thread_rng();
         let mut members = vec![first];
         if size > 1 {
-            let facts = self.spawn_facts(s, role_key).unwrap_or_default();
             let ground_y = ((at[1] + min_y + 1e-6).floor()) as f64;
             for i in 1..size {
                 let member_role = if facts.flock_types.is_empty() {
@@ -1226,21 +1282,7 @@ impl Hub {
                 );
             }
         }
-        let chunk = ((at[0].floor() as i32) >> 5, (at[2].floor() as i32) >> 5);
-        for m in members {
-            s.track(&self.spawn_book, env, &lc, 1, moon);
-            s.spread(chunk, env, 1.0);
-            s.tracked.insert(
-                m,
-                Tracked {
-                    env,
-                    role: lc.clone(),
-                    rule,
-                    check: rng.gen_range(1.0..5.0),
-                    chunk,
-                },
-            );
-        }
+        members
     }
 
     /// A placed creature leaves the world with its chunk (frozen or
@@ -1293,7 +1335,7 @@ impl Hub {
 
     /// Takes a creature out of the world (its flock, then the creature;
     /// viewers are told at the tick's entity updates).
-    fn remove_npc(&self, g: &mut Inner, id: i32) {
+    pub(super) fn remove_npc(&self, g: &mut Inner, id: i32) {
         if let Some(mut c) = g.npcs.remove(&id)
             && let Some(ai) = c.ai.as_mut()
         {

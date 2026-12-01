@@ -25,7 +25,7 @@ const HOT: i32 = 8;
 /// A player keeps at least the columns this close loaded.
 const MIN_LOADED: i32 = 2;
 
-type Section = (i32, i32, i32);
+pub(super) type Section = (i32, i32, i32);
 type Column = (i32, i32);
 
 /// The flock a creature belonged to when it left the world: the flock's
@@ -61,6 +61,8 @@ struct Saved {
     /// The world spawning that placed it: environment, rule and role.
     spawn: Option<(String, String, String)>,
     flock: Option<FlockRef>,
+    /// The spawn marker that placed it (spec 48).
+    marker: Option<super::markers::Id>,
 }
 
 fn floats<const N: usize, T: std::str::FromStr + Copy + Default>(w: &[&str]) -> Option<[T; N]> {
@@ -154,6 +156,9 @@ impl Saved {
         if let Some((env, rule, role)) = &self.spawn {
             let _ = writeln!(t, "spawn {env} {rule} {role}");
         }
+        if let Some((cx, cz, i)) = self.marker {
+            let _ = writeln!(t, "marker {cx} {cz} {i}");
+        }
         if let Some(f) = &self.flock {
             let max = if f.max == usize::MAX {
                 "-".to_owned()
@@ -225,6 +230,11 @@ impl Saved {
                 }
             }
             ["frozen"] => s.frozen = true,
+            ["marker", cx, cz, i] => {
+                if let (Ok(cx), Ok(cz), Ok(i)) = (cx.parse(), cz.parse(), i.parse()) {
+                    s.marker = Some((cx, cz, i));
+                }
+            }
             ["spawn", env, rule, role] => {
                 s.spawn = Some(((*env).to_owned(), (*rule).to_owned(), (*role).to_owned()));
             }
@@ -273,6 +283,7 @@ struct Frozen {
     body: Body,
     spawn: Option<Tracked>,
     flock: Option<FlockRef>,
+    marker: Option<super::markers::Id>,
 }
 
 /// The creatures out of the world and the columns' saved text (in the
@@ -339,7 +350,7 @@ impl Kept {
     }
 }
 
-fn section_of(p: [f64; 3]) -> Section {
+pub(super) fn section_of(p: [f64; 3]) -> Section {
     (
         (p[0].floor() as i32) >> 5,
         (p[1].floor() as i32) >> 5,
@@ -349,11 +360,11 @@ fn section_of(p: [f64; 3]) -> Section {
 
 /// Each player in the world: the section it stands in and its view radius
 /// in sections.
-type Viewers = Vec<(Section, i32)>;
+pub(super) type Viewers = Vec<(Section, i32)>;
 
 /// A section is hot for a player when it is in its view and within `HOT`
 /// sections of it (all three directions).
-fn hot(players: &Viewers, s: Section) -> bool {
+pub(super) fn hot(players: &Viewers, s: Section) -> bool {
     players.iter().any(|&(p, r)| {
         let d = (s.0 - p.0, s.1 - p.1, s.2 - p.2);
         let d2 = d.0 * d.0 + d.1 * d.1 + d.2 * d.2;
@@ -371,7 +382,7 @@ fn seen(players: &Viewers, c: Column) -> bool {
 }
 
 impl Hub {
-    fn viewers(&self, g: &Inner) -> Viewers {
+    pub(super) fn viewers(&self, g: &Inner) -> Viewers {
         g.players
             .values()
             .filter(|e| e.in_world)
@@ -497,6 +508,7 @@ impl Hub {
         };
         let spawn = self.spawn_unload(g, id);
         let flock = c.ai.as_mut().and_then(|ai| Self::flock_unload(g, id, ai));
+        let marker = super::markers::unlink(g, id);
         tracing::debug!("{} frozen with its section", c.role.key);
         g.kept
             .frozen
@@ -506,6 +518,7 @@ impl Hub {
                 body: Body::Live(Box::new(c)),
                 spawn,
                 flock,
+                marker,
             });
     }
 
@@ -528,6 +541,9 @@ impl Hub {
         }
         if let Some(t) = f.spawn {
             self.spawn_load(g, id, t);
+        }
+        if let Some(m) = f.marker {
+            super::markers::link(g, id, m);
         }
     }
 
@@ -609,6 +625,7 @@ impl Hub {
         id: Option<i32>,
         spawn: Option<&Tracked>,
         flock: Option<FlockRef>,
+        marker: Option<super::markers::Id>,
     ) -> Saved {
         let base = self.npc_stats(&c.role);
         let types = &self.stat_types;
@@ -652,6 +669,7 @@ impl Hub {
                 Some((env, rule, t.role.clone()))
             }),
             flock,
+            marker,
         }
     }
 
@@ -721,6 +739,7 @@ impl Hub {
                 })
             });
             let flock = s.flock.clone();
+            let marker = s.marker;
             g.kept
                 .frozen
                 .entry(section_of(s.at))
@@ -729,6 +748,7 @@ impl Hub {
                     body: Body::Saved(Box::new(s)),
                     spawn,
                     flock,
+                    marker,
                 });
         }
         tracing::debug!("column {} {}: {n} creatures read back", c.0, c.1);
@@ -761,7 +781,9 @@ impl Hub {
             let list = g.kept.frozen.remove(&s).unwrap_or_default();
             for f in &list {
                 saved.push(match &f.body {
-                    Body::Live(n) => self.saved(g, n, None, f.spawn.as_ref(), f.flock.clone()),
+                    Body::Live(n) => {
+                        self.saved(g, n, None, f.spawn.as_ref(), f.flock.clone(), f.marker)
+                    }
                     Body::Saved(s) => (**s).clone(),
                 });
             }
@@ -782,7 +804,8 @@ impl Hub {
                     continue;
                 };
                 let spawn = Self::spawn_ref(g, id).cloned();
-                saved.push(self.saved(g, &n, Some(id), spawn.as_ref(), None));
+                let marker = super::markers::marker_of(g, id);
+                saved.push(self.saved(g, &n, Some(id), spawn.as_ref(), None, marker));
                 g.npcs.insert(id, n);
             }
         }
@@ -919,6 +942,7 @@ mod tests {
                 max: usize::MAX,
                 allowed: vec!["Sheep".into(), "Ram".into()],
             }),
+            marker: Some((-250, -250, 3)),
         }
     }
 
@@ -935,6 +959,7 @@ mod tests {
             frozen: false,
             spawn: None,
             flock: None,
+            marker: None,
             picks: Vec::new(),
             ..sheep()
         };

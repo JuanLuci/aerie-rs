@@ -118,6 +118,7 @@ leash -7996.5 200 -7999.5 0 1.5  leash point, pitch, yaw
 frozen                           made with --frozen
 spawn Env_Zone1_Plains Zone1_Plains_Day sheep    environment, rule, role
 flock 27fc210b4dad63a1 1 - Sheep,Ram             key, leads, size limit, roles
+marker 11 47 2                   the spawn marker that placed it (spec 48)
 ```
 
 Lines that would say what a new creature has anyway are left out; numbers

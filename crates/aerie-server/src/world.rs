@@ -23,6 +23,7 @@ mod environment;
 mod fluid;
 mod hit;
 mod hurt;
+mod markers;
 mod npc_chains;
 mod npcs;
 mod persist;
@@ -440,6 +441,8 @@ pub struct Hub {
     projectiles: crate::projectile::Book,
     /// World spawning's rules (spec 42).
     spawn_book: crate::spawning::Book,
+    /// Spawn markers and suppressions (spec 48).
+    marker_book: crate::markers::Book,
     /// Creatures appear around players on their own (`--no-npc-spawning`
     /// and `/spawning disable` turn it off).
     npc_spawning: std::sync::atomic::AtomicBool,
@@ -667,6 +670,8 @@ struct Inner {
     environment_clock: f32,
     /// Beds claimed as respawn points, by block, with their owner (spec 39).
     beds: BTreeMap<Pos, uuid::Uuid>,
+    /// The spawn markers of the chunks read so far (spec 48).
+    spawn_markers: markers::Markers,
     /// Fluids changed from the generated terrain and their changes for
     /// clients (spec 45).
     fluid: fluid::State,
@@ -2392,6 +2397,7 @@ impl Hub {
         self.save_players(&mut g);
         self.save_columns(&mut g);
         self.save_creatures(&mut g, true);
+        self.save_markers(&mut g);
         drop(g);
         // Written now, not by the store's thread: the server is stopping.
         if let Some(store) = &self.store
@@ -5088,6 +5094,10 @@ impl Hub {
         self.save = Some(dir.join("blocks.txt"));
         self.migrate_text_save(&dir)?;
         // Creatures keep their own file for now (spec 47).
+        {
+            let mut g = self.inner.lock().unwrap();
+            self.load_markers(&mut g, &dir);
+        }
         if let Ok(text) = std::fs::read_to_string(dir.join("creatures.txt")) {
             let mut g = self.inner.lock().unwrap();
             g.kept.load(&text);
@@ -8890,6 +8900,7 @@ impl Hub {
                 hub.save_players(g);
                 hub.save_columns(g);
                 hub.save_creatures(g, false);
+                hub.save_markers(g);
             }
         });
         self.death_drops();
@@ -9663,6 +9674,7 @@ impl Hub {
         }
         self.persist_step(g, ground, dt);
         self.spawns_step(g, ground, dt);
+        self.markers_step(g, ground, dt);
         self.npcs_step(g, ground, dt, &mut updates);
         out.to.extend(std::mem::take(&mut g.npc_sends));
         self.npc_stat_updates(g, &mut updates);
