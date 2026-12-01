@@ -31,6 +31,10 @@ pub struct ItemType {
     pub outlines: bool,
     /// `InteractionConfig.UseDistance`, by game mode.
     pub use_distance: Option<Vec<(proto::GameMode, f32)>>,
+    /// Its model and texture (dropped, held), and the model's scale.
+    pub model: Option<String>,
+    pub texture: Option<String>,
+    pub scale: f32,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -123,6 +127,9 @@ impl Items {
                         .interaction_config
                         .as_ref()
                         .and_then(|c| c.use_distance.clone()),
+                    model: it.model.clone(),
+                    texture: it.texture.clone(),
+                    scale: it.scale,
                 },
             );
         }

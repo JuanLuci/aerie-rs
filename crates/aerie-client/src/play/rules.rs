@@ -11,7 +11,7 @@ use aerie_protocol::proto;
 use aerie_protocol::wire::Wire;
 use glam::Vec3;
 
-use super::{Blow, Play, outline};
+use super::{Play, outline};
 use crate::input::Controls;
 use crate::particles::{Incoming, Particles, event};
 use crate::play::items::{HOTBAR, Section as Slots, Stack};

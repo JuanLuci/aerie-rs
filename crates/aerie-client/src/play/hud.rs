@@ -48,6 +48,7 @@ fn black(a: f32) -> Color {
 pub fn draw(p: &mut Play, size: (f32, f32), c: &Controls) -> Vec<UiVertex> {
     let mut ui: Ui<Hit> = Ui::new(size, false);
     ui.set_insets(crate::platform::safe_insets());
+    nameplates(&mut ui, p, size, c);
     if !p.wants_pointer() {
         crosshair(&mut ui);
         if let Some(h) = p.hint.clone() {
@@ -339,6 +340,39 @@ fn page(ui: &mut Ui<Hit>, p: &mut Play, size: (f32, f32), touch: bool) {
         ui.hit(px_rect(ui, b), Hit::Page(i));
     }
     p.page = Some(page);
+}
+
+/// Names over the entities that have one, nearest last (on top).
+fn nameplates(ui: &mut Ui<Hit>, p: &Play, size: (f32, f32), c: &Controls) {
+    use glam::{Mat4, Vec3};
+    let eye = c.eye();
+    let view = Mat4::look_to_rh(eye, crate::gfx::look_dir(c.yaw, c.pitch), Vec3::Y);
+    let aspect = size.0 / size.1.max(1.0);
+    let proj = Mat4::perspective_rh(super::fov_y().to_radians(), aspect, 0.1, 2000.0);
+    let vp = proj * view;
+    let mut list: Vec<&(Vec3, String)> = p
+        .nameplates
+        .iter()
+        .filter(|(at, _)| at.distance(eye) < 32.0)
+        .collect();
+    list.sort_by(|a, b| b.0.distance(eye).total_cmp(&a.0.distance(eye)));
+    let s = ui.scale().max(0.01);
+    for (at, name) in list {
+        let q = vp * at.extend(1.0);
+        if q.w <= 0.05 {
+            continue;
+        }
+        let x = (q.x / q.w * 0.5 + 0.5) * size.0 / s;
+        let y = (0.5 - q.y / q.w * 0.5) * size.1 / s;
+        let st = Style::new(Face::SemiBold, 9.0, white(0.95));
+        let w = ui.measure(st, name);
+        ui.rounded(
+            Rect::new(x - w / 2.0 - 4.0, y - 13.0, w + 8.0, 13.0),
+            2.0,
+            black(0.4),
+        );
+        ui.text(x - w / 2.0, y - 12.0, st, name);
+    }
 }
 
 fn crosshair(ui: &mut Ui<Hit>) {

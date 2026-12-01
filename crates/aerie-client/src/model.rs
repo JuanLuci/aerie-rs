@@ -24,7 +24,7 @@ use glam::{Quat, Vec3};
 use serde_json::Value;
 
 /// Units of a model per block.
-const UNIT: f32 = 32.0;
+pub const UNIT: f32 = 32.0;
 
 /// One flat four-cornered face, in block units around the model's origin.
 #[derive(Clone, Debug)]
@@ -70,11 +70,11 @@ fn frame(face: &str) -> Option<Frame> {
     })
 }
 
-fn num(v: &Value, k: &str) -> f32 {
+pub(crate) fn num(v: &Value, k: &str) -> f32 {
     v.get(k).and_then(Value::as_f64).unwrap_or(0.0) as f32
 }
 
-fn vec3(v: Option<&Value>, default: f32) -> Vec3 {
+pub(crate) fn vec3(v: Option<&Value>, default: f32) -> Vec3 {
     match v {
         Some(v) => Vec3::new(
             v.get("x").and_then(Value::as_f64).unwrap_or(default as f64) as f32,
@@ -176,6 +176,18 @@ fn walk(n: &Value, origin: Vec3, parent: Quat, out: &mut Vec<Quad>, depth: usize
         })
     });
     let rot = (parent * q.normalize()).normalize();
+    let offset = vec3(n.get("shape").and_then(|s| s.get("offset")), 0.0);
+    node_faces(n, at, rot, out);
+    if let Some(children) = n.get("children").and_then(Value::as_array) {
+        let child_origin = at + rot * offset;
+        for c in children {
+            walk(c, child_origin, rot, out, depth + 1);
+        }
+    }
+}
+
+/// The faces of one node's shape, placed at `at` turned by `rot`.
+pub(crate) fn node_faces(n: &Value, at: Vec3, rot: Quat, out: &mut Vec<Quad>) {
     let shape = n.get("shape");
     let offset = vec3(shape.and_then(|s| s.get("offset")), 0.0);
     if let Some(s) = shape {
@@ -237,12 +249,6 @@ fn walk(n: &Value, origin: Vec3, parent: Quat, out: &mut Vec<Quad>, depth: usize
                 }
                 _ => {}
             }
-        }
-    }
-    if let Some(children) = n.get("children").and_then(Value::as_array) {
-        let child_origin = at + rot * offset;
-        for c in children {
-            walk(c, child_origin, rot, out, depth + 1);
         }
     }
 }

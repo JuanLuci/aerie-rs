@@ -71,6 +71,7 @@ pub struct Session {
     pub playing: bool,
     /// The particle effects in the world.
     pub particles: crate::particles::Particles,
+    pub entities: crate::entities::Entities,
 }
 
 impl Session {
@@ -159,6 +160,7 @@ impl Session {
             play,
             playing: cfg.shot.is_none() || !cfg.steps.is_empty(),
             particles: crate::particles::Particles::new(fx_pack),
+            entities: Default::default(),
         })
     }
 
@@ -232,6 +234,7 @@ impl Session {
                 }
                 Event::Clear => {
                     self.world.tints.clear();
+                    self.entities.clear();
                     let gone = self.world.remove_where(|_| true);
                     self.forget(gone);
                 }
@@ -368,7 +371,16 @@ impl Session {
                         .block_event(block, m.particle_type.0 as usize, at, tint);
                 }
                 Event::Fx(m) => self.particles.packet(m),
-                Event::Packet(id, p) => self.play.packet(id, &p),
+                Event::Packet(id, p) => {
+                    if id == 161 {
+                        match <aerie_protocol::proto::EntityUpdates as aerie_protocol::wire::Wire>::decode(&p, 0) {
+                            Ok((m, _)) => self.entities.update(&m),
+                            Err(e) => log::warn!("entity updates ({} bytes): {e}", p.len()),
+                        }
+                    }
+                    self.play.packet(id, &p);
+                    self.entities.own = self.play.network_id();
+                }
                 Event::Joined => self.joined = true,
                 Event::Closed(why) => self.closed = Some(why),
             }
@@ -558,6 +570,7 @@ impl Session {
                 self.particles.block_hit_seen(block, at, tint);
             }
         }
+        self.entities.tick(dt);
         let (world, play) = (&self.world, &self.play);
         let solid = |x, y, z| play.is_solid(world, x, y, z);
         self.particles.update(dt, self.controls.eye(), &solid);
@@ -569,6 +582,23 @@ impl Session {
         if crate::play::hud_hidden() {
             return Vec::new();
         }
+        // Names over the entities near.
+        self.play.nameplates = self
+            .entities
+            .list
+            .iter()
+            .filter(|(id, e)| **id != self.entities.own && e.name.is_some())
+            .map(|(_, e)| {
+                let h = e
+                    .look
+                    .as_ref()
+                    .map_or(1.0, |l| l.eye_height.max(0.5) * l.scale * e.scale);
+                (
+                    e.at + glam::Vec3::Y * (h + 0.6),
+                    e.name.clone().unwrap_or_default(),
+                )
+            })
+            .collect();
         let mut ui = if self.playing {
             self.play.hud(size, &self.controls)
         } else {
@@ -685,6 +715,22 @@ impl Session {
         // The cracks on the blocks being broken.
         let cracks = self.crack_quads();
         r.set_decals(&g.device, &cracks);
+        // Creatures, players, dropped items.
+        let types = &self.play.items.types;
+        let item_look = |id: &str| {
+            let t = types.get(id)?;
+            Some(crate::entities::ItemLook {
+                model: t.model.clone(),
+                texture: t.texture.clone(),
+                scale: t.scale,
+                block: t.block.map(|b| b as u16),
+            })
+        };
+        let (ents, new) = self
+            .entities
+            .quads(&mut self.blocks, self.controls.eye(), &item_look);
+        r.set_entities(&g.device, &ents);
+        self.atlas_changed |= new;
         r.set_outline(&g.device, &self.outline_strips());
         if self.atlas_changed {
             // A crack stage went into the atlas: up again next frame.

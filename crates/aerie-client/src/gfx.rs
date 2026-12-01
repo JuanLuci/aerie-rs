@@ -320,6 +320,8 @@ pub struct Renderer {
     decals: Option<(wgpu::Buffer, wgpu::Buffer, u32)>,
     outline_pipeline: wgpu::RenderPipeline,
     outline: Option<(wgpu::Buffer, wgpu::Buffer, u32)>,
+    /// Creatures, players, dropped items: drawn like cutout terrain.
+    entities: Option<(wgpu::Buffer, wgpu::Buffer, u32)>,
     ui_pipeline: wgpu::RenderPipeline,
     /// The UI atlas: its texture, the group it is bound in and the version
     /// of the pixels that went up.
@@ -771,6 +773,7 @@ impl Renderer {
             decals: None,
             outline_pipeline,
             outline: None,
+            entities: None,
             ui_pipeline,
             ui_tex,
             ui_bind,
@@ -893,6 +896,11 @@ impl Renderer {
     /// This frame's decal quads (four corners each), or none.
     pub fn set_decals(&mut self, device: &wgpu::Device, quads: &[Vertex]) {
         self.decals = quad_buffers(device, quads);
+    }
+
+    /// The entities' faces (four corners each).
+    pub fn set_entities(&mut self, device: &wgpu::Device, quads: &[Vertex]) {
+        self.entities = quad_buffers(device, quads);
     }
 
     /// The outline's strips (four corners each).
@@ -1250,6 +1258,12 @@ impl Renderer {
                     pass.set_vertex_buffer(0, m.vb.slice(..));
                     pass.set_index_buffer(m.ib.slice(..), wgpu::IndexFormat::Uint32);
                     pass.draw_indexed(m.opaque..end, 0, 0..1);
+                }
+                if let Some((vb, ib, n)) = &self.entities {
+                    pass.set_pipeline(&self.cutout_pipeline);
+                    pass.set_vertex_buffer(0, vb.slice(..));
+                    pass.set_index_buffer(ib.slice(..), wgpu::IndexFormat::Uint32);
+                    pass.draw_indexed(0..*n, 0, 0..1);
                 }
                 if let Some((vb, ib, n)) = &self.decals {
                     pass.set_pipeline(&self.decal_pipeline);

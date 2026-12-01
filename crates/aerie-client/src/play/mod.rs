@@ -132,6 +132,8 @@ pub struct Play {
     /// The boxes of the block aimed at, in world coordinates (the outline).
     pub target_boxes: Option<([i32; 3], Vec<[f32; 6]>)>,
     /// What the block aimed at can be used for (shown under the crosshair).
+    /// Names over entities: where (world, the top of the name), what.
+    pub nameplates: Vec<(glam::Vec3, String)>,
     pub hint: Option<String>,
     /// The prompt was tapped (touch): use the block.
     pub use_tapped: bool,
@@ -214,6 +216,7 @@ impl Play {
             predict: predict::Predict::default(),
             target_boxes: None,
             hint: None,
+            nameplates: Vec::new(),
             use_tapped: false,
             actor: Actor::default(),
             icons: icons::Icons::new(pack),
@@ -382,6 +385,11 @@ impl Play {
                 message: Some(text.to_owned()),
             },
         );
+    }
+
+    /// The player's own entity.
+    pub fn network_id(&self) -> i32 {
+        self.network_id
     }
 
     /// A packet of the game (`net::Event::Packet`).

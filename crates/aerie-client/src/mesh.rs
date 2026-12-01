@@ -102,7 +102,7 @@ const MODEL_INSET: f32 = 0.03;
 
 /// The shading of a face by the way it faces: tops full, sides 0.8 (east,
 /// west) and 0.65 (north, south), bottoms half; blended in between.
-fn shade_of(n: Vec3) -> f32 {
+pub(crate) fn shade_of(n: Vec3) -> f32 {
     let up = if n.y > 0.0 { 1.0 } else { 0.5 };
     n.x * n.x * 0.8 + n.z * n.z * 0.65 + n.y * n.y * up
 }

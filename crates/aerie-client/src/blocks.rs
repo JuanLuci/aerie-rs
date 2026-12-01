@@ -122,6 +122,8 @@ pub struct Blocks {
     placed: Vec<Placed>,
     /// Rows of the atlas grid, a bit per taken tile.
     taken: Vec<u64>,
+    /// Pictures made narrower to fit the atlas: their texels' scale.
+    texel_scale: HashMap<String, f32>,
 }
 
 impl Blocks {
@@ -137,6 +139,7 @@ impl Blocks {
             pack,
             placed: Vec::new(),
             taken: Vec::new(),
+            texel_scale: HashMap::new(),
         };
         // Tile (0, 0): the stand-in for a texture that cannot be read.
         b.place(missing_tile());
@@ -230,6 +233,21 @@ impl Blocks {
         spot.unwrap_or([0, 0])
     }
 
+    /// A file of the assets under `Common/`.
+    pub fn read(&self, path: &str) -> Option<Vec<u8>> {
+        self.pack.as_ref()?.read(&format!("Common/{path}")).ok()
+    }
+
+    /// An entity's texture in the atlas: where, how much its texels were
+    /// scaled to fit, and whether it was not there yet (the atlas must be
+    /// built again).
+    pub fn entity_texture(&mut self, path: &str) -> Option<(Spot, f32, bool)> {
+        let new = !self.images.contains_key(path);
+        let spot = self.model_texture(path)?;
+        let scale = self.texel_scale.get(path).copied().unwrap_or(1.0);
+        Some((spot, scale, new))
+    }
+
     /// A model's texture, whole, in as many tiles as it covers.
     fn model_texture(&mut self, path: &str) -> Option<Spot> {
         if let Some(t) = self.images.get(path) {
@@ -239,6 +257,10 @@ impl Blocks {
             // Keep atlas rows within bounds: wider pictures are not used by blocks.
             if px.width() > ATLAS_COLUMNS * TILE {
                 let h = px.height() * ATLAS_COLUMNS * TILE / px.width();
+                self.texel_scale.insert(
+                    path.to_owned(),
+                    (ATLAS_COLUMNS * TILE) as f32 / px.width() as f32,
+                );
                 let px = image::imageops::resize(
                     &px,
                     ATLAS_COLUMNS * TILE,

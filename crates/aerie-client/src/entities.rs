@@ -1,0 +1,582 @@
+//! The entities the server tells the client about (`EntityUpdates`):
+//! creatures, other players, dropped items, falling blocks, projectiles.
+//! Each keeps what its components say; every frame they move smoothly to
+//! where the server last put them, play the animation their movement
+//! asks for, and are turned into quads for the renderer.
+
+use std::collections::HashMap;
+use std::sync::Arc;
+
+use aerie_protocol::proto;
+use glam::{Mat4, Quat, Vec3};
+
+use crate::blocks::{Blocks, TILE};
+use crate::mesh::Vertex;
+use crate::rig::{self, Anim, Rig};
+
+/// Entities farther than this are not drawn.
+pub const DRAW_DISTANCE: f32 = 80.0;
+/// How quickly drawn positions catch up with the server's (per second).
+const FOLLOW: f32 = 14.0;
+/// Seconds a hurt animation plays after a hit.
+const HURT: f32 = 0.35;
+
+/// A model as the server describes it (`Model`).
+#[derive(Clone, Debug, Default)]
+pub struct Look {
+    pub path: String,
+    pub texture: Option<String>,
+    pub scale: f32,
+    /// Animation set name (`Idle`, `Walk`, ...) to its animations' files
+    /// and their speeds.
+    pub sets: HashMap<String, Vec<(String, f32)>>,
+    pub attachments: Vec<(String, Option<String>)>,
+    pub eye_height: f32,
+}
+
+impl Look {
+    fn of(m: &proto::Model) -> Option<Look> {
+        let path = m.path.clone()?;
+        let sets = m
+            .animation_sets
+            .iter()
+            .flatten()
+            .map(|(name, set)| {
+                let list = set
+                    .animations
+                    .iter()
+                    .flatten()
+                    .filter_map(|a| {
+                        Some((a.name.clone()?, if a.speed > 0.0 { a.speed } else { 1.0 }))
+                    })
+                    .collect();
+                (name.clone(), list)
+            })
+            .collect();
+        Some(Look {
+            path,
+            texture: m.texture.clone(),
+            scale: if m.scale > 0.0 { m.scale } else { 1.0 },
+            sets,
+            attachments: m
+                .attachments
+                .iter()
+                .flatten()
+                .filter_map(|a| Some((a.model.clone()?, a.texture.clone())))
+                .collect(),
+            eye_height: m.eye_height,
+        })
+    }
+}
+
+#[derive(Clone, Debug)]
+pub struct Ent {
+    pub look: Option<Look>,
+    /// A dropped item's id.
+    pub item: Option<String>,
+    /// A falling block's type.
+    pub block: Option<u16>,
+    pub scale: f32,
+    pub name: Option<String>,
+    pub states: proto::MovementStates,
+    /// Drawn position (feet), and where the server put it.
+    pub at: Vec3,
+    pub target: Vec3,
+    pub yaw: f32,
+    pub target_yaw: f32,
+    /// Horizontal speed, blocks a second (smoothed).
+    pub speed: f32,
+    /// Seconds since it appeared (animations run on it).
+    pub clock: f32,
+    /// Seconds of hurt animation left.
+    pub hurt: f32,
+    placed: bool,
+    last_move: f32,
+}
+
+impl Default for Ent {
+    fn default() -> Self {
+        Self {
+            look: None,
+            item: None,
+            block: None,
+            scale: 1.0,
+            name: None,
+            states: Default::default(),
+            at: Vec3::ZERO,
+            target: Vec3::ZERO,
+            yaw: 0.0,
+            target_yaw: 0.0,
+            speed: 0.0,
+            clock: 0.0,
+            hurt: 0.0,
+            placed: false,
+            last_move: 0.0,
+        }
+    }
+}
+
+impl Ent {
+    /// The animation set its state asks for.
+    pub fn set_name(&self) -> &'static str {
+        let s = &self.states;
+        if self.hurt > 0.0 {
+            "Hurt"
+        } else if s.swimming {
+            if self.speed > 0.3 { "Swim" } else { "SwimIdle" }
+        } else if s.flying {
+            if self.speed > 0.3 { "Fly" } else { "FlyIdle" }
+        } else if (s.falling || s.jumping) && !s.on_ground {
+            if s.jumping { "Jump" } else { "Fall" }
+        } else if self.speed > 0.3 || s.walking || s.running || s.sprinting {
+            if s.sprinting || self.speed > 7.0 {
+                "Sprint"
+            } else if s.running || self.speed > 3.5 {
+                "Run"
+            } else if s.crouching {
+                "CrouchWalk"
+            } else {
+                "Walk"
+            }
+        } else if s.crouching {
+            "Crouch"
+        } else {
+            "Idle"
+        }
+    }
+}
+
+/// What an item looks like when dropped.
+#[derive(Clone, Debug, Default)]
+pub struct ItemLook {
+    pub model: Option<String>,
+    pub texture: Option<String>,
+    pub scale: f32,
+    pub block: Option<u16>,
+}
+
+#[derive(Default)]
+pub struct Entities {
+    pub list: HashMap<i32, Ent>,
+    /// The player's own entity (not drawn: the camera is in it).
+    pub own: i32,
+    rigs: HashMap<String, Option<Arc<Rig>>>,
+    anims: HashMap<String, Option<Arc<Anim>>>,
+}
+
+fn v3(p: &proto::Position) -> Vec3 {
+    Vec3::new(p.x as f32, p.y as f32, p.z as f32)
+}
+
+impl Entities {
+    pub fn update(&mut self, m: &proto::EntityUpdates) {
+        for id in m.removed.iter().flatten() {
+            self.list.remove(id);
+        }
+        for u in m.updates.iter().flatten() {
+            let e = self.list.entry(u.network_id).or_default();
+            for r in u.removed.iter().flatten() {
+                use proto::ComponentUpdateType as T;
+                match *r {
+                    T::MODEL => e.look = None,
+                    T::ITEM => e.item = None,
+                    T::BLOCK => e.block = None,
+                    T::NAMEPLATE => e.name = None,
+                    _ => {}
+                }
+            }
+            for c in u.updates.iter().flatten() {
+                use proto::ComponentUpdate as C;
+                match c {
+                    C::ModelUpdate(m) => {
+                        e.look = m.model.as_ref().and_then(Look::of);
+                        if m.entity_scale > 0.0 {
+                            e.scale = m.entity_scale;
+                        }
+                    }
+                    C::ItemUpdate(i) => {
+                        e.item = Some(i.item.item_id.clone());
+                        if i.entity_scale > 0.0 {
+                            e.scale = i.entity_scale;
+                        }
+                    }
+                    C::BlockUpdate(b) => {
+                        e.block = Some(b.block_id as u16);
+                        if b.entity_scale > 0.0 {
+                            e.scale = b.entity_scale;
+                        }
+                    }
+                    C::NameplateUpdate(n) => {
+                        e.name = (!n.text.is_empty()).then(|| n.text.clone());
+                    }
+                    C::MovementStatesUpdate(s) => e.states = s.movement_states.clone(),
+                    C::CombatTextUpdate(_) => e.hurt = HURT,
+                    C::TransformUpdate(t) => {
+                        if let Some(p) = &t.transform.position {
+                            let to = v3(p);
+                            if e.placed {
+                                // Speed from how far it went since the last move.
+                                let dt = (e.clock - e.last_move).max(1.0 / 30.0);
+                                let d = Vec3::new(to.x - e.target.x, 0.0, to.z - e.target.z);
+                                let v = d.length() / dt;
+                                e.speed = e.speed * 0.5 + v.min(20.0) * 0.5;
+                            } else {
+                                e.at = to;
+                                e.placed = true;
+                            }
+                            e.target = to;
+                            e.last_move = e.clock;
+                        }
+                        if let Some(d) = &t.transform.body_orientation {
+                            e.target_yaw = d.yaw;
+                            if e.clock == 0.0 {
+                                e.yaw = d.yaw;
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+    }
+
+    pub fn clear(&mut self) {
+        self.list.clear();
+    }
+
+    /// Time passes: drawn positions follow the server's.
+    pub fn tick(&mut self, dt: f32) {
+        let k = 1.0 - (-FOLLOW * dt).exp();
+        for e in self.list.values_mut() {
+            e.clock += dt;
+            e.hurt = (e.hurt - dt).max(0.0);
+            if e.at.distance_squared(e.target) > 64.0 {
+                e.at = e.target;
+            } else {
+                e.at += (e.target - e.at) * k;
+            }
+            let mut d = (e.target_yaw - e.yaw).rem_euclid(std::f32::consts::TAU);
+            if d > std::f32::consts::PI {
+                d -= std::f32::consts::TAU;
+            }
+            e.yaw += d * k;
+            // Standing still: the speed dies down.
+            if e.clock - e.last_move > 0.25 {
+                e.speed *= 1.0 - k;
+            }
+        }
+    }
+
+    fn rig(&mut self, blocks: &Blocks, path: &str) -> Option<Arc<Rig>> {
+        if let Some(r) = self.rigs.get(path) {
+            return r.clone();
+        }
+        let r = blocks.read(path).and_then(|b| match Rig::parse(&b) {
+            Ok(r) => Some(Arc::new(r)),
+            Err(e) => {
+                log::warn!("model {path}: {e}");
+                None
+            }
+        });
+        self.rigs.insert(path.to_owned(), r.clone());
+        r
+    }
+
+    fn anim(&mut self, blocks: &Blocks, path: &str) -> Option<Arc<Anim>> {
+        if let Some(a) = self.anims.get(path) {
+            return a.clone();
+        }
+        let a = blocks.read(path).and_then(|b| match Anim::parse(&b) {
+            Ok(a) => Some(Arc::new(a)),
+            Err(e) => {
+                log::warn!("animation {path}: {e}");
+                None
+            }
+        });
+        self.anims.insert(path.to_owned(), a.clone());
+        a
+    }
+
+    /// The quads of every entity near `eye`; `items` says what a dropped
+    /// item looks like. True with them when a texture went into the atlas
+    /// (it must be built again).
+    pub fn quads(
+        &mut self,
+        blocks: &mut Blocks,
+        eye: Vec3,
+        items: &dyn Fn(&str) -> Option<ItemLook>,
+    ) -> (Vec<Vertex>, bool) {
+        let mut out = Vec::new();
+        let mut changed = false;
+        let ids: Vec<i32> = self.list.keys().copied().collect();
+        for id in ids {
+            if id == self.own {
+                continue;
+            }
+            let e = self.list[&id].clone();
+            if !e.placed || e.at.distance(eye) > DRAW_DISTANCE {
+                continue;
+            }
+            if let Some(look) = &e.look {
+                changed |= self.draw_model(blocks, &e, look, &mut out);
+            } else if let Some(item) = &e.item {
+                let Some(il) = items(item) else { continue };
+                // Turning slowly, bobbing a little.
+                let bob = (e.clock * 2.0).sin() * 0.06 + 0.15;
+                let place = Mat4::from_translation(e.at + Vec3::Y * bob)
+                    * Mat4::from_rotation_y(e.clock * 1.2);
+                match (&il.model, il.block) {
+                    (Some(model), _) => {
+                        let s = if il.scale > 0.0 { il.scale } else { 1.0 } * 0.5 * e.scale;
+                        changed |= self.draw_static(
+                            blocks,
+                            model,
+                            il.texture.as_deref(),
+                            place * Mat4::from_scale(Vec3::splat(s)),
+                            &mut out,
+                        );
+                    }
+                    (None, Some(b)) => cube(
+                        blocks,
+                        b,
+                        place * Mat4::from_scale(Vec3::splat(0.3)),
+                        &mut out,
+                    ),
+                    _ => {}
+                }
+            } else if let Some(b) = e.block {
+                cube(
+                    blocks,
+                    b,
+                    Mat4::from_translation(e.at + Vec3::Y * 0.5),
+                    &mut out,
+                );
+            }
+        }
+        (out, changed)
+    }
+
+    fn draw_model(
+        &mut self,
+        blocks: &mut Blocks,
+        e: &Ent,
+        look: &Look,
+        out: &mut Vec<Vertex>,
+    ) -> bool {
+        let Some(rig) = self.rig(blocks, &look.path) else {
+            return false;
+        };
+        // The animation: the set's first, at its speed, looping (a hurt
+        // plays once over its time).
+        let mut set = e.set_name();
+        if !look.sets.contains_key(set) {
+            set = match set {
+                "Sprint" | "Run" => "Walk",
+                _ => "Idle",
+            };
+            if !look.sets.contains_key(set) {
+                set = "Idle";
+            }
+        }
+        let chosen = look.sets.get(set).and_then(|l| l.first()).cloned();
+        let anim = chosen.as_ref().and_then(|(p, _)| self.anim(blocks, p));
+        let pose = match (&anim, &chosen) {
+            (Some(a), Some((_, speed))) => {
+                let secs = if set == "Hurt" {
+                    HURT - e.hurt
+                } else {
+                    e.clock * speed
+                };
+                let t = a.frame(secs, set != "Hurt");
+                rig::pose(&rig, &[(a, t, 1.0)])
+            }
+            _ => rig::pose(&rig, &[]),
+        };
+        // Models face +Z; a yaw of 0 looks toward -Z.
+        let place = Mat4::from_translation(e.at)
+            * Mat4::from_quat(Quat::from_rotation_y(e.yaw + std::f32::consts::PI))
+            * Mat4::from_scale(Vec3::splat(look.scale * e.scale));
+        let mut changed = false;
+        let tex = look.texture.as_deref().and_then(|t| {
+            let (spot, scale, new) = blocks.entity_texture(t)?;
+            changed |= new;
+            Some((spot, scale))
+        });
+        if let Some(tex) = tex {
+            emit(&rig, &pose, place, tex, out);
+        }
+        // Attachments hang from the same nodes (they name them).
+        for (path, texture) in &look.attachments {
+            let Some(att) = self.rig(blocks, path) else {
+                continue;
+            };
+            let t = texture.as_deref().or(look.texture.as_deref());
+            let Some((spot, scale, new)) = t.and_then(|t| blocks.entity_texture(t)) else {
+                continue;
+            };
+            changed |= new;
+            let ap = attach_pose(&att, &rig, &pose);
+            emit(&att, &ap, place, (spot, scale), out);
+        }
+        changed
+    }
+
+    fn draw_static(
+        &mut self,
+        blocks: &mut Blocks,
+        model: &str,
+        texture: Option<&str>,
+        place: Mat4,
+        out: &mut Vec<Vertex>,
+    ) -> bool {
+        let Some(rig) = self.rig(blocks, model) else {
+            return false;
+        };
+        let Some((spot, scale, new)) = texture.and_then(|t| blocks.entity_texture(t)) else {
+            return false;
+        };
+        let pose = rig::pose(&rig, &[]);
+        emit(&rig, &pose, place, (spot, scale), out);
+        new
+    }
+}
+
+/// An attachment's pose: its nodes named like the main model's take
+/// those nodes' places.
+fn attach_pose(att: &Rig, main: &Rig, main_pose: &rig::Pose) -> rig::Pose {
+    let mut p = rig::pose(att, &[]);
+    for (i, n) in att.nodes.iter().enumerate() {
+        if let Some(&mi) = main.by_name.get(&n.name) {
+            p.world[i] = main_pose.world[mi];
+            p.visible[i] = main_pose.visible[mi];
+        } else if let Some(pi) = n.parent {
+            let local = Mat4::from_rotation_translation(n.rot, n.pos / crate::model::UNIT);
+            p.world[i] = p.world[pi] * local;
+        }
+    }
+    p
+}
+
+/// The rig's faces in `pose`, placed by `place`, textured from the atlas
+/// at `spot` (texels scaled by `scale` if the picture was made smaller).
+fn emit(
+    rig: &Rig,
+    pose: &rig::Pose,
+    place: Mat4,
+    (spot, scale): ([u16; 2], f32),
+    out: &mut Vec<Vertex>,
+) {
+    for (pos, q) in rig::faces(rig, pose) {
+        let p = pos.map(|p| place.transform_point3(p));
+        let n = (p[1] - p[0]).cross(p[3] - p[0]).normalize_or_zero();
+        let l = if q.shaded {
+            crate::mesh::shade_of(n)
+        } else {
+            0.9
+        };
+        let c = (255.0 * l) as u8;
+        let mid = q
+            .tex
+            .iter()
+            .fold([0.0f32; 2], |m, t| [m[0] + t[0] / 4.0, m[1] + t[1] / 4.0]);
+        for (k, pk) in p.iter().enumerate() {
+            let t = q.tex[k];
+            let toward = |v: f32, c: f32| v + (c - v).signum() * 0.03f32.min((c - v).abs());
+            out.push(Vertex {
+                pos: pk.to_array(),
+                uv: [
+                    spot[0] as f32 + toward(t[0], mid[0]) * scale / TILE as f32,
+                    spot[1] as f32 + toward(t[1], mid[1]) * scale / TILE as f32,
+                ],
+                color: [c, c, c, 255],
+            });
+        }
+    }
+}
+
+/// A block of type `b` as a unit cube centred on `place`'s origin.
+fn cube(blocks: &Blocks, b: u16, place: Mat4, out: &mut Vec<Vertex>) {
+    let Some(info) = blocks.info.get(&b) else {
+        return;
+    };
+    let Some(look) = info.cube.first() else {
+        return;
+    };
+    // `FACES` order: east, west, up, down, south, north.
+    let faces: [(Vec3, Vec3, Vec3); 6] = [
+        (Vec3::X, Vec3::NEG_Z, Vec3::Y),
+        (Vec3::NEG_X, Vec3::Z, Vec3::Y),
+        (Vec3::Y, Vec3::X, Vec3::NEG_Z),
+        (Vec3::NEG_Y, Vec3::X, Vec3::Z),
+        (Vec3::Z, Vec3::X, Vec3::Y),
+        (Vec3::NEG_Z, Vec3::NEG_X, Vec3::Y),
+    ];
+    for (f, (n, r, u)) in faces.into_iter().enumerate() {
+        let tile = look.tiles[f];
+        let t = info.tint[f];
+        let l = crate::mesh::shade_of(place.transform_vector3(n).normalize_or_zero());
+        let col = [
+            (t[0] as f32 * l) as u8,
+            (t[1] as f32 * l) as u8,
+            (t[2] as f32 * l) as u8,
+            255,
+        ];
+        let c = n * 0.5;
+        let corners = [(-0.5, -0.5), (0.5, -0.5), (0.5, 0.5), (-0.5, 0.5)];
+        for (a, b2) in corners {
+            let p = place.transform_point3(c + r * a + u * b2);
+            out.push(Vertex {
+                pos: p.to_array(),
+                uv: [tile[0] as f32 + a + 0.5, tile[1] as f32 + 0.5 - b2],
+                color: col,
+            });
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn moved(id: i32, x: f64) -> proto::EntityUpdates {
+        proto::EntityUpdates {
+            removed: None,
+            updates: Some(vec![proto::EntityUpdate {
+                network_id: id,
+                removed: None,
+                updates: Some(vec![proto::ComponentUpdate::TransformUpdate(Box::new(
+                    proto::TransformUpdate {
+                        transform: proto::ModelTransform {
+                            position: Some(proto::Position { x, y: 64.0, z: 0.0 }),
+                            body_orientation: None,
+                            look_orientation: None,
+                        },
+                    },
+                ))]),
+            }]),
+        }
+    }
+
+    #[test]
+    fn entities_glide_to_where_the_server_puts_them_and_walk() {
+        let mut e = Entities::default();
+        e.update(&moved(7, 0.0));
+        assert_eq!(e.list[&7].at, Vec3::new(0.0, 64.0, 0.0));
+        assert_eq!(e.list[&7].set_name(), "Idle");
+        for i in 1..=10 {
+            e.tick(1.0 / 30.0);
+            e.update(&moved(7, i as f64 * 0.1));
+        }
+        let ent = &e.list[&7];
+        // Three blocks a second: walking, close behind its target.
+        assert!(ent.speed > 1.0, "{}", ent.speed);
+        assert_eq!(ent.set_name(), "Walk");
+        assert!((ent.at.x - 1.0).abs() < 0.3, "{}", ent.at);
+        // Gone when the server says so.
+        e.update(&proto::EntityUpdates {
+            removed: Some(vec![7]),
+            updates: None,
+        });
+        assert!(e.list.is_empty());
+    }
+}
