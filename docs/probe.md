@@ -27,6 +27,7 @@ aerie-server probe --upstream 127.0.0.1:5520 --capture run-a --name Prober --scr
 | `--script FILE` | the steps to run once in the world (below) |
 | `--steps "a; b"` | steps given inline, `;` between them; run after `--script` |
 | `--listen SECS` | how long to keep listening: after the script (3 s by default), or after setup when there is no script (20 s) |
+| `--view BLOCKS` | the view radius sent at the end of setup (224 by default, as the game's client) |
 
 The older one-shot options still work, for the scenarios written with
 them: `--chat "line;/cmd"`, `--goto "x y z"`, `--look "yaw pitch"`,
@@ -42,7 +43,7 @@ does not depend on timing: prefer it for new scenarios.
 | file | what it holds |
 |---|---|
 | `NNNN-ID-Name.bin` | every packet the server sent, in order, one file each (the payload, decompressed) |
-| `index.tsv` | one line per packet: sequence, id, name, size, stream (`game` or `uniN`) |
+| `index.tsv` | one line per packet: sequence, id, name, size, stream (`game` or `uniN`), arrival time (ms since the probe started). Lines can be a little out of order: the sequence is the order |
 | `state.json` | the player's state at the end, and how the script went (`script.finished`, `script.error`, `script.checks`) |
 | `states.jsonl` | one line per `state` step: `{"line", "label", "state"}` |
 | `roots.tsv` | this server's root interactions, `id<TAB>name`, for `replay … roots` |
@@ -95,6 +96,7 @@ window's slots are the section `windowN` (N is the window id, usually 1).
 | `goto X Y Z` | a movement to that position |
 | `approach [DIST]` | a movement to `DIST` blocks (1.5 by default) from the nearest creature, on the probe's side of it, at its height |
 | `look YAW PITCH` | where the player looks (radians; body follows the yaw) |
+| `view BLOCKS` | a view radius (`ViewRadius`, in blocks; the server rounds up to sections) |
 | `slot N` | the active hotbar slot |
 | `use X Y Z [FACE]` | a `Use` interaction on the block, as a client sends it: the held item's use root fails over to the block's use root. Both roots come from the registries this server sent; the block must be known (the step waits up to 5 s for its section). `FACE`: `up`, `down`, `north` (default), `south`, `east`, `west` |
 | `attack [creature\|player]` | turns to the nearest creature (or player) with a hit box and runs the primary attack of what the probe holds, as a client runs it: the chain runner acts as the client (a chaining step takes its first branch, a charging step is let go at once, a selector sweeps the entities the probe sees and the cells around it) and the states a client sends go out tick by tick, the selector's hits (the entity, where it was hit and stood, where the probe stood) and the forks they make included. The interactions come from the registries this server sent. |
@@ -172,7 +174,7 @@ the item the recording held (`/give`, then `slot`) before replaying.
 - `tools/diff/state.py RUN_A RUN_B [--label NAME] [--position] [--skip
   key,key]`: the states, one line per value that differs.
 - `tools/diff/cells.py`, `chains.py`, `effects.py`, `stats.py`, `items.py`,
-  `falling.py`: the packets of one system (`docs/PROJECT.md`).
+  `falling.py`, `terrain.py`: the packets of one system (`docs/PROJECT.md`).
 
 Things to know when reading a difference:
 

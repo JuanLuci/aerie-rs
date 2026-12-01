@@ -48,6 +48,7 @@ mod proxy;
 mod sense;
 mod spawning;
 mod stats;
+mod streaming;
 mod support;
 mod teleport;
 mod terrain;
@@ -123,6 +124,7 @@ pub async fn run(args: Vec<String>, stop: impl std::future::Future<Output = ()>)
             interactions: arg(&args, "--interactions").map(PathBuf::from),
             root_map: arg(&args, "--root-map").map(PathBuf::from),
             listen: arg(&args, "--listen").and_then(|s| s.parse().ok()),
+            view: arg(&args, "--view").and_then(|s| s.parse().ok()),
         };
         return probe::run(upstream, capture, opts).await;
     }

@@ -141,12 +141,10 @@ after it, then `JoinWorld`, all within a few milliseconds of
 player's packets (about a hundredth of a second of work) are built while
 waiting for `ClientReady`, and sent as soon as it says it is ready for
 chunks, in the official order. The join message is sent there (it used to
-be sent when the connection was accepted). Terrain is made and sent last,
-column by column, nearest first, while the connection keeps answering the
-client: making the 225 columns takes about 1.2 s of work (a `fast` build; it
-was the 800 ms Aerie used to spend before `JoinWorld`), so the first chunks
-arrive after the in-world packets and the last about a second and a half
-later. The official server's chunks also stream over time.
+be sent when the connection was accepted). Terrain follows in the play
+loop, by the player's view radius, section by section and nearest first, at
+the official rate (spec 43): the first columns arrive after the in-world
+packets, as on the official server.
 
 The generated sections are kept for the server's lifetime, keyed by the
 seed and the section's position, in a compact form (one id for a uniform
@@ -156,8 +154,9 @@ changed or lit is sent from those bytes and the column's heightmap, worked
 out once when the column is made or read back, without decoding a section;
 a column with changes is decoded, changed and encoded again (its unchanged
 sections still sent as kept). The packets are not kept as well: that held
-the same terrain twice. The area around the spawn is made in the background
-when the server starts; sending its 225 columns then takes about 50 ms.
+the same terrain twice. The area around the spawn (the 149 columns within 7
+of the spawn's) is made in the background when the server starts, so the
+first joins find it made.
 
 The terrain comes from the game's world generator (spec 40) when the
 server starts with `Assets.zip` (not `--flat`, not `--stand-in-terrain`):
@@ -199,8 +198,8 @@ blocks differ in 36 cells, each a block spawner the official server
 resolves into its block (a chest) when the chunk comes in, which Aerie
 does not do yet; fluids differ only where the official world's water and
 lava had already flowed (levels 2 to 7 next to their sources), as Aerie
-does not run fluids yet. On a fresh server the 225 columns of a join are
-out in about 4.6 s with three threads on 4 cores (the client is ready for
+does not run fluids yet. On a fresh server the 225 columns of a join were
+out (before terrain went by view radius, spec 43) in about 4.6 s with three threads on 4 cores (the client is ready for
 gameplay after about 2 s); after a restart they are read back in about
 10 ms.
 

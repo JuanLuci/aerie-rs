@@ -165,6 +165,11 @@ pub fn parse_line(text: &str) -> Result<Option<Step>> {
             Step::Look(v[0], v[1])
         }
         "slot" => Step::Slot(nums(&w, 1, "slot")?[0]),
+        // A view radius in blocks (`ViewRadius`).
+        "view" => Step::Send(vec![(
+            32,
+            nums::<i32>(&w, 1, "view")?[0].to_le_bytes().to_vec(),
+        )]),
         "use" => {
             let v = nums(&w, 3, "use")?;
             let face = match w.get(3) {
@@ -901,10 +906,12 @@ mod tests {
              expect nowindow\n\
              expect mode creative\n\
              expect held Rock_Stone\n\
-             sleep 0.5\n",
+             sleep 0.5\n\
+             view 96\n",
         )
         .unwrap();
-        assert_eq!(s.len(), 27);
+        assert_eq!(s.len(), 28);
+        assert!(matches!(&s[27].step, Step::Send(p) if p[0] == (32, vec![96, 0, 0, 0])));
         assert!(matches!(s[5].step, Step::Use([1, 79, -3], 1)));
         assert!(matches!(s[6].step, Step::Attack { players: false }));
         assert!(matches!(s[7].step, Step::Block(t) if t == 2.5));

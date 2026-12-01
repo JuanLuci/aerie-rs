@@ -56,7 +56,8 @@ them by itself.
   the `dump` example once per capture) and print what is compared, so
   the outputs of both servers can be diffed: `cells.py` (block changes
   and sounds), `chains.py` (chain answers; `--final` ignores tick
-  alignment), `effects.py`, `stats.py`, `items.py`, `falling.py`, and
+  alignment), `effects.py`, `stats.py`, `items.py`, `falling.py`,
+  `terrain.py` (columns, sections and unloads with their times), and
   `state.py` (the player states the probe reports).
 - Agents: `.claude/skills/aerie-probe/SKILL.md` is how a comparison is
   done, step by step.

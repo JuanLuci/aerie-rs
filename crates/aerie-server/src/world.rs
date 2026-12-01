@@ -1983,6 +1983,31 @@ impl Hub {
         }
     }
 
+    /// Columns a player's client was told to forget (spec 43). Returns
+    /// those no player has any more.
+    pub fn columns_unloaded(&self, id: i32, cols: &[(i32, i32)]) -> Vec<(i32, i32)> {
+        let mut g = self.inner.lock().unwrap();
+        if let Some(e) = g.players.get_mut(&id) {
+            for c in cols {
+                e.columns.remove(c);
+            }
+            e.columns.shrink_to(e.columns.len() * 2);
+        }
+        cols.iter()
+            .copied()
+            .filter(|c| !g.players.values().any(|e| e.columns.contains(c)))
+            .collect()
+    }
+
+    /// The view radius in chunks that applies to a player: what its client
+    /// asked for, up to the server's limit (spec 43).
+    pub fn view_chunks(&self, id: i32) -> Option<i32> {
+        let g = self.inner.lock().unwrap();
+        g.players
+            .get(&id)
+            .map(|e| e.view_blocks / crate::visibility::CHUNK)
+    }
+
     /// What the world holds, for the performance numbers: columns some
     /// client has, entities (players, items, flying pickups), players.
     pub fn perf_counts(&self) -> crate::perf::Counts {
@@ -5764,14 +5789,13 @@ impl Hub {
         }
     }
 
-    /// Damaged blocks of a column, per section, as the official server
-    /// sends them when a client loads the chunk (`UpdateBlockDamages`, delta
-    /// 0).
-    pub fn damage_packets(&self, cx: i32, cz: i32) -> Vec<Packet> {
+    /// Damaged blocks of a section, as the official server sends them when
+    /// a client loads the section (`UpdateBlockDamages`, delta 0).
+    pub fn damage_packets(&self, cx: i32, cy: i32, cz: i32) -> Vec<Packet> {
         let g = self.inner.lock().unwrap();
         let mut by_section: BTreeMap<Pos, Vec<proto::BlockDamageCmd>> = BTreeMap::new();
         for (&(x, y, z), &(h, _)) in &g.health {
-            if x.div_euclid(32) != cx || z.div_euclid(32) != cz {
+            if x.div_euclid(32) != cx || y.div_euclid(32) != cy || z.div_euclid(32) != cz {
                 continue;
             }
             let (sec, index) = section_of(x, y, z);
