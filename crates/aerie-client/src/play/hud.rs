@@ -192,7 +192,7 @@ fn hotbar(ui: &mut Ui<Hit>, p: &mut Play) {
     let total = n as f32 * SLOT + (n - 1) as f32 * GAP;
     let x0 = safe.x + (safe.w - total) / 2.0;
     let y = safe.y + safe.h - SLOT - 6.0;
-    let active = p.items.slot();
+    let active = p.shown_slot();
     for i in 0..n {
         let r = Rect::new(x0 + i as f32 * (SLOT + GAP), y, SLOT, SLOT);
         slot(ui, p, r, HOTBAR, i, i == active);
@@ -246,7 +246,7 @@ fn inventory(ui: &mut Ui<Hit>, p: &mut Play) {
         slot(ui, p, r, STORAGE, i, false);
     }
     let hy = gy + grid_h + 10.0;
-    let active = p.items.slot();
+    let active = p.shown_slot();
     for i in 0..p.items.hotbar_size() {
         let r = Rect::new(gx + i as f32 * (SLOT + GAP), hy, SLOT, SLOT);
         slot(ui, p, r, HOTBAR, i, i == active);
@@ -341,7 +341,7 @@ mod tests {
         let size = (2400.0, 1080.0);
         layout(&mut p, size);
         assert!(p.press(centre(&p, Hit::Slot(HOTBAR, 4))));
-        assert_eq!(p.items.slot(), 4);
+        assert_eq!(p.shown_slot(), 4);
         // The world is not the HUD's.
         assert!(!p.press((1200.0, 300.0)));
     }
