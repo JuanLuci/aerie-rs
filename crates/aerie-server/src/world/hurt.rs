@@ -586,6 +586,7 @@ impl Hub {
             amount,
             tick,
         });
+        c.since_damage = Some(0.0);
         if let Some(ai) = c.ai.as_mut() {
             ai.brain
                 .suffer(&d.cause, seen_attacker, amount as f64, false);
@@ -1281,6 +1282,7 @@ mod tests {
             frozen: true,
             ai: None,
             last_damage: None,
+            since_damage: None,
             corpse: None,
             effects: Default::default(),
             hands: Default::default(),

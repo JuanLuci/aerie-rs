@@ -1,13 +1,14 @@
-//! Tier upgrades of crafting benches (spec 09): the level a bench block
-//! has, the upgrade a window asks for and runs, what it costs and what it
-//! leaves in the block.
+//! Tier upgrades of crafting and processing benches (spec 09, 16): the
+//! level a bench block has, the upgrade a window asks for and runs, what it
+//! costs (items or resource types, from the player then the chests near the
+//! bench) and what it leaves in the block.
 
 use aerie_protocol::proto;
 
 use crate::support::World;
 
 use super::{Entry, Ground, Hub, Inner, Outgoing, Pos, View, sound_3d_packet};
-use crate::crafting::Upgrade;
+use crate::crafting::{Material, Upgrade};
 
 /// What a bench block remembers: its level and the items spent on
 /// upgrading it.
@@ -59,11 +60,13 @@ impl Hub {
                 hub_rules: &self.rules,
             }
             .block(at.0, at.1, at.2);
-            if self
-                .rules
-                .block(cur)
-                .is_some_and(|b| b.states.iter().any(|(n, _)| *n == state))
-            {
+            // The state is looked for in the block's own states, then in
+            // those of the block it was placed as (a furnace's level 2 lists
+            // only its processing states).
+            let has = |b: Option<&crate::support::Block>| {
+                b.is_some_and(|b| b.states.iter().any(|(n, _)| *n == state))
+            };
+            if has(self.rules.block(cur)) || has(self.rules.base(cur)) {
                 return state;
             }
         }
@@ -129,7 +132,9 @@ impl Hub {
     /// The client asked to upgrade the bench: it must not be upgrading
     /// already, have something to upgrade to and the materials (creative
     /// players need none). Crafts in the queue are cancelled and the work
-    /// starts.
+    /// starts. A crafting bench's block shows that it is being upgraded and
+    /// the sound plays at its hitbox's centre; a processing bench keeps its
+    /// state and the sound plays at its cell's centre.
     pub(super) fn tier_upgrade_action(
         &self,
         g: &mut Inner,
@@ -137,7 +142,7 @@ impl Hub {
         pid: i32,
         out: &mut Outgoing,
     ) {
-        let Some(e) = g.players.get_mut(&pid) else {
+        let Some(e) = g.players.get(&pid) else {
             return;
         };
         let Some(w) = e.window.clone() else { return };
@@ -150,22 +155,37 @@ impl Hub {
         let Some((mats, seconds)) = w.bench.upgrade_cost() else {
             return;
         };
-        if !e.creative && !self.can_pay(e, mats) {
+        let creative = e.creative;
+        let can = creative
+            || self
+                .with_chests(g, pid, |e, order| self.can_pay(e, mats, order))
+                .unwrap_or(false);
+        if !can {
             return;
         }
+        let Some(e) = g.players.get_mut(&pid) else {
+            return;
+        };
         e.queue.upgrade = Some(Upgrade { seconds, done: 0.0 });
         self.cancel_crafting(e);
+        let processing = w.kind == crate::crafting::Kind::Processing;
         let (_, rot) = View {
             g,
             ground,
             hub_rules: &self.rules,
         }
         .block(at.0, at.1, at.2);
-        self.set_block_state(g, ground, at, "BenchUpgrading", out);
+        if !processing {
+            self.set_block_state(g, ground, at, "BenchUpgrading", out);
+        }
         if w.bench.upgrade_sound > 0 {
-            // The centre of the block the window was opened on.
-            let opened = self.blocks.get(&key.to_lowercase()).copied().unwrap_or(0);
-            let center = self.block_center(opened, rot, at);
+            let center = if processing {
+                [at.0 as f64 + 0.5, at.1 as f64 + 0.5, at.2 as f64 + 0.5]
+            } else {
+                // The centre of the block the window was opened on.
+                let opened = self.blocks.get(&key.to_lowercase()).copied().unwrap_or(0);
+                self.block_center(opened, rot, at)
+            };
             if let Ok(p) = sound_3d_packet(w.bench.upgrade_sound, proto::SoundCategory::SFX, center)
             {
                 out.all.push(p);
@@ -173,11 +193,28 @@ impl Hub {
         }
     }
 
-    /// Whether the player's backpack, storage and hotbar hold the items.
-    fn can_pay(&self, e: &Entry, mats: &[(String, i32)]) -> bool {
+    /// Whether the player's backpack, storage and hotbar, then the chests
+    /// joined in `order`, hold the materials.
+    fn can_pay(&self, e: &Entry, mats: &[Material], order: &[i32]) -> bool {
         let mut after = e.inv.clone();
         mats.iter()
-            .all(|(item, n)| after.take_units(|i| (i == item).then_some(1), *n) == 0)
+            .all(|m| after.take_units_in(order, |i| self.book.upgrade_units(m, i), m.n) == 0)
+    }
+
+    /// Takes the materials (all or nothing); the items taken, material by
+    /// material.
+    fn pay(&self, e: &mut Entry, mats: &[Material], order: &[i32]) -> Option<Vec<(String, i32)>> {
+        let mut after = e.inv.clone();
+        let mut taken = Vec::new();
+        for m in mats {
+            let before = after.clone();
+            if after.take_units_in(order, |i| self.book.upgrade_units(m, i), m.n) > 0 {
+                return None;
+            }
+            taken.extend(crate::crafting::diff(&before, &after));
+        }
+        e.inv = after;
+        Some(taken)
     }
 
     /// One tick of the upgrade a player's bench runs (spec 09): the
@@ -227,19 +264,21 @@ impl Hub {
         let mut upgraded = false;
         if let Some((mats, _)) = w.bench.upgrade_cost() {
             let mats = mats.to_vec();
-            let before = e.inv.clone();
-            let paid = e.creative || {
-                let ok = self.can_pay(e, &mats);
-                if ok {
-                    for (item, n) in &mats {
-                        e.inv.take_units(|i| (i == item).then_some(1), *n);
-                    }
-                }
-                ok
+            let creative = e.creative;
+            // From the player, then the chests near the bench.
+            let paid = if creative {
+                Some(Vec::new())
+            } else {
+                self.with_chests(g, pid, |e, order| {
+                    let before = e.inv.clone();
+                    let taken = self.pay(e, &mats, order);
+                    let changed = e.inv.changed_since(&before);
+                    e.inv_dirty.extend(changed);
+                    taken
+                })
+                .flatten()
             };
-            if paid {
-                let changed = e.inv.changed_since(&before);
-                e.inv_dirty.extend(changed);
+            if let Some(mut items) = paid {
                 upgraded = true;
                 level += 1;
                 let b = g.benches.entry(at).or_insert_with(|| BenchBlock {
@@ -247,8 +286,7 @@ impl Hub {
                     items: Vec::new(),
                 });
                 b.level = level;
-                if !e.creative {
-                    let mut items = mats;
+                if !creative {
                     items.append(&mut b.items);
                     b.items = items;
                 }
@@ -256,6 +294,11 @@ impl Hub {
         }
         if upgraded {
             self.set_tier_state(g, ground, at, &format!("Tier{level}"), out);
+            // A processing bench gets the slots of its new level.
+            if let (Some(cfg), Some(st)) = (w.bench.processing.as_ref(), g.processing.get_mut(&at))
+            {
+                st.resize(cfg, level);
+            }
             if w.bench.upgraded_sound > 0 {
                 let c = [at.0 as f64 + 0.5, at.1 as f64 + 0.5, at.2 as f64 + 0.5];
                 if let Ok(p) = sound_3d_packet(w.bench.upgraded_sound, proto::SoundCategory::SFX, c)
@@ -264,9 +307,16 @@ impl Hub {
                 }
             }
         }
+        let slots = g.processing.get(&at).map(|st| st.slots());
         if let Some(wm) = g.players.get_mut(&pid).and_then(|e| e.window.as_mut()) {
             wm.bench.tier = level;
             wm.data.set("tierLevel", level.to_string());
+            if wm.kind == crate::crafting::Kind::Processing {
+                self.book.processing_tier_data(wm);
+                if let Some(slots) = slots {
+                    wm.slots = slots;
+                }
+            }
             wm.progress_of("tierUpgradeProgress", 0.0);
             wm.extra_dirty = true;
             wm.data.set("needRebuild", "true".into());

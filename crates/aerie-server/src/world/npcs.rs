@@ -253,6 +253,7 @@ impl Hub {
             ai,
             role,
             last_damage: None,
+            since_damage: None,
             corpse: None,
             effects: Default::default(),
             hands,
