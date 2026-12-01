@@ -1,0 +1,74 @@
+# Client 13 · View bobbing and camera shakes
+
+How the official client moves the first-person camera while the player
+walks, and how other camera shakes are played. Written from studying the
+official client; no code. Names in backticks are protocol fields; the
+assets come from the server (`UpdateViewBobbing`, `UpdateCameraShake`).
+
+## The data
+
+`UpdateViewBobbing` maps each `MovementType` to a `ViewBobbing`, whose
+`firstPerson` is a `CameraShakeConfig`:
+
+- `duration`, `startTime`, `continuous`;
+- `easeIn` and `easeOut` (a time and an easing type);
+- `offset`: lists of noise for x, y and z;
+- `rotation`: lists of noise for pitch, yaw and roll.
+
+Each noise (`NoiseConfig`) has a `seed`, a `type` (sin, cos, random and
+so on), a `frequency`, an `amplitude` and a clamp. A channel's value at
+time t is the sum of its noises at t.
+
+## Choosing the profile
+
+Each frame the client maps the player's movement state to a
+`MovementType`, checking in this order:
+
+1. mounted: `Mounting` (or the profile next to it, for one mount case);
+2. flying: `Flying`;
+3. in a fluid: `Swimming`;
+4. idle or idle horizontally: `Idle`;
+5. climbing: `Climbing`;
+6. not on the ground: `None` (no bobbing);
+7. crouching: `Crouching`;
+8. walking: `Walking`;
+9. not sprinting and not moving faster than walking: `Running`;
+   otherwise `Sprinting`.
+
+When the type changes, the client switches to that type's profile (a
+built-in empty profile if the server sent none for it), restarts its
+timer and takes the bobbing intensity from the player's settings. When
+the type is `None`, the shake fades out instead. All of this happens
+only when the view-bobbing setting is on and the camera is the player's
+first-person view.
+
+## Playing a shake
+
+Every active shake (bobbing or a timed shake from the server) is updated
+each frame:
+
+1. **Timer.** It advances by the frame time, up to the `duration`.
+   During the first `easeIn.time` seconds the weight goes from 0 to 1
+   along the ease-in curve; it stays 1 until `duration − easeOut.time`;
+   then it falls back to 0 along the ease-out curve.
+2. **Intensity.** The shake's intensity moves towards its target by 5 %
+   each update (new = 0.95 × old + 0.05 × target), so changes in strength
+   are smooth.
+3. **Sample time.** A continuous shake samples its noise at the camera's
+   running time; a non-continuous one samples at `startTime` plus its own
+   timer.
+4. **Offset.** The x, y and z sums are scaled by intensity × weight and
+   applied in the camera's local space (x right, y up, z forward).
+5. **Rotation.** Pitch, yaw and roll are scaled by intensity and turned
+   into a rotation. For view bobbing, that rotation is blended with the
+   previous frame's by the weight, so bobbing starts and stops without a
+   jump.
+
+## What our client needs
+
+- Read `UpdateViewBobbing` and drive the first-person camera with the
+  profile of the current movement type, through the selection order
+  above.
+- Ease in, ease out and smooth the intensity as above. A client that
+  switches profiles instantly or adds a fixed sine bob will look and
+  feel different from the official one.
