@@ -31,6 +31,12 @@ pub enum Event {
     UnloadColumn { x: i32, z: i32 },
     /// One section left the view.
     UnloadSection { x: i32, y: i32, z: i32 },
+    /// Sections and columns left the view (`UnloadChunks`): sections as
+    /// (x, y, z), columns as (x, z).
+    Unload {
+        sections: Vec<(i32, i32, i32)>,
+        columns: Vec<(i32, i32)>,
+    },
     /// Everything left the view.
     Clear,
     /// One block changed.
@@ -490,6 +496,14 @@ fn chunk_event(id: u32, payload: &[u8]) -> Option<Event> {
                 y: c.y,
                 z: c.z,
             }),
+        182 => proto::UnloadChunks::decode(payload, 0).ok().map(|(c, _)| {
+            let s = c.sections.unwrap_or_default();
+            let k = c.columns.unwrap_or_default();
+            Event::Unload {
+                sections: s.chunks_exact(3).map(|v| (v[0], v[1], v[2])).collect(),
+                columns: k.chunks_exact(2).map(|v| (v[0], v[1])).collect(),
+            }
+        }),
         139 => Some(Event::Clear),
         140 => proto::ServerSetBlock::decode(payload, 0)
             .ok()
@@ -498,5 +512,25 @@ fn chunk_event(id: u32, payload: &[u8]) -> Option<Event> {
             .ok()
             .map(|(c, _)| Event::SetBlocks(c)),
         _ => None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn unload_chunks_lists_sections_then_columns() {
+        let m = proto::UnloadChunks {
+            sections: Some(vec![1, 2, 3, -4, 0, 5]),
+            columns: Some(vec![7, -8]),
+        };
+        let mut b = Vec::new();
+        m.encode(&mut b).unwrap();
+        let Some(Event::Unload { sections, columns }) = chunk_event(182, &b) else {
+            panic!("not an unload");
+        };
+        assert_eq!(sections, vec![(1, 2, 3), (-4, 0, 5)]);
+        assert_eq!(columns, vec![(7, -8)]);
     }
 }

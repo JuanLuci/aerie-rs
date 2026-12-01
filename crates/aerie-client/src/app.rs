@@ -203,6 +203,15 @@ impl Session {
                     let gone = self.world.remove_where(|k| *k == (x, y, z));
                     self.forget(gone);
                 }
+                Event::Unload { sections, columns } => {
+                    let sections: std::collections::HashSet<_> = sections.into_iter().collect();
+                    let columns: std::collections::HashSet<_> = columns.into_iter().collect();
+                    let gone = self
+                        .world
+                        .remove_where(|k| sections.contains(k) || columns.contains(&(k.0, k.2)));
+                    log::debug!("unloaded {} sections", gone.len());
+                    self.drop_far(gone);
+                }
                 Event::Clear => {
                     let gone = self.world.remove_where(|_| true);
                     self.forget(gone);
@@ -372,6 +381,25 @@ impl Session {
             return None;
         }
         self.fluids.fog_color(id, self.world.env(x, y, z))
+    }
+
+    /// Sections that left the view: their meshes and what is kept about
+    /// them go. Their neighbours keep their meshes (the faces toward the
+    /// edge of the view are not worth meshing again).
+    fn drop_far(&mut self, gone: Vec<(i32, i32, i32)>) {
+        let set: std::collections::HashSet<_> = gone.iter().copied().collect();
+        for k in gone {
+            self.wanted.remove(&k);
+            self.ready.push((k, None));
+        }
+        let in_gone = |c: &[i32; 3]| {
+            set.contains(&(
+                c[0].div_euclid(32),
+                c[1].div_euclid(32),
+                c[2].div_euclid(32),
+            ))
+        };
+        self.play.cracks.health.retain(|c, _| !in_gone(c));
     }
 
     fn forget(&mut self, gone: Vec<(i32, i32, i32)>) {
