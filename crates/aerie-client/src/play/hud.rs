@@ -3,11 +3,9 @@
 //! screen. Laid out in dp with the UI toolkit; the hotbar's slots and the
 //! inventory's are hit areas (`Play::press`).
 
-use glam::{Mat4, Vec3, Vec4};
-
 use super::items::{HOTBAR, STORAGE, UTILITY, display_name};
 use super::{Play, craft};
-use crate::gfx::{UiVertex, look_dir};
+use crate::gfx::UiVertex;
 use crate::input::Controls;
 use crate::ui::theme::Color;
 use crate::ui::{Face, Rect, Style, Ui};
@@ -51,17 +49,6 @@ pub fn draw(p: &mut Play, size: (f32, f32), c: &Controls) -> Vec<UiVertex> {
     let mut ui: Ui<Hit> = Ui::new(size, false);
     ui.set_insets(crate::platform::safe_insets());
     if !p.wants_pointer() {
-        if let Some(t) = p.target {
-            let boxes = if p.target_boxes.is_empty() {
-                let [x, y, z] = t.cell.map(|v| v as f32);
-                vec![[x, y, z, x + 1.0, y + 1.0, z + 1.0]]
-            } else {
-                p.target_boxes.clone()
-            };
-            for b in boxes {
-                outline(&mut ui, size, c, b);
-            }
-        }
         crosshair(&mut ui);
         if let Some(h) = p.hint.clone() {
             prompt(&mut ui, &h, c.touch_seen);
@@ -195,9 +182,16 @@ fn inventory_doc(ui: &mut Ui<Hit>, p: &mut Play, size: (f32, f32), touch: bool) 
     };
     inventory::set_text(&mut page, "Name", &p.name);
     // A bench's own name over its recipes.
-    let title = match p.crafting.bench.as_ref().and_then(|b| b.item.clone()) {
-        Some(item) => p.item_name(&item),
-        None => "Pocket Crafting".to_owned(),
+    let bench = p.crafting.bench.as_ref();
+    let named = bench
+        .and_then(|b| b.name.as_deref())
+        .map(|k| k.trim_start_matches("server."))
+        .map(|k| format!("server.{k}"))
+        .filter(|k| p.ui.has_text(k));
+    let title = match (named, bench.and_then(|b| b.item.clone())) {
+        (Some(k), _) => p.ui.text(&k, &[]),
+        (None, Some(item)) => p.item_name(&item),
+        (None, None) => "Pocket Crafting".to_owned(),
     };
     inventory::set_text(&mut page, "CraftTitle", &title);
     for (id, stat, pct) in [
@@ -372,69 +366,6 @@ fn crosshair(ui: &mut Ui<Hit>) {
         );
     }
 }
-
-/// The twelve edges of a box of the aimed block (world coordinates: min
-/// x, y, z, max x, y, z), projected as the renderer projects the world.
-fn outline(ui: &mut Ui<Hit>, size: (f32, f32), c: &Controls, bx: [f32; 6]) {
-    let eye = c.eye();
-    let view = Mat4::look_to_rh(eye, look_dir(c.yaw, c.pitch), Vec3::Y);
-    let aspect = size.0 / size.1.max(1.0);
-    let proj = Mat4::perspective_rh(super::FOV_Y.to_radians(), aspect, 0.1, 2000.0);
-    let vp = proj * view;
-    let e = 0.004;
-    let corner = |i: usize| {
-        let o = |bit: usize| {
-            if i >> bit & 1 == 1 {
-                bx[bit + 3] + e
-            } else {
-                bx[bit] - e
-            }
-        };
-        Vec3::new(o(0), o(1), o(2))
-    };
-    let clip: Vec<Vec4> = (0..8).map(|i| vp * corner(i).extend(1.0)).collect();
-    let near = 0.05;
-    // A side of the cell faces the eyes when they are beyond its plane.
-    let faces = |axis: usize, high: bool| {
-        let e = [eye.x, eye.y, eye.z][axis];
-        if high { e > bx[axis + 3] } else { e < bx[axis] }
-    };
-    for a in 0..8usize {
-        for bit in 0..3 {
-            let b = a | 1 << bit;
-            if b == a {
-                continue;
-            }
-            // An edge shows when one of the two sides it borders faces the
-            // eyes; the others are behind the block.
-            let seen = (0..3)
-                .filter(|k| *k != bit)
-                .any(|k| faces(k, a >> k & 1 == 1));
-            if !seen {
-                continue;
-            }
-            let (mut p, mut q) = (clip[a], clip[b]);
-            // Cut the part behind the eyes.
-            if p.w < near && q.w < near {
-                continue;
-            }
-            if p.w < near {
-                p = p + (q - p) * ((near - p.w) / (q.w - p.w));
-            } else if q.w < near {
-                q = q + (p - q) * ((near - q.w) / (p.w - q.w));
-            }
-            let px = |v: Vec4| {
-                (
-                    (v.x / v.w * 0.5 + 0.5) * size.0,
-                    (0.5 - v.y / v.w * 0.5) * size.1,
-                )
-            };
-            let w = (ui.scale() * 1.5).max(2.0);
-            ui.line_px(px(p), px(q), w, black(0.75));
-        }
-    }
-}
-
 /// The in-game palette: a dark slate blue, a lighter edge, the gold of
 /// what is chosen (Aerie's own, after the game's look).
 pub mod tone {

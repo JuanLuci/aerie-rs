@@ -58,6 +58,8 @@ pub struct Session {
     /// Meshes built and not yet given to the renderer (`None`: remove).
     pub ready: Vec<((i32, i32, i32), Option<Mesh>)>,
     pub atlas_changed: bool,
+    /// The size of the picture last drawn, in pixels.
+    view_px: (f32, f32),
     pub joined: bool,
     pub closed: Option<String>,
     pub chunks: usize,
@@ -143,6 +145,7 @@ impl Session {
             fluids: Arc::default(),
             wanted: HashMap::new(),
             next_gen: 0,
+            view_px: (1280.0, 720.0),
             follow_spawn: cfg.at.is_none(),
             controls,
             rx,
@@ -505,6 +508,7 @@ impl Session {
 
     /// What is drawn over the world: the HUD under the touch controls.
     pub fn ui(&mut self, size: (f32, f32)) -> Vec<crate::gfx::UiVertex> {
+        self.view_px = size;
         let mut ui = if self.playing {
             self.play.hud(size, &self.controls)
         } else {
@@ -516,6 +520,30 @@ impl Session {
             ui.extend(self.controls.ui(size));
         }
         ui
+    }
+
+    /// The outline of the block aimed at, as strips in the world.
+    fn outline_strips(&self) -> Vec<crate::mesh::Vertex> {
+        if !self.playing || self.play.wants_pointer() {
+            return Vec::new();
+        }
+        let Some(t) = self.play.target else {
+            return Vec::new();
+        };
+        let boxes = if self.play.target_boxes.is_empty() {
+            let [x, y, z] = t.cell.map(|v| v as f32);
+            vec![[x, y, z, x + 1.0, y + 1.0, z + 1.0]]
+        } else {
+            self.play.target_boxes.clone()
+        };
+        let h = self.view_px.1;
+        crate::play::outline::strips(
+            &boxes,
+            self.controls.eye(),
+            (h / 400.0).max(1.8),
+            h,
+            crate::play::FOV_Y.to_radians(),
+        )
     }
 
     /// The quads of the cracks on damaged blocks near the camera.
@@ -590,8 +618,9 @@ impl Session {
             r.set_mesh(&g.device, k, m.as_ref());
         }
         // The cracks on the blocks being broken.
-        let cracks = self.crack_quads();
-        r.set_decals(&g.device, &cracks);
+        let mut decals = self.crack_quads();
+        decals.extend(self.outline_strips());
+        r.set_decals(&g.device, &decals);
         if self.atlas_changed {
             // A crack stage went into the atlas: up again next frame.
             self.blocks.build_atlas();

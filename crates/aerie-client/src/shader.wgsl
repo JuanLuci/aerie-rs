@@ -80,6 +80,10 @@ fn fs_cutout(i: VOut) -> @location(0) vec4<f32> {
 // texture's alpha, fogged like the terrain.
 @fragment
 fn fs_decal(i: VOut) -> @location(0) vec4<f32> {
+    // A flat line (the outline of the block aimed at): its own colour.
+    if (i.uv.x < 0.0) {
+        return vec4<f32>(i.color, i.alpha);
+    }
     let t = textureSample(atlas_tex, atlas_samp, i.uv);
     let c = shade(i, t);
     return vec4<f32>(c.rgb, t.a);

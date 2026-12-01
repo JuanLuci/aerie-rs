@@ -198,6 +198,7 @@ impl Crafting {
     }
 
     /// Whether the player has every input of `r`.
+    #[cfg(test)]
     pub fn can_make(&self, r: &Recipe, items: &Items) -> bool {
         r.inputs.iter().all(|(n, q)| self.have(n, items) >= *q)
     }

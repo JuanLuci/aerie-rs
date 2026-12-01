@@ -11,6 +11,7 @@ pub mod craft;
 pub mod hud;
 pub mod icons;
 pub mod items;
+pub mod outline;
 pub mod predict;
 pub mod ray;
 pub mod script;

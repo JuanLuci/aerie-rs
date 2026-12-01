@@ -350,30 +350,6 @@ impl<H> Ui<H> {
         }
         self.quad((x, y), (x + w, y + h), a, b, color);
     }
-
-    /// A straight line from `a` to `b` (pixels), `width` pixels wide.
-    pub fn line_px(&mut self, a: (f32, f32), b: (f32, f32), width: f32, color: Color) {
-        let (dx, dy) = (b.0 - a.0, b.1 - a.1);
-        let len = dx.hypot(dy);
-        if self.dry || len < 0.01 || color[3] <= 0.0 {
-            return;
-        }
-        // Half the width across the line, both ways.
-        let (nx, ny) = (-dy / len * width / 2.0, dx / len * width / 2.0);
-        let v = |x: f32, y: f32| UiVertex {
-            pos: [x / self.size.0 * 2.0 - 1.0, 1.0 - y / self.size.1 * 2.0],
-            uv: WHITE_UV,
-            color,
-        };
-        let (p, q, r, s) = (
-            v(a.0 + nx, a.1 + ny),
-            v(b.0 + nx, b.1 + ny),
-            v(b.0 - nx, b.1 - ny),
-            v(a.0 - nx, a.1 - ny),
-        );
-        self.verts.extend([p, q, r, p, r, s]);
-    }
-
     /// A point in dp as the vertex of a shape of one colour.
     fn vert(&self, p: (f32, f32), color: Color) -> UiVertex {
         UiVertex {
