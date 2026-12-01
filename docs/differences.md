@@ -155,6 +155,28 @@ unloads after arriving are the same on both servers.
   armor enhancements, charged sword branches, a shield in the utility
   slot, attacks from behind** (the angle rule is unit tested).
 
+## Breathing, the void and beds (#25)
+
+- **timing — an oxygen tick between a respawn and the next breathing
+  check.** What a player breathes is looked at once a second on a world
+  clock; a player respawned after drowning or suffocating may lose 3
+  oxygen (once or twice) before that check on either server, depending on
+  the clocks' phase. Seen on both, not always in the same run.
+- **timing — the first oxygen tick under water** came 1.5 s later on
+  Aerie in one run (the checks' phase); each later step lines up.
+- **missing — sleeping**: using one's own bed lies the player down on the
+  official server (sleep state, mount, animation); Aerie does nothing.
+- **missing — the page that picks which respawn point to give up** once a
+  player has three far apart (more than 500 blocks), and respawn markers
+  on the world map.
+- **missing — creatures' breathing** (their roles say what they breathe);
+  a creature below −32 takes a killing hit instead of dying without one.
+- **value — the bed pages' key** is Aerie's own, like the death screen's
+  (`damage.py` leaves keys out).
+- **uncompared — breathing in a fluid that is not full** (flowing water's
+  lower levels), and a bed's point when another player claimed the bed
+  meanwhile.
+
 ## Commands (#16)
 
 - **missing — the command list for completion** lists only the commands

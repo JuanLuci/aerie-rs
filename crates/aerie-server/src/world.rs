@@ -15,7 +15,9 @@ use crate::inventory::{self, Inventory, Stack};
 use crate::messages::Msg;
 
 mod admin;
+mod beds;
 mod diagram;
+mod environment;
 mod hit;
 mod hurt;
 mod npc_chains;
@@ -217,6 +219,8 @@ struct Entry {
     tracked: std::collections::BTreeSet<i32>,
     /// Its death, fall and spawn protection (spec 39).
     life: crate::damage::Life,
+    /// The beds it claimed (spec 39).
+    respawn_points: Vec<crate::respawn::Point>,
 }
 
 /// A block placement a client reports in an interaction chain (spec 15).
@@ -395,6 +399,8 @@ pub struct Hub {
     rules: crate::support::Rules,
     /// Eye height of the player model (picked-up items fly to a fifth of it).
     eye_height: f64,
+    /// The level at which each fluid fills its cell (spec 39).
+    fluid_levels: HashMap<i32, u8>,
     /// When the last world tick ran.
     last_tick: Mutex<Option<std::time::Instant>>,
     /// The world clock (spec 37).
@@ -461,6 +467,8 @@ struct StatWho {
     gliding: bool,
     alive: bool,
     since_damage: Option<f32>,
+    /// Out of air (spec 39).
+    suffocating: bool,
 }
 
 impl crate::stats::Who for StatWho {
@@ -481,6 +489,9 @@ impl crate::stats::Who for StatWho {
     }
     fn wielding(&self) -> Option<bool> {
         self.wielding
+    }
+    fn suffocating(&self) -> bool {
+        self.suffocating
     }
 }
 
@@ -606,6 +617,10 @@ struct Inner {
     npc_sends: Vec<(i32, Packet)>,
     /// World spawning's counts and jobs (spec 42).
     spawner: spawns::Spawner,
+    /// Time since breathing and the void were last looked at (spec 39).
+    environment_clock: f32,
+    /// Beds claimed as respawn points, by block, with their owner (spec 39).
+    beds: BTreeMap<Pos, uuid::Uuid>,
 }
 
 impl Inner {
@@ -656,6 +671,11 @@ impl Hub {
             keys_by_id,
             ..Default::default()
         }
+    }
+
+    pub fn with_fluid_levels(mut self, levels: HashMap<i32, u8>) -> Self {
+        self.fluid_levels = levels;
+        self
     }
 
     pub fn with_book(mut self, b: crate::crafting::Book) -> Self {
@@ -1569,6 +1589,7 @@ impl Hub {
             look: f(&e.look),
             position: e.position.as_ref().map(|p| [p.x, p.y, p.z]),
             effects: e.effects.saved(&self.effects),
+            respawn_points: e.respawn_points.clone(),
         }
     }
 
@@ -1640,6 +1661,7 @@ impl Hub {
                 gliding: e.gliding,
                 alive: e.life.dead.is_none(),
                 since_damage: e.life.since_damage,
+                suffocating: e.life.breath.suffocating,
             };
             self.recalculate_modifiers(e);
             // Creative players are invulnerable.
@@ -2236,6 +2258,7 @@ impl Hub {
                         ),
                     tracked: Default::default(),
                     life: Default::default(),
+                    respawn_points: data.respawn_points.clone(),
                     inv_dirty: Default::default(),
                 },
             );
@@ -4946,7 +4969,13 @@ impl Hub {
             let mut bench: Option<Pos> = None;
             for l in text.lines() {
                 let w: Vec<&str> = l.split_whitespace().collect();
-                if let ["@", x, y, z, "container", n] = w[..] {
+                if let ["@", x, y, z, "bed", owner] = w[..] {
+                    if let (Ok(x), Ok(y), Ok(z), Ok(o)) =
+                        (x.parse(), y.parse(), z.parse(), owner.parse())
+                    {
+                        g.beds.insert((x, y, z), o);
+                    }
+                } else if let ["@", x, y, z, "container", n] = w[..] {
                     at = None;
                     bench = None;
                     chest = match (x.parse(), y.parse(), z.parse()) {
@@ -5142,6 +5171,9 @@ impl Hub {
             }
             text += "\n";
         }
+        for (at, owner) in &g.beds {
+            text += &format!("@ {} {} {} bed {owner}\n\n", at.0, at.1, at.2);
+        }
         if text == g.states_written {
             return;
         }
@@ -5311,6 +5343,7 @@ impl Hub {
                 gliding: e.gliding,
                 alive: e.life.dead.is_none(),
                 since_damage: e.life.since_damage,
+                suffocating: e.life.breath.suffocating,
             };
             self.recalculate_modifiers(e);
             e.stats
@@ -5964,6 +5997,9 @@ impl Hub {
             match hit {
                 Some((crate::pages::Active::Warps, data)) => self.tp.page_event(self, id, &data),
                 Some((crate::pages::Active::Respawn, data)) => self.respawn_page_event(id, &data),
+                Some((crate::pages::Active::Bed { at, replaces }, data)) => {
+                    self.bed_page_event(id, at, replaces, &data)
+                }
                 _ => {}
             }
         }
@@ -6163,7 +6199,14 @@ impl Hub {
             packet(id::SET_GAME_MODE, &proto::SetGameMode { game_mode })?,
         );
         let change = self.gamemodes.on_change(creative);
-        self.inner.lock().unwrap().markers.push((target, creative));
+        {
+            let mut g = self.inner.lock().unwrap();
+            g.markers.push((target, creative));
+            // Breathing is looked at again at once (spec 39).
+            if let Some(e) = g.players.get_mut(&target) {
+                e.life.breath.recheck = true;
+            }
+        }
         // The movement of the world's gameplay configuration now in effect
         // (spec 15).
         let movement = self.gameplay.lock().unwrap().movement(creative);
@@ -7942,6 +7985,15 @@ impl crate::chains::Host for ChainHost<'_> {
         if ty == "LearnRecipe" {
             return self.learn_recipe(ctx);
         }
+        // Beds (spec 39): naming one as a respawn point, and only its
+        // owner may break a claimed one.
+        if let Some(at) = ctx.target_block {
+            match ty {
+                "Bed" => self.hub.use_bed(self.g, self.pid, at, &mut self.out.to),
+                "CanBreakRespawnPoint" => return self.hub.may_break_bed(self.g, self.pid, at),
+                _ => {}
+            }
+        }
         // A block's own interaction that opens something: benches.
         if ty.starts_with("Open")
             && let Some(at) = ctx.target_block
@@ -8430,6 +8482,11 @@ impl Hub {
                 self.drop_bench(g, (x, y, z), out);
             }
         }
+        // A claimed bed replaced by another block: its owner loses the
+        // point (spec 39).
+        if id != old && g.beds.contains_key(&(x, y, z)) {
+            self.bed_gone(g, (x, y, z));
+        }
         // A container replaced by anything but one of its own states
         // drops what it held (spec 21).
         if g.containers.contains_key(&(x, y, z)) {
@@ -8691,6 +8748,7 @@ impl Hub {
             hub.chains_step(g, ground, dt, out);
             hub.npc_chains_step(g, ground, dt, out);
             hub.hurt_step(g, dt, out);
+            hub.environment_step(g, ground, dt, out);
             hub.effects_updates(g);
             let todo = std::mem::take(&mut g.ticking);
             for (sec, index) in todo {
@@ -8745,6 +8803,7 @@ impl Hub {
             gliding: e.gliding,
             alive: e.life.dead.is_none(),
             since_damage: e.life.since_damage,
+            suffocating: e.life.breath.suffocating,
         };
         let Entry { effects, stats, .. } = e;
         let mut changes = Vec::new();

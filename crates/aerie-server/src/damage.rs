@@ -821,6 +821,85 @@ pub struct Life {
     pub fall: Fall,
     pub protected_for: f32,
     pub since_damage: Option<f32>,
+    pub breath: Breath,
+}
+
+/// What a player breathes (spec 39): what was at its eyes at the last
+/// check, and whether it is out of air there. Checked once a second; a
+/// change of game mode checks again at once.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Breath {
+    /// A solid block's box holds the eyes; `None` before the first check.
+    pub solid: Option<bool>,
+    /// The fluid at the eyes (0: none, -1: not checked yet).
+    pub fluid: i32,
+    pub suffocating: bool,
+    /// Check again at the next tick, whatever changed.
+    pub recheck: bool,
+}
+
+impl Default for Breath {
+    fn default() -> Self {
+        Breath {
+            solid: None,
+            fluid: -1,
+            suffocating: false,
+            recheck: false,
+        }
+    }
+}
+
+impl Breath {
+    /// Takes what is at the eyes now. Only a change (or a recheck) is
+    /// looked at again: then the entity can breathe when it cannot be hurt
+    /// or nothing solid and no fluid is there.
+    pub fn check(&mut self, solid: bool, fluid: i32, invulnerable: bool) {
+        if !std::mem::take(&mut self.recheck) && self.solid == Some(solid) && self.fluid == fluid {
+            return;
+        }
+        self.solid = Some(solid);
+        self.fluid = fluid;
+        self.suffocating = !(invulnerable || !solid && fluid == 0);
+    }
+
+    /// The hit for running out of air while suffocating: drowning in a
+    /// fluid, else suffocation inside a block.
+    pub fn hit(&self) -> Option<(&'static str, f32)> {
+        if !self.suffocating {
+            return None;
+        }
+        Some(if self.fluid != 0 {
+            ("Drowning", DROWNING_DAMAGE)
+        } else {
+            ("Suffocation", SUFFOCATION_DAMAGE)
+        })
+    }
+}
+
+/// How often breathing and the void are checked, in seconds.
+pub const ENVIRONMENT_INTERVAL: f32 = 1.0;
+/// Health a check takes from an entity out of air, in a fluid and in a
+/// block.
+pub const DROWNING_DAMAGE: f32 = 10.0;
+pub const SUFFOCATION_DAMAGE: f32 = 20.0;
+
+/// What the void does to an entity whose feet are at `y`: nothing at or
+/// above 0, a hit of 50 below it, and death below -32.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Void {
+    Safe,
+    Hurt(f32),
+    Kill,
+}
+
+pub fn void_at(y: f64) -> Void {
+    if y >= 0.0 {
+        Void::Safe
+    } else if y < -32.0 {
+        Void::Kill
+    } else {
+        Void::Hurt(50.0)
+    }
 }
 
 /// A death waiting for its respawn.
@@ -1434,5 +1513,36 @@ mod tests {
             msg_json(&k.death_message(&b, |_| None).into_inner()),
             "{\"MessageId\": \"server.general.killedByCommand\", \"Params\": {\"commandName\": \"kill\", \"displayName\": \"P\"}}"
         );
+    }
+
+    #[test]
+    fn breathing_follows_what_is_at_the_eyes() {
+        let mut b = Breath::default();
+        assert_eq!(b.hit(), None);
+        // Under water: out of air, drowning.
+        b.check(false, 2, false);
+        assert!(b.suffocating);
+        assert_eq!(b.hit(), Some(("Drowning", 10.0)));
+        // Inside stone: suffocation.
+        b.check(true, 0, false);
+        assert_eq!(b.hit(), Some(("Suffocation", 20.0)));
+        // Nothing changed: a game mode change alone is not seen ...
+        b.check(true, 0, true);
+        assert!(b.suffocating);
+        // ... unless it asks to look again.
+        b.recheck = true;
+        b.check(true, 0, true);
+        assert!(!b.suffocating && !b.recheck);
+        b.check(false, 0, false);
+        assert_eq!(b.hit(), None);
+    }
+
+    #[test]
+    fn the_void() {
+        assert_eq!(void_at(0.0), Void::Safe);
+        assert_eq!(void_at(-0.001), Void::Hurt(50.0));
+        assert_eq!(void_at(-32.0), Void::Hurt(50.0));
+        assert_eq!(void_at(-32.5), Void::Kill);
+        assert_eq!(void_at(f64::NAN), Void::Hurt(50.0));
     }
 }
