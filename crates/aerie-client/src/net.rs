@@ -99,6 +99,8 @@ const GAME_PACKETS: &[u32] = &[
     100, // SetClientId
     101, // SetGameMode
     170, // UpdatePlayerInventory
+    145, // UpdateTimeSettings
+    146, // UpdateTime
     161, // EntityUpdates (the player's own stats)
     177, // SetActiveSlot
     200, // OpenWindow

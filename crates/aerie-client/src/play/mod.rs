@@ -19,6 +19,7 @@ mod rules;
 pub mod script;
 pub mod shapes;
 pub mod stats;
+pub mod time;
 
 use std::collections::HashMap;
 
@@ -128,6 +129,8 @@ pub struct Play {
     pub shapes: shapes::Shapes,
     /// Damaged blocks and their crack decals.
     pub cracks: cracks::Cracks,
+    /// The time of day.
+    pub clock: time::Clock,
     pub predict: predict::Predict,
     /// The boxes of the block aimed at, in world coordinates (the outline).
     pub target_boxes: Option<([i32; 3], Vec<[f32; 6]>)>,
@@ -213,6 +216,7 @@ impl Play {
             damage_hits: Vec::new(),
             shapes: shapes::Shapes::default(),
             cracks: cracks::Cracks::default(),
+            clock: time::Clock::default(),
             predict: predict::Predict::default(),
             target_boxes: None,
             hint: None,
@@ -470,6 +474,10 @@ impl Play {
                 228 => self
                     .crafting
                     .update_known(&proto::UpdateKnownRecipes::decode(p, 0)?.0),
+                145 => self
+                    .clock
+                    .settings(&proto::UpdateTimeSettings::decode(p, 0)?.0),
+                146 => self.clock.time(&proto::UpdateTime::decode(p, 0)?.0),
                 45 => self
                     .cracks
                     .update_decals(&proto::UpdateBlockBreakingDecals::decode(p, 0)?.0),
@@ -715,6 +723,7 @@ impl Play {
 
     /// One frame: moves the body as the controls ask, aims, and acts.
     pub fn update(&mut self, dt: f32, c: &mut Controls, world: &World, size: (f32, f32)) {
+        self.clock.tick(dt as f64);
         c.playing = true;
         c.touch.flying = self.body.flying;
         let i = c.take_actions();

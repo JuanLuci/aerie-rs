@@ -740,6 +740,10 @@ impl Session {
         self.particles.build(self.controls.eye());
         r.fx.upload(&g.queue, &mut self.particles);
         r.underwater = self.underwater();
+        // The time of day: the sun's light and the sky.
+        let y = self.play.clock.sun_y();
+        r.sun = crate::play::time::sunlight(y);
+        r.sky = crate::play::time::sky(y);
     }
 }
 

@@ -100,11 +100,11 @@ const INSET: f32 = 0.5 / TILE as f32;
 /// How far inside its texels a model face's corners sample (texels).
 const MODEL_INSET: f32 = 0.03;
 
-/// The shading of a face by the way it faces: tops full, sides 0.8 (east,
-/// west) and 0.65 (north, south), bottoms half; blended in between.
+/// The light a face gets by the way it faces (spec client-07): 0.6 +
+/// max(0.4 up, 0.2 |z|): tops 1, north and south 0.8, east, west and
+/// bottoms 0.6.
 pub(crate) fn shade_of(n: Vec3) -> f32 {
-    let up = if n.y > 0.0 { 1.0 } else { 0.5 };
-    n.x * n.x * 0.8 + n.z * n.z * 0.65 + n.y * n.y * up
+    0.6 + (0.4 * n.y.max(0.0)).max(0.2 * n.z.abs())
 }
 
 /// A rotation index (yaw + 4 pitch + 16 roll, quarter turns) as a matrix:
@@ -434,7 +434,10 @@ impl Snapshot {
                     3 - s1 as u8 - s2 as u8 - cn as u8
                 };
                 ao[k] = level;
-                light[k] = shade * AO[level as usize];
+                // No corner darkening: the game's look has none (spec
+                // client-07).
+                let _ = AO[level as usize];
+                light[k] = shade;
             }
             let colors = light.map(|l| {
                 [
@@ -758,9 +761,9 @@ mod tests {
     }
 
     #[test]
-    fn corners_next_to_walls_are_darker() {
-        // A floor block with a wall block on it, to its +X side: the floor's top
-        // is shaded along the wall.
+    fn corners_next_to_walls_are_not_darkened() {
+        // A floor block with a wall block on it, to its +X side: the floor's
+        // top keeps one light (no corner darkening, spec client-07).
         let (w, b) = world_with(&[(5, 4, 5), (6, 5, 5)]);
         let m = build(&w, &b, (0, 0, 0)).unwrap();
         let top = m
@@ -773,7 +776,7 @@ mod tests {
             .unwrap();
         let dark = top.iter().filter(|v| v.pos[0] == 6.0).map(|v| v.color[0]);
         let light = top.iter().filter(|v| v.pos[0] == 5.0).map(|v| v.color[0]);
-        assert!(dark.max().unwrap() < light.min().unwrap());
+        assert_eq!(dark.max().unwrap(), light.min().unwrap());
     }
 
     #[test]

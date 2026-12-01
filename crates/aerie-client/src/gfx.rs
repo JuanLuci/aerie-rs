@@ -269,6 +269,8 @@ struct Globals {
     atlas: [f32; 4],
     cam: [f32; 4],
     fog_color: [f32; 4],
+    /// The sun's light on the world (linear rgb, intensity in it).
+    sun: [f32; 4],
 }
 
 #[repr(C)]
@@ -347,6 +349,10 @@ pub struct Renderer {
     /// The colour of the fluid the camera is in (sRGB): the fog closes in
     /// and takes it.
     pub underwater: Option<[u8; 3]>,
+    /// The sky's colour (sRGB) and the sun's light (linear), from the time
+    /// of day.
+    pub sky: [f32; 3],
+    pub sun: [f32; 3],
     /// When the renderer was made: the fluids' textures drift with time.
     born: std::time::Instant,
     /// Sections drawn in the last frame.
@@ -793,6 +799,8 @@ impl Renderer {
             ui_buf,
             fog: (200.0, 300.0),
             underwater: None,
+            sky: [SKY[0] as f32, SKY[1] as f32, SKY[2] as f32],
+            sun: [1.0; 3],
             born: std::time::Instant::now(),
             drawn: 0,
             format,
@@ -1088,7 +1096,7 @@ impl Renderer {
         // Inside a fluid the fog is its colour and close.
         let (fog, sky) = match self.underwater {
             Some(c) => (UNDERWATER_FOG, c.map(|v| (v as f64 / 255.0).powf(2.2))),
-            None => (self.fog, SKY.map(|v| v.powf(2.2))),
+            None => (self.fog, self.sky.map(|v| (v as f64).powf(2.2))),
         };
         let g = Globals {
             view_proj: vp.to_cols_array_2d(),
@@ -1106,6 +1114,7 @@ impl Renderer {
                 self.born.elapsed().as_secs_f32() % 1000.0,
             ],
             fog_color: [sky[0] as f32, sky[1] as f32, sky[2] as f32, 1.0],
+            sun: [self.sun[0], self.sun[1], self.sun[2], 1.0],
         };
         queue.write_buffer(&self.globals, 0, bytemuck::bytes_of(&g));
         self.fx.set_camera(queue, vp, eye, dir, fog, g.fog_color);

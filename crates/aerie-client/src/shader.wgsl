@@ -5,6 +5,8 @@ struct Globals {
     // The eye, and seconds (for the fluids' drift).
     cam: vec4<f32>,
     fog_color: vec4<f32>,
+    // The sun's light (time of day).
+    sun: vec4<f32>,
 };
 
 @group(0) @binding(0) var<uniform> g: Globals;
@@ -55,7 +57,7 @@ fn vs_fluid(
 }
 
 fn shade(i: VOut, t: vec4<f32>) -> vec4<f32> {
-    let lit = t.rgb * i.color;
+    let lit = t.rgb * i.color * g.sun.rgb;
     let f = clamp((i.dist - g.atlas.z) / (g.atlas.w - g.atlas.z), 0.0, 1.0);
     return vec4<f32>(mix(lit, g.fog_color.rgb, f * f), 1.0);
 }
