@@ -47,9 +47,11 @@ order:
 `type` (bench type), `id` (bench id), `name` (the item's translation key),
 `blockItemId`, `tierLevel` (1), `grantedAugmentTags` (`[]`), `categories`
 (per bench category: `id`, `name`, `icon`, `craftableRecipes`),
-`worldMemoriesLevel`, `nearbyChestCount`, `maxChestCount` (100),
-`chestHorizontalRadius` (14), `chestVerticalRadius` (6), `memoriesPerLevel`
-(the gameplay config's `MemoriesAmountPerLevel`).
+`worldMemoriesLevel`, `nearbyChestCount` (how many containers near the
+bench it reads, below), `maxChestCount` (100), `chestHorizontalRadius`
+(14), `chestVerticalRadius` (6), `memoriesPerLevel` (the gameplay config's
+`MemoriesAmountPerLevel`). The extra resources are the materials those
+containers hold (below).
 
 `craftableRecipes` of a category: the recipes with a bench requirement
 naming this bench id and listing the category.
@@ -69,7 +71,8 @@ Otherwise the recipe is made when:
 - it needs no knowledge the player lacks, and the world memories level is
   at least `RequiredMemoriesLevel`;
 - outside creative, the inputs are all there. They are taken from
-  backpack, storage, then hotbar, slot by slot: an `ItemId` input takes
+  backpack, storage, then hotbar, slot by slot, and at a `Crafting` bench
+  then from the containers near it (below): an `ItemId` input takes
   that item; a `ResourceTypeId` input takes items whose resource types
   include it, each giving its resource quantity (items needed =
   ceil(left / quantity)); an `ItemTag` input takes items with that tag.
@@ -141,8 +144,8 @@ drops).
 Nothing stays in a crafting bench between uses: its window is rebuilt
 each time it opens, the queue is cancelled on closing and a structural
 input goes back to the player. The only state a crafting bench block
-keeps is its tier and the items spent on upgrading it (tier upgrades are
-not done yet; processing benches keep their contents, spec 20).
+keeps is its tier and the items spent on upgrading it (processing benches
+keep their contents too, spec 20).
 
 Checked on the official server with a structural bench: an input put in
 its window comes back to the inventory when the window is closed, and
@@ -155,7 +158,39 @@ and the items spent on upgrading it, nothing of a window: a restart keeps
 no contents either (read in the reference; the official server cannot be
 restarted from the probe, so this part is not compared live).
 
-Chests near benches are not done yet.
+### Containers near a bench
+
+A bench reads the containers around it (blocks holding items, spec 21;
+a processing bench is not one). Which ones: the main cell of every
+container block whose cell lies in the bench's hitbox cells (rotated as
+placed) grown by `chestHorizontalRadius` (14) along x and z and
+`chestVerticalRadius` (6) along y, and also within those radii plus the
+hitbox's longest side less one of the bench's own cell. A container is
+counted from its placement on, whether anybody opened it or not. They are
+put in order of squared distance from the bench's cell to theirs, nearest
+first, and at most `maxChestCount` (100) are kept. The order of
+containers at the same distance is the order of the official server's
+spatial tree, which Aerie does not follow (it takes x, then y, then z).
+
+The window looks them up when it opens (`nearbyChestCount` is that count
+and is not changed afterwards) and again each time it sends its extra
+resources. Those are the materials found in them, summed per item: every
+stack that the bench's next upgrade takes (its item, or an item of a
+resource type it names) or that any recipe naming the bench id takes
+(its item id or a resource type of the item; tags do not count). The
+items are listed in the order of the official server's open addressing
+map keyed by item id (a table made for 16 at 3/4 load, the `String` hash
+mixed, linear probing, read from its last slot down).
+
+The extra resources go again with the next window update after: a craft
+action at a `Crafting` bench (accepted or not); a queued unit's inputs
+being taken, at any bench; an upgrade ending. When a `Crafting` bench
+crafts (at once or a queued unit) or any bench is upgraded, the
+containers are one more source after the player's backpack, storage and
+hotbar: each material is taken from the player first, then from the
+containers in their order, slot by slot. The diagram and structural
+windows pay from their own slots. Players with one of the containers open
+see its slots change.
 
 ### Diagram benches
 
@@ -234,32 +269,41 @@ with that tick's block changes.
 A bench block has a level (1 when placed) and the items spent on upgrading
 it, both kept with the block and saved with the world. The window's
 `tierLevel` is that level. A bench's asset lists its levels in order; the
-entry of level `n` holds what upgrading from `n` costs (materials by item and
-the seconds it takes; the last level has none) and a share of recipe time. A
-bench at level `n > 1` crafts a timed recipe in its time minus the share of
+entry of level `n` holds what upgrading from `n` costs (materials by item or
+by resource type, and the seconds it takes; the last level has none) and a
+share of recipe time. A resource type material takes items of that type, each
+giving its quantity of the type (the farming bench's first upgrade takes 5
+softwood trunks: any mix of beech, banyan...). A bench at level `n > 1` crafts a timed recipe in its time minus the share of
 entry `n - 1` (entry 0 for level 2, so the first upgrade saves nothing
 and the second 15 % at the workbench). A recipe needs the bench at its
 `RequiredTierLevel` or higher.
 
-Only the `Crafting` benches' windows upgrade (the diagram and structural
-windows ignore the action). `TierUpgradeAction` starts an upgrade when none
-is running, the bench has a next level with materials, and (outside creative)
-the player's backpack, storage and hotbar hold them; the queue is cancelled
-(the running unit's inputs go back), the block is switched to its
-`BenchUpgrading` state when its asset has one, and the upgrade's sound plays
-in 3D at the centre of the bench's hitbox. While it runs the queue waits and
+The `Crafting` and `Processing` benches' windows upgrade (the diagram and
+structural windows ignore the action). `TierUpgradeAction` starts an
+upgrade when none is running, the bench has a next level with materials,
+and (outside creative) the player's backpack, storage and hotbar with the
+containers near the bench hold them; the queue is cancelled (the running
+unit's inputs go back). A `Crafting` bench's block is switched to its
+`BenchUpgrading` state when its asset has one and the upgrade's sound
+plays in 3D at the centre of the bench's hitbox; a processing bench keeps
+its state and the sound plays at the centre of its cell. While it runs the queue waits and
 the window data carries `tierUpgradeProgress` (0 to 1, sent by the same rule
 as the craft progress: every 5 %, half a second, at the end, when it goes
-back). When the time is up the materials are taken for real (if they are gone
-the level stays), the level goes up, the items spent are added to the block's
-(newest first), the block goes to the `Tier<n>` state found in its base
-block's states, the completed sound plays at the block's cell centre and the
-window gets `tierLevel` and `tierUpgradeProgress` 0, its extra resources again and
-`needRebuild: true` for that one update. Closing the window ends an
+back). When the time is up the materials are taken for real, from the
+player then the containers (if they are gone the level stays), the level
+goes up, the items spent are added to the block's (newest first), the block
+goes to the `Tier<n>` state found in its base block's states, the completed
+sound plays at the block's cell centre and the window gets `tierLevel` and
+`tierUpgradeProgress` 0, its extra resources again and `needRebuild: true`
+for that one update. A processing bench also gets the slots of its new
+level (spec 16): its window's `input` and `outputSlotsCount` change and its
+inventory section grows in that same update. Closing the window ends an
 upgrade that has not finished (nothing is taken).
 
 Closing a bench window puts the block in the state of its level (`Tier<n>`
-when its block has such a state, else `default`); at a level above 1 the
+when its block, or the block it was placed as, has such a state, else
+`default`: a furnace at level 2 is in a variant whose own states list only
+its processing states); at a level above 1 the
 block's cells are sent again even when nothing changed. A queue that runs
 out still returns the block to `default`. A bench block that goes away
 (broken, replaced by something that is not the same item) drops the items
@@ -448,20 +492,19 @@ without it on Aerie.
 `crafting/diagram.rs` holds the diagram's slots, the rules of what they
 make and the ordered taking of inputs; `world/diagram.rs` the actions and the
 window's changes; `world/tier.rs` the level of bench blocks, the upgrade and
-its save (`block-state.txt`, `@ x y z bench`). The assets table gets `D`
-(item categories), `K` (upgrade sounds) and `T` (levels) lines. Block windows
-are validated by the item of the block (spec 21 had its base key).
+its save (`block-state.txt`, `@ x y z bench`); `world/chests.rs` the
+containers near a bench, the materials listed from them and the joining of
+their slots to the player's inventory while inputs are taken. The assets
+table gets `D` (item categories), `K` (upgrade sounds) and `T` (levels, a
+resource type material written `#Type:n`) lines. Block windows are validated
+by the item of the block (spec 21 had its base key).
 
 ## Not done yet (diagram benches and tiers)
 
-- The materials of an upgrade come from the player's inventory only: chests
-  near a bench are not read (`nearbyChestCount` stays 0).
-- Tier upgrades of processing benches (furnace, campfire...) are not done:
-  they keep level 1; the diagram and structural benches have no upgrade.
-- Upgrade materials by resource type are not read (the assets use items).
-- Items that do not fit back into the inventory when a diagram window
-  returns what it held are lost when that happens during a move (a category
-  change or a close drops them).
+- Containers at the same distance from a bench are used in Aerie's own
+  order, not the official spatial tree's.
+- The diagram and structural benches have no upgrade (neither in the
+  assets).
 - A stack in the diagram's last input slot beyond what the recipe has is
   matched against nothing (the official server fails there); the case does not
   arise with the game's recipes.
@@ -508,3 +551,35 @@ compared after every step:
   armory's instant state; both were lost before.
 - Differences left: those listed under "Not done yet", and the items a
   broken bench drops being picked up with one sound more on Aerie.
+
+Checked the same way, at x 12000 (a platform at y 150), each step's state
+and the window, inventory, sound and block packets diffed:
+
+- Furnace: an upgrade with the materials in the inventory: the same window
+  data (`tierLevel` 2, three input icons, `outputSlotsCount` 4,
+  `tierUpgradeProgress` 0, `needRebuild`), its inventory section going from
+  7 to 8 slots, the materials taken, the start and end sounds at the cell
+  centre, the block in `Tier2` and sent again on closing, reopening at level
+  2, a second upgrade refused. Then logs and one copper ore in the new third
+  input slot, switched on: the bar after 7 s on both (progress 1/210 a
+  tick: 10 s less 30 %), the block in its level 2 `Processing` state and
+  back. Progress updates differ as for any craft; the level 2 processing
+  state's block id is one apart (the blocks registry, above).
+- Workbench next to two small chests (one filled through its window, one
+  never opened): `nearbyChestCount` 2; an instant craft (crude shortbow: 4
+  sticks with 2 in the hotbar, 6 fibre all in the chest) took 2 sticks from
+  the hotbar then 2 and the fibre from the chest; a timed one (iron kart,
+  12 bars with 4 in the hotbar) took the 4 then 8 from the chest. The
+  `OpenWindow` and every update carried the same extra resources, in the
+  same order (`Ingredient_Bar_Iron`, `Ingredient_Fibre`, `Ingredient_Stick`
+  at opening; 10 bars and 8 sticks after the shortbow; 2 bars and 8 sticks
+  once the kart's unit started); the chest held the same stacks after.
+- Farming bench with life essence, wheat and lettuce and 3 beech trunks
+  in the hotbar, 4 banyan trunks and 3 stones in a chest: the upgrade took
+  the 3 beech then 2 banyan trunks (softwood trunk resource type); the
+  extra resources listed the stones and the trunks; the same window
+  packets on both.
+- Armory with the copper club diagram: 4 bars and 6 logs in its slots, the
+  inventory full, the bars moved back onto the hotbar's last bar: the 6
+  logs are thrown from the player on both (same place, same tick
+  pattern).

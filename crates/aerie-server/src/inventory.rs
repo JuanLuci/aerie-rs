@@ -17,6 +17,8 @@ pub const RUNE_BAG: i32 = -12;
 pub const TOOLS: i32 = -8;
 /// The official `EVERYTHING` order (merging stacks into a slot).
 pub const EVERYTHING: [i32; 5] = [ARMOR, HOTBAR, UTILITY, STORAGE, BACKPACK];
+/// The sections crafting takes inputs from, in order.
+pub const CRAFTING_ORDER: [i32; 3] = [BACKPACK, STORAGE, HOTBAR];
 /// Ability slots come in lines of a core and its supports.
 const ABILITY_LINE: i32 = 3;
 
@@ -360,8 +362,19 @@ impl Inventory {
     /// official crafting order). `per(item)` is how many units one item
     /// gives, `None` when it is not the material. Returns the units still
     /// missing; slots are emptied as they are used.
-    pub fn take_units(&mut self, per: impl Fn(&str) -> Option<i32>, mut units: i32) -> i32 {
-        for sec in [-9, STORAGE, HOTBAR] {
+    pub fn take_units(&mut self, per: impl Fn(&str) -> Option<i32>, units: i32) -> i32 {
+        self.take_units_in(&CRAFTING_ORDER, per, units)
+    }
+
+    /// [`Inventory::take_units`] from the given sections in order (the
+    /// player's, then the containers near a bench joined as sections).
+    pub fn take_units_in(
+        &mut self,
+        order: &[i32],
+        per: impl Fn(&str) -> Option<i32>,
+        mut units: i32,
+    ) -> i32 {
+        for &sec in order {
             let Some(s) = self.section(sec) else { continue };
             for x in s.iter_mut() {
                 if units <= 0 {

@@ -9,9 +9,9 @@
 //! category` per header category, `F block cycling hints` (structural
 //! benches' `AllowBlockGroupCycling` and `AlwaysShowInventoryHints`),
 //! `K block upgradeSound upgradedSound` (sound event indexes), per tier
-//! level `T block reduction seconds item:qty,item:qty` (`-` for no
+//! level `T block reduction seconds item:qty,#resource:qty` (`-` for no
 //! materials: the crafting time it saves, and the time and materials of
-//! upgrading from it), per
+//! upgrading from it, a resource type marked with `#`), per
 //! item category of a diagram bench `D block category itemcategory icon
 //! diagram slots special`, and
 //! `S name index` for the sounds crafting plays outside benches.
@@ -107,11 +107,12 @@ pub fn table(ctx: &Ctx) -> Result<String> {
                 .flat_map(|u| u.get("Material").and_then(Value::as_array))
                 .flatten()
                 .filter_map(|m| {
-                    Some(format!(
-                        "{}:{}",
-                        m.str_at("ItemId")?,
-                        m.i32_or("Quantity", 1)
-                    ))
+                    // A resource type is written `#Type`.
+                    let name = match m.str_at("ItemId") {
+                        Some(item) => item,
+                        None => format!("#{}", m.str_at("ResourceTypeId")?),
+                    };
+                    Some(format!("{name}:{}", m.i32_or("Quantity", 1)))
                 })
                 .collect();
             out += &format!(

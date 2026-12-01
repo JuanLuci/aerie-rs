@@ -230,6 +230,34 @@ unloads after arriving are the same on both servers.
   does not reproduce (seen with the probe: `ston`, `plnks` and an empty text
   for items; prefix and contain matches are the same).
 
+## Benches and containers (#10, #11)
+
+- **timing — progress updates of a craft, an upgrade or a processing
+  bench** follow the official rule but the tick lengths differ: 17 against
+  18 upgrade updates for the furnace's 3 s, 19 against 20 for a 2 s craft,
+  values differing in the last digits.
+- **value — containers at the same distance from a bench** are used and
+  listed in Aerie's order (x, then y, then z), not in the official spatial
+  tree's (spec 09). Only matters with two containers at the same distance
+  holding the same material.
+- **missing — loot lists**: containers placed by the world generator with a
+  drop list are not filled (Aerie's prefabs place no container data).
+- **missing — the roles' action that turns health regeneration off** (a
+  few bosses): creatures always regenerate (spec 17).
+- **timing — a creature's first health regeneration** came 448 ticks after
+  the hit on Aerie, 461 on the official server (sheep hit once; both are
+  the first 0.5 s check past 15 s, the checks fall elsewhere in the half
+  second).
+- **value — items dropped by a removed chest are picked up later on Aerie**:
+  the official server picked one of three stacks up 14 ticks after the drop
+  with the probe 2 blocks away; Aerie had picked none up 3 s later (item
+  pickup, spec 11).
+- **uncompared — two small chests joined into a large one** (spec 21): the
+  probe cannot place blocks the way a player does.
+- **uncompared — a processing bench upgraded with materials from a
+  container** (the crafting benches' path, compared at the workbench and
+  farming bench).
+
 ## Items
 
 - **value — the first height of a thrown item** is off by about 1.2e-7
