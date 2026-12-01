@@ -15,7 +15,19 @@ use sha2::{Digest, Sha256};
 
 const MAGIC: &[u8] = b"AERIE-CACHE-6\n";
 
+static DIR: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
+
+/// Puts the cache in `dir` instead of the usual place (`--cache-dir`; the
+/// client hosting a world on a phone, whose temporary folder is not the
+/// app's). Only the first call counts.
+pub fn set_dir(dir: PathBuf) {
+    let _ = DIR.set(dir);
+}
+
 fn dir() -> PathBuf {
+    if let Some(d) = DIR.get() {
+        return d.clone();
+    }
     std::env::var_os("LOCALAPPDATA")
         .map(PathBuf::from)
         .unwrap_or_else(std::env::temp_dir)

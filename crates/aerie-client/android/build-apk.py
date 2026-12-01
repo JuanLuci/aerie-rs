@@ -9,6 +9,8 @@ Needs: the Android SDK (ANDROID_HOME) with build-tools (d8) and a platform (andr
 cargo-ndk, a JDK (javac, keytool) and AERIE_GEN_DIR (the generated tables the protocol crate
 reads, see docs/PROJECT.md). The Java of the app (android/java: the activity, the keyboard
 editor, the service) is compiled with javac and turned into classes.dex with d8.
+Signing: with the release key when AERIE_KEYSTORE is set (AERIE_KEYSTORE_PASS or
+AERIE_KEYSTORE_PASS_FILE, AERIE_KEY_ALIAS, default "aerie"), else a debug key kept in the target dir.
 Output: <target dir>/android/aerie-client.apk
 
 Adapted from the Android packaging of the MIT snapshot (THIRD_PARTY_NOTICES.md): the steps
@@ -102,7 +104,15 @@ def main():
     compiled = out / "compiled"
     compiled.mkdir()
     aapt2 = build_tools / "aapt2"
-    run(aapt2, "compile", "--dir", HERE / "res", "-o", compiled)
+    # The resources: android/res, plus the app icon (the site's), which the launcher and the
+    # background-work notification use (a notification without an icon is refused, and that
+    # ends the app).
+    res = out / "res"
+    shutil.copytree(HERE / "res", res)
+    icon_dir = res / "mipmap-xxxhdpi"
+    icon_dir.mkdir()
+    shutil.copyfile(ROOT / "site" / "aerie-192.png", icon_dir / "ic_launcher.png")
+    run(aapt2, "compile", "--dir", res, "-o", compiled)
     dex = build_dex(build_tools, android_jar, out)
     base = out / "base.apk"
     run(aapt2, "link", "-o", base, "--manifest", out / "AndroidManifest.xml", "-I", android_jar,
@@ -116,14 +126,31 @@ def main():
         apk.write(lib, f"lib/{ABI}/{LIBRARY}", compress_type=zipfile.ZIP_DEFLATED)
     aligned = out / "aligned.apk"
     run(build_tools / "zipalign", "-f", "-P", "16", "4", unsigned, aligned)
-    keystore = out.parent / "aerie-debug.keystore"
-    if not keystore.exists():
-        run("keytool", "-genkeypair", "-keystore", keystore, "-storepass", "android",
-            "-keypass", "android", "-alias", "aerie-debug", "-keyalg", "RSA", "-keysize", "2048",
-            "-validity", "10000", "-dname", "CN=Aerie debug")
     apk = out / "aerie-client.apk"
-    run(build_tools / "apksigner", "sign", "--ks", keystore, "--ks-key-alias", "aerie-debug",
-        "--ks-pass", "pass:android", "--key-pass", "pass:android", "--out", apk, aligned)
+    release_ks = os.environ.get("AERIE_KEYSTORE")
+    if release_ks:
+        # The release key: every build signed with it installs over the last one. The keystore
+        # and its password stay out of the repository; the password comes from
+        # AERIE_KEYSTORE_PASS or the file AERIE_KEYSTORE_PASS_FILE (apksigner reads either).
+        if os.environ.get("AERIE_KEYSTORE_PASS"):
+            ks_pass = "env:AERIE_KEYSTORE_PASS"
+        elif os.environ.get("AERIE_KEYSTORE_PASS_FILE"):
+            ks_pass = "file:" + os.environ["AERIE_KEYSTORE_PASS_FILE"]
+        else:
+            sys.exit("build-apk: AERIE_KEYSTORE needs AERIE_KEYSTORE_PASS or AERIE_KEYSTORE_PASS_FILE")
+        alias = os.environ.get("AERIE_KEY_ALIAS", "aerie")
+        run(build_tools / "apksigner", "sign", "--ks", release_ks, "--ks-key-alias", alias,
+            "--ks-pass", ks_pass, "--out", apk, aligned)
+    else:
+        # A debug key made once per build folder: a build from another folder or machine does
+        # not install over it (uninstall first).
+        keystore = out.parent / "aerie-debug.keystore"
+        if not keystore.exists():
+            run("keytool", "-genkeypair", "-keystore", keystore, "-storepass", "android",
+                "-keypass", "android", "-alias", "aerie-debug", "-keyalg", "RSA", "-keysize",
+                "2048", "-validity", "10000", "-dname", "CN=Aerie debug")
+        run(build_tools / "apksigner", "sign", "--ks", keystore, "--ks-key-alias", "aerie-debug",
+            "--ks-pass", "pass:android", "--key-pass", "pass:android", "--out", apk, aligned)
     run(build_tools / "apksigner", "verify", apk)
     print(f"\nbuilt {apk}\ninstall: adb install -r {apk}")
 

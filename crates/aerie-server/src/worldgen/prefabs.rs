@@ -236,7 +236,7 @@ fn unpack(k: i32) -> (i32, i32) {
 /// missing). Reading into this instead of a JSON tree keeps a large file
 /// from taking several times its size in memory.
 #[derive(serde::Deserialize)]
-struct RawPrefab {
+struct RawPrefab<'a> {
     version: Option<serde_json::Number>,
     #[serde(rename = "anchorX")]
     anchor_x: Option<serde_json::Number>,
@@ -246,20 +246,21 @@ struct RawPrefab {
     anchor_z: Option<serde_json::Number>,
     #[serde(rename = "blockIdVersion")]
     block_id_version: Option<serde_json::Number>,
-    #[serde(default)]
-    blocks: Vec<RawBlock>,
-    #[serde(default)]
-    fluids: Vec<RawFluid>,
+    #[serde(default, borrow)]
+    blocks: Vec<RawBlock<'a>>,
+    #[serde(default, borrow)]
+    fluids: Vec<RawFluid<'a>>,
     #[serde(default)]
     entities: Vec<RawEntity>,
 }
 
 #[derive(serde::Deserialize)]
-struct RawBlock {
+struct RawBlock<'a> {
     x: Option<serde_json::Number>,
     y: Option<serde_json::Number>,
     z: Option<serde_json::Number>,
-    name: Option<String>,
+    #[serde(borrow)]
+    name: Option<std::borrow::Cow<'a, str>>,
     rotation: Option<serde_json::Number>,
     filler: Option<serde_json::Number>,
     components: Option<RawComponents>,
@@ -306,11 +307,12 @@ struct RawWeights {
 }
 
 #[derive(serde::Deserialize)]
-struct RawFluid {
+struct RawFluid<'a> {
     x: Option<serde_json::Number>,
     y: Option<serde_json::Number>,
     z: Option<serde_json::Number>,
-    name: Option<String>,
+    #[serde(borrow)]
+    name: Option<std::borrow::Cow<'a, str>>,
     level: Option<serde_json::Number>,
 }
 
@@ -351,7 +353,11 @@ fn float(n: &Option<serde_json::Number>) -> f64 {
 }
 
 impl Prefab {
-    fn parse(name: &str, v: &RawPrefab, migrate: &dyn Fn(&str, i32) -> String) -> Result<Prefab> {
+    fn parse(
+        name: &str,
+        v: &RawPrefab<'_>,
+        migrate: &dyn Fn(&str, i32) -> String,
+    ) -> Result<Prefab> {
         let version = int(&v.version, -1);
         if version != 8 {
             bail!("prefab version {version}");
@@ -362,10 +368,10 @@ impl Prefab {
             int(&v.anchor_z, 0) as i32,
         ];
         let id_version = int(&v.block_id_version, 8) as i32;
-        let mut map: HashMap<(i32, i32, i32), Cell> = HashMap::new();
+        let mut map: super::fx::FxMap<(i32, i32, i32), Cell> = Default::default();
         let mut order = Vec::new();
         let mut columns = IntTable::new();
-        let mut spawners: HashMap<(i32, i32, i32), (u8, Child)> = HashMap::new();
+        let mut spawners: super::fx::FxMap<(i32, i32, i32), (u8, Child)> = Default::default();
         let mut tables: HashMap<(i32, i32, i32), String> = HashMap::new();
         let pos = |x: &Option<serde_json::Number>,
                    y: &Option<serde_json::Number>,
@@ -475,14 +481,20 @@ impl Prefab {
         }
         // Cells are pasted column by column in the builder's order, each
         // column upwards (it matters for sections left bare).
-        let rank: HashMap<i32, usize> = built
+        let rank: super::fx::FxMap<i32, usize> = built
             .order()
             .into_iter()
             .enumerate()
             .map(|(i, k)| (k, i))
             .collect();
-        let mut cells = cells;
-        cells.sort_by_key(|c| (rank[&pack(c.0, c.2)], c.1));
+        // Each cell's place worked out once (they are all different: one
+        // cell per height of a column).
+        let mut keyed: Vec<((usize, i32), (i32, i32, i32, Cell))> = cells
+            .into_iter()
+            .map(|c| ((rank[&pack(c.0, c.2)], c.1), c))
+            .collect();
+        keyed.sort_unstable_by_key(|k| k.0);
+        let cells: Vec<(i32, i32, i32, Cell)> = keyed.into_iter().map(|k| k.1).collect();
         let mut children = Vec::new();
         if !spawners.is_empty() {
             for k in built.order() {
@@ -709,11 +721,12 @@ impl Store {
             .read_to_string(&mut s)?;
         let v: RawPrefab = serde_json::from_str(s.trim_start_matches('\u{feff}'))
             .with_context(|| path.to_string())?;
-        drop(s);
         let p = Arc::new(
             Prefab::parse(path, &v, &|n, ver| self.migrate(n, ver))
                 .with_context(|| path.to_string())?,
         );
+        drop(v);
+        drop(s);
         self.loaded.lock().unwrap().insert(path, p.clone());
         Ok(p)
     }

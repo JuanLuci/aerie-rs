@@ -19,11 +19,15 @@ ab_glyph = "0.2"
 aerie-assets = { path = "../aerie-assets" }
 aerie-auth = { path = "../aerie-auth" }
 aerie-protocol = { path = "../aerie-protocol" }
+# The server, for hosting a world on this device (`host`).
+aerie-server = { path = "../aerie-server" }
 anyhow = "1"
 bytemuck = { version = "1", features = ["derive"] }
 glam = "0.30"
 image = { version = "0.25", default-features = false, features = ["png"] }
 log = "0.4"
+# The server logs with `tracing`; without a subscriber its events go to `log`.
+tracing = { version = "0.1", features = ["log"] }
 pollster = "0.4"
 quinn = { version = "0.11", default-features = false, features = ["runtime-tokio", "rustls-ring"] }
 rcgen = "0.13"

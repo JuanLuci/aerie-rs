@@ -2004,17 +2004,24 @@ pub type GrownCave = ((i32, i32), usize, PlacedPrefabs);
 /// Grown caves kept at most.
 const GROWN: usize = 2048;
 
+/// Turned-down entry points kept at most.
+const REJECTED: usize = 32768;
+
 type CaveKey = (usize, usize, i32, i32);
 
-/// Grown caves with their last use.
+/// Entry points checked so far, with their last use: the cave grown
+/// there, or `None` where the point's zone, map or height rule turned it
+/// down. Beyond `GROWN` caves (or `REJECTED` turned-down points) the least
+/// recently used half goes; checking a point again gives the same answer.
 #[derive(Default)]
 struct Grown {
-    caves: HashMap<CaveKey, (std::sync::Arc<Cave>, u64)>,
+    caves: super::fx::FxMap<CaveKey, (Option<std::sync::Arc<Cave>>, u64)>,
+    kept: usize,
     clock: u64,
 }
 
 impl Grown {
-    fn get(&mut self, k: CaveKey) -> Option<std::sync::Arc<Cave>> {
+    fn get(&mut self, k: CaveKey) -> Option<Option<std::sync::Arc<Cave>>> {
         self.clock += 1;
         let clock = self.clock;
         self.caves.get_mut(&k).map(|e| {
@@ -2023,18 +2030,54 @@ impl Grown {
         })
     }
 
-    /// Keeps a cave (or the one another thread kept first) and gives it.
-    fn insert(&mut self, k: CaveKey, c: std::sync::Arc<Cave>) -> std::sync::Arc<Cave> {
+    /// Keeps a point's answer (or the one another thread kept first) and
+    /// gives it.
+    fn insert(
+        &mut self,
+        k: CaveKey,
+        c: Option<std::sync::Arc<Cave>>,
+    ) -> Option<std::sync::Arc<Cave>> {
         self.clock += 1;
         let clock = self.clock;
-        let kept = self.caves.entry(k).or_insert((c, clock)).0.clone();
-        while self.caves.len() > GROWN {
-            let Some(old) = self.caves.iter().min_by_key(|(_, e)| e.1).map(|(k, _)| *k) else {
-                break;
-            };
-            self.caves.remove(&old);
+        let kept = match self.caves.entry(k) {
+            std::collections::hash_map::Entry::Occupied(e) => e.get().0.clone(),
+            std::collections::hash_map::Entry::Vacant(e) => {
+                self.kept += usize::from(c.is_some());
+                e.insert((c, clock)).0.clone()
+            }
+        };
+        if self.kept > GROWN || self.caves.len() - self.kept > REJECTED {
+            self.trim();
         }
         kept
+    }
+
+    /// Drops the least recently used half of the caves and of the
+    /// turned-down points.
+    fn trim(&mut self) {
+        let cut =
+            |grown: bool,
+             caves: &super::fx::FxMap<CaveKey, (Option<std::sync::Arc<Cave>>, u64)>| {
+                let mut clocks: Vec<u64> = caves
+                    .values()
+                    .filter(|e| e.0.is_some() == grown)
+                    .map(|e| e.1)
+                    .collect();
+                if clocks.is_empty() {
+                    return 0;
+                }
+                let mid = clocks.len() / 2;
+                *clocks.select_nth_unstable(mid).1
+            };
+        let (cave_cut, point_cut) = (cut(true, &self.caves), cut(false, &self.caves));
+        self.caves.retain(|_, e| {
+            if e.0.is_some() {
+                e.1 >= cave_cut
+            } else {
+                e.1 >= point_cut
+            }
+        });
+        self.kept = self.caves.values().filter(|e| e.0.is_some()).count();
     }
 }
 
@@ -2132,25 +2175,31 @@ impl Caves {
                 for (px, pz) in points {
                     let (x, z) = (floor(px), floor(pz));
                     let t = &self.zones[zi][ti];
-                    if zone_at(x, z) != zi || !t.map.test(seed, x, z) {
-                        continue;
-                    }
-                    let h = height(x, z);
-                    if let Some(c) = &t.height {
-                        if !height_ok(&Some(c.clone()), seed.wrapping_add(-173220171), x, h, z) {
-                            continue;
-                        }
-                    }
-                    // Grown caves are kept (shared by the threads): growing
-                    // one is the same whoever does it.
+                    // Checked points are kept (shared by the threads): the
+                    // answer, and the cave grown, are the same whoever
+                    // works them out.
                     let key = (zi, ti, x, z);
                     let known = self.grown.lock().unwrap().get(key);
                     let cave = match known {
                         Some(c) => c,
                         None => {
-                            let c = std::sync::Arc::new(t.grow(seed, x, h, z, store, biome)?);
+                            let c = if zone_at(x, z) != zi || !t.map.test(seed, x, z) {
+                                None
+                            } else {
+                                let h = height(x, z);
+                                if t.height.is_some()
+                                    && !height_ok(&t.height, seed.wrapping_add(-173220171), x, h, z)
+                                {
+                                    None
+                                } else {
+                                    Some(std::sync::Arc::new(t.grow(seed, x, h, z, store, biome)?))
+                                }
+                            };
                             self.grown.lock().unwrap().insert(key, c)
                         }
+                    };
+                    let Some(cave) = cave else {
+                        continue;
                     };
                     cave.carve(t, seed, cx, cz, out, info, store)?;
                 }
