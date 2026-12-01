@@ -53,6 +53,8 @@ pub struct Actor {
     /// The slot and the item the chain started with (its first packet
     /// names them, whatever changed since).
     started: (i32, Option<String>),
+    /// Blocks the chain struck since the game last looked (their effects).
+    pub hits: Vec<Pos>,
 }
 
 impl Actor {
@@ -149,6 +151,7 @@ impl Actor {
         let mut host = ClientHost {
             view,
             placement: self.placement,
+            hits: &mut self.hits,
         };
         self.manager.tick(book, &mut host, dt);
         let mut p = self.manager.take_packet()?;
@@ -229,6 +232,7 @@ fn as_client(
 struct ClientHost<'a, 'b> {
     view: &'a View<'b>,
     placement: Option<(Pos, i32, proto::BlockFace)>,
+    hits: &'a mut Vec<Pos>,
 }
 
 impl Host for ClientHost<'_, '_> {
@@ -267,13 +271,17 @@ impl Host for ClientHost<'_, '_> {
     }
     fn break_block(
         &mut self,
-        _pos: Pos,
+        pos: Pos,
         _ctx: &Ctx,
         _harvest: bool,
         _soft_only: bool,
         _tool: Option<&str>,
         _match_tool: bool,
     ) -> bool {
+        // Shown at once, before the server answers (a few at most).
+        if self.hits.len() < 8 {
+            self.hits.push(pos);
+        }
         true
     }
     fn door(&mut self, _pos: Pos, _horizontal: bool) -> bool {

@@ -20,6 +20,7 @@ mod meshjobs;
 mod mips;
 mod model;
 mod net;
+mod particles;
 mod phone;
 mod platform;
 mod play;

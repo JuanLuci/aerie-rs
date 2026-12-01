@@ -105,6 +105,14 @@ pub struct Play {
     pub crafting: craft::Crafting,
     /// The pocket crafting window is open on the server (with the inventory).
     pocket_open: bool,
+    /// Block effects the player caused this frame: the block, the event
+    /// (`particles::event`), where.
+    pub fx: Vec<(u16, usize, Vec3)>,
+    /// Seconds to the next step's effect.
+    step_clock: f32,
+    /// On the ground last frame, and the speed of the fall under way.
+    was_on_ground: bool,
+    fall_speed: f64,
 }
 
 /// How many chat lines are kept.
@@ -146,6 +154,10 @@ impl Play {
             touch_settings: false,
             crafting: craft::Crafting::default(),
             pocket_open: false,
+            fx: Vec::new(),
+            step_clock: 0.0,
+            was_on_ground: true,
+            fall_speed: 0.0,
         }
     }
 
@@ -382,6 +394,63 @@ impl Play {
         })
     }
 
+    /// Whether a cell stops what moves through the world.
+    pub fn is_solid(&self, world: &World, x: i32, y: i32, z: i32) -> bool {
+        self.kind(world, x, y, z).is_some_and(|k| k.solid)
+    }
+
+    /// The block under the feet, and where its effects start.
+    fn ground(&self, world: &World) -> Option<(u16, Vec3)> {
+        let f = self.body.feet;
+        let (x, y, z) = (
+            f[0].floor() as i32,
+            (f[1] - 0.05).floor() as i32,
+            f[2].floor() as i32,
+        );
+        let id = world.block(x, y, z).filter(|&b| b != 0)?;
+        Some((id, Vec3::new(f[0] as f32, f[1] as f32, f[2] as f32)))
+    }
+
+    /// The effects of the body's steps and landings (the block's particle
+    /// set says which it has).
+    fn body_fx(&mut self, dt: f32, i: &Intent, world: &World) {
+        let b = &self.body;
+        let landed = b.on_ground && !self.was_on_ground && !b.flying;
+        let fall = self.fall_speed;
+        self.was_on_ground = b.on_ground;
+        self.fall_speed = if b.on_ground { 0.0 } else { -b.vel[1] };
+        if landed && fall > 5.0 {
+            if let Some((id, at)) = self.ground(world) {
+                let ev = if fall > 15.0 {
+                    crate::particles::event::HARD_LAND
+                } else {
+                    crate::particles::event::SOFT_LAND
+                };
+                self.fx.push((id, ev, at));
+            }
+        }
+        let moving = (i.forward != 0.0 || i.right != 0.0) && b.on_ground && !b.flying;
+        if !moving {
+            self.step_clock = 0.0;
+            return;
+        }
+        self.step_clock -= dt;
+        if self.step_clock > 0.0 {
+            return;
+        }
+        // Moving normally is running to the block effects; the slow walk
+        // has none here.
+        let (ev, every) = if i.sprint {
+            (crate::particles::event::SPRINT, 0.22)
+        } else {
+            (crate::particles::event::RUN, 0.32)
+        };
+        self.step_clock = every;
+        if let Some((id, at)) = self.ground(world) {
+            self.fx.push((id, ev, at));
+        }
+    }
+
     /// What the body reports to the server: what it is doing (spec 32).
     pub fn states(&self, i: &Intent) -> proto::MovementStates {
         let moving = i.forward != 0.0 || i.right != 0.0;
@@ -451,6 +520,28 @@ impl Play {
         self.target = self.aim(world, c, at, size);
         self.since_place += dt;
         self.act(dt, &i, world);
+        if self.placed {
+            self.body_fx(dt, &i, world);
+        }
+        // Each blow of a breaking chain on a block shows on the face aimed at.
+        for cell in self.actor.hits.drain(..) {
+            let Some(id) = world.block(cell.0, cell.1, cell.2).filter(|&b| b != 0) else {
+                continue;
+            };
+            let centre = Vec3::new(
+                cell.0 as f32 + 0.5,
+                cell.1 as f32 + 0.5,
+                cell.2 as f32 + 0.5,
+            );
+            let at = match self.target {
+                Some(t) if t.cell == [cell.0, cell.1, cell.2] => {
+                    let n = Vec3::new(t.normal[0] as f32, t.normal[1] as f32, t.normal[2] as f32);
+                    centre + n * 0.55
+                }
+                _ => centre,
+            };
+            self.fx.push((id, crate::particles::event::HIT, at));
+        }
     }
 
     /// The hotbar slot the keys, the wheel or a tap chose.
