@@ -2354,6 +2354,16 @@ impl Hub {
     }
 
     /// How many players are in the world.
+    /// Whether a player with this account id is connected.
+    pub fn has_player(&self, uuid: uuid::Uuid) -> bool {
+        self.inner
+            .lock()
+            .unwrap()
+            .players
+            .values()
+            .any(|e| e.uuid == uuid)
+    }
+
     pub fn player_count(&self) -> usize {
         self.inner.lock().unwrap().players.len()
     }
