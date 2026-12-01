@@ -1,4 +1,4 @@
-//! Projectiles (spec 42): what flies, how it is launched, and how it moves
+//! Projectiles (spec 44): what flies, how it is launched, and how it moves
 //! one tick at a time among blocks and entities.
 //!
 //! Two kinds share the flight: a projectile config (the newer kind, the

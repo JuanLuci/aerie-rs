@@ -1,4 +1,4 @@
-//! Projectiles in the world (spec 42): a projectile step launches one,
+//! Projectiles in the world (spec 44): a projectile step launches one,
 //! each tick it flies, what clients are sent of it, and what its hits and
 //! misses do.
 //!
@@ -131,7 +131,7 @@ impl Hub {
         self
     }
 
-    /// A projectile step of `shooter`'s chain launches (spec 42,
+    /// A projectile step of `shooter`'s chain launches (spec 44,
     /// "Launching").
     pub(super) fn launch(
         &self,
@@ -575,7 +575,7 @@ impl Hub {
         }
     }
 
-    /// A projectile as clients first see it (spec 42, "What clients
+    /// A projectile as clients first see it (spec 44, "What clients
     /// see").
     pub(super) fn shot_full(&self, g: &Inner, nid: i32) -> Option<proto::EntityUpdate> {
         let s = g.shots.get(&nid)?;

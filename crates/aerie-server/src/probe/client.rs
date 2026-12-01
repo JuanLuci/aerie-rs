@@ -99,7 +99,7 @@ pub struct Probe {
     /// A projectile it launches is its own to predict: it tells the
     /// server the id of its copy, flies the copy and reports its hit.
     pub predict: bool,
-    /// The projectile configs the server sent (spec 42).
+    /// The projectile configs the server sent (spec 44).
     pub projectiles: std::sync::Arc<crate::projectile::Book>,
     /// Its own copies in flight.
     pub flying: Vec<Copy>,

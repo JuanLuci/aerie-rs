@@ -21,6 +21,7 @@ mod hurt;
 mod npc_chains;
 mod npcs;
 mod projectiles;
+mod spawns;
 mod tier;
 mod time;
 
@@ -411,8 +412,13 @@ pub struct Hub {
     chains: crate::chains::Book,
     /// NPC roles and their models (spec 37).
     npc_book: crate::npc::Book,
-    /// Projectile kinds and their models (spec 42).
+    /// Projectile kinds and their models (spec 44).
     projectiles: crate::projectile::Book,
+    /// World spawning's rules (spec 42).
+    spawn_book: crate::spawning::Book,
+    /// Creatures appear around players on their own (`--no-npc-spawning`
+    /// and `/spawning disable` turn it off).
+    npc_spawning: std::sync::atomic::AtomicBool,
     effects: crate::effects::Book,
     /// The teleport history of each player and the warps (spec 31).
     tp: crate::teleport::State,
@@ -569,7 +575,7 @@ struct Inner {
     next_item: i32,
     /// Creatures made from NPC roles (spec 37).
     npcs: BTreeMap<i32, crate::npc::Npc>,
-    /// Projectiles in flight or lying where they landed (spec 42).
+    /// Projectiles in flight or lying where they landed (spec 44).
     shots: BTreeMap<i32, projectiles::Shot>,
     /// The creatures' flocks, and the next flock id.
     npc_flocks: BTreeMap<u32, crate::npc_ai::Flock>,
@@ -593,6 +599,8 @@ struct Inner {
     /// Packets creatures' behaviour sends this tick (to, packet), e.g.
     /// their particles.
     npc_sends: Vec<(i32, Packet)>,
+    /// World spawning's counts and jobs (spec 42).
+    spawner: spawns::Spawner,
 }
 
 impl Inner {
@@ -1554,6 +1562,7 @@ impl Hub {
             creative: Some(e.creative),
             body: f(&e.body),
             look: f(&e.look),
+            position: e.position.as_ref().map(|p| [p.x, p.y, p.z]),
             effects: e.effects.saved(&self.effects),
         }
     }
@@ -2025,6 +2034,31 @@ impl Hub {
         }
     }
 
+    /// Columns a player's client was told to forget (spec 43). Returns
+    /// those no player has any more.
+    pub fn columns_unloaded(&self, id: i32, cols: &[(i32, i32)]) -> Vec<(i32, i32)> {
+        let mut g = self.inner.lock().unwrap();
+        if let Some(e) = g.players.get_mut(&id) {
+            for c in cols {
+                e.columns.remove(c);
+            }
+            e.columns.shrink_to(e.columns.len() * 2);
+        }
+        cols.iter()
+            .copied()
+            .filter(|c| !g.players.values().any(|e| e.columns.contains(c)))
+            .collect()
+    }
+
+    /// The view radius in chunks that applies to a player: what its client
+    /// asked for, up to the server's limit (spec 43).
+    pub fn view_chunks(&self, id: i32) -> Option<i32> {
+        let g = self.inner.lock().unwrap();
+        g.players
+            .get(&id)
+            .map(|e| e.view_blocks / crate::visibility::CHUNK)
+    }
+
     /// What the world holds, for the performance numbers: columns some
     /// client has, entities (players, items, flying pickups), players.
     pub fn perf_counts(&self) -> crate::perf::Counts {
@@ -2110,6 +2144,10 @@ impl Hub {
             }
             let slots = self.saved_slots(uuid).unwrap_or([0, -1, -1]);
             let data = self.saved_data(uuid);
+            // A player without saved facing faces the way the world's
+            // spawn point does (spec 05), as the official server has it.
+            let fresh = crate::terrain::real().map(|r| [r.spawn.1, 0.0, 0.0]);
+            let (saved_body, saved_look) = (data.body.or(fresh), data.look.or(fresh));
             let dir = |f: [f32; 3]| proto::Direction {
                 yaw: f[0],
                 pitch: f[1],
@@ -2136,9 +2174,9 @@ impl Hub {
                     creative: data.creative.unwrap_or(self.creative),
                     returning: data.creative.is_some(),
                     view: None,
-                    body: data.body.map(dir),
-                    look: data.look.map(dir),
-                    spawn_facing: data.body.zip(data.look).map(|(b, l)| (dir(b), dir(l))),
+                    body: saved_body.map(dir),
+                    look: saved_look.map(dir),
+                    spawn_facing: saved_body.zip(saved_look).map(|(b, l)| (dir(b), dir(l))),
                     saved_data: String::new(),
                     sent: None,
                     pages: Default::default(),
@@ -4988,6 +5026,10 @@ impl Hub {
     /// Where a player was when it last left (`<world>/players.txt`, one
     /// line per leave: `uuid x y z`; the last one wins).
     pub fn saved_position(&self, uuid: uuid::Uuid) -> Option<proto::Position> {
+        // The player's data file first: it is written every few seconds.
+        if let Some([x, y, z]) = self.saved_data(uuid).position {
+            return Some(proto::Position { x, y, z });
+        }
         let file = self.save.as_ref()?.with_file_name("players.txt");
         let text = std::fs::read_to_string(file).ok()?;
         let u = uuid.to_string();
@@ -5800,14 +5842,13 @@ impl Hub {
         }
     }
 
-    /// Damaged blocks of a column, per section, as the official server
-    /// sends them when a client loads the chunk (`UpdateBlockDamages`, delta
-    /// 0).
-    pub fn damage_packets(&self, cx: i32, cz: i32) -> Vec<Packet> {
+    /// Damaged blocks of a section, as the official server sends them when
+    /// a client loads the section (`UpdateBlockDamages`, delta 0).
+    pub fn damage_packets(&self, cx: i32, cy: i32, cz: i32) -> Vec<Packet> {
         let g = self.inner.lock().unwrap();
         let mut by_section: BTreeMap<Pos, Vec<proto::BlockDamageCmd>> = BTreeMap::new();
         for (&(x, y, z), &(h, _)) in &g.health {
-            if x.div_euclid(32) != cx || z.div_euclid(32) != cz {
+            if x.div_euclid(32) != cx || y.div_euclid(32) != cy || z.div_euclid(32) != cz {
                 continue;
             }
             let (sec, index) = section_of(x, y, z);
@@ -6052,6 +6093,7 @@ impl Hub {
         match (name, args.as_slice()) {
             ("kick" | "maxplayers" | "stop" | "op", _) => self.admin(id, name, &args),
             ("npc", _) => self.npc_command(id, &args),
+            ("spawning", _) => self.spawning_command(id, &args),
             ("damage", _) => self.damage_command(id, &args),
             ("kill", _) => self.kill_command(id, &args),
             ("player", ["respawn", rest @ ..]) => self.respawn_command(id, rest),
@@ -9358,6 +9400,7 @@ impl Hub {
             }
             g.flights.insert(fid, f);
         }
+        self.spawns_step(g, ground, dt);
         self.npcs_step(g, ground, dt, &mut updates);
         out.to.extend(std::mem::take(&mut g.npc_sends));
         self.npc_stat_updates(g, &mut updates);

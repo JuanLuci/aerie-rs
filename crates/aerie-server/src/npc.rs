@@ -342,6 +342,17 @@ impl Book {
         Some(v)
     }
 
+    /// What world spawning needs of a role's behaviour (its motion
+    /// controllers and breathing), read without keeping the tree.
+    pub fn brain_facts(&self, name: &str) -> Option<crate::spawning::Facts> {
+        let key = name.to_lowercase();
+        if let Some(v) = self.parsed_brains.lock().unwrap().get(&key) {
+            return Some(crate::spawning::Facts::from_tree(v));
+        }
+        let v: Value = serde_json::from_str(self.brains.get(&key)?).ok()?;
+        Some(crate::spawning::Facts::from_tree(&v))
+    }
+
     /// The names of the roles that can be spawned.
     pub fn role_keys(&self) -> Vec<String> {
         let mut v: Vec<String> = self.roles.values().map(|r| r.key.clone()).collect();

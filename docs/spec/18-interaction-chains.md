@@ -387,7 +387,7 @@ ticked first in the world tick. The world is reached through one trait
 the interaction registries (unit tests) the old direct path stays: a
 placement or a hit applied when the client's packet arrives.
 
-Projectiles (spec 42) use proxy entities: a projectile's hit, miss and
+Projectiles (spec 44) use proxy entities: a projectile's hit, miss and
 bounce chains run on its shooter's manager for the projectile (a server
 chain when the server saw the hit, the client's own chain naming the
 projectile otherwise); their steps act for it and a remove entity step on

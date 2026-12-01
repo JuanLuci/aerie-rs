@@ -51,6 +51,7 @@ pub mod visual;
 pub mod weapon_damage;
 pub mod weathers;
 pub mod world_config;
+pub mod world_spawns;
 
 use aerie_protocol::proto::{self, UpdateType};
 use aerie_protocol::wire::{Canon, Wire};

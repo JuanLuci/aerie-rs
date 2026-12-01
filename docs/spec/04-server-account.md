@@ -33,6 +33,27 @@ Endpoints under `https://oauth.accounts.hytale.com/oauth2/`. Client id
 - The server identity token must carry scope `hytale:server`.
 - The server's audience is a random UUID picked once per server run.
 
+### In Aerie: keeping the login
+
+- The login file (`--account`) holds the OAuth tokens, the profile and the
+  last game session. It is written to a temporary file readable by its owner
+  only (Unix) and moved over the old one, so a stop halfway never leaves
+  half a file. Older files without a session still load.
+- At start a saved session with at least 5 minutes left is used at once,
+  with no network call. Otherwise a new one is opened (the login renewed
+  first when it is about to end), a few tries 5 s apart. If that fails and
+  the saved session has not ended yet, it is used meanwhile.
+- While the server runs, the session is renewed every 30 minutes (every
+  minute when it ends sooner), and a new one is opened when an ended session
+  cannot be renewed. The OAuth login is renewed every 12 hours, so the
+  refresh token stays in use. Each change is saved.
+- The signing keys are kept next to the login (`<account>.keys.json`): read
+  at start and fetched again in the background, with growing waits up to a
+  minute, so the first join does not wait for them and a start without
+  network still checks players' tokens.
+- Not done: encrypting the file at rest (the phone app's key store is the
+  natural place for the key).
+
 ## Tokens
 
 - JWT, header `alg: EdDSA`, Ed25519 keys from

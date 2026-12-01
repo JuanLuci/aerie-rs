@@ -47,7 +47,9 @@ mod processing;
 mod projectile;
 mod proxy;
 mod sense;
+mod spawning;
 mod stats;
+mod streaming;
 mod support;
 mod teleport;
 mod terrain;
@@ -123,6 +125,7 @@ pub async fn run(args: Vec<String>, stop: impl std::future::Future<Output = ()>)
             interactions: arg(&args, "--interactions").map(PathBuf::from),
             root_map: arg(&args, "--root-map").map(PathBuf::from),
             listen: arg(&args, "--listen").and_then(|s| s.parse().ok()),
+            view: arg(&args, "--view").and_then(|s| s.parse().ok()),
         };
         return probe::run(upstream, capture, opts).await;
     }
@@ -508,6 +511,14 @@ pub async fn run(args: Vec<String>, stop: impl std::future::Future<Output = ()>)
                         .find(|(n, _)| n == npc::MODELS)
                         .map_or(&[][..], |(_, b)| b.as_slice()),
                 )
+                .with_spawns(
+                    &extras
+                        .iter()
+                        .find(|(n, _)| n == spawning::TABLE)
+                        .map(|(_, b)| String::from_utf8_lossy(b).into_owned())
+                        .unwrap_or_default(),
+                )
+                .with_npc_spawning(!args.iter().any(|a| a == "--no-npc-spawning"))
                 .with_rules(rules)
                 .with_eye_height(eye_height);
             // Changed blocks are kept on disk (`--world DIR`, default `aerie-world`).
@@ -805,13 +816,25 @@ fn build_registries(assets: Option<String>, capture: Option<&[(u32, Vec<u8>)]>) 
         }
         Err(e) => warn!("npc roles not built: {e}"),
     }
-    // How projectiles fly (spec 42).
+    // How projectiles fly (spec 44).
     match registries::projectile_server::build(&ctx) {
         Ok((t, models)) => {
             extras.push((projectile::TABLE.to_string(), t.into_bytes()));
             extras.push((projectile::MODELS.to_string(), models));
         }
         Err(e) => warn!("projectile table not built: {e}"),
+    }
+    // The world spawning rules (spec 42).
+    match registries::world_spawns::table(&ctx) {
+        Ok(t) => {
+            info!(
+                "world spawns: {} rules, {} environments",
+                t.lines().filter(|l| l.starts_with("S ")).count(),
+                t.lines().filter(|l| l.starts_with("E ")).count()
+            );
+            extras.push((spawning::TABLE.to_string(), t.into_bytes()));
+        }
+        Err(e) => warn!("world spawns not built: {e}"),
     }
     // The editor tools players start with.
     match registries::builder_tools::table(&ctx) {

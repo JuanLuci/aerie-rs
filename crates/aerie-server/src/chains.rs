@@ -351,7 +351,7 @@ pub struct Inter {
     /// Whether a chain with this interaction needs the client: always,
     /// never, or when the next or failed interaction does.
     remote: Option<bool>,
-    /// The projectile a projectile step launches (spec 42).
+    /// The projectile a projectile step launches (spec 44).
     pub launch: Option<Launch>,
     /// Which entity a remove entity step removes: true for its `User`.
     pub remove_user: Option<bool>,
@@ -1210,14 +1210,14 @@ pub struct Ctx {
     /// A creature's attack hurts its friends too.
     pub friendly: bool,
     /// The projectile a chain runs for (its hit, miss or bounce chain,
-    /// spec 42): the entity its `User` steps act on.
+    /// spec 44): the entity its `User` steps act on.
     pub proxy: Option<i32>,
     /// The held stack's durability when the chain started: a step that
     /// takes from the held stack fails once the stack changed.
     pub held_wear: Option<f64>,
 }
 
-/// A projectile an interaction launches (spec 42): by a projectile config
+/// A projectile an interaction launches (spec 44): by a projectile config
 /// (the newer kind) or a projectile asset (the older kind).
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Launch {
@@ -1363,7 +1363,7 @@ pub trait Host {
     /// Tells the players around about a step.
     fn play(&mut self, packet: p::PlayInteractionFor, view_distance: f64, owner_too: bool);
     fn network_id(&self) -> i32;
-    /// A projectile step launches (spec 42), with what the client said of
+    /// A projectile step launches (spec 44), with what the client said of
     /// it.
     fn launch(&mut self, launch: &Launch, ctx: &Ctx, client: Option<&p::InteractionSyncData>) {
         let _ = (launch, ctx, client);

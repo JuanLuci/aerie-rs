@@ -29,6 +29,9 @@ struct Recorder {
     dir: PathBuf,
     seq: u32,
     index: Vec<String>,
+    /// When the probe started: each packet's arrival time (ms) is the
+    /// index's sixth column.
+    start: std::time::Instant,
 }
 
 impl Recorder {
@@ -47,7 +50,12 @@ impl Recorder {
             &f.payload,
         )
         .await?;
-        let line = format!("{seq}\t{}\t{name}\t{}\t{stream}", f.id, f.payload.len());
+        let line = format!(
+            "{seq}\t{}\t{name}\t{}\t{stream}\t{}",
+            f.id,
+            f.payload.len(),
+            r.start.elapsed().as_millis()
+        );
         // Written as it goes, so a visit that ends in an error keeps its index.
         {
             use tokio::io::AsyncWriteExt;
@@ -126,6 +134,9 @@ pub struct Options {
     /// Seconds to keep listening once in the world (20 by default), or
     /// after the script ends (3 by default).
     pub listen: Option<u64>,
+    /// The view radius, in blocks, sent at the end of setup (224 by
+    /// default, as the game's client).
+    pub view: Option<i32>,
 }
 
 /// Translates a chain's root interaction ids (and its forks').
@@ -234,6 +245,7 @@ pub async fn run(upstream: SocketAddr, capture: PathBuf, opts: Options) -> Resul
         dir: capture.clone(),
         seq: 0,
         index: Vec::new(),
+        start: std::time::Instant::now(),
     }));
     let mut ep = quinn::Endpoint::client("0.0.0.0:0".parse()?)?;
     ep.set_default_client_config(tls::client_config()?);
@@ -363,7 +375,7 @@ pub async fn run(upstream: SocketAddr, capture: PathBuf, opts: Options) -> Resul
             }
             22 => {
                 // Finish setup the way the client does: view radius, then SetupFinalize.
-                frame::encode(32, &224i32.to_le_bytes(), &mut wire)?;
+                frame::encode(32, &opts.view.unwrap_or(224).to_le_bytes(), &mut wire)?;
                 frame::encode(33, &[], &mut wire)?;
                 if !scripted {
                     *deadline.lock().unwrap() = Some(

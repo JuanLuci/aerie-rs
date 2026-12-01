@@ -1,4 +1,4 @@
-//! What the server needs to fly projectiles (spec 42) beyond the
+//! What the server needs to fly projectiles (spec 44) beyond the
 //! projectile configs it sends clients (`projectile_configs`).
 //!
 //! Text lines for the start-up cache:
