@@ -573,6 +573,7 @@ impl Hub {
     }
 
     /// How much faster a crop grows now: the product of its modifiers.
+    #[allow(clippy::too_many_arguments)]
     fn growth(
         &self,
         g: &mut Inner,

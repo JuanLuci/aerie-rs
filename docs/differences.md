@@ -42,10 +42,6 @@ server).
 
 ## Fluids (#29, spec 45)
 
-- **missing — grass under fluids.** The official server turns
-  `Soil_Grass` covered by a fluid into `Soil_Dirt` a while later (its
-  random tick, `SpreadTo`); Aerie has no random block ticks yet. Seen in
-  every flow scenario (19 blocks around one water source in 3 s).
 - **missing — buckets and fluid items.** `PlaceFluid` (the `Fluid_*`
   items, a filled bucket) and `RefillContainer` (an empty bucket, mugs,
   watering cans) are not run: fluids are placed with `/fluid` only.
@@ -62,6 +58,24 @@ server).
   does not start a flow on either server (the command marks nothing);
   breaking it by hand marks its area on both, but the probe cannot break
   blocks yet.
+
+## The living world (#29, spec 50)
+
+- **timing — random ticks are random.** Which cell a random tick picks
+  cannot match between two servers; the rate does. 144 grass blocks
+  covered with stone, 300 s: the official server turned 96 into dirt
+  (quartiles 85 / 146 / 235 s), Aerie 97 (73 / 150 / 213 s); the rule
+  gives 98.
+- **value — light for grass and crops.** Aerie takes the sky light as
+  full above a column's highest opaque block and none below, and the
+  block light as none: grass under an overhang or a lamp, and crops lit
+  by lamps, differ.
+- **missing — rain.** No weather yet, so the water growth modifier never
+  sees rain; weather itself (per environment, changing by the hour) is
+  not sent beyond the join's packet.
+- **missing — saplings and spreading plants** (`Prefab` and `Spread`
+  farming stages), coops and capture crates, `ChangeFarmingStage`, areas
+  that stop random ticks.
 
 ## Terrain by view radius (#18)
 

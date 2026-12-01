@@ -314,11 +314,11 @@ impl Book {
                 f.sets.insert(name.clone(), stages);
             }
         }
-        if let Some(c) = v.get("SoilConfig") {
-            if let Some(life) = range(c.get("Lifetime")) {
-                let target = c.get("TargetBlock").and_then(Value::as_str).and_then(block);
-                f.soil = Some((life, target));
-            }
+        if let Some(c) = v.get("SoilConfig")
+            && let Some(life) = range(c.get("Lifetime"))
+        {
+            let target = c.get("TargetBlock").and_then(Value::as_str).and_then(block);
+            f.soil = Some((life, target));
         }
         f
     }
