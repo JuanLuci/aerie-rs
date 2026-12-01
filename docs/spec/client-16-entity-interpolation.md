@@ -25,7 +25,7 @@ tick number:
 
 Entities are drawn at **render tick = clock − delay**, where:
 
-- the extra delay from the network is ping (one way, in seconds) ×
+- the extra delay from the network is the measured ping (in seconds) ×
   rate × 1.5, in ticks. It is smoothed: it rises quickly (10 % per tick
   towards a larger value) and falls slowly (1 % per tick);
 - delay = clamp(1.1 + that extra, 0, 8) ticks;
