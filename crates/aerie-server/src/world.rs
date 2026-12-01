@@ -3447,6 +3447,219 @@ impl Hub {
             self.mark_area(g, at.0, at.1, at.2, block, rot);
         }
         self.connect(g, ground, at, false, out);
+        self.give_harvest(g, pid, own_item, drop, center, out);
+        if sound > 0 {
+            self.sound_near(g, sound, center, out);
+        }
+        true
+    }
+
+    /// A crop harvested by use (spec 22): its harvest drops go to the
+    /// player; a crop that grows again goes back to the state of its
+    /// first stage after a harvest, with that stage's sound at the cell's
+    /// corner; any other block goes. False when it has no harvest drop
+    /// or gathering is not allowed.
+    fn harvest_crop(
+        &self,
+        g: &mut Inner,
+        ground: &Ground,
+        out: &mut Outgoing,
+        pid: i32,
+        at: Pos,
+    ) -> bool {
+        use crate::support::World;
+        if !self.gameplay.lock().unwrap().rules().gathering {
+            return false;
+        }
+        let (block, rot) = View {
+            g,
+            ground,
+            hub_rules: &self.rules,
+        }
+        .block(at.0, at.1, at.2);
+        let Some(b) = self.rules.block(block) else {
+            return false;
+        };
+        let Some(drop) = b.harvest_drop.clone() else {
+            return false;
+        };
+        let own_item = b.item.clone();
+        let center = self.block_center(block, rot, at);
+        let regrow = self.rules.base(block).and_then(|b| b.regrow.clone());
+        self.give_harvest(g, pid, own_item, drop, center, out);
+        match regrow {
+            Some((state, sound)) => {
+                if sound > 0 {
+                    let corner = [at.0 as f64, at.1 as f64, at.2 as f64];
+                    self.sound_near(g, sound, corner, out);
+                }
+                self.set_block_state(g, ground, at, &state, out);
+            }
+            None => {
+                let how = How {
+                    physics: true,
+                    ..Default::default()
+                };
+                if self.change(g, ground, at, 0, 0, how, out).is_some() {
+                    self.mark_area(g, at.0, at.1, at.2, block, rot);
+                }
+                self.connect(g, ground, at, false, out);
+            }
+        }
+        true
+    }
+
+    /// A change state step (spec 22): the block switches to the state its
+    /// current one maps to, keeping its rotation, and the new state's
+    /// interaction sound plays at the cell's middle for everyone.
+    fn change_state(
+        &self,
+        g: &mut Inner,
+        ground: &Ground,
+        out: &mut Outgoing,
+        at: Pos,
+        changes: &[(String, String)],
+    ) -> bool {
+        use crate::support::World;
+        let (block, rot) = View {
+            g,
+            ground,
+            hub_rules: &self.rules,
+        }
+        .block(at.0, at.1, at.2);
+        let Some(b) = self.rules.block(block) else {
+            return false;
+        };
+        let current = self.rules.state_of(block);
+        let Some((_, wanted)) = changes.iter().find(|(from, _)| from == current) else {
+            return false;
+        };
+        let Some(&(_, to)) = b.states.iter().find(|(n, _)| n == wanted) else {
+            return false;
+        };
+        if self.rules.block(to).is_none() {
+            return false;
+        }
+        let sound = self.rules.base(block).map_or(0, |base| {
+            let of = |n: &str| base.state_sounds.iter().find(|s| s.0 == n).map(|s| s.1);
+            of(wanted).or_else(|| of("default")).unwrap_or(0)
+        });
+        let how = How {
+            quiet: true,
+            ..Default::default()
+        };
+        self.change(g, ground, at, to, rot, how, out);
+        if sound > 0 {
+            let c = [at.0 as f64 + 0.5, at.1 as f64 + 0.5, at.2 as f64 + 0.5];
+            self.sound_near(g, sound, c, out);
+        }
+        true
+    }
+
+    /// A change block step (spec 22): the block becomes the one it maps
+    /// to, keeping its rotation; the step's sound plays at the new block's
+    /// middle for everyone but the player (whose client plays it). What
+    /// the cell holds then.
+    fn change_block(
+        &self,
+        g: &mut Inner,
+        ground: &Ground,
+        out: &mut Outgoing,
+        pid: i32,
+        at: Pos,
+        changes: &HashMap<i32, i32>,
+        sound: i32,
+    ) -> Option<(i32, i32)> {
+        use crate::support::World;
+        let (block, rot) = View {
+            g,
+            ground,
+            hub_rules: &self.rules,
+        }
+        .block(at.0, at.1, at.2);
+        let to = *changes.get(&block)?;
+        self.rules.block(to)?;
+        let how = How {
+            physics: true,
+            ..Default::default()
+        };
+        if self.change(g, ground, at, to, rot, how, out).is_some() {
+            self.mark_area(g, at.0, at.1, at.2, block, rot);
+        }
+        if sound > 0 {
+            let c = self.block_center(to, rot, at);
+            let reach = self.rules.sound_distance(sound) as f64;
+            if let Ok(p) = sound_3d_packet(sound, proto::SoundCategory::SFX, c) {
+                for (&other, e) in &g.players {
+                    if other != pid
+                        && let Some(q) = &e.position
+                        && dist2([q.x, q.y, q.z], c) <= reach * reach
+                    {
+                        out.to.push((other, p.clone()));
+                    }
+                }
+            }
+        }
+        Some((to, rot))
+    }
+
+    /// Whether the block matches one of a block condition's matchers
+    /// (spec 22): the face used (turned with the block unless the matcher
+    /// says its face is static), the block's item, its interaction state
+    /// and a tag. A block without an item never matches.
+    fn block_matches(
+        &self,
+        g: &Inner,
+        ground: &Ground,
+        at: Pos,
+        matchers: &[proto::BlockMatcher],
+        face: proto::BlockFace,
+    ) -> bool {
+        use crate::support::World;
+        let (block, rot) = View {
+            g,
+            ground,
+            hub_rules: &self.rules,
+        }
+        .block(at.0, at.1, at.2);
+        let Some(b) = self.rules.block(block) else {
+            return false;
+        };
+        let Some(item) = &b.item else {
+            return false;
+        };
+        let state = self.rules.state_of(block);
+        matchers.iter().any(|m| {
+            if m.face != proto::BlockFace(0) {
+                let want = if m.static_face {
+                    m.face
+                } else {
+                    turn_face(m.face, rot % 4, rot / 4 % 4)
+                };
+                if want != face {
+                    return false;
+                }
+            }
+            let Some(id) = &m.block else {
+                return true;
+            };
+            id.id.as_ref().is_none_or(|i| i == item)
+                && id.state.as_ref().is_none_or(|s| s == state)
+                && (id.tag_index == i32::MIN || b.has_tag(id.tag_index))
+        })
+    }
+
+    /// Gives a harvest's drops to a player, as it picks them up (spec 12):
+    /// what does not fit is thrown.
+    fn give_harvest(
+        &self,
+        g: &mut Inner,
+        pid: i32,
+        own_item: Option<String>,
+        drop: crate::support::Drop,
+        center: [f64; 3],
+        out: &mut Outgoing,
+    ) {
         let stacks = if drop.item.is_none() && drop.list.is_none() {
             own_item.map(|i| vec![(i, 1)]).unwrap_or_default()
         } else {
@@ -3495,10 +3708,6 @@ impl Hub {
                 out.throws.push((pid, st.with_n(left)));
             }
         }
-        if sound > 0 {
-            self.sound_near(g, sound, center, out);
-        }
-        true
     }
 
     /// Whether a door at `at` could stand as its interaction state
@@ -7829,6 +8038,19 @@ mod save_tests {
     use super::*;
 
     #[test]
+    fn faces_turn_with_the_block() {
+        let f = proto::BlockFace;
+        // A quarter turn of yaw takes north to west (counter-clockwise
+        // from above), up stays up; a static face does not turn.
+        assert_eq!(turn_face(f(3), 1, 0), f(6));
+        assert_eq!(turn_face(f(1), 1, 0), f(1));
+        assert_eq!(turn_face(f(3), 0, 0), f(3));
+        assert_eq!(turn_face(f(0), 2, 1), f(0));
+        // A half turn of yaw: east to west.
+        assert_eq!(turn_face(f(5), 2, 0), f(6));
+    }
+
+    #[test]
     fn changes_survive_a_restart() {
         let dir = std::env::temp_dir().join(format!("aerie-world-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
@@ -7852,6 +8074,26 @@ mod save_tests {
 
 /// The ground under the changes, as the hub keeps it.
 type Ground = Option<(Vec<i32>, Option<crate::terrain::Generator>)>;
+
+/// A block face turned by a block's yaw and pitch (quarter turns).
+fn turn_face(face: proto::BlockFace, yaw: i32, pitch: i32) -> proto::BlockFace {
+    // Up, down, north, south, east, west, as the protocol numbers them.
+    const DIRS: [[i32; 3]; 6] = [
+        [0, 1, 0],
+        [0, -1, 0],
+        [0, 0, -1],
+        [0, 0, 1],
+        [1, 0, 0],
+        [-1, 0, 0],
+    ];
+    let Some(&d) = usize::try_from(face.0 - 1).ok().and_then(|i| DIRS.get(i)) else {
+        return face;
+    };
+    let t = crate::support::rotate(d, yaw, pitch, 0);
+    DIRS.iter()
+        .position(|&x| x == t)
+        .map_or(face, |i| proto::BlockFace((i + 1) as _))
+}
 
 fn ground_block(ground: &Ground, x: i32, y: i32, z: i32) -> i32 {
     match ground {
@@ -8054,7 +8296,7 @@ impl crate::chains::Host for ChainHost<'_> {
         pos: Pos,
         ctx: &crate::chains::Ctx,
         harvest: bool,
-        _soft_only: bool,
+        soft_only: bool,
         tool: Option<&str>,
         match_tool: bool,
     ) -> bool {
@@ -8073,6 +8315,16 @@ impl crate::chains::Host for ChainHost<'_> {
                 .hub
                 .harvest(self.g, self.ground, self.out, self.pid, pos);
         }
+        // "Soft only": a block that is not soft takes nothing, and the
+        // step does not fail.
+        if soft_only
+            && self
+                .block(pos)
+                .and_then(|b| self.hub.rules.block(b))
+                .is_none_or(|b| b.soft_drop.is_none())
+        {
+            return true;
+        }
         self.hub.hit_in(
             self.g,
             self.ground,
@@ -8088,6 +8340,54 @@ impl crate::chains::Host for ChainHost<'_> {
     fn door(&mut self, pos: Pos, horizontal: bool) -> bool {
         self.hub
             .use_door(self.g, self.ground, self.out, self.pid, pos, horizontal)
+    }
+
+    fn change_state(&mut self, pos: Pos, changes: &[(String, String)], placement: bool) -> bool {
+        if placement && !self.hub.gameplay.lock().unwrap().rules().placement {
+            return false;
+        }
+        self.hub
+            .change_state(self.g, self.ground, self.out, pos, changes)
+    }
+
+    fn change_block(
+        &mut self,
+        pos: Pos,
+        changes: &HashMap<i32, i32>,
+        sound: i32,
+    ) -> Option<(i32, proto::BlockRotation)> {
+        let (id, rot) =
+            self.hub
+                .change_block(self.g, self.ground, self.out, self.pid, pos, changes, sound)?;
+        Some((
+            id,
+            proto::BlockRotation {
+                rotation_yaw: proto::Rotation((rot % 4) as _),
+                rotation_pitch: proto::Rotation((rot / 4 % 4) as _),
+                rotation_roll: proto::Rotation((rot / 16 % 4) as _),
+            },
+        ))
+    }
+
+    fn block_matches(
+        &self,
+        pos: Pos,
+        matchers: &[proto::BlockMatcher],
+        face: proto::BlockFace,
+    ) -> bool {
+        self.hub
+            .block_matches(self.g, self.ground, pos, matchers, face)
+    }
+
+    fn harvest_crop(&mut self, pos: Pos) -> bool {
+        self.hub
+            .harvest_crop(self.g, self.ground, self.out, self.pid, pos)
+    }
+
+    fn held_broken(&self, ctx: &crate::chains::Ctx) -> bool {
+        self.player()
+            .and_then(|e| e.inv.get(ctx.section, ctx.slot))
+            .is_some_and(|s| s.broken())
     }
 
     fn damage_entity(&mut self, damage: &serde_json::Value, ctx: &crate::chains::Ctx) -> usize {

@@ -259,6 +259,49 @@ pub enum Kind {
     /// Changes the active hotbar slot: to a fixed slot, or to the chain's
     /// target slot.
     ChangeActiveSlot(i32),
+    /// Switches the target block to the interaction state its current
+    /// state maps to (spec 22); with `placement`, only where placing
+    /// blocks is allowed.
+    ChangeState {
+        changes: Vec<(String, String)>,
+        placement: bool,
+    },
+    /// Replaces the target block by the block its own maps to, keeping
+    /// its rotation, with a sound (spec 22).
+    ChangeBlock {
+        changes: HashMap<i32, i32>,
+        sound: i32,
+        not_broken: bool,
+    },
+    /// Passes when the target block matches one of the matchers (spec 22).
+    BlockCondition(Vec<p::BlockMatcher>),
+    /// Harvests a crop by use (spec 22).
+    HarvestCrop {
+        not_broken: bool,
+    },
+    /// Click or held: the client's verdict (spec 18).
+    FirstClick {
+        click: i32,
+        held: i32,
+    },
+    /// A push the client applies to itself; the client tells how it
+    /// ended (timer, ground, collision), which picks the branch.
+    ApplyForce(Vec<i32>),
+    /// Takes a charge of a cooldown (`true`) or resets it (`false`).
+    SetCooldown {
+        cooldown: Option<p::InteractionCooldown>,
+        trigger: bool,
+    },
+    /// Fails while the named cooldown runs.
+    CooldownCondition(String),
+    /// Adds time, charges or charge time to a running cooldown.
+    IncrementCooldown {
+        id: Option<String>,
+        time: f32,
+        charge: i32,
+        charge_time: f32,
+        interrupt: bool,
+    },
     /// Not run on the server yet: the step follows the client's state.
     /// `branches` are the label targets its type compiles, after itself.
     Other {
@@ -328,8 +371,6 @@ pub enum Branches {
     Charged(Vec<i32>, i32),
     /// Every label has a branch followed by a jump to the end.
     Each(Vec<i32>),
-    /// First click: click, then held (label 0).
-    Click(i32, i32),
     /// Damage: failed, next, blocked, then per angle and per target.
     Damage(Vec<i32>),
 }
@@ -788,16 +829,48 @@ impl Book {
                     block: false,
                 }
             }
-            I::FirstClickInteraction(s) => Kind::Other {
-                branches: Branches::Click(s.click, s.held),
-                block: false,
+            I::FirstClickInteraction(s) => Kind::FirstClick {
+                click: s.click,
+                held: s.held,
             },
             I::ApplyForceInteraction(s) => {
                 let or = |x: i32| if x == NONE { s.next } else { x };
-                Kind::Other {
-                    branches: Branches::Each(vec![s.next, or(s.ground_next), or(s.collision_next)]),
-                    block: false,
+                Kind::ApplyForce(vec![s.next, or(s.ground_next), or(s.collision_next)])
+            }
+            I::TriggerCooldownInteraction(s) => Kind::SetCooldown {
+                cooldown: s.cooldown.clone(),
+                trigger: true,
+            },
+            I::ResetCooldownInteraction(s) => Kind::SetCooldown {
+                cooldown: s.cooldown.clone(),
+                trigger: false,
+            },
+            I::CooldownConditionInteraction(s) => Kind::CooldownCondition(s.cooldown_id.clone()),
+            I::IncrementCooldownInteraction(s) => Kind::IncrementCooldown {
+                id: s.cooldown_id.clone(),
+                time: s.cooldown_increment_time,
+                charge: s.cooldown_increment_charge,
+                charge_time: s.cooldown_increment_charge_time,
+                interrupt: s.cooldown_increment_interrupt,
+            },
+            I::ChangeStateInteraction(s) => {
+                use_latest = s.use_latest_target;
+                Kind::ChangeState {
+                    changes: s.state_changes.clone().unwrap_or_default(),
+                    placement: s.require_block_placement,
                 }
+            }
+            I::ChangeBlockInteraction(s) => {
+                use_latest = s.use_latest_target;
+                Kind::ChangeBlock {
+                    changes: s.block_changes.iter().flatten().copied().collect(),
+                    sound: s.world_sound_event_index,
+                    not_broken: s.require_not_broken,
+                }
+            }
+            I::BlockConditionInteraction(s) => {
+                use_latest = s.use_latest_target;
+                Kind::BlockCondition(s.matchers.clone().unwrap_or_default())
             }
             I::MovementConditionInteraction(s) => Kind::Other {
                 branches: Branches::Each(vec![
@@ -833,6 +906,13 @@ impl Book {
                     horizontal: extra.get("Horizontal").and_then(|v| v.as_bool()) == Some(true),
                 }
             }
+            I::SimpleBlockInteraction(s) if ty == "HarvestCrop" => {
+                use_latest = s.use_latest_target;
+                Kind::HarvestCrop {
+                    not_broken: extra.get("RequireNotBroken").and_then(|v| v.as_bool())
+                        == Some(true),
+                }
+            }
             I::SimpleBlockInteraction(s) => {
                 use_latest = s.use_latest_target;
                 Kind::Other {
@@ -840,16 +920,10 @@ impl Book {
                     block: true,
                 }
             }
-            I::ChangeBlockInteraction(_)
-            | I::ChangeStateInteraction(_)
-            | I::BlockConditionInteraction(_)
-            | I::BreakBlockInteraction(_)
+            I::BreakBlockInteraction(_)
             | I::PickBlockInteraction(_)
             | I::UseBlockInteraction(_) => {
                 use_latest = match x {
-                    I::ChangeBlockInteraction(s) => s.use_latest_target,
-                    I::ChangeStateInteraction(s) => s.use_latest_target,
-                    I::BlockConditionInteraction(s) => s.use_latest_target,
                     I::BreakBlockInteraction(s) => s.use_latest_target,
                     I::PickBlockInteraction(s) => s.use_latest_target,
                     I::UseBlockInteraction(s) => s.use_latest_target,
@@ -1064,6 +1138,21 @@ impl Book {
         b.resolve(end);
     }
 
+    /// Every label has its branch, each followed by a jump to the end.
+    fn each(&self, i: i32, list: &[i32], b: &mut Builder, depth: u32) {
+        let labels: Vec<usize> = (0..list.len()).map(|_| b.unresolved()).collect();
+        b.run(i, labels.clone());
+        let end = b.unresolved();
+        for (n, &c) in list.iter().enumerate() {
+            b.resolve(labels[n]);
+            if c != NONE {
+                self.compile(c, b, depth);
+            }
+            b.jump(end);
+        }
+        b.resolve(end);
+    }
+
     fn compile(&self, i: i32, b: &mut Builder, depth: u32) {
         let Some(x) = self.inter_at(i) else { return };
         if depth > 512 {
@@ -1131,9 +1220,10 @@ impl Book {
                 }
                 b.resolve(end);
             }
+            Kind::FirstClick { click, held } => self.plain(i, *click, *held, b, depth),
+            Kind::ApplyForce(list) => self.each(i, list, b, depth),
             Kind::Other { branches, .. } => match branches {
                 Branches::Plain => self.plain(i, x.next, x.failed, b, depth),
-                Branches::Click(click, held) => self.plain(i, *click, *held, b, depth),
                 Branches::Charged(keyed, failed) => {
                     let end = b.unresolved();
                     let labels: Vec<usize> = (0..keyed.len() + 1).map(|_| b.unresolved()).collect();
@@ -1150,19 +1240,7 @@ impl Book {
                     }
                     b.resolve(end);
                 }
-                Branches::Each(list) => {
-                    let labels: Vec<usize> = (0..list.len()).map(|_| b.unresolved()).collect();
-                    b.run(i, labels.clone());
-                    let end = b.unresolved();
-                    for (n, &c) in list.iter().enumerate() {
-                        b.resolve(labels[n]);
-                        if c != NONE {
-                            self.compile(c, b, depth);
-                        }
-                        b.jump(end);
-                    }
-                    b.resolve(end);
-                }
+                Branches::Each(list) => self.each(i, list, b, depth),
                 Branches::Damage(list) => {
                     let at = b.ops.len();
                     b.run(i, Vec::new());
@@ -1331,6 +1409,41 @@ pub trait Host {
     ) -> bool;
     /// A door is used: it opens or closes; false when it is blocked.
     fn door(&mut self, pos: Pos, horizontal: bool) -> bool;
+    /// A change state step (spec 22): the block switches to the state
+    /// its current one maps to, with the new block's interaction sound;
+    /// false when nothing maps or (with `placement`) placing is not
+    /// allowed.
+    fn change_state(&mut self, pos: Pos, changes: &[(String, String)], placement: bool) -> bool {
+        let _ = (pos, changes, placement);
+        false
+    }
+    /// A change block step (spec 22): the block becomes the one it maps
+    /// to, keeping its rotation, and `sound` plays at its middle. What the
+    /// cell holds then; `None` when nothing maps.
+    fn change_block(
+        &mut self,
+        pos: Pos,
+        changes: &HashMap<i32, i32>,
+        sound: i32,
+    ) -> Option<(i32, p::BlockRotation)> {
+        let _ = (pos, changes, sound);
+        None
+    }
+    /// Whether the block matches one of the matchers, used from `face`.
+    fn block_matches(&self, pos: Pos, matchers: &[p::BlockMatcher], face: p::BlockFace) -> bool {
+        let _ = (pos, matchers, face);
+        false
+    }
+    /// A crop is harvested by use (spec 22); false when it cannot be.
+    fn harvest_crop(&mut self, pos: Pos) -> bool {
+        let _ = pos;
+        false
+    }
+    /// Whether the stack the chain holds is broken.
+    fn held_broken(&self, ctx: &Ctx) -> bool {
+        let _ = ctx;
+        false
+    }
     /// A damage entity step starts (spec 39): the hit on the chain's
     /// target entity, from the step's calculator and effects; false when
     /// the target cannot be hit at all (none, gone, dead, invulnerable).
@@ -1425,6 +1538,35 @@ struct Cooldown {
 }
 
 impl Cooldown {
+    fn new(max: f32, charges: Vec<f32>, interrupt: bool) -> Cooldown {
+        Cooldown {
+            max,
+            count: charges.len(),
+            charges,
+            interrupt,
+            ..Default::default()
+        }
+    }
+    /// Whether it runs (no time left and a charge to take means not).
+    fn running(&self) -> bool {
+        !(self.remaining <= 0.0 && self.count > 0)
+    }
+    fn set_max(&mut self, max: f32) {
+        self.max = max;
+        self.remaining = self.remaining.min(max);
+    }
+    fn set_charges(&mut self, charges: Vec<f32>) {
+        self.count = self.count.min(charges.len());
+        self.charges = charges;
+    }
+    /// Takes a charge (when one is left) and restarts the time.
+    fn deduct(&mut self) {
+        self.count = self.count.saturating_sub(1);
+        if self.interrupt {
+            self.timer = 0.0;
+        }
+        self.remaining = self.max;
+    }
     fn full(&self) -> bool {
         self.count >= self.charges.len()
     }
@@ -3249,7 +3391,14 @@ impl Manager {
                     None => set(chain, St::FAILED),
                 }
             }
-            Kind::UseBlock | Kind::PickBlock | Kind::BreakBlock { .. } | Kind::Door { .. } => {
+            Kind::UseBlock
+            | Kind::PickBlock
+            | Kind::BreakBlock { .. }
+            | Kind::Door { .. }
+            | Kind::ChangeState { .. }
+            | Kind::ChangeBlock { .. }
+            | Kind::BlockCondition(_)
+            | Kind::HarvestCrop { .. } => {
                 if first {
                     self.block_step(book, host, chain, e, x, &client);
                     tail(chain);
@@ -3463,6 +3612,85 @@ impl Manager {
                     Self::fork(chain, e, IT::SWAP_TO, ctx, root, moved.is_none(), None);
                 }
                 set(chain, St::FINISHED);
+            }
+            Kind::FirstClick { .. } => {
+                // The client's verdict: failed (to the held branch) or
+                // finished (the click branch).
+                if client.as_ref().is_some_and(|c| c.state == St::FAILED) && !labels.is_empty() {
+                    set(chain, St::FAILED);
+                    tail(chain);
+                } else if client.is_some() || !chain.requires_client {
+                    set(chain, St::FINISHED);
+                }
+            }
+            Kind::ApplyForce(_) => {
+                // Not finished on its first run; then the way the client
+                // says the push ended picks the branch.
+                if first {
+                    return set(chain, St::NOT_FINISHED);
+                }
+                let label = match client.as_ref().map(|c| c.apply_force_state) {
+                    Some(p::ApplyForceState::TIMER) => 0,
+                    Some(p::ApplyForceState::GROUND) => 1,
+                    Some(p::ApplyForceState::COLLISION) => 2,
+                    // Without a client the step ends by its run time, on
+                    // the timer's branch (right after it).
+                    None if !chain.requires_client => return,
+                    _ => return set(chain, St::NOT_FINISHED),
+                };
+                set(chain, St::FINISHED);
+                if let Some(l) = labels.get(label) {
+                    chain.counter = *l as usize;
+                }
+            }
+            Kind::SetCooldown { cooldown, trigger } => {
+                if first {
+                    self.set_cooldown(book, chain, cooldown.as_ref(), *trigger);
+                    tail(chain);
+                }
+            }
+            Kind::CooldownCondition(id) => {
+                if first {
+                    if self.cooldowns.get(id).is_some_and(Cooldown::running) {
+                        set(chain, St::FAILED);
+                    }
+                    tail(chain);
+                }
+            }
+            Kind::IncrementCooldown {
+                id,
+                time,
+                charge,
+                charge_time,
+                interrupt,
+            } => {
+                if first {
+                    // Without an id: the current root's cooldown id.
+                    let id = id.clone().filter(|i| !i.is_empty()).or_else(|| {
+                        book.root(chain.root)
+                            .and_then(|r| r.cooldown.as_ref())
+                            .and_then(|c| c.cooldown_id.clone())
+                    });
+                    if let Some(c) = id.and_then(|i| self.cooldowns.get_mut(&i)) {
+                        if *time != 0.0 {
+                            c.remaining = (c.remaining + time).clamp(0.0, c.max);
+                        }
+                        if *charge != 0 {
+                            c.count = (c.count as i64 + *charge as i64)
+                                .clamp(0, c.charges.len() as i64)
+                                as usize;
+                            if *interrupt {
+                                c.timer = 0.0;
+                            }
+                        }
+                        if *charge_time != 0.0 && !c.full() && c.charges.len() > 1 {
+                            let most = c.charges[c.count];
+                            c.timer = (c.timer + charge_time).clamp(0.0, most);
+                        }
+                    }
+                    set(chain, St::FINISHED);
+                    tail(chain);
+                }
             }
             Kind::UseEntity => {
                 if first {
@@ -4001,6 +4229,47 @@ impl Manager {
                     fail(chain);
                 }
             }
+            Kind::ChangeState { changes, placement } => {
+                if !host.change_state(target, changes, *placement) {
+                    fail(chain);
+                }
+            }
+            Kind::ChangeBlock {
+                changes,
+                sound,
+                not_broken,
+            } => {
+                if *not_broken && host.held_broken(&chain.ctx) {
+                    return fail(chain);
+                }
+                match host.change_block(target, changes, *sound) {
+                    Some((id, rot)) => {
+                        let mut s = chain.entries[e].server.lock().unwrap();
+                        s.block_position = Some(p::BlockPosition {
+                            x: target.0,
+                            y: target.1,
+                            z: target.2,
+                        });
+                        s.placed_block_id = id;
+                        s.block_rotation = Some(rot);
+                    }
+                    None => fail(chain),
+                }
+            }
+            Kind::BlockCondition(matchers) => {
+                let face = client.as_ref().map_or(p::BlockFace(0), |c| c.block_face);
+                // A creative player placing in another mode than the
+                // default one never matches.
+                let ok = host.block_matches(target, matchers, face)
+                    && !(host.creative() && host.place_mode() != 0);
+                chain.entries[e].server.lock().unwrap().state =
+                    if ok { St::FINISHED } else { St::FAILED };
+            }
+            Kind::HarvestCrop { not_broken } => {
+                if (*not_broken && host.held_broken(&chain.ctx)) || !host.harvest_crop(target) {
+                    fail(chain);
+                }
+            }
             Kind::BreakBlock {
                 harvest,
                 soft_only,
@@ -4019,6 +4288,63 @@ impl Manager {
                 }
             }
             _ => {}
+        }
+    }
+
+    /// A trigger or reset cooldown step: the cooldown it names (else the
+    /// first root's, else the first root's id) takes a charge or starts
+    /// over, with the step's time and charges when it gives them.
+    fn set_cooldown(
+        &mut self,
+        book: &Book,
+        chain: &Chain,
+        given: Option<&p::InteractionCooldown>,
+        trigger: bool,
+    ) {
+        let mut id = given.and_then(|c| c.cooldown_id.clone());
+        let (mut time, mut charges, mut interrupt) = (0.35f32, vec![0.0f32], false);
+        if id.is_none() {
+            let root = book.root(chain.initial_root);
+            if let Some(c) = root.and_then(|r| r.cooldown.as_ref()) {
+                id = c.cooldown_id.clone();
+                if c.cooldown > 0.0 {
+                    time = c.cooldown;
+                }
+                interrupt |= c.interrupt_recharge;
+                if let Some(t) = c.charge_times.as_ref().filter(|t| !t.is_empty()) {
+                    charges = t.clone();
+                }
+            }
+            if id.is_none() {
+                id = root.map(|r| r.id.clone());
+            }
+        }
+        let id = id.unwrap_or_default();
+        if let Some(c) = self.cooldowns.get(&id) {
+            time = c.max;
+            charges = c.charges.clone();
+            interrupt = c.interrupt;
+        }
+        if let Some(g) = given {
+            if g.cooldown > 0.0 {
+                time = g.cooldown;
+            }
+            if let Some(t) = g.charge_times.as_ref().filter(|t| !t.is_empty()) {
+                charges = t.clone();
+            }
+            interrupt |= g.interrupt_recharge;
+        }
+        let c = self
+            .cooldowns
+            .entry(id)
+            .or_insert_with(|| Cooldown::new(time, charges.clone(), interrupt));
+        c.set_max(time);
+        c.set_charges(charges);
+        if trigger {
+            c.deduct();
+        } else {
+            c.remaining = c.max;
+            c.count = c.charges.len();
         }
     }
 
@@ -4420,6 +4746,86 @@ mod tests {
             m.tick(book, host, 1.0 / 30.0);
         }
         assert!(!m.has_chains());
+    }
+
+    /// A trigger cooldown step starts its root's cooldown; a cooldown
+    /// condition fails (to its failed branch, a marker) while it runs and
+    /// passes once it is over.
+    #[test]
+    fn a_triggered_cooldown_fails_its_condition_until_it_is_over() {
+        let mut marker = inter(
+            Kind::Other {
+                branches: Branches::Plain,
+                block: false,
+            },
+            0.0,
+        )
+        .unwrap();
+        marker.damage = Some(serde_json::json!({}));
+        let book = Book {
+            inters: vec![
+                inter(
+                    Kind::SetCooldown {
+                        cooldown: None,
+                        trigger: true,
+                    },
+                    0.0,
+                ),
+                inter(Kind::CooldownCondition("Cast".into()), 0.0),
+                Some(marker),
+            ],
+            roots: vec![
+                root(
+                    "Cast",
+                    vec![Op::Run {
+                        inter: 0,
+                        labels: Vec::new(),
+                    }],
+                ),
+                root(
+                    "Check",
+                    vec![
+                        Op::Run {
+                            inter: 1,
+                            labels: vec![2],
+                        },
+                        Op::Jump(3),
+                        Op::Run {
+                            inter: 2,
+                            labels: Vec::new(),
+                        },
+                    ],
+                ),
+            ],
+            ..Default::default()
+        };
+        let mut host = Creature {
+            bodies: Vec::new(),
+            hits: Vec::new(),
+            tick: 0,
+        };
+        let mut m = Manager::default();
+        let data = || p::InteractionChainData {
+            entity_id: -1,
+            target_slot: NONE,
+            ..Default::default()
+        };
+        let start = |m: &mut Manager, root: i32, host: &mut Creature, ticks: u32| {
+            m.start_local(IT::COLLISION_ENTER, Ctx::default(), root, data());
+            for _ in 0..ticks {
+                m.tick(&book, host, 1.0 / 30.0);
+            }
+        };
+        start(&mut m, 0, &mut host, 2);
+        assert!(m.cooldowns.get("Cast").is_some_and(Cooldown::running));
+        start(&mut m, 1, &mut host, 2);
+        assert_eq!(host.hits.len(), 1, "on cooldown: the failed branch");
+        // 0.35 s (the default) later it is over.
+        for _ in 0..12 {
+            m.tick(&book, &mut host, 1.0 / 30.0);
+        }
+        start(&mut m, 1, &mut host, 2);
+        assert_eq!(host.hits.len(), 1, "over: no failed branch");
     }
 
     #[test]
