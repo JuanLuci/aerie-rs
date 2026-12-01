@@ -6130,6 +6130,64 @@ impl Hub {
         Ok(())
     }
 
+    /// `/gamemode MODE [PLAYER]`: `by` puts `target` in creative or
+    /// adventure; `other` is the form naming a player (its replies name it).
+    fn change_game_mode(&self, by: i32, target: i32, creative: bool, other: bool) -> Result<()> {
+        let game_mode = if creative {
+            proto::GameMode::CREATIVE
+        } else {
+            proto::GameMode::ADVENTURE
+        };
+        let (was, username) = {
+            let g = self.inner.lock().unwrap();
+            match g.players.get(&target) {
+                Some(e) => (e.creative, e.name.clone()),
+                None => return Ok(()),
+            }
+        };
+        if was == creative {
+            self.tell_msg(
+                by,
+                if other {
+                    Msg::key("server.commands.gamemode.alreadyInMode.other")
+                        .text("username", &username)
+                } else {
+                    Msg::key("server.commands.gamemode.alreadyInMode.self")
+                },
+            );
+            return Ok(());
+        }
+        self.set_creative(target, creative);
+        self.send(
+            target,
+            packet(id::SET_GAME_MODE, &proto::SetGameMode { game_mode })?,
+        );
+        let change = self.gamemodes.on_change(creative);
+        self.inner.lock().unwrap().markers.push((target, creative));
+        // The movement of the world's gameplay configuration now in effect
+        // (spec 15).
+        let movement = self.gameplay.lock().unwrap().movement(creative);
+        if let Some(m) = movement.or(change.movement) {
+            self.send(target, crate::gamemode::movement_packet(m));
+        }
+        let name = if creative { "creative" } else { "adventure" };
+        let mode = Msg::key(&format!("server.general.gamemodes.{name}"));
+        self.tell_msg(
+            by,
+            if other {
+                Msg::key("server.commands.gamemode.success.other")
+                    .msg("mode", mode)
+                    .text("username", &username)
+            } else {
+                Msg::key("server.commands.gamemode.success.self").msg("mode", mode)
+            },
+        );
+        if let Some(root) = change.run {
+            self.run_swap_chain(target, &root);
+        }
+        Ok(())
+    }
+
     fn command(&self, id: i32, line: &str) -> Result<()> {
         // Words, types and counts are checked by `commands`; what reaches
         // the match below is a valid line (or one of Aerie's own commands).
@@ -6361,55 +6419,15 @@ impl Hub {
             }
             ("player", ["stats", rest @ ..]) => self.stats_command(id, rest)?,
             ("recipe", [sub, rest @ ..]) => self.recipe_command(id, sub, rest)?,
-            ("gamemode", [mode]) => {
-                let m = match mode.to_ascii_lowercase().as_str() {
-                    "creative" | "c" | "1" => Some(proto::GameMode::CREATIVE),
-                    "adventure" | "a" | "0" => Some(proto::GameMode::ADVENTURE),
-                    _ => None,
+            ("gamemode", [mode, rest @ ..]) if rest.len() <= 1 => {
+                let creative = matches!(mode.to_ascii_lowercase().as_str(), "creative" | "c");
+                let target = match rest.first() {
+                    None => Some(id),
+                    Some(who) => crate::teleport::Host::find(self, who),
                 };
-                match m {
-                    Some(game_mode) => {
-                        let creative = game_mode == proto::GameMode::CREATIVE;
-                        let was = self
-                            .inner
-                            .lock()
-                            .unwrap()
-                            .players
-                            .get(&id)
-                            .map(|e| e.creative);
-                        if was == Some(creative) {
-                            self.tell_msg(
-                                id,
-                                Msg::key("server.commands.gamemode.alreadyInMode.self"),
-                            );
-                            return Ok(());
-                        }
-                        self.set_creative(id, creative);
-                        self.send(
-                            id,
-                            packet(id::SET_GAME_MODE, &proto::SetGameMode { game_mode })?,
-                        );
-                        let change = self.gamemodes.on_change(creative);
-                        self.inner.lock().unwrap().markers.push((id, creative));
-                        // The movement of the world's gameplay configuration
-                        // now in effect (spec 15).
-                        let movement = self.gameplay.lock().unwrap().movement(creative);
-                        if let Some(m) = movement.or(change.movement) {
-                            self.send(id, crate::gamemode::movement_packet(m));
-                        }
-                        let name = if creative { "creative" } else { "adventure" };
-                        self.tell_msg(
-                            id,
-                            Msg::key("server.commands.gamemode.success.self").msg(
-                                "mode",
-                                Msg::key(&format!("server.general.gamemodes.{name}")),
-                            ),
-                        );
-                        if let Some(root) = change.run {
-                            self.run_swap_chain(id, &root);
-                        }
-                    }
-                    None => self.tell(id, "Usage: /gamemode <creative|adventure>"),
+                match target {
+                    Some(t) => self.change_game_mode(id, t, creative, !rest.is_empty())?,
+                    None => self.tell_msg(id, Msg::key("server.commands.errors.playerNotInWorld")),
                 }
             }
             ("world", ["settings", "gameplayconfig", rest @ ..]) => {
@@ -7376,16 +7394,17 @@ mod tests {
         hub.chat(a, &chat("/who")).unwrap();
         hub.run_commands();
         assert_ne!(texts(&mut ra), [NO]);
-        // `/op self` makes her an operator, and the command then runs.
+        // `/op self` makes her an operator, and the command then runs. Her
+        // list of commands comes again first (spec 28).
         hub.chat(a, &chat("/op self")).unwrap();
         hub.run_commands();
-        assert_eq!(texts(&mut ra), ["server.commands.op.self.added"]);
+        assert_eq!(texts(&mut ra), ["#238", "server.commands.op.self.added"]);
         hub.chat(a, &chat("/gamemode c")).unwrap();
         hub.run_commands();
         assert_ne!(texts(&mut ra), [NO]);
         hub.chat(a, &chat("/op self")).unwrap();
         hub.run_commands();
-        assert_eq!(texts(&mut ra), ["server.commands.op.self.removed"]);
+        assert_eq!(texts(&mut ra), ["#238", "server.commands.op.self.removed"]);
     }
 
     #[test]
@@ -7417,7 +7436,7 @@ mod tests {
         texts(&mut rb);
         run("/op add bia");
         assert_eq!(texts(&mut ra), ["server.commands.op.added username=[Bia]"]);
-        assert_eq!(texts(&mut rb), ["server.commands.op.added.target"]);
+        assert_eq!(texts(&mut rb), ["#238", "server.commands.op.added.target"]);
         run("/op add Bia");
         assert_eq!(
             texts(&mut ra),

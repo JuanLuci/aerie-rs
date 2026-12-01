@@ -155,6 +155,16 @@ unloads after arriving are the same on both servers.
   armor enhancements, charged sword branches, a shield in the utility
   slot, attacks from behind** (the angle rule is unit tested).
 
+## Commands (#16)
+
+- **missing — the command list for completion** lists only the commands
+  Aerie runs (18 of the official 182 for an admin); what it lists is the
+  same entry for entry (spec 28).
+- **value — values for blocks and items**: with an empty text, and among
+  equal fuzzy scores, the order is the official asset map's, which Aerie
+  does not reproduce (seen with the probe: `ston`, `plnks` and an empty text
+  for items; prefix and contain matches are the same).
+
 ## Items
 
 - **value — the first height of a thrown item** is off by about 1.2e-7

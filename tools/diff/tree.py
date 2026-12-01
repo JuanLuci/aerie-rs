@@ -115,6 +115,9 @@ def type_names(cmds):
             if o.get('arg_type_id'):
                 w = where.setdefault(o['arg_type_id'], [])
                 w.append(path + ' ' + o['name'])
+        for k, f in enumerate([e] + (e.get('variants') or [])):
+            for o in (f.get('suggestion_overrides') or []):
+                where.setdefault(o['arg_type_id'], []).append(f'{path} override{k}')
         for s in (e.get('subcommands') or []):
             walk(s, path + ' ' + s['name'])
 
@@ -204,10 +207,26 @@ def paths(cmds):
     return out
 
 
+def prune(cmds, keep):
+    """The commands and sub-commands whose path is in `keep`."""
+    def walk(e, path):
+        e = dict(e)
+        pairs = [(walk(x, f'{path} {x["name"]}'), h) for x, h in zip(e.get('subcommands') or [], e.get('subcommand_hints') or [])
+                 if f'{path} {x["name"]}' in keep]
+        e['subcommands'] = [x for x, _ in pairs]
+        e['subcommand_hints'] = [h for _, h in pairs]
+        return e
+    return [walk(c, '/' + c['name']) for c in cmds if '/' + c['name'] in keep]
+
+
 def cmd_tree(a, b, all_, ids):
     ta, tb = last_tree(a), last_tree(b)
-    la, lb = type_names(ta), type_names(tb)
     pa, pb = paths(ta), paths(tb)
+    if not all_:
+        # Types are named from the commands both runs list only.
+        both = set(pa) & set(pb)
+        ta, tb = prune(ta, both), prune(tb, both)
+    la, lb = type_names(ta), type_names(tb)
     print(f'{a}: {len(ta)} commands, {len(pa)} with sub-commands; {b}: {len(tb)}, {len(pb)}')
     print('top-level order', a, [c['name'] for c in ta])
     print('top-level order', b, [c['name'] for c in tb])
