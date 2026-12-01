@@ -27,6 +27,7 @@ pub mod item_categories;
 pub mod item_qualities;
 pub mod item_reticles;
 pub mod items;
+pub mod living;
 pub mod materials;
 pub mod model_particles;
 pub mod models;

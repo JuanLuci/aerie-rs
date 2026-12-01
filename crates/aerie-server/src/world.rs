@@ -22,6 +22,7 @@ mod environment;
 mod fluid;
 mod hit;
 mod hurt;
+mod living;
 mod npc_chains;
 mod npcs;
 mod persist;
@@ -408,6 +409,8 @@ pub struct Hub {
     rules: crate::support::Rules,
     /// How fluids flow (spec 45).
     fluid_book: std::sync::Arc<crate::fluids::Book>,
+    /// Random block ticks and farming (spec 50).
+    living: std::sync::Arc<crate::living::Book>,
     /// Eye height of the player model (picked-up items fly to a fifth of it).
     eye_height: f64,
     /// The level at which each fluid fills its cell (spec 39).
@@ -641,6 +644,8 @@ struct Inner {
     /// Fluids changed from the generated terrain and their changes for
     /// clients (spec 45).
     fluid: fluid::State,
+    /// Crops, tilled soil and random block ticks (spec 50).
+    living: living::State,
 }
 
 impl Inner {
@@ -3366,14 +3371,17 @@ impl Hub {
         };
         let (own_item, sound) = (b.item.clone(), b.harvest_sound);
         let center = self.block_center(block, rot, at);
-        let how = How {
-            physics: true,
-            ..Default::default()
-        };
-        if self.change(g, ground, at, 0, 0, how, out).is_some() {
-            self.mark_area(g, at.0, at.1, at.2, block, rot);
+        // A crop that grows back stays, back at its first stage (spec 50).
+        if !self.regrow(g, ground, at, out) {
+            let how = How {
+                physics: true,
+                ..Default::default()
+            };
+            if self.change(g, ground, at, 0, 0, how, out).is_some() {
+                self.mark_area(g, at.0, at.1, at.2, block, rot);
+            }
+            self.connect(g, ground, at, false, out);
         }
-        self.connect(g, ground, at, false, out);
         let stacks = if drop.item.is_none() && drop.list.is_none() {
             own_item.map(|i| vec![(i, 1)]).unwrap_or_default()
         } else {
@@ -8664,6 +8672,9 @@ impl Hub {
         if how.physics && filler == 0 {
             self.mark_area(g, x, y, z, id, rot);
         }
+        if filler == 0 {
+            self.living_set(g, (x, y, z), old, id);
+        }
         Some((old, old_rot))
     }
 
@@ -8748,6 +8759,8 @@ impl Hub {
             // Before the flush: a bench's new block state goes out with
             // this tick's block changes, ahead of its window.
             hub.processing_step(g, ground, dt, out);
+            // Random block ticks, crops and soil (spec 50).
+            hub.living_step(g, ground, out);
             hub.falling_step(g, ground, dt, out);
             // The queues too: a bench's block state they change goes out
             // with the tick's block changes.

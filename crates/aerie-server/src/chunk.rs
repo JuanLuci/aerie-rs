@@ -462,6 +462,12 @@ impl PackedSection {
         )
     }
 
+    /// The blocks its cells may hold (its block palette; may list blocks
+    /// no cell holds any more).
+    pub fn block_palette(&self) -> &[i32] {
+        &self.arrays[0].palette
+    }
+
     /// About how many bytes it holds.
     pub fn size(&self) -> usize {
         self.data.len()
