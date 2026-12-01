@@ -2059,6 +2059,10 @@ impl Hub {
             }
             let slots = self.saved_slots(uuid).unwrap_or([0, -1, -1]);
             let data = self.saved_data(uuid);
+            // A player without saved facing faces the way the world's
+            // spawn point does (spec 05), as the official server has it.
+            let fresh = crate::terrain::real().map(|r| [r.spawn.1, 0.0, 0.0]);
+            let (saved_body, saved_look) = (data.body.or(fresh), data.look.or(fresh));
             let dir = |f: [f32; 3]| proto::Direction {
                 yaw: f[0],
                 pitch: f[1],
@@ -2085,9 +2089,9 @@ impl Hub {
                     creative: data.creative.unwrap_or(self.creative),
                     returning: data.creative.is_some(),
                     view: None,
-                    body: data.body.map(dir),
-                    look: data.look.map(dir),
-                    spawn_facing: data.body.zip(data.look).map(|(b, l)| (dir(b), dir(l))),
+                    body: saved_body.map(dir),
+                    look: saved_look.map(dir),
+                    spawn_facing: saved_body.zip(saved_look).map(|(b, l)| (dir(b), dir(l))),
                     saved_data: String::new(),
                     sent: None,
                     pages: Default::default(),
