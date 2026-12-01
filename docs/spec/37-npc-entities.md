@@ -71,15 +71,14 @@ player's view. Their equipment is sent again one tick after they were made.
 
 ## Not done yet
 
-- Everything a creature does: instructions, movement, physics (gravity,
-  collision), animation updates, health regeneration, damage and death,
-  flocks, natural spawning and spawn markers (issue 24 and others). A
-  creature made without `--frozen` stands still too.
-- Creatures are not saved with the world.
+Creatures now move, fight, die and are placed by world spawning (specs 39,
+41, 42) and are saved with their chunk (spec 47). Left of this spec:
+
 - The other `/npc` forms (`role`, `appearance`, `attack`, `freeze`, `thaw`,
-  `clean`, …) and `/npc spawn` with `--count`, `--radius`, `--flock`,
-  `--speed`, `--test`, `--randomModel`, `--spawnOnGround`; the permission
-  check of the command; the interface page of `/npc spawn` without a role.
+  `clean`, …) and `/npc spawn` with `--flock`, `--speed`, `--test`,
+  `--randomModel`; the interface page of `/npc spawn` without a role.
+  `--count`, `--radius` and `--spawnOnGround` are spec 47's, as is the
+  permission check.
 - Held items that are drawn from a drop list (`Droplist:NAME` in the hotbar)
   and random display names (`DisplayNames`, which give a creature a name
   plate): the creature is made without them.
@@ -88,8 +87,6 @@ player's view. Their equipment is sent again one tick after they were made.
 - The "did you mean" list of an unknown role is ordered by Aerie's fuzzy
   rule, not the official asset order.
 - Invulnerable creatures: the marker clients get is not sent.
-- Creatures are announced at the tick they are made and removed only when
-  the server stops; nothing removes a creature.
 
 ## Checked against the official server
 
