@@ -87,6 +87,19 @@ pub fn resident(seed: u64, cx: i32, cz: i32) -> bool {
         .contains_key(&(seed, cx, cz))
 }
 
+/// Drops column (cx, cz) of this seed's terrain from memory (no player
+/// has it any more, spec 41). The game's generator reads it back from the
+/// world's files when it is wanted again; the stand-in makes it again.
+pub fn forget(seed: u64, cx: i32, cz: i32) {
+    let mut s = sections().lock().unwrap();
+    if s.used.remove(&(seed, cx, cz)).is_some() {
+        for cy in 0..SECTIONS {
+            s.sections.remove(&(seed, cx, cy, cz));
+        }
+        extras_map().lock().unwrap().remove(&(seed, cx, cz));
+    }
+}
+
 /// How many columns of terrain are kept in memory at most.
 pub fn cache_columns() -> usize {
     CACHE_COLUMNS.load(std::sync::atomic::Ordering::Relaxed)

@@ -63,7 +63,9 @@ Other facts from the reference:
   server tells each player when it enters the world (the official server
   does the same); `Defaults.GameMode` is the mode the built world starts
   players in. The file's own `Version` is not interpreted: Aerie neither
-  upgrades nor downgrades it.
+  upgrades nor downgrades it. The view radius a client asks for is clamped
+  to `MaxViewRadius` for the terrain it is sent (spec 41) and the entities
+  it sees (spec 34).
 
 ## Aerie's own settings
 
@@ -215,8 +217,6 @@ so they need nothing more.
 - The official server's other keys are only kept, not used.
 - `/maxplayers --amount=N` changes the limit for the run only; the official
   server also saves it to `config.json`.
-- The view radius a client asks for is not yet clamped to `MaxViewRadius`
-  (Aerie streams a fixed area).
 - Upgrading a file of an older version.
 - The `perm` commands (groups, users, list, test, reload), `/setgroup`, `/op`
   for players who never joined by name, `/whitelist`, `/ban`: not present.

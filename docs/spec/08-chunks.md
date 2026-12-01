@@ -48,7 +48,9 @@ In order: block ids, fillers, rotations. Each array is:
 ## `SetColumn`
 
 Sent on the Chunks stream before the sections of its column (the client
-logs "SetChunk arrived before its SetColumn" otherwise).
+logs "SetChunk arrived before its SetColumn" otherwise). Which columns and
+sections a player gets, in what order, how fast, and how they are unloaded
+(`UnloadChunks`) is spec 41.
 
 - `heightmap`: 1024 i32, index `z * 32 + x`: the y of the highest block
   that counts as ground (plants on top do not; 867 of 1024 columns of one
