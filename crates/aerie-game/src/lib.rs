@@ -11,6 +11,7 @@
 
 pub mod anim;
 pub mod bobbing;
+pub mod damage;
 pub mod interaction;
 pub mod interp;
 pub mod look;
