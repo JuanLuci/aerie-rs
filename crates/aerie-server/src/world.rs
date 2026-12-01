@@ -1546,6 +1546,7 @@ impl Hub {
             creative: Some(e.creative),
             body: f(&e.body),
             look: f(&e.look),
+            position: e.position.as_ref().map(|p| [p.x, p.y, p.z]),
             effects: e.effects.saved(&self.effects),
         }
     }
@@ -4940,6 +4941,10 @@ impl Hub {
     /// Where a player was when it last left (`<world>/players.txt`, one
     /// line per leave: `uuid x y z`; the last one wins).
     pub fn saved_position(&self, uuid: uuid::Uuid) -> Option<proto::Position> {
+        // The player's data file first: it is written every few seconds.
+        if let Some([x, y, z]) = self.saved_data(uuid).position {
+            return Some(proto::Position { x, y, z });
+        }
         let file = self.save.as_ref()?.with_file_name("players.txt");
         let text = std::fs::read_to_string(file).ok()?;
         let u = uuid.to_string();

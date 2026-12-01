@@ -38,7 +38,7 @@ player's effects no time.
 ## In Aerie
 
 `playerdata.rs`: the text of `<world>/player/UUID.txt` (`mode`, `body`,
-`look`, one `effect` line per active effect) and its parsing, without a
+`look`, `position`, one `effect` line per active effect) and its parsing, without a
 world. `effects.rs` gives a controller's effects out (`saved`) and takes
 them back (`restore`); `world.rs` reads the file when a player connects
 (game mode, rotations, effects), writes it, with the stats, when the
@@ -46,6 +46,12 @@ player leaves, at shutdown and with the periodic save (every 5 s, only
 when something changed); `join.rs` sends the saved game mode, the
 rotations in the entity update and the spawn teleport, and the effects in
 the player's first update.
+
+The position goes with the periodic save, so a server stopped without
+warning (a phone closing the app hosting the world) puts the player back
+where it was a few seconds before, not at the spawn. Worlds saved before
+that still have the position a player had when it last left, in
+`players.txt`, read when the player file has none.
 
 Effects only run for a player that is in the world (its entity update has
 been sent). Stat regeneration still also runs during the join (not checked
@@ -62,8 +68,6 @@ against the official server).
   chain at join, whatever the mode.
 - A new player's spawn rotation (the official one faces yaw 3 pi / 2) and
   the orientation in its spawn teleport (issue 75).
-- Position is still appended to `players.txt` on leave only (not with the
-  periodic save), and carries no rotation of its own.
 - Discovered zones, saved hotbars, block placement override, memories,
   death state and the invulnerable component of the save are not kept.
 - No command applies an effect to a player (`/player effect apply|clear`
