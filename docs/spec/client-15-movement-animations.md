@@ -63,7 +63,8 @@ Checked in this order; the first match wins:
       - mantling: `MantleUp`, one-shot;
       - sitting: `Sit`;
       - sleeping: `Sleep2`;
-      - sprinting, or running with nothing slowing it: `Sprint`;
+      - sprinting, or not walking while the controller reports a positive
+        sprint amount: `Sprint`;
       - walking: `Walk` or `WalkBackward`;
       - otherwise `Run` or `RunBackward`;
    9. otherwise `Idle`.
