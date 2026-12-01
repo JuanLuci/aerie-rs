@@ -528,6 +528,7 @@ impl Session {
             yaw: self.controls.yaw,
             pitch: self.controls.pitch,
             states,
+            by_game: self.playing && self.play.placed,
         };
     }
 

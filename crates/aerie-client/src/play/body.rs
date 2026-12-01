@@ -43,6 +43,9 @@ pub struct Body {
     pub flying: bool,
     /// The jump that is under way (for the movement states).
     pub jumping: bool,
+    /// The movement the input asked for in the last step: a level
+    /// direction in the world, at most length 1 (`wishMovement`).
+    pub wish: [f64; 3],
 }
 
 impl Body {
@@ -53,6 +56,7 @@ impl Body {
             on_ground: false,
             flying: false,
             jumping: false,
+            wish: [0.0; 3],
         }
     }
 
@@ -79,6 +83,7 @@ impl Body {
         if l > 1.0 {
             h = [h[0] / l, h[1] / l];
         }
+        self.wish = [h[0], 0.0, h[1]];
         let here = self.feet.map(|v| v.floor() as i32);
         let known = loaded(here[0], here[1], here[2]);
         if self.flying {

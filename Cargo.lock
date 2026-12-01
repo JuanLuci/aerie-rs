@@ -58,6 +58,7 @@ dependencies = [
  "ab_glyph",
  "aerie-assets",
  "aerie-auth",
+ "aerie-game",
  "aerie-protocol",
  "aerie-server",
  "android_logger",

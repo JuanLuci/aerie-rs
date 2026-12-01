@@ -11,9 +11,11 @@
 
 pub mod interaction;
 pub mod modules;
+pub mod movement;
 pub mod profiling;
 pub mod render;
 pub mod session;
 
+pub use movement::{MovementPacket, MovementSender, MovementSnapshot};
 pub use render::{RenderHooks, RenderPass};
 pub use session::{FixedTicker, GameSession, MAX_ACCUMULATED, TICK_LENGTH};

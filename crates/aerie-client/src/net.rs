@@ -80,6 +80,9 @@ pub struct Pose {
     pub yaw: f32,
     pub pitch: f32,
     pub states: proto::MovementStates,
+    /// The game sends the movement itself, from its tick (spec client-17):
+    /// the connection then sends none.
+    pub by_game: bool,
 }
 
 /// Packets the game reads itself, passed on as they come (`Event::Packet`).
@@ -398,6 +401,10 @@ async fn session(
                             let mut quiet = 0;
                             loop {
                                 let p = pose.lock().unwrap().clone();
+                                if p.by_game {
+                                    tokio::time::sleep(Duration::from_millis(50)).await;
+                                    continue;
+                                }
                                 let Ok(w) = movement(&p) else { break };
                                 quiet += 1;
                                 if last.as_ref() != Some(&w) || quiet >= 10 {

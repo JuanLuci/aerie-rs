@@ -49,7 +49,9 @@ empty_modules! {
     EntityStore;
     /// Collision queries against blocks and entities.
     Collision;
-    /// The connection to the server.
+    /// The connection to the server. Its tick sends the player's
+    /// movement through [`crate::movement::MovementSender`] (spec
+    /// client-17).
     Network;
     /// Footsteps and other movement sounds.
     MovementSounds;

@@ -203,9 +203,19 @@ pub struct Play {
     pub fx: Vec<(u16, usize, Vec3)>,
     /// Seconds to the next step's effect.
     step_clock: f32,
-    /// On the ground last frame, and the speed of the fall under way.
+    /// On the ground last tick, and the speed of the fall under way.
     was_on_ground: bool,
     fall_speed: f64,
+    /// The fixed 60 Hz tick (spec client-08): movement and interactions
+    /// run in it, the camera is drawn between its last two positions.
+    pub ticker: aerie_game::FixedTicker,
+    /// The feet at the start of the last tick (the camera eases from there).
+    prev_feet: [f64; 3],
+    /// Presses made since the last tick, waiting for it (a frame may run
+    /// no tick at all).
+    pending: Intent,
+    /// The movement the tick reports to the server (spec client-17).
+    movement: aerie_game::MovementSender<proto::MovementStates>,
 }
 
 /// How many chat lines are kept.
@@ -265,6 +275,10 @@ impl Play {
             step_clock: 0.0,
             was_on_ground: true,
             fall_speed: 0.0,
+            ticker: aerie_game::FixedTicker::default(),
+            prev_feet: feet,
+            pending: Intent::default(),
+            movement: aerie_game::MovementSender::default(),
         }
     }
 
@@ -679,7 +693,9 @@ impl Play {
     /// The server put the player at `feet` (looking `look`, when it says).
     pub fn teleport(&mut self, feet: [f64; 3], look: Option<(f32, f32)>, c: &mut Controls) {
         self.body.feet = feet;
+        self.prev_feet = feet;
         self.body.vel = [0.0; 3];
+        self.movement.reset();
         self.placed = true;
         if let Some((yaw, pitch)) = look
             && yaw.is_finite()
@@ -783,7 +799,15 @@ impl Play {
         }
     }
 
-    /// One frame: moves the body as the controls ask, aims, and acts.
+    /// The feet drawn this frame: between the last two ticks by `alpha`.
+    pub fn drawn_feet(&self, alpha: f32) -> [f64; 3] {
+        let a = alpha.clamp(0.0, 1.0) as f64;
+        std::array::from_fn(|k| self.prev_feet[k] + (self.body.feet[k] - self.prev_feet[k]) * a)
+    }
+
+    /// One frame (spec client-08's new frame): the fixed ticks the frame
+    /// time adds up to (movement, interactions), then aiming with the
+    /// camera placed between the last two ticks.
     pub fn update(&mut self, dt: f32, c: &mut Controls, world: &World, size: (f32, f32)) {
         self.clock.tick(dt as f64);
         c.playing = true;
@@ -805,36 +829,23 @@ impl Play {
         }
         self.select(&i);
         self.sync_pocket();
+        // Presses wait for the next tick.
+        self.pending.place += i.place;
+        if i.place > 0 {
+            self.pending.place_at = i.place_at;
+        }
+        self.pending.use_block |= i.use_block;
+        // Fixed ticks, then the interpolation alpha.
+        let ticks = self.ticker.advance(dt as f64);
+        for _ in 0..ticks {
+            let mut t = i.clone();
+            t.place = std::mem::take(&mut self.pending.place);
+            t.place_at = self.pending.place_at.take();
+            t.use_block = std::mem::take(&mut self.pending.use_block);
+            self.tick(&t, (c.yaw, c.pitch), world);
+        }
         if self.placed {
-            let wish = if self.wants_pointer() {
-                Wish {
-                    yaw: c.yaw as f64,
-                    ..Wish::default()
-                }
-            } else {
-                Wish {
-                    forward: i.forward as f64,
-                    right: i.right as f64,
-                    up: i.up as f64,
-                    yaw: c.yaw as f64,
-                    sprint: i.sprint,
-                    jump: i.jump,
-                    auto_jump: true,
-                }
-            };
-            let solid = |x, y, z| self.kind(world, x, y, z).is_some_and(|k| k.solid);
-            let loaded = |x, y, z| world.block(x, y, z).is_some();
-            let mut b = self.body.clone();
-            // Inside a block (put there, or a block placed on it): out on top.
-            for _ in 0..4 {
-                if !b.stuck(&solid) {
-                    break;
-                }
-                b.feet[1] = b.feet[1].floor() + 1.0;
-            }
-            b.step(dt as f64, wish, &solid, &loaded);
-            self.body = b;
-            c.pos = self.eye_of(self.body.feet);
+            c.pos = self.eye_of(self.drawn_feet(self.ticker.alpha()));
         }
         // What is aimed at: through the finger that holds or taps, else the
         // crosshair.
@@ -855,11 +866,6 @@ impl Play {
             }
             None => None,
         };
-        self.since_place += dt;
-        self.act(dt, &i, world);
-        if self.placed {
-            self.body_fx(dt, &i, world);
-        }
         // Placements show before the server answers.
         for (p, id) in self.actor.places.drain(..) {
             let id = id as u16;
@@ -897,6 +903,93 @@ impl Play {
             }
         }
         self.predict.tick(dt, |a| world.block(a[0], a[1], a[2]));
+    }
+
+    /// One fixed tick (1/60 s): the body moves, then the interactions run
+    /// and their syncs go out.
+    fn tick(&mut self, i: &Intent, (yaw, pitch): (f32, f32), world: &World) {
+        let dt = aerie_game::TICK_LENGTH as f32;
+        self.prev_feet = self.body.feet;
+        if self.placed {
+            let wish = if self.wants_pointer() {
+                Wish {
+                    yaw: yaw as f64,
+                    ..Wish::default()
+                }
+            } else {
+                Wish {
+                    forward: i.forward as f64,
+                    right: i.right as f64,
+                    up: i.up as f64,
+                    yaw: yaw as f64,
+                    sprint: i.sprint,
+                    jump: i.jump,
+                    auto_jump: true,
+                }
+            };
+            let solid = |x, y, z| self.kind(world, x, y, z).is_some_and(|k| k.solid);
+            let loaded = |x, y, z| world.block(x, y, z).is_some();
+            let mut b = self.body.clone();
+            // Inside a block (put there, or a block placed on it): out on top.
+            for _ in 0..4 {
+                if !b.stuck(&solid) {
+                    break;
+                }
+                b.feet[1] = b.feet[1].floor() + 1.0;
+            }
+            b.step(dt as f64, wish, &solid, &loaded);
+            self.body = b;
+            self.send_movement(i, yaw, pitch);
+        }
+        self.since_place += dt;
+        self.act(dt, i, world);
+        if self.placed {
+            self.body_fx(dt, i, world);
+        }
+    }
+
+    /// The network module's part of the tick (spec client-17): one
+    /// `ClientMovement` when anything changed, with only what changed.
+    fn send_movement(&mut self, i: &Intent, yaw: f32, pitch: f32) {
+        let now = aerie_game::MovementSnapshot {
+            position: self.body.feet,
+            body: [yaw, 0.0, 0.0],
+            look: [yaw, pitch, 0.0],
+            states: self.states(i),
+            mounted_to: 0,
+            rider_states: None,
+        };
+        let Some(m) = self.movement.tick(&now, self.body.vel, self.body.wish) else {
+            return;
+        };
+        let pos = |p: [f64; 3]| proto::Position {
+            x: p[0],
+            y: p[1],
+            z: p[2],
+        };
+        let dir = |d: [f32; 3]| proto::Direction {
+            yaw: d[0],
+            pitch: d[1],
+            roll: d[2],
+        };
+        self.send(
+            108,
+            &proto::ClientMovement {
+                movement_states: m.movement_states,
+                absolute_position: m.absolute_position.map(pos),
+                body_orientation: m.body_orientation.map(dir),
+                look_orientation: m.look_orientation.map(dir),
+                wish_movement: m.wish_movement.map(pos),
+                velocity: Some(proto::Vector3d {
+                    x: m.velocity[0],
+                    y: m.velocity[1],
+                    z: m.velocity[2],
+                }),
+                mounted_to: m.mounted_to,
+                rider_movement_states: m.rider_movement_states,
+                ..Default::default()
+            },
+        );
     }
 
     /// Whether the aimed block's outline shows: always in Creative; in
@@ -1247,5 +1340,71 @@ mod tests {
         assert!(r.x > 0.1 && r.y.abs() < 1e-5);
         let up = screen_ray(0.0, 0.0, [0.5, 0.0], (1920.0, 1080.0));
         assert!((up.y.atan2(-up.z).to_degrees() - FOV_Y / 2.0).abs() < 1e-3);
+    }
+
+    fn walking_play() -> (Play, Controls) {
+        let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+        let mut p = Play::new(tx, None, None, [0.5, 50.0, 0.5]);
+        p.placed = true;
+        let mut c = Controls::new();
+        c.playing = true;
+        c.intent.forward = 1.0;
+        (p, c)
+    }
+
+    #[test]
+    fn the_body_moves_in_fixed_ticks_and_the_camera_eases_between_them() {
+        let (mut p, mut c) = walking_play();
+        let world = World::default();
+        let tick = aerie_game::TICK_LENGTH;
+        // Half a tick: nothing moves yet.
+        p.update((tick / 2.0) as f32, &mut c, &world, (100.0, 100.0));
+        assert_eq!(p.body.feet[2], 0.5);
+        // A bit more than the other half: one tick, of one tick's walk
+        // toward -Z.
+        p.update((tick * 0.6) as f32, &mut c, &world, (100.0, 100.0));
+        let one = body::WALK * tick;
+        assert!(
+            (p.body.feet[2] - (0.5 - one)).abs() < 1e-6,
+            "{:?}",
+            p.body.feet
+        );
+        // A quarter of a tick held over: the camera is a quarter of the
+        // way along the last tick's move.
+        p.update((tick * 0.15) as f32, &mut c, &world, (100.0, 100.0));
+        assert!((p.ticker.alpha() - 0.25).abs() < 1e-3);
+        let eye_z = c.pos[2];
+        let want = 0.5 - one * 0.25;
+        assert!((eye_z - want).abs() < 1e-3, "{eye_z} {want}");
+    }
+
+    #[test]
+    fn a_slow_frame_runs_at_most_five_ticks() {
+        let (mut p, mut c) = walking_play();
+        let world = World::default();
+        p.update(1.0, &mut c, &world, (100.0, 100.0));
+        let five = body::WALK * aerie_game::TICK_LENGTH * 5.0;
+        assert!(
+            (p.body.feet[2] - (0.5 - five)).abs() < 1e-6,
+            "{:?}",
+            p.body.feet
+        );
+    }
+
+    #[test]
+    fn a_press_waits_for_the_next_tick() {
+        let (mut p, mut c) = walking_play();
+        c.intent.forward = 0.0;
+        let world = World::default();
+        c.intent.place = 1;
+        p.update(0.001, &mut c, &world, (100.0, 100.0));
+        assert_eq!(p.pending.place, 1, "kept: no tick ran");
+        p.update(
+            aerie_game::TICK_LENGTH as f32,
+            &mut c,
+            &world,
+            (100.0, 100.0),
+        );
+        assert_eq!(p.pending.place, 0, "taken by the tick");
     }
 }

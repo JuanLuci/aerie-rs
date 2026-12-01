@@ -18,6 +18,8 @@ path = "src/main.rs"
 ab_glyph = "0.2"
 aerie-assets = { path = "../aerie-assets" }
 aerie-auth = { path = "../aerie-auth" }
+# The game session: the fixed tick and interaction input (specs client-08, client-09).
+aerie-game = { path = "../aerie-game" }
 aerie-protocol = { path = "../aerie-protocol" }
 # The server, for hosting a world on this device (`host`).
 aerie-server = { path = "../aerie-server" }
