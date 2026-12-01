@@ -86,7 +86,7 @@ unloads after arriving are the same on both servers.
   stream cannot take more; Aerie's write waits instead.
 - **missing — hot radius.** The official server ticks only sections within
   8 of a player; Aerie freezes the creatures beyond it as the official
-  server does (spec 46) but has no other section ticking to limit (no
+  server does (spec 47) but has no other section ticking to limit (no
   packets change).
 - **uncompared — LAN and remote rates** (1280 and 360 sections a second):
   the probe only connects over loopback. A radius beyond the server's limit
@@ -116,8 +116,29 @@ unloads after arriving are the same on both servers.
 - **uncompared — the killing blow's push on a dead body**, `SetStat` and
   the Self sensor's `Stat` filter live (unit tested), `PickupDropOnDeath`,
   nested drop lists and drop conditions, creature-on-creature hits.
-- **missing — friendly-fire avoidance, ballistic aiming, aim claiming.**
-- **value — what an unloaded creature comes back with** (spec 46). The
+- **missing — friendly-fire avoidance and ballistic aiming** of an
+  Attack action whose own instruction aims (`AvoidFriendlyFire`,
+  `BallisticMode`: goblin lobbers and burners, elite skeletons). The
+  skeleton scout, goblin scrapper and trork warrior do not use them (their
+  aiming instruction is not their attack's), and match the official
+  server: in the live comparison (night, probe 7 blocks from a scout, 5
+  from a scrapper and a warrior, spec 46) the alert, the first shot or
+  swing, the damage (13 an arrow, 23 an axe swing, 11–13 a club swing,
+  15–17 the club combo's fourth, overhead swing) and the kill after 8
+  arrows, 7–9 club hits or 5 axe swings are the same; arrows came every
+  1.74 s against 1.76 s on average over one run, 2.02 s against 1.76 s
+  over another (a strafing scout waits longer). Strafing and wandering
+  sides are random on both.
+- **missing — Inventory actions on a player** (`UseTarget` on a player:
+  milking, harvesting, giving) change nothing; a creature's own hotbar and
+  off hand follow them (spec 46). A hotbar drop list entry is not rolled.
+- **missing — the creature sensors and actions not supported yet** that
+  intelligent roles hold in idle states: `Animation`, `AdjustPosition`,
+  `Block`, `BlockType`, `ApplyEntityEffect`, `EntityEffect` filters,
+  `ResetBlockSensors`, `PlaySound`, `Notify`, `Beacon` (to a group),
+  `MatchLook` body and `Observe` head motions. They never match or run;
+  the combat states do not need them.
+- **value — what an unloaded creature comes back with** (spec 47). The
   official server writes a section's creatures only when the section was
   marked for saving (a creature entering, leaving, added or removed), so a
   creature read back has the health and position of that moment: a cow hit
@@ -175,11 +196,9 @@ unloads after arriving are the same on both servers.
   floating), piercing, spectral and ground-following projectiles,
   directional hit boxes, impact modifiers, the older kind's explosions,
   and a config's projectile-spawn root (spec 44).
-- **missing — ballistic aiming** of ranged creatures. Creature launches
-  work through the same steps (a creature's chain launches from its eyes
-  along its look), but intelligent roles (skeleton scouts, goblins) do not
-  reach their attack in Aerie yet, so creature shots are uncompared: on the
-  official server a skeleton scout shot an arrow at the probe every 4 s.
+- **missing — ballistic aiming** of ranged creatures whose attack aims
+  (see Creatures). A skeleton scout's arrows spawn 2.47 blocks in front of
+  it at the same height on both servers and kill the probe in 8 hits.
 - **uncompared — the end of a miss chain** (the arrow's removal 5 s after
   it lands): neither server removed it within the probe's 7 s, the probe's
   miss chain is still running then.

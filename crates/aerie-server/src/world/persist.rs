@@ -1,4 +1,4 @@
-//! Creatures kept with their chunk (spec 46). A creature in a section no
+//! Creatures kept with their chunk (spec 47). A creature in a section no
 //! player has hot for a while leaves the world and is kept aside, whole
 //! ("frozen"); it comes back, under a new network id, when the section is
 //! hot again. A column nobody has in view for a while is unloaded: its

@@ -123,7 +123,7 @@ Aerie's) always has all ten, and the probe never saw it.
 Sections within 8 sections of the player (or its radius, if smaller) are
 "hot": the server ticks them (block updates, fluids). Farther sections are
 sent but not ticked. For terrain this changes no packet; the creatures of
-sections that stay out of it are taken out of the world (spec 46). A column stays loaded on the
+sections that stay out of it are taken out of the world (spec 47). A column stays loaded on the
 server while some player has it within its radius (at least 2).
 
 ## In Aerie

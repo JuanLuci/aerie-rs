@@ -64,7 +64,7 @@ pub(super) struct Spawner {
     envs: BTreeMap<i32, sp::Env>,
     chunks: HashMap<(i32, i32), Chunk>,
     /// Creatures counted per chunk and environment (spread over nearby
-    /// chunks), kept while the chunk is loaded and saved with it (spec 46).
+    /// chunks), kept while the chunk is loaded and saved with it (spec 47).
     spawned: HashMap<(i32, i32), HashMap<i32, f64>>,
     jobs: Vec<Job>,
     tracked: HashMap<i32, Tracked>,
@@ -561,7 +561,7 @@ impl Hub {
             s.recalculate_world();
         }
         // Creatures that went (killed, removed). Those that leave with
-        // their chunk are taken off before (`spawn_unload`, spec 46).
+        // their chunk are taken off before (`spawn_unload`, spec 47).
         let ids: Vec<i32> = s.tracked.keys().copied().collect();
         for id in ids {
             match g.npcs.get(&id) {
@@ -1244,7 +1244,7 @@ impl Hub {
     }
 
     /// A placed creature leaves the world with its chunk (frozen or
-    /// unloaded, spec 46): it stops counting for its environment and role;
+    /// unloaded, spec 47): it stops counting for its environment and role;
     /// what the chunks hold stays. Its spawn reference, if it has one.
     pub(super) fn spawn_unload(&self, g: &mut Inner, id: i32) -> Option<Tracked> {
         let t = g.spawner.tracked.remove(&id)?;

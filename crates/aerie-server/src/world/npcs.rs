@@ -177,6 +177,7 @@ impl Hub {
         let stats = self.npc_stats(&role);
         let equipment = self.npc_equipment(&role);
         let held = equipment.1 != "Empty" || equipment.2 != "Empty";
+        let hands = self.npc_hands(&role);
         g.next_item = g.next_item.max(super::FIRST_ITEM_ID) + 1;
         let nid = g.next_item;
         let ai = self.npc_book.brain(&role.key).map(|tree| {
@@ -238,6 +239,7 @@ impl Hub {
             last_damage: None,
             corpse: None,
             effects: Default::default(),
+            hands,
         };
         tracing::debug!(
             "{} created with id {} at position {:.2}/{:.2}/{:.2}",
@@ -306,6 +308,35 @@ impl Hub {
         (armor, right, left)
     }
 
+    /// What a creature holds for its behaviour: its role's hotbar and
+    /// off-hand items in slots (as many as its behaviour tree gives it), the
+    /// first hotbar slot and the default off-hand slot active.
+    fn npc_hands(&self, role: &crate::npc::Role) -> crate::npc::Hands {
+        let tree = self.npc_book.brain(&role.key);
+        let num = |k: &str, d: usize| {
+            tree.as_ref()
+                .and_then(|t| t.get(k))
+                .and_then(serde_json::Value::as_f64)
+                .map_or(d, |v| v as usize)
+        };
+        let items = |l: &[String]| -> Vec<Option<String>> {
+            l.iter()
+                .map(|n| {
+                    (!n.starts_with("Droplist:"))
+                        .then(|| self.item_key(n))
+                        .flatten()
+                })
+                .collect()
+        };
+        crate::npc::Hands::new(
+            num("HotbarSize", 3),
+            num("OffHandSlots", 0),
+            &items(&role.hotbar),
+            &items(&role.offhand),
+            role.offhand_slot,
+        )
+    }
+
     /// The creatures as the entity tracker looks at them (spec 34).
     pub(super) fn npc_subjects(&self, g: &Inner, v: &mut Vec<Subject>) {
         for (n, c) in &g.npcs {
@@ -343,6 +374,21 @@ impl Hub {
                 });
             }
         }
+        // The clock as the behaviours read it this tick (their Time
+        // sensors).
+        let shared = Shared {
+            clock: {
+                let (s, n) = self.time.lock().unwrap().instant();
+                crate::worldtime::WorldTime::at(s, n)
+            },
+            boxes: Default::default(),
+        };
+        // Kills since the last tick, for the killers' Kill sensors.
+        for (killer, victim, at) in std::mem::take(&mut g.npc_kills) {
+            if let Some(ai) = g.npcs.get_mut(&killer).and_then(|c| c.ai.as_mut()) {
+                ai.brain.killed(victim as u64, at);
+            }
+        }
         let ids: Vec<i32> = g.npcs.keys().copied().collect();
         for id in ids {
             let Some(mut c) = g.npcs.remove(&id) else {
@@ -359,7 +405,7 @@ impl Hub {
                 // still falls and is pushed.
                 ai.walk.dead = c.corpse.is_some();
                 if !c.frozen {
-                    self.npc_think(g, ground, id, &mut c, &mut ai, dt, updates);
+                    self.npc_think(g, ground, &shared, id, &mut c, &mut ai, dt, updates);
                 }
                 // Damage is sensed once: the official damage data is
                 // cleared after the steering of every tick.
@@ -472,7 +518,7 @@ impl Hub {
         };
         let ctx = crate::chains::Ctx {
             section: crate::inventory::HOTBAR,
-            slot: 0,
+            slot: c.hands.active as i32,
             original: held.clone(),
             held,
             role: Some(c.role.key.clone()),
@@ -497,6 +543,7 @@ impl Hub {
         &self,
         g: &mut Inner,
         ground: &super::Ground,
+        shared: &Shared,
         id: i32,
         c: &mut Npc,
         ai: &mut crate::npc_ai::Ai,
@@ -510,6 +557,7 @@ impl Hub {
                 hub_rules: &self.rules,
             },
             rules: &self.rules,
+            boxes: &shared.boxes,
         };
         let mut seer = Seer {
             g,
@@ -548,6 +596,8 @@ impl Hub {
             stat_sets: Vec::new(),
             leave: false,
             particles: Vec::new(),
+            inventory: Vec::new(),
+            clock: &shared.clock,
         };
         let dead = ai.walk.dead;
         if !dead {
@@ -628,6 +678,7 @@ impl Hub {
         let particles = std::mem::take(&mut seer.particles);
         let beacons = std::mem::take(&mut seer.beacons);
         let taken = std::mem::take(&mut seer.taken);
+        let inventory = std::mem::take(&mut seer.inventory);
         let attack = seer.attack.take();
         if let Some((at, rot)) = seer.new_leash.take() {
             ai.leash = at;
@@ -664,6 +715,32 @@ impl Hub {
         if let Some(d) = landed {
             g.npc_falls.push((id, d));
         }
+        // Inventory actions on itself or on another creature (a player's
+        // inventory is not changed by creatures yet).
+        let mut held_changed = false;
+        for (target, a) in inventory {
+            let key = a.item.as_deref().and_then(|i| self.item_key(i));
+            let run = |n: &mut Npc| {
+                n.hands
+                    .run(a.op, key.as_deref(), a.item.is_some(), a.count, a.slot);
+                n.hands_to_equipment()
+            };
+            match target {
+                None => held_changed |= run(c),
+                Some(t) if t as i32 == id => held_changed |= run(c),
+                Some(t) => {
+                    if let Some(n) = g.npcs.get_mut(&(t as i32))
+                        && run(n)
+                    {
+                        updates.push(proto::EntityUpdate {
+                            network_id: t as i32,
+                            removed: None,
+                            updates: Some(vec![n.equipment_update()]),
+                        });
+                    }
+                }
+            }
+        }
         if let Some((root, ty, charge_for, pause, friendly)) = attack {
             self.npc_attack(c, ai, root.as_deref(), &ty, charge_for, pause, friendly);
         }
@@ -672,7 +749,7 @@ impl Hub {
         if ai.attack_pause > 0.0 {
             ai.attack_pause -= dt as f64;
         }
-        if ai.attacking && !ai.chains.has_chains() {
+        if ai.attacking && !ai.chains.has_own_chains() {
             ai.attacking = false;
         }
         // Its animations and particles go out as its actions run, before
@@ -726,6 +803,9 @@ impl Hub {
                     },
                 },
             )));
+        }
+        if held_changed {
+            parts.push(c.equipment_update());
         }
         if ai.states != before.3 {
             parts.push(proto::ComponentUpdate::MovementStatesUpdate(Box::new(
@@ -787,16 +867,26 @@ fn movement_states(s: &crate::walk::States) -> proto::MovementStates {
 struct Live<'a> {
     view: super::View<'a>,
     rules: &'a crate::support::Rules,
+    /// Collision boxes by block and rotation, made once per tick.
+    boxes: &'a BoxCache,
+}
+
+type BoxCache = std::cell::RefCell<std::collections::HashMap<(i32, i32), crate::collision::Boxes>>;
+
+/// What the creatures share in one tick: the clock their Time sensors
+/// read, and the collision boxes of the blocks they test.
+struct Shared {
+    clock: crate::worldtime::WorldTime,
+    boxes: BoxCache,
 }
 
 impl crate::collision::World for Live<'_> {
     fn cell(&self, x: i32, y: i32, z: i32) -> Option<crate::collision::Cell> {
-        use crate::support::World;
-        let (id, rot) = self.view.block(x, y, z);
+        let (id, rot, filler) = cell_at(self.view.g, self.view.ground, (x, y, z));
         Some(crate::collision::Cell {
             id,
             rot,
-            filler: self.view.g.filler_at((x, y, z)),
+            filler,
             ..Default::default()
         })
     }
@@ -826,6 +916,17 @@ impl crate::collision::World for Live<'_> {
         }
     }
     fn boxes(&self, id: i32, rot: i32) -> crate::collision::Boxes {
+        if let Some(b) = self.boxes.borrow().get(&(id, rot)) {
+            return b.clone();
+        }
+        let b = self.make_boxes(id, rot);
+        self.boxes.borrow_mut().insert((id, rot), b.clone());
+        b
+    }
+}
+
+impl Live<'_> {
+    fn make_boxes(&self, id: i32, rot: i32) -> crate::collision::Boxes {
         let list = self
             .rules
             .hit_boxes(id, rot)
@@ -845,6 +946,41 @@ impl crate::collision::World for Live<'_> {
 }
 
 impl crate::walk::Env for Live<'_> {}
+
+/// A cell's block, rotation and filler in one go: what `View::block` and
+/// `Inner::filler_at` give, with the placed block looked up once and the
+/// generated cell read once (the creatures' collision tests read many
+/// cells every tick).
+fn cell_at(g: &Inner, ground: &super::Ground, p: super::Pos) -> (i32, i32, i32) {
+    let (x, y, z) = p;
+    let in_world = (0..crate::support::WORLD_HEIGHT).contains(&y);
+    if let Some(&b) = g.placed.get(&p) {
+        let (id, rot) = if in_world {
+            (b, g.rotations.get(&p).copied().unwrap_or(0))
+        } else {
+            (0, 0)
+        };
+        return (id, rot, g.fillers.get(&p).copied().unwrap_or(0));
+    }
+    let rot = g.rotations.get(&p).copied();
+    let filler = g.fillers.get(&p).copied();
+    match ground {
+        Some((_, Some(made))) => {
+            if !in_world {
+                return (0, 0, filler.unwrap_or(0));
+            }
+            let c = made.cell(x, y, z);
+            (c.0, rot.unwrap_or(c.1), filler.unwrap_or(c.2))
+        }
+        _ => {
+            if !in_world {
+                return (0, 0, filler.unwrap_or(0));
+            }
+            let id = super::ground_block(ground, x, y, z);
+            (id, rot.unwrap_or(0), filler.unwrap_or(0))
+        }
+    }
+}
 
 /// What a creature's brain sees of the world.
 struct Seer<'a, 'b> {
@@ -891,6 +1027,11 @@ struct Seer<'a, 'b> {
     leave: bool,
     /// Particles its behaviour spawned, and where (Sensor particles).
     particles: Vec<(crate::brain::Particles, [f64; 3])>,
+    /// Inventory actions its behaviour ran: (target, action), no target
+    /// for its own.
+    inventory: Vec<(Option<u64>, crate::brain::Inventory)>,
+    /// The world clock.
+    clock: &'a crate::worldtime::WorldTime,
 }
 
 impl Seer<'_, '_> {
@@ -912,6 +1053,8 @@ impl Seer<'_, '_> {
             combat: e.chains.combat_view(self.chains, &self.book.combat_tags),
             box_y: self.book.player_box_y,
             head: e.look.as_ref().map_or((0.0, 0.0), |l| (l.pitch, l.yaw)),
+            // A dead player stays until it respawns, but is no target.
+            dead: e.life.dead.is_some(),
             ..Default::default()
         })
     }
@@ -1124,6 +1267,19 @@ impl crate::brain::World for Seer<'_, '_> {
     fn spawn_particles(&mut self, p: &crate::brain::Particles, at: [f64; 3]) {
         self.particles.push((p.clone(), at));
     }
+    fn game_time(&self) -> (i64, i64) {
+        self.clock.instant()
+    }
+    fn day_time_within(&self, min: f64, max: f64, scaled: bool) -> bool {
+        if scaled {
+            self.clock.scaled_time_within(min, max)
+        } else {
+            self.clock.day_time_within(min, max)
+        }
+    }
+    fn inventory(&mut self, target: Option<u64>, action: &crate::brain::Inventory) {
+        self.inventory.push((target, action.clone()));
+    }
     fn stat(&self, id: u64, name: &str) -> Option<(f32, f32, f32)> {
         let i = self.stat_types.index(name)?;
         let id = id as i32;
@@ -1240,6 +1396,65 @@ fn join_flock(g: &mut Inner, me: i32, ai: &mut crate::npc_ai::Ai, target: i32) {
             } else {
                 join(g, ai, target, id);
                 join(g, ai, me, id);
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// One look at a cell gives what the block, rotation and filler
+    /// lookups give one by one: placed blocks, changed rotations and
+    /// fillers, the generated terrain, and above and below the world.
+    #[test]
+    fn a_cell_in_one_look() {
+        use crate::support::World;
+        let palette = crate::terrain::Palette {
+            bedrock: 1,
+            stone: 2,
+            dirt: 3,
+            grass: 4,
+            trunk: 5,
+            leaves: 6,
+        };
+        let made = crate::terrain::Generator { seed: 7, palette };
+        let mut g = Inner::default();
+        g.placed.insert((3, 70, 3), 9);
+        g.placed.insert((4, 400, 4), 9);
+        g.rotations.insert((3, 70, 3), 2);
+        g.rotations.insert((5, 60, 5), 1);
+        g.fillers.insert((3, 70, 3), 33);
+        g.fillers.insert((6, 66, 6), 12);
+        g.fillers.insert((7, -3, 7), 5);
+        g.ground_gen = Some(made.clone());
+        let rules = crate::support::Rules::default();
+        for ground in [
+            Some((vec![1, 2, 2, 3, 4], Some(made.clone()))),
+            Some((vec![1, 2, 2, 3, 4], None)),
+            None,
+        ] {
+            if ground.as_ref().is_none_or(|g| g.1.is_none()) {
+                g.ground_gen = None;
+            }
+            let view = super::super::View {
+                g: &g,
+                ground: &ground,
+                hub_rules: &rules,
+            };
+            for x in 0..8 {
+                for z in 0..8 {
+                    for y in [-3, 0, 2, 4, 60, 64, 66, 70, 75, 319, 320, 400] {
+                        let (id, rot) = view.block(x, y, z);
+                        let filler = g.filler_at((x, y, z));
+                        assert_eq!(
+                            cell_at(&g, &ground, (x, y, z)),
+                            (id, rot, filler),
+                            "{x} {y} {z}"
+                        );
+                    }
+                }
             }
         }
     }

@@ -33,7 +33,7 @@ fn facing(w: &[&str]) -> Option<Facing> {
 }
 
 /// An effect as a save keeps it, on one line (also used for creatures,
-/// spec 46). Names and icons hold no spaces; the icon is last.
+/// spec 47). Names and icons hold no spaces; the icon is last.
 pub fn effect_text(e: &SavedEffect) -> String {
     format!(
         "{} {} {} {} {} {} {} {} {}",

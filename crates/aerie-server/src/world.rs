@@ -607,6 +607,9 @@ struct Inner {
     npc_anims: Vec<proto::PlayAnimation>,
     /// Creatures' landings this tick (id, damage), for the damage stage.
     npc_falls: Vec<(i32, i32)>,
+    /// Kills by creatures (killer, victim, where), for their behaviour's
+    /// Kill sensors.
+    npc_kills: Vec<(i32, i32, [f64; 3])>,
     /// What players' deaths dropped, waiting for the world to be unlocked.
     death_drops: Vec<(Vec<Stack>, [f64; 3])>,
     /// Death animations of creatures killed this tick, played at the
@@ -625,7 +628,7 @@ struct Inner {
     /// World spawning's counts and jobs (spec 42).
     spawner: spawns::Spawner,
     /// Creatures out of the world with their section or column, and the
-    /// columns' saved creatures (spec 46).
+    /// columns' saved creatures (spec 47).
     kept: persist::Kept,
     /// Time since breathing and the void were last looked at (spec 39).
     environment_clock: f32,

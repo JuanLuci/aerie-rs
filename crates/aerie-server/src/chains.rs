@@ -202,6 +202,11 @@ pub enum Kind {
     Chaining {
         next: Vec<i32>,
         flags: Vec<i32>,
+        /// Seconds within which running it again takes the next branch
+        /// (an entity without a client picks its branch itself), and the
+        /// key its count is kept under (its chain id, else its branches).
+        allowance: f32,
+        key: String,
     },
     Select {
         fail_on: p::FailOnType,
@@ -688,6 +693,11 @@ impl Book {
                 Kind::Chaining {
                     next: s.chaining_next.clone(),
                     flags: flags.into_iter().map(|f| f.1).collect(),
+                    allowance: s.chaining_allowance,
+                    key: s
+                        .chain_id
+                        .clone()
+                        .unwrap_or_else(|| format!("{:?}", s.chaining_next)),
                 }
             }
             I::SelectInteraction(s) => {
@@ -1853,6 +1863,10 @@ pub struct Manager {
     /// Acting as a client: the button is still held (a charging or
     /// wielding step goes on until it is let go).
     pub holding: bool,
+    /// An entity without a client (a creature): the branch each chaining
+    /// step last took, and when one last ran (0: never).
+    chaining: HashMap<String, usize>,
+    last_chaining: i64,
 }
 
 impl Default for Manager {
@@ -1872,6 +1886,8 @@ impl Default for Manager {
             starting: Vec::new(),
             act_as_client: false,
             holding: false,
+            chaining: HashMap::new(),
+            last_chaining: 0,
         }
     }
 }
@@ -1891,6 +1907,16 @@ impl Manager {
     /// Whether a chain is running or about to start.
     pub fn has_chains(&self) -> bool {
         !self.chains.is_empty() || !self.starting.is_empty()
+    }
+
+    /// Whether a chain of its own runs: not one run for one of its
+    /// projectiles (a creature's attack is over once its own chain is,
+    /// while its arrow may still fly and hit).
+    pub fn has_own_chains(&self) -> bool {
+        self.chains
+            .iter()
+            .chain(self.starting.iter())
+            .any(|c| c.ctx.proxy.is_none())
     }
 
     pub fn is_idle(&self) -> bool {
@@ -3520,8 +3546,37 @@ impl Manager {
                 }
                 tail(chain);
             }
-            Kind::Chaining { next, flags, .. } => {
+            Kind::Chaining {
+                next,
+                flags,
+                allowance,
+                key,
+            } => {
                 let Some(c) = client else {
+                    // An entity without a client picks the branch after the
+                    // one it took last, back to the first once the
+                    // allowance has passed since a chaining step last ran.
+                    if !self.act_as_client && !chain.requires_client {
+                        if first && !next.is_empty() {
+                            let since = if self.last_chaining == 0 {
+                                0.0
+                            } else {
+                                (self.now - self.last_chaining) as f64 / 1e9
+                            };
+                            let mut i = self.chaining.get(key).copied().unwrap_or(0) + 1;
+                            if i >= next.len() || (*allowance > 0.0 && since > *allowance as f64) {
+                                i = 0;
+                            }
+                            self.chaining.insert(key.clone(), i);
+                            self.last_chaining = self.now;
+                            chain.entries[e].server.lock().unwrap().chaining_index = i as i32;
+                            set(chain, St::FINISHED);
+                            if let Some(l) = labels.get(i) {
+                                chain.counter = *l as usize;
+                            }
+                        }
+                        return;
+                    }
                     // A client's first swing: the first branch.
                     if self.act_as_client && !next.is_empty() {
                         chain.entries[e].server.lock().unwrap().chaining_index = 0;

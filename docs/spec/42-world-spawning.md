@@ -177,7 +177,7 @@ clock is in its rule's despawn ranges. Otherwise it stays: day animals stay
 through the night. The overpopulation check is what clears creatures out
 when players move on, as the expected count drops with the chunks that
 stop being hot. Creatures are saved with their chunk and come back with it
-(spec 46): they stop counting for their environment and role while away,
+(spec 47): they stop counting for their environment and role while away,
 and the chunks' counts are saved with the chunks.
 
 `/spawning disable` and `/spawning enable` stop and restart new jobs (and

@@ -72,12 +72,12 @@ player's view. Their equipment is sent again one tick after they were made.
 ## Not done yet
 
 Creatures now move, fight, die and are placed by world spawning (specs 39,
-41, 42) and are saved with their chunk (spec 46). Left of this spec:
+41, 42) and are saved with their chunk (spec 47). Left of this spec:
 
 - The other `/npc` forms (`role`, `appearance`, `attack`, `freeze`, `thaw`,
   `clean`, …) and `/npc spawn` with `--flock`, `--speed`, `--test`,
   `--randomModel`; the interface page of `/npc spawn` without a role.
-  `--count`, `--radius` and `--spawnOnGround` are spec 46's, as is the
+  `--count`, `--radius` and `--spawnOnGround` are spec 47's, as is the
   permission check.
 - Held items that are drawn from a drop list (`Droplist:NAME` in the hotbar)
   and random display names (`DisplayNames`, which give a creature a name
