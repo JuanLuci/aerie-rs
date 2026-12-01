@@ -32,10 +32,12 @@ pub struct Config {
     pub fps: u32,
     /// `--dp N` with `--screen touch...`: the density (pixels per dp) to lay the controls out for.
     pub dp: Option<f32>,
+    /// `--phone [WxH]`: a phone-sized window (dp) whose mouse acts as fingers (`phone.rs`).
+    pub phone: Option<(f64, f64)>,
 }
 
 pub const USAGE: &str = "aerie-client [--server HOST:PORT] [--assets Assets.zip] [--data DIR] [--name NAME] [--view BLOCKS]
-             [--at X Y Z YAW PITCH] [--fps N] [--screenshot FILE [--size W H]]
+             [--at X Y Z YAW PITCH] [--fps N] [--phone [WxH]] [--screenshot FILE [--size W H]]
 
   --server      join this server at once; without it the menus ask for sign-in, download and server
   --data        the folder for the account, Assets.zip and the last server (a private folder by default)
@@ -44,6 +46,9 @@ pub const USAGE: &str = "aerie-client [--server HOST:PORT] [--assets Assets.zip]
                 or the touch controls (touch, touch-held, touch-dpad, touch-popup, touch-settings; --dp N: density)
   --fps         the frame rate to ask of the system (a display hint and the performance hint's target); 0 or none: no preference
   --at          where the camera starts (yaw and pitch in radians; yaw 0 looks toward -Z)
+  --phone       a phone-sized window (WxH in dp, default 915x412; 412x915 for portrait) with the touch
+                controls, the mouse as fingers: left button a finger, right button puts down a finger that
+                stays (right-click again lifts it), Esc or the middle button lifts them all
   --screenshot  connect, wait for the terrain, save one frame as a PNG and exit (no window needed)
   desktop: WASD fly, Space/Shift up/down, Ctrl fast, wheel speed, click grabs the mouse, Esc releases
   touch:   a joystick (or D-pad) moves, a drag on the world looks, buttons fly up, down and fast;
@@ -63,10 +68,11 @@ impl Config {
             at: None,
             fps: 0,
             dp: None,
+            phone: None,
         };
         let mut shot_file = None;
         let mut size = (1280, 720);
-        let mut it = args.into_iter();
+        let mut it = args.into_iter().peekable();
         let num = |it: &mut dyn Iterator<Item = String>, what: &str| -> Result<f64> {
             match it.next().map(|s| s.parse::<f64>()) {
                 Some(Ok(v)) => Ok(v),
@@ -85,6 +91,16 @@ impl Config {
                 "--name" => c.name = it.next().unwrap_or_default(),
                 "--view" => c.view = num(&mut it, "--view")? as i32,
                 "--fps" => c.fps = num(&mut it, "--fps")? as u32,
+                "--phone" => {
+                    let size = it.peek().and_then(|s| {
+                        let (w, h) = s.split_once('x')?;
+                        Some((w.parse().ok()?, h.parse().ok()?))
+                    });
+                    if size.is_some() {
+                        it.next();
+                    }
+                    c.phone = Some(size.unwrap_or((915.0, 412.0)));
+                }
                 "--dp" => c.dp = Some(num(&mut it, "--dp")? as f32),
                 "--at" => {
                     let mut v = [0.0; 5];

@@ -488,6 +488,8 @@ pub fn run_window(cfg: Config, event_loop: EventLoop<()>) -> Result<()> {
     event_loop.set_control_flow(ControlFlow::Poll);
     let data = data_dir(&cfg);
     let mut menu = Menu::new(Screen::SignIn);
+    // `--phone`: the menus as a phone draws them.
+    menu.touch = cfg.phone.is_some();
     // Bedrock's buttons: asked about on the setup screens if never asked;
     // when chosen and missing or damaged, fetched again alongside the setup.
     let touch = Settings::load(&data.join(TOUCH_FILE));
@@ -524,6 +526,7 @@ pub fn run_window(cfg: Config, event_loop: EventLoop<()>) -> Result<()> {
             )
         });
     }
+    let cfg_phone = cfg.phone.is_some();
     let mut app = App {
         cfg,
         data,
@@ -546,6 +549,7 @@ pub fn run_window(cfg: Config, event_loop: EventLoop<()>) -> Result<()> {
         working: None,
         host: None,
         working_host: false,
+        phone: cfg_phone.then(crate::phone::Phone::default),
     };
     event_loop.run_app(&mut app)?;
     match app.error {
@@ -585,9 +589,36 @@ struct App {
     host: Option<crate::host::Host>,
     /// The background service is held for the hosted world.
     working_host: bool,
+    /// `--phone`: the mouse acts as fingers.
+    phone: Option<crate::phone::Phone>,
 }
 
 impl App {
+    /// A finger went down (`phase` 0), moved (1) or up (2) at `at` pixels: a
+    /// touch, or the mouse standing in for one (`--phone`).
+    fn finger(&mut self, phase: u8, id: u64, at: (f32, f32)) {
+        let size = self
+            .window
+            .as_ref()
+            .map(|w| w.inner_size())
+            .unwrap_or_default();
+        match self.session.as_mut() {
+            Some(s) => {
+                let size = (size.width as f32, size.height as f32);
+                if let Some(link) = s.controls.touch(phase, id, at, size) {
+                    self.act(Action::OpenLink(link));
+                }
+            }
+            None if phase == 0 => {
+                self.menu.touch = true;
+                if let Some(a) = self.menu.press(at) {
+                    self.act(a);
+                }
+            }
+            None => {}
+        }
+    }
+
     fn grab(&mut self, on: bool) {
         let Some(w) = &self.window else { return };
         if on {
@@ -817,6 +848,9 @@ impl App {
         }
         let (eye, yaw, pitch, ui) = match self.session.as_mut() {
             Some(s) => {
+                if self.phone.is_some() {
+                    s.controls.touch_seen = true;
+                }
                 s.controls.update(dt, fsize, window.scale_factor() as f32);
                 s.publish_pose();
                 s.mesh_for(Duration::from_millis(6));
@@ -830,6 +864,10 @@ impl App {
                 self.menu.draw(fsize),
             ),
         };
+        let mut ui = ui;
+        if let Some(p) = &self.phone {
+            p.draw(fsize, &mut ui);
+        }
         let Some(surface) = g.surface.as_ref() else {
             return;
         };
@@ -903,15 +941,18 @@ impl ApplicationHandler for App {
     fn resumed(&mut self, event_loop: &ActiveEventLoop) {
         // Android: the window is new every time the app comes back.
         log::info!("back in the foreground");
-        let window =
-            match event_loop.create_window(Window::default_attributes().with_title("Aerie")) {
-                Ok(w) => Arc::new(w),
-                Err(e) => {
-                    self.error = Some(anyhow!("window: {e}"));
-                    event_loop.exit();
-                    return;
-                }
-            };
+        let mut attributes = Window::default_attributes().with_title("Aerie");
+        if let Some((w, h)) = self.cfg.phone {
+            attributes = attributes.with_inner_size(winit::dpi::LogicalSize::new(w, h));
+        }
+        let window = match event_loop.create_window(attributes) {
+            Ok(w) => Arc::new(w),
+            Err(e) => {
+                self.error = Some(anyhow!("window: {e}"));
+                event_loop.exit();
+                return;
+            }
+        };
         let r = match self.gfx.as_mut() {
             Some(g) => g.resume(&window),
             None => Gfx::for_window(self.display.clone(), window.clone()).map(|g| {
@@ -946,6 +987,27 @@ impl ApplicationHandler for App {
             }
             WindowEvent::CursorMoved { position, .. } => {
                 self.cursor = (position.x as f32, position.y as f32);
+                if let Some(p) = self.phone.as_mut() {
+                    for (phase, id, at) in p.moved(self.cursor) {
+                        self.finger(phase, id, at);
+                    }
+                }
+            }
+            WindowEvent::MouseInput { state, button, .. } if self.phone.is_some() => {
+                let down = state == ElementState::Pressed;
+                let events = self
+                    .phone
+                    .as_mut()
+                    .unwrap()
+                    .button(button, down, self.cursor);
+                for (phase, id, at) in events {
+                    self.finger(phase, id, at);
+                }
+            }
+            WindowEvent::CursorLeft { .. } if self.phone.is_some() => {
+                for (phase, id, at) in self.phone.as_mut().unwrap().lift_all() {
+                    self.finger(phase, id, at);
+                }
             }
             WindowEvent::KeyboardInput { event, .. } => {
                 let down = event.state == ElementState::Pressed;
@@ -953,6 +1015,11 @@ impl ApplicationHandler for App {
                     if let PhysicalKey::Code(code) = event.physical_key {
                         if code == KeyCode::Escape && down {
                             self.grab(false);
+                            if let Some(p) = self.phone.as_mut() {
+                                for (phase, id, at) in p.lift_all() {
+                                    self.finger(phase, id, at);
+                                }
+                            }
                         } else {
                             s.controls.key(code, down);
                         }
@@ -999,32 +1066,12 @@ impl ApplicationHandler for App {
                 }
             }
             WindowEvent::Touch(t) => {
-                let size = self
-                    .window
-                    .as_ref()
-                    .map(|w| w.inner_size())
-                    .unwrap_or_default();
                 let phase = match t.phase {
                     TouchPhase::Started => 0,
                     TouchPhase::Moved => 1,
                     _ => 2,
                 };
-                let at = (t.location.x as f32, t.location.y as f32);
-                match self.session.as_mut() {
-                    Some(s) => {
-                        let size = (size.width as f32, size.height as f32);
-                        if let Some(link) = s.controls.touch(phase, t.id, at, size) {
-                            self.act(Action::OpenLink(link));
-                        }
-                    }
-                    None if phase == 0 => {
-                        self.menu.touch = true;
-                        if let Some(a) = self.menu.press(at) {
-                            self.act(a);
-                        }
-                    }
-                    None => {}
-                }
+                self.finger(phase, t.id, (t.location.x as f32, t.location.y as f32));
             }
             WindowEvent::RedrawRequested => self.frame(event_loop),
             _ => {}

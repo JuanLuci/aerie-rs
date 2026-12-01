@@ -19,6 +19,7 @@ mod mesh;
 mod meshjobs;
 mod mips;
 mod net;
+mod phone;
 mod platform;
 mod setup;
 mod touch;
