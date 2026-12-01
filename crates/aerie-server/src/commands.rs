@@ -1710,9 +1710,53 @@ fn tree() -> &'static Vec<Node> {
                 )
                 .done(),
         );
+        // Fluids (spec 45): the block looked at, moved by `--offset`.
+        let offset = |n: Node, desc: &'static str| n.opt("offset", Ty::Pos, desc);
+        let fluid = Node::new("fluid", "server.commands.fluid.desc")
+            .perm("hytale.fluid.command.fluid")
+            .grp(WORLD_EDITOR)
+            .group()
+            .sub(
+                offset(
+                    Node::new("set", "server.commands.fluid.set.desc")
+                        .req("fluid", Ty::Str, "server.commands.fluid.set.fluid.desc")
+                        .req("level", Ty::Int, "server.commands.fluid.set.level.desc"),
+                    "server.commands.fluid.set.offset.desc",
+                )
+                .done(),
+            )
+            .sub(
+                offset(
+                    Node::new("get", "server.commands.fluid.get.desc"),
+                    "server.commands.fluid.get.offset.desc",
+                )
+                .done(),
+            )
+            .sub(
+                offset(
+                    Node::new("setradius", "server.commands.fluid.setradius.desc")
+                        .req(
+                            "radius",
+                            Ty::Int,
+                            "server.commands.fluid.setradius.radius.desc",
+                        )
+                        .req(
+                            "fluid",
+                            Ty::Str,
+                            "server.commands.fluid.setradius.fluid.desc",
+                        )
+                        .req(
+                            "level",
+                            Ty::Int,
+                            "server.commands.fluid.setradius.level.desc",
+                        ),
+                    "server.commands.fluid.setradius.offset.desc",
+                )
+                .done(),
+            );
         let mut all = vec![
-            block, damage, gamemode, give, help, kick, kill, maxplayers, op, player, recipe, spawn,
-            stop, time, tp, warp, who_cmd, world_cmd,
+            block, damage, fluid, gamemode, give, help, kick, kill, maxplayers, op, player, recipe,
+            spawn, stop, time, tp, warp, who_cmd, world_cmd,
         ];
         for n in &mut all {
             finalize(n, None);
@@ -3525,7 +3569,7 @@ mod tests {
             .map(|c| c.name.clone().unwrap())
             .collect();
         // The official table's order, from its last slot down.
-        assert_eq!(names[..3], ["warp", "help", "maxplayers"]);
+        assert_eq!(names[..3], ["warp", "help", "fluid"]);
         // A group with no arguments is no form of its own; forms sorted by
         // their number of arguments.
         let tp = entry(&all, "tp");

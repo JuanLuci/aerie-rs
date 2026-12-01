@@ -21,6 +21,7 @@ mod effects;
 mod falling;
 mod fetch;
 mod find;
+mod fluids;
 mod gamemode;
 mod gameplay;
 mod gather;
@@ -364,6 +365,25 @@ pub async fn run(args: Vec<String>, stop: impl std::future::Future<Output = ()>)
         .map(|(_, b)| String::from_utf8_lossy(b).into_owned())
         .unwrap_or_default();
     let rules = support::Rules::new(&registries, &physics);
+    // How fluids flow (spec 45): the fluid definitions of the assets.
+    let fluid_book = {
+        let zip = arg(&args, "--assets")
+            .map(PathBuf::from)
+            .or_else(aerie_assets::pack::Pack::default_path);
+        let defs = match zip.map(|z| fluids::read_defs(&z)) {
+            Some(Ok(d)) => d,
+            Some(Err(e)) => {
+                warn!("fluid definitions not read, fluids do not flow: {e:#}");
+                Default::default()
+            }
+            None => Default::default(),
+        };
+        let mut b = fluids::Book::new(&registries, &defs);
+        if defs.is_empty() {
+            b = fluids::Book::default();
+        }
+        Arc::new(b)
+    };
     let eye_height = extras
         .iter()
         .find(|(n, _)| n == join::PLAYER_MODEL)
@@ -520,6 +540,7 @@ pub async fn run(args: Vec<String>, stop: impl std::future::Future<Output = ()>)
                 )
                 .with_npc_spawning(!args.iter().any(|a| a == "--no-npc-spawning"))
                 .with_rules(rules)
+                .with_fluids(fluid_book.clone())
                 .with_eye_height(eye_height);
             // Changed blocks are kept on disk (`--world DIR`, default `aerie-world`).
             let dir = PathBuf::from(arg(&args, "--world").unwrap_or_else(|| "aerie-world".into()));
@@ -610,6 +631,7 @@ pub async fn run(args: Vec<String>, stop: impl std::future::Future<Output = ()>)
                     &settings.registries,
                     threads,
                     Some(&world),
+                    fluid_book.clone(),
                 ) {
                     Ok(()) => info!(
                         "world generator ready in {:?} (seed {})",

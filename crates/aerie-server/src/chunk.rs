@@ -159,6 +159,24 @@ pub fn fluid_ids(data: &[u8]) -> Option<Vec<i32>> {
     unpalette(data, &mut 0).ok()
 }
 
+/// A section's fluid ids and levels from its `SetFluids.data` (`None`
+/// when it holds no fluid or cannot be read).
+pub fn fluid_cells(data: &[u8]) -> Option<(Vec<i32>, Vec<u8>)> {
+    if data.first().is_none_or(|&k| k == EMPTY) {
+        return None;
+    }
+    let mut p = 0;
+    let ids = unpalette(data, &mut p).ok()?;
+    let mut levels = vec![0u8; VOLUME];
+    if data.get(p) == Some(&1) {
+        let nibbles = data.get(p + 1..p + 1 + VOLUME / 2)?;
+        for (i, l) in levels.iter_mut().enumerate() {
+            *l = nibbles[i >> 1] >> ((i & 1) * 4) & 15;
+        }
+    }
+    Some((ids, levels))
+}
+
 /// A section's fluids as `SetFluids.data`: the fluid ids paletted as block
 /// arrays are, then whether levels follow and, if any level is not 0, one
 /// nibble per block (even indices in the low nibble).

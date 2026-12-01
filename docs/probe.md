@@ -175,7 +175,11 @@ the item the recording held (`/give`, then `slot`) before replaying.
 - `tools/diff/state.py RUN_A RUN_B [--label NAME] [--position] [--skip
   key,key]`: the states, one line per value that differs.
 - `tools/diff/cells.py`, `chains.py`, `effects.py`, `stats.py`, `items.py`,
-  `falling.py`, `terrain.py`: the packets of one system (`docs/PROJECT.md`).
+  `falling.py`, `terrain.py`, `fluids.py`: the packets of one system
+  (`docs/PROJECT.md`). Fluids are placed with the official command
+  `/fluid set FLUID LEVEL --offset X Y Z`: the player must look at a block
+  within 8 blocks (`look 0 -1.5` standing on the ground), and the offset
+  can name the cell outright.
 
 Things to know when reading a difference:
 

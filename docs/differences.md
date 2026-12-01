@@ -12,11 +12,12 @@ server).
 
 ## World generation and terrain (#30)
 
-- **missing — fluids do not flow.** The generated water and lava are
-  equal, but the official world's fluids spread (levels 2 to 7 next to
-  their sources) and Aerie's do not. Seen joining the official world of
-  seed 1796049298795: 5124 cells in 94 of 1202 sections. Fluid ticking is
-  #29.
+- **timing — generated fluids at the edge of view.** Fluids that settled
+  against a column nobody had flow once a player gets that column; the
+  official server loads columns on its own schedule, so near the edge of
+  view a few cells differ for a while (9 cells in 4 of 1198 fresh
+  sections, joining the official world of seed 1796049298795 at x 8100,
+  z 8500; 5124 cells in 94 sections before fluids flowed).
 - **missing — chests from block spawners are empty.** The picked block is
   right, but its block entity (a chest's container and loot list) is not
   made.
@@ -38,6 +39,29 @@ server).
   other order from Aerie's. Earlier official captures disagree with each
   other on it, so it may vary between official runs. Compare blocks by
   name, not by id.
+
+## Fluids (#29, spec 45)
+
+- **missing — grass under fluids.** The official server turns
+  `Soil_Grass` covered by a fluid into `Soil_Dirt` a while later (its
+  random tick, `SpreadTo`); Aerie has no random block ticks yet. Seen in
+  every flow scenario (19 blocks around one water source in 3 s).
+- **missing — buckets and fluid items.** `PlaceFluid` (the `Fluid_*`
+  items, a filled bucket) and `RefillContainer` (an empty bucket, mugs,
+  watering cans) are not run: fluids are placed with `/fluid` only.
+- **missing — `Finite` and `Fire` fluids** (`Water_Finite`, `Fire`) do not
+  tick.
+- **missing — fluid light.** Lava gives no light (spec 38), and a fluid
+  change does not recalculate the section's light.
+- **missing — plants and blocks that need a fluid.** Support rules that
+  require a fluid (spec 10) never hold.
+- **timing — order inside a tick.** Where two fluids meet, the order of a
+  tick's packets can differ (the official server's sections are ticked in
+  its storage order, Aerie's by position); the end state is the same.
+- **uncompared — breaking by a player.** A wall broken with `/block set`
+  does not start a flow on either server (the command marks nothing);
+  breaking it by hand marks its area on both, but the probe cannot break
+  blocks yet.
 
 ## Terrain by view radius (#18)
 
