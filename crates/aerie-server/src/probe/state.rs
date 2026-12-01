@@ -275,6 +275,9 @@ pub struct Seen {
     /// Its model's hit box (min x, y, z, max x, y, z).
     pub hitbox: Option<[f64; 6]>,
     pub player: bool,
+    /// A projectile (it has hit and miss interactions, or nothing can
+    /// touch it).
+    pub projectile: bool,
 }
 
 #[derive(Default)]
@@ -359,6 +362,16 @@ impl Seen {
                 }
             }
             proto::ComponentUpdate::PlayerSkinUpdate(_) => self.player = true,
+            proto::ComponentUpdate::IntangibleUpdate(_) => self.projectile = true,
+            proto::ComponentUpdate::InteractionsUpdate(i) => {
+                self.projectile |= i.interactions.iter().any(|(t, _)| {
+                    matches!(
+                        *t,
+                        proto::InteractionType::PROJECTILE_HIT
+                            | proto::InteractionType::PROJECTILE_MISS
+                    )
+                });
+            }
             _ => {}
         }
     }
@@ -393,7 +406,7 @@ impl State {
 
     fn observe_inner(&mut self, f: &Frame) -> anyhow::Result<()> {
         let p = &f.payload;
-        if matches!(f.id, 40 | 54 | 66 | 67 | 68) {
+        if matches!(f.id, 40 | 54 | 66 | 67 | 68 | 85) {
             self.raw.entry(f.id).or_insert_with(|| p.clone());
         }
         match f.id {

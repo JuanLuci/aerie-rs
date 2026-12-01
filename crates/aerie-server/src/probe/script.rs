@@ -66,6 +66,16 @@ pub enum Step {
     /// The secondary interaction of what the probe holds (a guard), held
     /// for some seconds.
     Block(f32),
+    /// The primary interaction of what the probe holds, held for some
+    /// seconds (a bow's draw, a spear's throw), aimed at the nearest
+    /// creature (or player) when one is named, else along the look. A
+    /// projectile it launches is predicted (the probe flies its own copy
+    /// and reports the hit) unless `unpredicted`.
+    Shoot {
+        secs: f32,
+        aim: Option<bool>,
+        predict: bool,
+    },
     Act(i32, i32),
     Move {
         from: (i32, i32),
@@ -181,6 +191,20 @@ pub fn parse_line(text: &str) -> Result<Option<Step>> {
             },
         },
         "block" => Step::Block(nums(&w, 1, "block SECS")?[0]),
+        "shoot" => {
+            let secs = nums(&w, 1, "shoot SECS [creature|player] [unpredicted]")?[0];
+            let mut aim = None;
+            let mut predict = true;
+            for x in &w[1..] {
+                match *x {
+                    "creature" => aim = Some(false),
+                    "player" => aim = Some(true),
+                    "unpredicted" => predict = false,
+                    x => bail!("shoot SECS [creature|player] [unpredicted], not `{x}`"),
+                }
+            }
+            Step::Shoot { secs, aim, predict }
+        }
         "act" => {
             if w.len() < 2 {
                 bail!("act SECTION KIND");
@@ -507,6 +531,7 @@ impl Run {
                 }
                 Step::Attack { players } => self.attack(*players).await?,
                 Step::Block(secs) => self.block(*secs).await?,
+                Step::Shoot { secs, aim, predict } => self.shoot(*secs, *aim, *predict).await?,
                 Step::Act(section, kind) => self.send(packet(
                     id::INVENTORY_ACTION,
                     &proto::InventoryAction {
@@ -620,6 +645,61 @@ impl Run {
                 self.send(packet(id::INTERACTION_CHAINS, &m)?)
             })
             .await
+    }
+
+    /// Holds the primary interaction of what it holds for `secs` seconds
+    /// (a bow's draw), turned first to the nearest creature (or player)
+    /// when `aim` names one, then lets go.
+    async fn shoot(&self, secs: f32, aim: Option<bool>, predict: bool) -> Result<()> {
+        use super::client;
+        let (book, mut probe, chain_id, look) = {
+            let mut s = self.state.lock().unwrap();
+            let look = match aim {
+                Some(players) => {
+                    let (id, e) =
+                        client::nearest(&s, players).context("shoot: nothing to aim at in view")?;
+                    info!("shoot: entity {id} at {:?}", e.at);
+                    let (yaw, pitch) = client::aim(&s, &e).context("shoot: position not known")?;
+                    s.look = Some([yaw, pitch, 0.0]);
+                    s.body = Some([yaw, 0.0, 0.0]);
+                    Some((yaw, pitch))
+                }
+                None => None,
+            };
+            let chain_id = s.next_chain;
+            s.next_chain += 1;
+            (
+                client::book(&s)?,
+                client::Probe::new(&mut s)?,
+                chain_id,
+                look,
+            )
+        };
+        probe.predict = predict;
+        if let Some((yaw, pitch)) = look {
+            let d = proto::Direction {
+                yaw,
+                pitch,
+                roll: 0.0,
+            };
+            self.send(packet(
+                id::CLIENT_MOVEMENT,
+                &proto::ClientMovement {
+                    look_orientation: Some(d.clone()),
+                    body_orientation: Some(proto::Direction { pitch: 0.0, ..d }),
+                    ..Default::default()
+                },
+            )?)?;
+        }
+        let result = probe
+            .hold_primary(&book, secs, chain_id, |m| {
+                self.send(packet(id::INTERACTION_CHAINS, &m)?)
+            })
+            .await;
+        // Chains it started for its projectiles took ids.
+        let mut s = self.state.lock().unwrap();
+        s.next_chain = s.next_chain.max(probe.next_chain);
+        result
     }
 
     /// Holds the secondary interaction of what it holds (a guard) for
@@ -883,6 +963,7 @@ mod tests {
              use 1 79 -3 up\n\
              attack\n\
              block 2.5\n\
+             shoot 0.7 creature\n\
              act window1 sort\n\
              act -2 take_all\n\
              move hotbar 0 5 1 3\n\
@@ -904,21 +985,24 @@ mod tests {
              sleep 0.5\n",
         )
         .unwrap();
-        assert_eq!(s.len(), 27);
+        assert_eq!(s.len(), 28);
         assert!(matches!(s[5].step, Step::Use([1, 79, -3], 1)));
         assert!(matches!(s[6].step, Step::Attack { players: false }));
         assert!(matches!(s[7].step, Step::Block(t) if t == 2.5));
-        assert!(matches!(s[9].step, Step::Act(-2, 0)));
+        assert!(
+            matches!(s[8].step, Step::Shoot { secs, aim: Some(false), predict: true } if secs == 0.7)
+        );
+        assert!(matches!(s[10].step, Step::Act(-2, 0)));
         assert!(matches!(
-            s[10].step,
+            s[11].step,
             Step::Move {
                 from: (-1, 0),
                 quantity: 5,
                 to: (1, 3)
             }
         ));
-        assert!(matches!(s[15].step, Step::Wait(Wait::Window, t) if t == 3.0));
-        assert!(matches!(&s[16].step, Step::Wait(Wait::Chat(Some(t)), _) if t == "Hello"));
+        assert!(matches!(s[16].step, Step::Wait(Wait::Window, t) if t == 3.0));
+        assert!(matches!(&s[17].step, Step::Wait(Wait::Chat(Some(t)), _) if t == "Hello"));
         assert!(parse("jump").is_err());
         assert!(parse("goto 1 2").is_err());
     }

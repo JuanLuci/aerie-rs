@@ -20,6 +20,7 @@ mod hit;
 mod hurt;
 mod npc_chains;
 mod npcs;
+mod projectiles;
 mod tier;
 mod time;
 
@@ -407,6 +408,8 @@ pub struct Hub {
     chains: crate::chains::Book,
     /// NPC roles and their models (spec 37).
     npc_book: crate::npc::Book,
+    /// Projectile kinds and their models (spec 42).
+    projectiles: crate::projectile::Book,
     effects: crate::effects::Book,
     /// The teleport history of each player and the warps (spec 31).
     tp: crate::teleport::State,
@@ -563,6 +566,8 @@ struct Inner {
     next_item: i32,
     /// Creatures made from NPC roles (spec 37).
     npcs: BTreeMap<i32, crate::npc::Npc>,
+    /// Projectiles in flight or lying where they landed (spec 42).
+    shots: BTreeMap<i32, projectiles::Shot>,
     /// The creatures' flocks, and the next flock id.
     npc_flocks: BTreeMap<u32, crate::npc_ai::Flock>,
     next_flock: u32,
@@ -5386,6 +5391,7 @@ impl Hub {
             });
         }
         self.npc_subjects(g, &mut v);
+        self.shot_subjects(g, &mut v);
         v
     }
 
@@ -7852,6 +7858,12 @@ impl crate::chains::Host for ChainHost<'_> {
                 .filter(|s| ctx.held.as_deref() == Some(s.item.as_str()));
             if let Some(h) = &held {
                 let n = m.adjust_held_item_quantity;
+                // The stack the chain started with must still be there,
+                // worn as it was (a throw that wore it takes nothing).
+                if n < 0 && ctx.held_wear.is_some_and(|d| d != h.durability) {
+                    ok = false;
+                    break 'run;
+                }
                 if n < 0 {
                     if h.n < -n {
                         ok = false;
@@ -7986,6 +7998,28 @@ impl crate::chains::Host for ChainHost<'_> {
 
     fn network_id(&self) -> i32 {
         self.pid
+    }
+
+    fn launch(
+        &mut self,
+        l: &crate::chains::Launch,
+        _ctx: &crate::chains::Ctx,
+        client: Option<&proto::InteractionSyncData>,
+    ) {
+        self.hub
+            .launch(self.g, self.ground, self.pid, l, client, self.out);
+    }
+
+    fn remove_entity(&mut self, id: i32) -> bool {
+        self.hub.remove_shot(self.g, id)
+    }
+
+    fn proxy_root(&self, copy: uuid::Uuid, ty: proto::InteractionType) -> Option<(i32, i32)> {
+        self.hub.predicted_root(self.g, self.pid, copy, ty)
+    }
+
+    fn durability_at(&self, section: i32, slot: i32) -> Option<f64> {
+        self.player()?.inv.get(section, slot).map(|s| s.durability)
     }
 
     fn body(&self, id: i32) -> Option<crate::hitzone::Body> {
@@ -8478,6 +8512,9 @@ impl Hub {
             // Effects tick before the chains that may add new ones; their
             // updates go out after.
             hub.effects_step(g, dt);
+            // Projectiles fly before the chains, so a hit's chain runs
+            // the tick it lands; one launched this tick flies at once.
+            hub.projectiles_step(g, ground, dt, out);
             hub.chains_step(g, ground, dt, out);
             hub.npc_chains_step(g, ground, dt, out);
             hub.hurt_step(g, dt, out);
@@ -9291,6 +9328,8 @@ impl Hub {
                 });
             }
         }
+        // What clients see of the projectiles.
+        self.shot_updates(g, &mut updates);
         // What clients see of the items.
         for (nid, it) in g.items.iter_mut() {
             if it.born > tick {
@@ -9559,6 +9598,9 @@ impl Hub {
         }
         if let Some(full) = self.npc_full(g, id) {
             return Some(full);
+        }
+        if g.shots.contains_key(&id) {
+            return self.shot_full(g, id);
         }
         g.flights.get(&id).map(|f| flight_entity(id, f))
     }

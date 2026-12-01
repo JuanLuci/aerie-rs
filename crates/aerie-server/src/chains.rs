@@ -351,6 +351,10 @@ pub struct Inter {
     /// Whether a chain with this interaction needs the client: always,
     /// never, or when the next or failed interaction does.
     remote: Option<bool>,
+    /// The projectile a projectile step launches (spec 42).
+    pub launch: Option<Launch>,
+    /// Which entity a remove entity step removes: true for its `User`.
+    pub remove_user: Option<bool>,
 }
 
 #[derive(Clone, Debug)]
@@ -851,6 +855,11 @@ impl Book {
                 block: false,
             },
         };
+        let launch = Self::launch_of(x, &ty, extra);
+        let remove_user = match x {
+            I::RemoveEntityInteraction(s) => Some(s.entity_target != p::InteractionTarget::TARGET),
+            _ => None,
+        };
         let remote = match x {
             I::ApplyForceInteraction(_)
             | I::BuilderToolInteraction(_)
@@ -932,6 +941,44 @@ impl Book {
                 })
             }),
             remote,
+            launch,
+            remove_user,
+        }
+    }
+
+    /// What a projectile step launches: a projectile config, or (the older
+    /// kind) a projectile asset with its look adjustments.
+    fn launch_of(x: &p::Interaction, ty: &str, extra: &serde_json::Value) -> Option<Launch> {
+        let flag = |k: &str| extra.get(k).and_then(|v| v.as_bool()).unwrap_or(false);
+        match x {
+            p::Interaction::ProjectileInteraction(s) => Some(Launch {
+                config: s.config_id.clone(),
+                ignore: [s.ignore_pitch, s.ignore_yaw, s.ignore_roll],
+                lifetime: extra
+                    .get("Lifetime")
+                    .and_then(|v| v.as_f64())
+                    .unwrap_or(0.0) as f32,
+                ..Default::default()
+            }),
+            _ if ty == "LaunchProjectile" => {
+                let o = extra.get("RotationOffset");
+                let deg = |k: &str| {
+                    o.and_then(|o| o.get(k))
+                        .and_then(|v| v.as_f64())
+                        .unwrap_or(0.0) as f32
+                        * (std::f32::consts::PI / 180.0)
+                };
+                Some(Launch {
+                    projectile: extra
+                        .get("ProjectileId")
+                        .and_then(|v| v.as_str())
+                        .map(str::to_owned),
+                    ignore: [flag("IgnorePitch"), flag("IgnoreYaw"), flag("IgnoreRoll")],
+                    offset: [deg("Pitch"), deg("Yaw"), deg("Roll")],
+                    ..Default::default()
+                })
+            }
+            _ => None,
         }
     }
 
@@ -1162,6 +1209,36 @@ pub struct Ctx {
     pub role: Option<String>,
     /// A creature's attack hurts its friends too.
     pub friendly: bool,
+    /// The projectile a chain runs for (its hit, miss or bounce chain,
+    /// spec 42): the entity its `User` steps act on.
+    pub proxy: Option<i32>,
+    /// The held stack's durability when the chain started: a step that
+    /// takes from the held stack fails once the stack changed.
+    pub held_wear: Option<f64>,
+}
+
+/// A projectile an interaction launches (spec 42): by a projectile config
+/// (the newer kind) or a projectile asset (the older kind).
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Launch {
+    pub config: Option<String>,
+    pub projectile: Option<String>,
+    /// The look's pitch, yaw and roll are taken as 0.
+    pub ignore: [bool; 3],
+    /// Added to the look (older kind): pitch, yaw, roll, in radians.
+    pub offset: [f32; 3],
+    /// Seconds before it disappears (0: the default).
+    pub lifetime: f32,
+}
+
+/// What a client tells of a projectile it launches: where from, the look,
+/// and the id of its own copy.
+#[derive(Clone, Debug)]
+pub struct ClientLaunch {
+    pub at: p::Position,
+    pub look: p::Direction,
+    /// None when the client does not predict it.
+    pub id: Option<uuid::Uuid>,
 }
 
 /// An item move between two slots: (section, slot), a quantity, (section,
@@ -1286,6 +1363,33 @@ pub trait Host {
     /// Tells the players around about a step.
     fn play(&mut self, packet: p::PlayInteractionFor, view_distance: f64, owner_too: bool);
     fn network_id(&self) -> i32;
+    /// A projectile step launches (spec 42), with what the client said of
+    /// it.
+    fn launch(&mut self, launch: &Launch, ctx: &Ctx, client: Option<&p::InteractionSyncData>) {
+        let _ = (launch, ctx, client);
+    }
+    /// Acting as a client: what a projectile step tells the server.
+    fn client_launch(&mut self, launch: &Launch) -> Option<ClientLaunch> {
+        let _ = launch;
+        None
+    }
+    /// A remove entity step removes an entity (a projectile its chain
+    /// runs for); false when there is none to remove.
+    fn remove_entity(&mut self, id: i32) -> bool {
+        let _ = id;
+        false
+    }
+    /// The projectile a client's chain runs for, by the id of the
+    /// client's own copy: its network id and its root for `ty`.
+    fn proxy_root(&self, copy: uuid::Uuid, ty: IT) -> Option<(i32, i32)> {
+        let _ = (copy, ty);
+        None
+    }
+    /// The durability of the stack in a slot.
+    fn durability_at(&self, section: i32, slot: i32) -> Option<f64> {
+        let _ = (section, slot);
+        None
+    }
 }
 
 #[derive(Default)]
@@ -2370,7 +2474,23 @@ impl Manager {
             _ => (-1, host.active_slot(-1)),
         };
         let held = host.item_at(section, slot);
-        let Some(root_index) = book.held_root(held.as_deref(), ty) else {
+        // A chain for a projectile the client predicted runs that
+        // projectile's root, for it.
+        let proxy = if data.proxy_id.is_nil() {
+            None
+        } else {
+            match host.proxy_root(data.proxy_id, ty) {
+                Some(p) => Some(p),
+                None => {
+                    tracing::debug!("chain {index}: no projectile {}", data.proxy_id);
+                    return cancel(host);
+                }
+            }
+        };
+        let Some(root_index) = proxy
+            .map(|p| p.1)
+            .or_else(|| book.held_root(held.as_deref(), ty))
+        else {
             tracing::debug!("chain {index}: no root for {held:?} in slot {section}/{slot}");
             return cancel(host);
         };
@@ -2431,6 +2551,8 @@ impl Manager {
             slot,
             original: held.clone(),
             held,
+            proxy: proxy.map(|p| p.0),
+            held_wear: host.durability_at(section, slot),
             ..Default::default()
         };
         if let Some(b) = &data.block_position {
@@ -2710,8 +2832,14 @@ impl Manager {
             chain.flag_desync();
             chain.clear_sync(index);
         }
+        // A projectile's hit chain the server started runs each step as
+        // its type says, never waiting for the client where the type
+        // does not.
+        let own = chain.id < 0 && chain.ctx.proxy.is_some();
         let wait = match &op {
-            Op::Run { inter, .. } => book.inter_at(*inter).map_or(W::NONE, Self::waits),
+            Op::Run { inter, .. } => book
+                .inter_at(*inter)
+                .map_or(W::NONE, |x| if own { x.wait } else { Self::waits(x) }),
             Op::Jump(_) => W::NONE,
         };
         // A chain no client runs (a creature's) never waits for one.
@@ -3492,7 +3620,30 @@ impl Manager {
                     }
                 }
             }
-            Kind::Other { .. } => self.follow(book, host, chain, e, x, labels, first, time, client),
+            Kind::Other { .. } => {
+                if first
+                    && !self.act_as_client
+                    && x.remove_user == Some(true)
+                    && let Some(id) = chain.ctx.proxy
+                {
+                    host.remove_entity(id);
+                }
+                if first && let Some(l) = &x.launch {
+                    if self.act_as_client {
+                        if x.ty == "Projectile"
+                            && let Some(c) = host.client_launch(l)
+                        {
+                            let mut s = chain.entries[e].server.lock().unwrap();
+                            s.attacker_pos = Some(c.at);
+                            s.attacker_rot = Some(c.look);
+                            s.generated_uuid = c.id;
+                        }
+                    } else {
+                        host.launch(l, &chain.ctx, client.as_ref());
+                    }
+                }
+                self.follow(book, host, chain, e, x, labels, first, time, client)
+            }
         }
     }
 
@@ -3845,7 +3996,7 @@ impl Manager {
             // Without a client the step picks its own branch: the failed
             // one when the target could not be hit, the blocked one when
             // the hit was blocked, else the next one.
-            if !chain.requires_client {
+            if !chain.requires_client || (chain.id < 0 && chain.ctx.proxy.is_some()) {
                 chain.entries[e].branch = Some(branch);
                 if branch == 0 {
                     chain.entries[e].server.lock().unwrap().state = St::FAILED;
@@ -4069,6 +4220,8 @@ mod tests {
             damage: None,
             wield: None,
             remote: Some(false),
+            launch: None,
+            remove_user: None,
         })
     }
 

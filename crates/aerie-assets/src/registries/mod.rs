@@ -37,6 +37,7 @@ pub mod particle_spawners;
 pub mod particles;
 pub mod physics;
 pub mod projectile_configs;
+pub mod projectile_server;
 pub mod recipes;
 pub mod resource_types;
 pub mod root_interactions;

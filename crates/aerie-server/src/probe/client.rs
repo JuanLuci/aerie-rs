@@ -55,7 +55,7 @@ pub fn nearest(s: &State, players: bool) -> Option<(i32, Seen)> {
     let at = s.position?;
     s.entities
         .iter()
-        .filter(|(_, e)| e.player == players && e.hitbox.is_some())
+        .filter(|(_, e)| e.player == players && e.hitbox.is_some() && !e.projectile)
         .min_by(|a, b| {
             let d = |e: &Seen| (0..3).map(|i| (e.at[i] - at[i]).powi(2)).sum::<f64>();
             d(a.1).total_cmp(&d(b.1))
@@ -96,6 +96,44 @@ pub struct Probe {
     pub cells: HashMap<Pos, i32>,
     /// Its stats: value, minimum, maximum.
     pub stats: HashMap<i32, (f32, f32, f32)>,
+    /// A projectile it launches is its own to predict: it tells the
+    /// server the id of its copy, flies the copy and reports its hit.
+    pub predict: bool,
+    /// The projectile configs the server sent (spec 42).
+    pub projectiles: std::sync::Arc<crate::projectile::Book>,
+    /// Its own copies in flight.
+    pub flying: Vec<Copy>,
+    /// The chain id its next chain takes.
+    pub next_chain: i32,
+}
+
+/// A projectile the probe predicts: its flight, the kind, its id.
+pub struct Copy {
+    pub flight: crate::projectile::Flight,
+    pub kind: std::sync::Arc<crate::projectile::Kind>,
+    pub id: uuid::Uuid,
+    pub ticks: u32,
+}
+
+/// The projectile configs of the registry the server sent, each with its
+/// model's hit box.
+pub fn projectiles(s: &State) -> crate::projectile::Book {
+    use aerie_protocol::wire::Wire;
+    let mut b = crate::projectile::Book::default();
+    let Some(raw) = s.raw.get(&85) else {
+        return b;
+    };
+    let Ok((m, _)) = proto::UpdateProjectileConfigs::decode(raw, 0) else {
+        return b;
+    };
+    for (k, c) in m.configs.into_iter().flatten() {
+        let Some(model) = &c.model else { continue };
+        let Some(h) = &model.hitbox else { continue };
+        let bx = [h.min_x, h.min_y, h.min_z, h.max_x, h.max_y, h.max_z].map(|v| v as f64);
+        let asset = model.asset_id.clone().unwrap_or_default();
+        b.insert(crate::projectile::newer_kind(&k, &c, asset, bx));
+    }
+    b
 }
 
 impl Probe {
@@ -108,9 +146,9 @@ impl Probe {
             at[1].floor() as i32,
             at[2].floor() as i32,
         );
-        for x in bx - 6..=bx + 6 {
-            for y in by - 3..=by + 6 {
-                for z in bz - 6..=bz + 6 {
+        for x in bx - 12..=bx + 12 {
+            for y in by - 6..=by + 8 {
+                for z in bz - 12..=bz + 12 {
                     if let Some(b) = s.world.get(x, y, z) {
                         cells.insert((x, y, z), b);
                     }
@@ -133,6 +171,10 @@ impl Probe {
                 .iter()
                 .filter_map(|(i, v)| s.reg.stats.get(i).map(|t| (*i, (*v, t.min, t.max))))
                 .collect(),
+            predict: true,
+            projectiles: std::sync::Arc::new(projectiles(s)),
+            flying: Vec::new(),
+            next_chain: s.next_chain,
         })
     }
 
@@ -158,6 +200,18 @@ impl Probe {
         send: impl FnMut(proto::SyncInteractionChains) -> Result<()>,
     ) -> Result<()> {
         self.run(book, PRIMARY, 0.0, chain_id, send).await
+    }
+
+    /// The primary interaction of what the probe holds, the button held
+    /// `secs` seconds (a bow's draw), then let go.
+    pub async fn hold_primary(
+        &mut self,
+        book: &chains::Book,
+        secs: f32,
+        chain_id: i32,
+        send: impl FnMut(proto::SyncInteractionChains) -> Result<()>,
+    ) -> Result<()> {
+        self.run(book, PRIMARY, secs, chain_id, send).await
     }
 
     /// The secondary interaction of what the probe holds (a guard), the
@@ -206,6 +260,9 @@ impl Probe {
         let dt = 1.0 / 30.0;
         let mut first = true;
         let ticks = ((hold + 10.0) / dt) as u32;
+        // The chains its predicted projectiles' hits start: runner, id,
+        // first packet still to send.
+        let mut hits: Vec<(chains::Manager, i32, bool)> = Vec::new();
         for t in 0..ticks {
             if t as f32 * dt >= hold {
                 m.holding = false;
@@ -223,12 +280,85 @@ impl Probe {
                     send(p)?;
                 }
             }
-            if !m.has_chains() {
+            let new = self.fly_copies();
+            hits.extend(new);
+            for (hm, id, first) in &mut hits {
+                hm.tick(book, self, dt);
+                if let Some(mut p) = hm.take_packet() {
+                    for c in &mut p.updates {
+                        let top = c.forked_id.is_none();
+                        self.as_client(c, *id, *first && top);
+                        *first &= !top;
+                    }
+                    if !p.updates.is_empty() {
+                        tracing::debug!("projectile → {p:?}");
+                        send(p)?;
+                    }
+                }
+            }
+            hits.retain(|(hm, ..)| hm.has_chains());
+            if !m.has_chains() && self.flying.is_empty() && hits.is_empty() {
                 break;
             }
             tokio::time::sleep(std::time::Duration::from_secs_f32(dt)).await;
         }
         Ok(())
+    }
+
+    /// Its predicted projectiles fly one tick; each that hits something
+    /// starts its hit (or miss) chain, as a client reports it.
+    fn fly_copies(&mut self) -> Vec<(chains::Manager, i32, bool)> {
+        use crate::projectile::Outcome;
+        let mut out = Vec::new();
+        let mut flying = std::mem::take(&mut self.flying);
+        flying.retain_mut(|c| {
+            c.ticks += 1;
+            let o = c
+                .flight
+                .tick(&*self, crate::projectile::tick_seconds(), &[self.id]);
+            let (ty, target, at, cell) = match o {
+                Outcome::Hit(at, id, _) => (proto::InteractionType::PROJECTILE_HIT, id, at, None),
+                Outcome::Landed(at, cell) => {
+                    (proto::InteractionType::PROJECTILE_MISS, -1, at, Some(cell))
+                }
+                _ => return c.ticks < 300,
+            };
+            let Some(root) = c.kind.roots.iter().find(|r| r.0 == ty).map(|r| r.1) else {
+                return false;
+            };
+            let mut hm = chains::Manager::default();
+            hm.act_as_client = true;
+            let ctx = Ctx {
+                section: -1,
+                slot: self.slot,
+                original: self.held.clone(),
+                held: self.held.clone(),
+                target_entity: (target >= 0).then_some(target),
+                hit_location: Some(at),
+                target_block: cell.map(|c| (c[0], c[1], c[2])),
+                target_raw: cell.map(|c| (c[0], c[1], c[2])),
+                ..Default::default()
+            };
+            let data = proto::InteractionChainData {
+                entity_id: target,
+                proxy_id: c.id,
+                hit_location: Some([at[0] as f32, at[1] as f32, at[2] as f32]),
+                block_position: cell.map(|c| proto::BlockPosition {
+                    x: c[0],
+                    y: c[1],
+                    z: c[2],
+                }),
+                target_slot: i32::MIN,
+                ..Default::default()
+            };
+            tracing::info!("predicted projectile hit {ty:?} at {at:?} ({target})");
+            hm.start_local(ty, ctx, root, data);
+            out.push((hm, self.next_chain, true));
+            self.next_chain += 1;
+            false
+        });
+        self.flying = flying;
+        out
     }
 
     /// A chain's states as the runner writes them for a client, turned
@@ -254,6 +384,35 @@ impl Probe {
             c.active_tools_slot = -1;
             c.item_in_hand_id = self.held.clone();
         }
+    }
+}
+
+/// The world as the probe's own projectiles see it: the cells it knows
+/// (any block a unit box), the entities it sees.
+impl crate::projectile::Space for Probe {
+    fn boxes(&self, x: i32, y: i32, z: i32) -> Option<Vec<crate::projectile::Aabb>> {
+        self.cells
+            .get(&(x, y, z))
+            .filter(|b| **b != 0)
+            .map(|_| vec![[0.0, 0.0, 0.0, 1.0, 1.0, 1.0]])
+    }
+    fn block(&self, x: i32, y: i32, z: i32) -> i32 {
+        self.cells.get(&(x, y, z)).copied().unwrap_or(0)
+    }
+    fn targets(&self, _at: [f64; 3], _radius: f64) -> Vec<crate::projectile::Target> {
+        self.entities
+            .iter()
+            .filter(|(i, e)| *i != self.id && !e.projectile)
+            .filter_map(|(i, e)| {
+                Some(crate::projectile::Target {
+                    id: *i,
+                    at: e.at,
+                    hitbox: e.hitbox?,
+                    yaw: e.body[0],
+                    details: Vec::new(),
+                })
+            })
+            .collect()
     }
 }
 
@@ -364,8 +523,10 @@ impl Host for Probe {
     fn cancel(&mut self, _chain: i32, _fork: Option<proto::ForkedChainId>) {}
     fn set_active_slot(&mut self, _section: i32, _slot: i32) {}
     fn change_hotbar_slot(&mut self, _slot: i32) {}
+    /// The server decides; a client goes on as if it agreed (a bow takes
+    /// its arrow).
     fn modify_inventory(&mut self, _m: &proto::ModifyInventoryInteraction, _ctx: &mut Ctx) -> bool {
-        false
+        true
     }
     fn change_stats(&mut self, _s: &[(i32, f32)], _p: bool, _b: proto::ChangeStatBehaviour) {}
     fn apply_effect(&mut self, _on: Option<i32>, _effect: i32, _duration: Option<f32>) {}
@@ -383,5 +544,49 @@ impl Host for Probe {
     fn play(&mut self, _p: proto::PlayInteractionFor, _view: f64, _owner_too: bool) {}
     fn network_id(&self) -> i32 {
         self.id
+    }
+    /// A client launching a projectile tells where from (its eyes), the
+    /// look, and the id of its own copy of the projectile, which it then
+    /// flies itself.
+    fn client_launch(&mut self, launch: &chains::Launch) -> Option<chains::ClientLaunch> {
+        let at = proto::Position {
+            x: self.at[0],
+            y: self.at[1] + self.eye as f64,
+            z: self.at[2],
+        };
+        let look = proto::Direction {
+            yaw: self.yaw,
+            pitch: self.pitch,
+            roll: 0.0,
+        };
+        let id = self.predict.then(uuid::Uuid::new_v4);
+        if let (Some(id), Some(kind)) = (
+            id,
+            launch
+                .config
+                .as_deref()
+                .and_then(|c| self.projectiles.config(c)),
+        ) {
+            let mut l = [look.yaw, look.pitch, look.roll];
+            for (i, k) in [1, 0, 2].into_iter().enumerate() {
+                if launch.ignore[i] {
+                    l[k] = 0.0;
+                }
+            }
+            let (pos, rot, vel) = crate::projectile::launch_newer(&kind, [at.x, at.y, at.z], l);
+            self.flying.push(Copy {
+                flight: crate::projectile::Flight::new(
+                    pos,
+                    rot,
+                    vel,
+                    kind.bx,
+                    kind.physics.clone(),
+                ),
+                kind,
+                id,
+                ticks: 0,
+            });
+        }
+        Some(chains::ClientLaunch { at, look, id })
     }
 }

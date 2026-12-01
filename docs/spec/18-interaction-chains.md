@@ -387,17 +387,25 @@ ticked first in the world tick. The world is reached through one trait
 the interaction registries (unit tests) the old direct path stays: a
 placement or a hit applied when the client's packet arrives.
 
+Projectiles (spec 42) use proxy entities: a projectile's hit, miss and
+bounce chains run on its shooter's manager for the projectile (a server
+chain when the server saw the hit, the client's own chain naming the
+projectile otherwise); their steps act for it and a remove entity step on
+the user removes it. A server chain for a projectile runs each step as
+its type says instead of following the client.
+
 ## Not done yet
 
 - The other chains the server starts on its own: held and equipped item
-  interactions, stat effects, deaths, collisions, projectiles.
+  interactions, stat effects, deaths, collisions.
 - Selector shapes on the server for a client's chain (the blocks a swing
   sweeps): only the entities the client names fork chains, each the first
   time it names it (the step's hit root, or the last of its rules that
   matches; none for an entity that cannot be hurt; at most the step's
   maximum, sampled), at the hit location it gives, with where it saw the
   attacker and the target (spec 39).
-- Proxy entities; the world's allowed-roots list; start and use events.
+- Proxy entities other than projectiles; the world's allowed-roots list;
+  start and use events.
 - A step that waits for its animation: animation lengths are not read.
 - The gesture tracker that rejects implausible drag-place positions; the
   filler cell cleared when a chain targets a stale filler.

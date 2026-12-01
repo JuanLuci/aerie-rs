@@ -75,6 +75,27 @@ server).
   selector sweep and the creature's random model scale).
 - **missing — running out of stamina does not break a guard**
   (`Stamina_Broken` is never applied).
+- **value — older projectiles (thrown spears) drift by up to 2·10⁻⁷ of a
+  block** from the official path: the official server flies them with the
+  measured tick length, Aerie with a fixed 1/30 s (a miss 3.5 blocks away
+  landed 3·10⁻⁵ lower). Bow arrows (the newer kind) match to the bit.
+- **timing — a predicted arrow's spawn and hit** go out in the ticks the
+  client's packets arrive; the official server sent both in one tick once,
+  Aerie one tick apart. The probe's timing, not a rule.
+- **timing — the weapon's wear after a thrown spear's hit** goes out one
+  tick later than on the official server (with the next player update).
+- **missing — projectiles in fluids** (water impulse loss and drag,
+  floating), piercing, spectral and ground-following projectiles,
+  directional hit boxes, impact modifiers, the older kind's explosions,
+  and a config's projectile-spawn root (spec 42).
+- **missing — ballistic aiming** of ranged creatures. Creature launches
+  work through the same steps (a creature's chain launches from its eyes
+  along its look), but intelligent roles (skeleton scouts, goblins) do not
+  reach their attack in Aerie yet, so creature shots are uncompared: on the
+  official server a skeleton scout shot an arrow at the probe every 4 s.
+- **uncompared — the end of a miss chain** (the arrow's removal 5 s after
+  it lands): neither server removed it within the probe's 7 s, the probe's
+  miss chain is still running then.
 - **uncompared — player against player, multi-target hits, attacker
   armor enhancements, charged sword branches, a shield in the utility
   slot, attacks from behind** (the angle rule is unit tested).

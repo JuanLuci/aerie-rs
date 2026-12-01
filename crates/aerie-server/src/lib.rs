@@ -44,6 +44,7 @@ mod playerdata;
 mod playerlist;
 mod probe;
 mod processing;
+mod projectile;
 mod proxy;
 mod sense;
 mod stats;
@@ -403,6 +404,24 @@ pub async fn run(args: Vec<String>, stop: impl std::future::Future<Output = ()>)
             _ => Default::default(),
         }
     };
+    let projectile_book = {
+        let table = extras
+            .iter()
+            .find(|(n, _)| n == projectile::TABLE)
+            .map(|(_, b)| String::from_utf8_lossy(b).into_owned())
+            .unwrap_or_default();
+        let models = extras
+            .iter()
+            .find(|(n, _)| n == projectile::MODELS)
+            .map_or(&[][..], |(_, b)| b.as_slice());
+        let configs = registries
+            .iter()
+            .find(|(i, _)| *i == 85)
+            .map(|(_, b)| b.as_slice());
+        let b = projectile::Book::build(configs, &table, models);
+        info!("projectiles: {} kinds, {} models", b.len(), b.models.len());
+        b
+    };
     let effect_book = {
         let table = extras
             .iter()
@@ -473,6 +492,7 @@ pub async fn run(args: Vec<String>, stop: impl std::future::Future<Output = ()>)
                 })
                 .with_book(book)
                 .with_chains(chain_book)
+                .with_projectiles(projectile_book)
                 .with_effects(effect_book)
                 .with_consume(&consume)
                 .with_lifetimes(&lifetimes)
@@ -784,6 +804,14 @@ fn build_registries(assets: Option<String>, capture: Option<&[(u32, Vec<u8>)]>) 
             extras.push((npc::MODELS.to_string(), models));
         }
         Err(e) => warn!("npc roles not built: {e}"),
+    }
+    // How projectiles fly (spec 42).
+    match registries::projectile_server::build(&ctx) {
+        Ok((t, models)) => {
+            extras.push((projectile::TABLE.to_string(), t.into_bytes()));
+            extras.push((projectile::MODELS.to_string(), models));
+        }
+        Err(e) => warn!("projectile table not built: {e}"),
     }
     // The editor tools players start with.
     match registries::builder_tools::table(&ctx) {
