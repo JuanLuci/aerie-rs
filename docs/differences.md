@@ -374,3 +374,25 @@ front of the probe after 0.9–1.2 s on both.
 
 - **value — the first height of a thrown item** is off by about 1.2e-7
   (65.18263497 against 65.18263509).
+
+## The client (#191, specs client-08 to client-12, client-17)
+
+- **missing — chain rules between running chains**: the client's chain
+  runner runs one chain at a time, so any running chain refuses a new one
+  (spec 18's `rules` are not checked on the client), and the root's
+  cooldown is left to the runner (a fresh click on cooldown does not flash
+  the binding).
+- **missing — the passive types and abilities**: `Held`, `HeldOffhand`,
+  `Equipped`, Ability1 to 4 and Dodge are not polled by the interaction
+  tick (spec client-09); the utility slot is sent as -1.
+- **missing — `hitLocation` and `hitDetail`** in the chain data; the
+  targeted entity is always -1 (no entity targeting, spec client-05).
+- **missing — the auto-jump step sound** (`StepWalk`, `StepRun`,
+  `StepSprint`, `StepCrouchWalk`): the client plays no sound yet;
+  `autoJumpDisableJumping` and the block types that opt out of auto-jump
+  are not applied (spec client-12 leaves both open).
+- **value — the movement packet's position**: changes are found on 32-bit
+  floats as the official client does, but the position sent is the exact
+  one (spec client-17 says it is sent from the 32-bit value).
+- **uncompared — entity interpolation** still eases toward the last
+  position each frame, not on spec client-16's snapshots and tick clock.
