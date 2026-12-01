@@ -43,10 +43,13 @@ impl<'a> Runner<'a> {
         let t = Instant::now();
         let size = self.fsize();
         self.s.pump();
-        self.s.controls.update(dt, size, 1.0);
+        // A phone's density for the screen's size, as the UI takes it.
+        self.s.controls.update(dt, size, crate::ui::scale_for(size));
         self.s.step(dt, size);
         self.s.publish_pose();
         self.s.mesh_for(Duration::from_millis(4));
+        // Laid out as in a window: the HUD's buttons are where taps find them.
+        let _ = self.s.ui(size);
         let left = Duration::from_secs_f32(dt).saturating_sub(t.elapsed());
         std::thread::sleep(left);
     }

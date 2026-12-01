@@ -67,6 +67,8 @@ pub struct Play {
     pub placed: bool,
     /// Seconds since the last placement.
     since_place: f32,
+    /// A hotbar slot asked for, waiting for the chain that runs to end.
+    pending_slot: Option<i32>,
     /// A place waiting for the chain that runs to end, and what it aimed at.
     queued_place: Option<Option<Hit>>,
 }
@@ -89,6 +91,7 @@ impl Play {
             placed: false,
             since_place: 1.0,
             queued_place: None,
+            pending_slot: None,
         }
     }
 
@@ -151,6 +154,11 @@ impl Play {
                     .update_inventory(&proto::UpdatePlayerInventory::decode(p, 0)?.0),
                 177 => {
                     let m = proto::SetActiveSlot::decode(p, 0)?.0;
+                    log::debug!(
+                        "server: active slot {} of {}",
+                        m.active_slot,
+                        m.inventory_section_id
+                    );
                     self.items.set_active(m.inventory_section_id, m.active_slot);
                 }
                 210 => {
@@ -161,6 +169,7 @@ impl Play {
                 }
                 290 => {
                     let m = proto::SyncInteractionChains::decode(p, 0)?.0;
+                    log::debug!("server chains: {m:?}");
                     self.actor.seen_server(&m);
                 }
                 _ => {}
@@ -287,19 +296,15 @@ impl Play {
         }
     }
 
-    /// Makes hotbar slot `s` active and tells the server.
+    /// Makes hotbar slot `s` active: the hotbar changes through a swap
+    /// chain (spec 18), started as soon as no other chain runs.
     pub fn choose_slot(&mut self, s: i32) {
-        if s == self.items.slot() {
-            return;
-        }
-        self.items.set_active(HOTBAR, s);
-        self.send(
-            177,
-            &proto::SetActiveSlot {
-                inventory_section_id: HOTBAR,
-                active_slot: s,
-            },
-        );
+        self.pending_slot = (s != self.items.slot()).then_some(s);
+    }
+
+    /// The slot shown as active: the one asked for, until its chain starts.
+    pub fn shown_slot(&self) -> i32 {
+        self.pending_slot.unwrap_or_else(|| self.items.slot())
     }
 
     /// Moves a stack between slots (spec 14): the server is told, and the
@@ -369,6 +374,25 @@ impl Play {
         }
         if i.place > 0 && self.since_place >= PLACE_REPEAT {
             self.queued_place = Some(self.target);
+            log::debug!("place asked at {:?}: {:?}", i.place_at, self.target);
+        }
+        if let Some(s) = self.pending_slot
+            && !self.actor.busy()
+        {
+            let view = self.view(&block);
+            let swap = Start {
+                ty: proto::InteractionType::SWAP_FROM,
+                target: None,
+                slot: Some(s),
+            };
+            if self.actor.start(swap, &view) {
+                self.items.set_active(HOTBAR, s);
+            } else {
+                // Nothing to run for it: the server's rule is that the
+                // hotbar changes only through one, so the choice is dropped.
+                log::warn!("no swap interaction for {:?}", view.held);
+            }
+            self.pending_slot = None;
         }
         if !self.actor.busy() && !self.inventory_open {
             if let Some(target) = self.queued_place.take() {
@@ -384,6 +408,7 @@ impl Play {
                     Start {
                         ty: proto::InteractionType::PRIMARY,
                         target: Some(t.cell),
+                        slot: None,
                     },
                     &view,
                 );
@@ -427,6 +452,7 @@ impl Play {
             Start {
                 ty: proto::InteractionType::SECONDARY,
                 target: Some(t.cell),
+                slot: None,
             },
             &view,
         );

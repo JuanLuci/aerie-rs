@@ -33,6 +33,8 @@ pub struct View<'a> {
 pub struct Start {
     pub ty: proto::InteractionType,
     pub target: Option<[i32; 3]>,
+    /// The hotbar slot a swap goes to.
+    pub slot: Option<i32>,
 }
 
 #[derive(Default)]
@@ -48,6 +50,9 @@ pub struct Actor {
     last_id: i32,
     /// Placement asked for by the chain that runs.
     placement: Option<(Pos, i32, proto::BlockFace)>,
+    /// The slot and the item the chain started with (its first packet
+    /// names them, whatever changed since).
+    started: (i32, Option<String>),
 }
 
 impl Actor {
@@ -111,11 +116,12 @@ impl Actor {
             held: view.held.clone(),
             target_block: target,
             target_raw: target,
+            target_slot: start.slot,
             ..Default::default()
         };
         let data = proto::InteractionChainData {
             entity_id: -1,
-            target_slot: NONE,
+            target_slot: start.slot.unwrap_or(NONE),
             block_position: start.target.map(|t| proto::BlockPosition {
                 x: t[0],
                 y: t[1],
@@ -130,6 +136,7 @@ impl Actor {
         self.chain = self.last_id;
         self.first = true;
         self.placement = view.placement;
+        self.started = (view.slot, view.held.clone());
         true
     }
 
@@ -147,7 +154,7 @@ impl Actor {
         let mut p = self.manager.take_packet()?;
         for c in &mut p.updates {
             let top = c.forked_id.is_none();
-            as_client(c, self.chain, self.first && top, view);
+            as_client(c, self.chain, self.first && top, &self.started);
             self.first &= !top;
         }
         (!p.updates.is_empty()).then_some(p)
@@ -190,7 +197,12 @@ fn build(raw: &HashMap<u32, Vec<u8>>) -> anyhow::Result<Book> {
 /// The runner writes a chain's states the way the server sends them to a
 /// client; a client sends them with its own chain id, the first packet
 /// marked and carrying the slots and the held item.
-fn as_client(c: &mut proto::SyncInteractionChain, chain_id: i32, first: bool, view: &View) {
+fn as_client(
+    c: &mut proto::SyncInteractionChain,
+    chain_id: i32,
+    first: bool,
+    started: &(i32, Option<String>),
+) {
     fn ids(c: &mut proto::SyncInteractionChain, chain_id: i32) {
         c.chain_id = chain_id;
         for f in c.new_forks.iter_mut().flatten() {
@@ -205,10 +217,10 @@ fn as_client(c: &mut proto::SyncInteractionChain, chain_id: i32, first: bool, vi
     c.override_root_interaction = NONE;
     c.equip_slot = 0;
     if first {
-        c.active_hotbar_slot = view.slot;
+        c.active_hotbar_slot = started.0;
         c.active_utility_slot = -1;
         c.active_tools_slot = -1;
-        c.item_in_hand_id = view.held.clone();
+        c.item_in_hand_id = started.1.clone();
     }
 }
 
