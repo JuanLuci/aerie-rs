@@ -1,0 +1,10 @@
+[package]
+name = "aerie-game"
+description = "Aerie client game session: modules, frame loop and interaction input (specs client-08, client-09)"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+# Client code: the client's licence (PolyForm Shield with the Aerie Additional Terms), not the workspace's.
+license-file = "LICENSE"
+
+[dependencies]

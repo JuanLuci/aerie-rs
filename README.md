@@ -111,6 +111,7 @@ update.
 | --- | --- |
 | `crates/aerie-server` | Dedicated server, also usable as a library (the client hosts worlds with it) |
 | `crates/aerie-client` | Client for Android, Linux and Windows (its own licence) |
+| `crates/aerie-game` | The client's game session being rebuilt 1:1: modules, frame loop, interaction (client licence) |
 | `crates/aerie-protocol` | Wire format and packets |
 | `crates/aerie-assets` | Reads the player's `Assets.zip` and builds registries |
 | `crates/aerie-auth` | Game account login and session-service calls |
@@ -183,7 +184,7 @@ or working together.
 
 The server and the shared crates use the [Apache License 2.0 with the
 Commons Clause, plus an exception for server hosting](LICENSE). The client
-(`crates/aerie-client`) has [its own licence](crates/aerie-client/LICENSE).
+(`crates/aerie-client` and `crates/aerie-game`) has [its own licence](crates/aerie-client/LICENSE).
 
 In plain words (the licence files are what count):
 
