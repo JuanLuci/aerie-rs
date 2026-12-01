@@ -7,6 +7,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
 use crate::blocks::BlockInfo;
+use crate::fluids::FluidTable;
 use crate::jobs::{self, Class, Rank, Registration, Source};
 use crate::mesh::{Mesh, Snapshot};
 
@@ -20,6 +21,7 @@ struct Job {
     dist: i64,
     snap: Snapshot,
     info: Arc<HashMap<u16, BlockInfo>>,
+    fluids: Arc<FluidTable>,
 }
 
 /// A finished job.
@@ -62,14 +64,21 @@ impl Source for Queue {
         let (key, seq) = (job.key, job.seq);
         // A panic in the mesher loses this mesh, not the worker (the pool
         // catches it); the request still has to end.
-        let mesh =
-            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| job.snap.build(&job.info)))
-                .unwrap_or(None);
+        let mesh = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            job.snap.build(&job.info, &job.fluids)
+        }))
+        .unwrap_or(None);
         if stats_wanted() {
-            let (v, q, o) = mesh.as_ref().map_or((0, 0, 0), |m| {
-                (m.vertices.len(), m.indices.len() / 6, m.opaque as usize / 6)
+            let (v, q, o, f) = mesh.as_ref().map_or((0, 0, 0, 0), |m| {
+                let f = (m.indices.len() - m.fluid as usize) / 6;
+                (
+                    m.vertices.len(),
+                    m.indices.len() / 6,
+                    m.opaque as usize / 6,
+                    f,
+                )
             });
-            eprintln!("mesh {:?}: {q} quads ({o} opaque), {v} vertices", key);
+            eprintln!("mesh {key:?}: {q} quads ({o} opaque, {f} fluid), {v} vertices");
         }
         self.done
             .lock()
@@ -117,6 +126,7 @@ impl MeshJobs {
         dist: i64,
         snap: Snapshot,
         info: &Arc<HashMap<u16, BlockInfo>>,
+        fluids: &Arc<FluidTable>,
     ) {
         self.queue.pending.fetch_add(1, Ordering::SeqCst);
         self.queue
@@ -129,6 +139,7 @@ impl MeshJobs {
                 dist,
                 snap,
                 info: info.clone(),
+                fluids: fluids.clone(),
             });
         self.reg.notify();
     }
@@ -186,7 +197,7 @@ mod tests {
         let keys: Vec<Key> = w.sections.keys().copied().collect();
         for (i, k) in keys.iter().enumerate() {
             let snap = Snapshot::take(&w, *k).unwrap();
-            jobs.submit(*k, i as u64, i as i64, snap, &info);
+            jobs.submit(*k, i as u64, i as i64, snap, &info, &Arc::default());
         }
         let mut got = Vec::new();
         let t = std::time::Instant::now();

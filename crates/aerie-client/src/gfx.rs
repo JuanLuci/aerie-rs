@@ -19,6 +19,9 @@ use crate::upload::Uploads;
 pub const DEPTH_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Depth32Float;
 const SKY: [f64; 3] = [0.45, 0.65, 0.95];
 
+/// Where the fog starts and is whole inside a fluid, in blocks.
+const UNDERWATER_FOG: (f32, f32) = (0.0, 24.0);
+
 /// The backends to try, in order. Vulkan leads on every platform that has
 /// it; OpenGL ES covers phones whose Vulkan driver does not work out.
 fn backend_order() -> Vec<wgpu::Backends> {
@@ -294,9 +297,11 @@ struct GpuMesh {
     ib: wgpu::Buffer,
     count: u32,
     /// The first `opaque` indices are drawn without the alpha test, the
-    /// ones up to `cutout` with it, the rest (small details) only near.
+    /// ones up to `cutout` with it, then small details only near up to
+    /// `fluid`, then fluid faces (blended, last).
     opaque: u32,
     cutout: u32,
+    fluid: u32,
     center: Vec3,
 }
 
@@ -308,6 +313,8 @@ pub struct Renderer {
     pipeline: wgpu::RenderPipeline,
     /// The same with the alpha test, for faces with transparent parts.
     cutout_pipeline: wgpu::RenderPipeline,
+    /// Fluid faces: blended over what is drawn, without writing depth.
+    fluid_pipeline: wgpu::RenderPipeline,
     ui_pipeline: wgpu::RenderPipeline,
     /// The UI atlas: its texture, the group it is bound in and the version
     /// of the pixels that went up.
@@ -330,6 +337,11 @@ pub struct Renderer {
     depth: Option<(wgpu::TextureView, (u32, u32))>,
     ui_buf: wgpu::Buffer,
     pub fog: (f32, f32),
+    /// The colour of the fluid the camera is in (sRGB): the fog closes in
+    /// and takes it.
+    pub underwater: Option<[u8; 3]>,
+    /// When the renderer was made: the fluids' textures drift with time.
+    born: std::time::Instant,
     /// Sections drawn in the last frame.
     pub drawn: usize,
     format: wgpu::TextureFormat,
@@ -561,13 +573,13 @@ impl Renderer {
         // Cutouts are drawn from both sides (plants, leaves, model faces).
         // and pulled a little toward the eye, so a flat plant lying on the
         // ground (moss, petals) does not flicker against it.
-        let terrain = |label, fs, cull_mode, bias| {
+        let terrain = |label, vs, fs, cull_mode, bias, blend: Option<wgpu::BlendState>| {
             device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
                 label: Some(label),
                 layout: Some(&pl),
                 vertex: wgpu::VertexState {
                     module: &module,
-                    entry_point: Some("vs_main"),
+                    entry_point: Some(vs),
                     compilation_options: Default::default(),
                     buffers: &[Some(wgpu::VertexBufferLayout {
                         array_stride: std::mem::size_of::<Vertex>() as u64,
@@ -581,7 +593,7 @@ impl Renderer {
                 },
                 depth_stencil: Some(wgpu::DepthStencilState {
                     format: DEPTH_FORMAT,
-                    depth_write_enabled: Some(true),
+                    depth_write_enabled: Some(blend.is_none()),
                     depth_compare: Some(wgpu::CompareFunction::Less),
                     stencil: Default::default(),
                     bias,
@@ -591,7 +603,11 @@ impl Renderer {
                     module: &module,
                     entry_point: Some(fs),
                     compilation_options: Default::default(),
-                    targets: &[Some(format.into())],
+                    targets: &[Some(wgpu::ColorTargetState {
+                        format,
+                        blend,
+                        write_mask: wgpu::ColorWrites::ALL,
+                    })],
                 }),
                 multiview_mask: None,
                 cache: None,
@@ -599,12 +615,15 @@ impl Renderer {
         };
         let pipeline = terrain(
             "terrain",
+            "vs_main",
             "fs_opaque",
             Some(wgpu::Face::Back),
             wgpu::DepthBiasState::default(),
+            None,
         );
         let cutout_pipeline = terrain(
             "terrain cutout",
+            "vs_main",
             "fs_cutout",
             None,
             wgpu::DepthBiasState {
@@ -612,6 +631,16 @@ impl Renderer {
                 slope_scale: -1.0,
                 clamp: 0.0,
             },
+            None,
+        );
+        // Both sides, so a surface shows from under it too.
+        let fluid_pipeline = terrain(
+            "fluids",
+            "vs_fluid",
+            "fs_fluid",
+            None,
+            wgpu::DepthBiasState::default(),
+            Some(wgpu::BlendState::ALPHA_BLENDING),
         );
         let ui_attrs = wgpu::vertex_attr_array![0 => Float32x2, 1 => Float32x2, 2 => Float32x4];
         let ui_pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
@@ -703,6 +732,7 @@ impl Renderer {
         Self {
             pipeline,
             cutout_pipeline,
+            fluid_pipeline,
             ui_pipeline,
             ui_tex,
             ui_bind,
@@ -721,6 +751,8 @@ impl Renderer {
             depth: None,
             ui_buf,
             fog: (200.0, 300.0),
+            underwater: None,
+            born: std::time::Instant::now(),
             drawn: 0,
             format,
             uploads: Uploads::new(device),
@@ -857,6 +889,7 @@ impl Renderer {
                 count: m.indices.len() as u32,
                 opaque: m.opaque,
                 cutout: m.cutout,
+                fluid: m.fluid,
                 center,
             },
         );
@@ -968,25 +1001,30 @@ impl Renderer {
         let aspect = size.0 as f32 / size.1 as f32;
         let proj = Mat4::perspective_rh(70f32.to_radians(), aspect, 0.1, 2000.0);
         let vp = proj * view;
+        // Inside a fluid the fog is its colour and close.
+        let (fog, sky) = match self.underwater {
+            Some(c) => (UNDERWATER_FOG, c.map(|v| (v as f64 / 255.0).powf(2.2))),
+            None => (self.fog, SKY.map(|v| v.powf(2.2))),
+        };
         let g = Globals {
             view_proj: vp.to_cols_array_2d(),
             atlas: [
                 self.atlas_dims.0 as f32,
                 self.atlas_dims.1 as f32,
-                self.fog.0,
-                self.fog.1,
+                fog.0,
+                fog.1,
             ],
-            cam: [eye.x, eye.y, eye.z, 0.0],
-            fog_color: [
-                (SKY[0] as f32).powf(2.2),
-                (SKY[1] as f32).powf(2.2),
-                (SKY[2] as f32).powf(2.2),
-                1.0,
+            // The seconds wrap now and then, so the drift keeps its precision.
+            cam: [
+                eye.x,
+                eye.y,
+                eye.z,
+                self.born.elapsed().as_secs_f32() % 1000.0,
             ],
+            fog_color: [sky[0] as f32, sky[1] as f32, sky[2] as f32, 1.0],
         };
         queue.write_buffer(&self.globals, 0, bytemuck::bytes_of(&g));
-        self.fx
-            .set_camera(queue, vp, eye, dir, self.fog, g.fog_color);
+        self.fx.set_camera(queue, vp, eye, dir, fog, g.fog_color);
         let ui = &ui[..ui.len().min(UI_MAX as usize)];
         // New glyphs and corners since the last frame go up first.
         crate::ui::with_atlas(|version, px| {
@@ -1079,9 +1117,9 @@ impl Renderer {
                     resolve_target: None,
                     ops: wgpu::Operations {
                         load: wgpu::LoadOp::Clear(wgpu::Color {
-                            r: SKY[0].powf(2.2),
-                            g: SKY[1].powf(2.2),
-                            b: SKY[2].powf(2.2),
+                            r: sky[0],
+                            g: sky[1],
+                            b: sky[2],
                             a: 1.0,
                         }),
                         store: wgpu::StoreOp::Store,
@@ -1129,13 +1167,29 @@ impl Renderer {
                 for m in seen.iter() {
                     // The details only near the camera.
                     let near = m.center.distance(eye) < DETAIL_DISTANCE;
-                    let end = if near { m.count } else { m.cutout };
+                    let end = if near { m.fluid } else { m.cutout };
                     if end <= m.opaque {
                         continue;
                     }
                     pass.set_vertex_buffer(0, m.vb.slice(..));
                     pass.set_index_buffer(m.ib.slice(..), wgpu::IndexFormat::Uint32);
                     pass.draw_indexed(m.opaque..end, 0, 0..1);
+                }
+                // Fluids last, the farthest sections first, so nearer water
+                // blends over farther water.
+                let mut fluid: Vec<&&GpuMesh> = seen.iter().filter(|m| m.count > m.fluid).collect();
+                if !fluid.is_empty() {
+                    fluid.sort_by(|a, b| {
+                        b.center
+                            .distance_squared(eye)
+                            .total_cmp(&a.center.distance_squared(eye))
+                    });
+                    pass.set_pipeline(&self.fluid_pipeline);
+                    for m in fluid {
+                        pass.set_vertex_buffer(0, m.vb.slice(..));
+                        pass.set_index_buffer(m.ib.slice(..), wgpu::IndexFormat::Uint32);
+                        pass.draw_indexed(m.fluid..m.count, 0, 0..1);
+                    }
                 }
                 // Particles last: they test the terrain's depth and write none.
                 self.fx.draw(&mut pass);

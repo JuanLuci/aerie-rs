@@ -9,6 +9,7 @@ mod config;
 mod device;
 mod diag;
 mod dynres;
+mod fluids;
 mod gfx;
 mod gputime;
 mod host;

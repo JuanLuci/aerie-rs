@@ -21,6 +21,7 @@ use winit::{
 use crate::blocks::Blocks;
 use crate::config::{Config, default_data_dir};
 use crate::device;
+use crate::fluids::{Envs, FluidTable, Fluids};
 use crate::gfx::{Gfx, Renderer, render_to_pixels};
 use crate::input::{Controls, TOUCH_FILE};
 use crate::menu::{Action, Dest, Menu, Screen, with_port};
@@ -45,6 +46,9 @@ pub struct Session {
     jobs: MeshJobs,
     /// `blocks.info` as the workers read it, made again when it changes.
     info: Arc<HashMap<u16, crate::blocks::BlockInfo>>,
+    /// The fluid types, their effects and the water tints (shared with the
+    /// workers; copied on change).
+    pub fluids: Arc<FluidTable>,
     /// The newest request for each section's mesh, to drop answers to old ones.
     wanted: HashMap<(i32, i32, i32), u64>,
     next_gen: u64,
@@ -136,6 +140,7 @@ impl Session {
             dirty: Dirty::default(),
             jobs: MeshJobs::new(),
             info: Arc::default(),
+            fluids: Arc::default(),
             wanted: HashMap::new(),
             next_gen: 0,
             follow_spawn: cfg.at.is_none(),
@@ -169,8 +174,13 @@ impl Session {
                     }
                 }
                 Event::Chunk(c) => match Section::decode(c.data.as_ref().map(|d| as_bytes(d))) {
-                    Ok(s) => {
+                    Ok(mut s) => {
                         let k = (c.x, c.y, c.z);
+                        // A section sent again keeps its fluids until new ones come.
+                        if let Some(old) = self.world.sections.remove(&k) {
+                            s.fluids = old.fluids;
+                            s.envs = old.envs;
+                        }
                         self.world.sections.insert(k, s);
                         for n in with_neighbours(k) {
                             if self.world.sections.contains_key(&n) {
@@ -222,6 +232,84 @@ impl Session {
                         }
                     }
                 }
+                Event::FluidTypes(u) => {
+                    let t = Arc::make_mut(&mut self.fluids);
+                    t.update(&u);
+                    if self.blocks.fluid_textures(t) {
+                        self.atlas_changed |= self.blocks.build_atlas();
+                    }
+                    self.redraw_fluids();
+                }
+                Event::FluidEffects(u) => Arc::make_mut(&mut self.fluids).update_fx(&u),
+                Event::EnvTypes(u) => {
+                    Arc::make_mut(&mut self.fluids).update_environments(&u);
+                    self.redraw_fluids();
+                }
+                Event::Fluids(c) => {
+                    let k = (c.x, c.y, c.z);
+                    let data = c.data.as_ref().map_or(&[][..], |d| as_bytes(d));
+                    match Fluids::decode(if data.is_empty() { &[0, 0] } else { data }) {
+                        Ok(f) => {
+                            if let Some(s) = self.world.sections.get_mut(&k) {
+                                let had = s.fluids.is_some();
+                                s.fluids = f.map(Arc::new);
+                                if had || s.fluids.is_some() {
+                                    for n in with_neighbours(k) {
+                                        if self.world.sections.contains_key(&n) {
+                                            self.dirty.add(n);
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        Err(e) => log::warn!("fluids of {},{},{}: {e}", c.x, c.y, c.z),
+                    }
+                }
+                Event::SectionEnvs(c) => {
+                    let k = (c.x, c.y, c.z);
+                    match Envs::decode(as_bytes(&c.environments)) {
+                        Ok(e) => {
+                            if let Some(s) = self.world.sections.get_mut(&k) {
+                                s.envs = Some(Arc::new(e));
+                                if s.fluids.is_some() {
+                                    self.dirty.add(k);
+                                }
+                            }
+                        }
+                        Err(e) => log::warn!("environments of {},{},{}: {e}", c.x, c.y, c.z),
+                    }
+                }
+                Event::SetFluid(f) => {
+                    let level = f.fluid_level as u8 & 15;
+                    if let Some(k) = self
+                        .world
+                        .set_fluid(f.x, f.y, f.z, f.fluid_id as u16, level)
+                    {
+                        for n in with_neighbours(k) {
+                            self.dirty.add(n);
+                        }
+                    }
+                }
+                Event::SetFluids(b) => {
+                    let mut changed = None;
+                    for c in &b.cmds {
+                        let (x, y, z) = crate::fluids::cell_of(c.index);
+                        let at = (b.x * 32 + x, b.y * 32 + y, b.z * 32 + z);
+                        let level = c.fluid_level as u8 & 15;
+                        changed = changed.or(self.world.set_fluid(
+                            at.0,
+                            at.1,
+                            at.2,
+                            c.fluid_id as u16,
+                            level,
+                        ));
+                    }
+                    if let Some(k) = changed {
+                        for n in with_neighbours(k) {
+                            self.dirty.add(n);
+                        }
+                    }
+                }
                 Event::Teleport(p, look) => {
                     if self.playing && (self.follow_spawn || self.play.placed) {
                         log::info!(
@@ -241,6 +329,40 @@ impl Session {
                 Event::Closed(why) => self.closed = Some(why),
             }
         }
+    }
+
+    /// Every section with fluids, and those next to one, needs a new mesh.
+    fn redraw_fluids(&mut self) {
+        let keys: Vec<_> = self
+            .world
+            .sections
+            .iter()
+            .filter(|(_, s)| s.fluids.is_some())
+            .map(|(k, _)| *k)
+            .collect();
+        for k in keys {
+            for n in with_neighbours(k) {
+                if self.world.sections.contains_key(&n) {
+                    self.dirty.add(n);
+                }
+            }
+        }
+    }
+
+    /// The colour of the fluid the camera is in, if it is in one.
+    pub fn underwater(&self) -> Option<[u8; 3]> {
+        let e = self.controls.eye();
+        let (x, y, z) = (e.x.floor() as i32, e.y.floor() as i32, e.z.floor() as i32);
+        let (id, level) = self.world.fluid(x, y, z)?;
+        let above = self
+            .world
+            .fluid(x, y + 1, z)
+            .is_some_and(|(a, _)| self.fluids.kinds.get(&a).is_some_and(|f| f.drawn));
+        let h = self.fluids.height(id, level, above);
+        if e.y - y as f32 >= h {
+            return None;
+        }
+        self.fluids.fog_color(id, self.world.env(x, y, z))
     }
 
     fn forget(&mut self, gone: Vec<(i32, i32, i32)>) {
@@ -294,7 +416,8 @@ impl Session {
                 let d = |s: i32, f: f64| (s as f64 * 32.0 + 16.0 - f).powi(2);
                 let p = self.controls.pos;
                 let dist = (d(k.0, p[0]) + d(k.1, p[1]) + d(k.2, p[2])) as i64;
-                self.jobs.submit(k, self.next_gen, dist, snap, &self.info);
+                self.jobs
+                    .submit(k, self.next_gen, dist, snap, &self.info, &self.fluids);
             }
             let waiting = !self.dirty.is_empty() || self.jobs.pending() > 0;
             if !waiting || budget < Duration::from_secs(1) || t.elapsed() >= budget {
@@ -386,6 +509,7 @@ impl Session {
         // The particles as this frame's camera sees them.
         self.particles.build(self.controls.eye());
         r.fx.upload(&g.queue, &mut self.particles);
+        r.underwater = self.underwater();
     }
 }
 
