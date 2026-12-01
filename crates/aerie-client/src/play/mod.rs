@@ -33,7 +33,11 @@ use crate::gfx::look_dir;
 use crate::input::{Controls, Intent};
 use crate::net::{Outbox, packet};
 use crate::world::World;
-use act::{Actor, Start, View};
+use act::{Actor, OwnInteractions, Start, View};
+use aerie_game::interaction::{
+    ChainIds, ChainOrigin, Interaction, InteractionEnv, InteractionType, Press, RootInfo,
+    StartOutcome, SyncQueue,
+};
 use body::{Body, Wish};
 use items::{HOTBAR, Items};
 use ray::Hit;
@@ -73,8 +77,56 @@ pub fn hud_hidden() -> bool {
 pub fn hide_hud(hidden: bool) {
     NO_HUD.store(hidden, std::sync::atomic::Ordering::Relaxed);
 }
-/// Clicks of the place button closer than this make one placement.
-const PLACE_REPEAT: f32 = 0.2;
+/// The bindings the tick polls, in its order (spec client-09): break
+/// (primary), place (secondary), use, pick.
+const BINDINGS: [InteractionType; 4] = [
+    InteractionType::Primary,
+    InteractionType::Secondary,
+    InteractionType::Use,
+    InteractionType::Pick,
+];
+
+/// The bindings' state between ticks: pressed since the last tick (kept
+/// until a tick takes it), and down now.
+#[derive(Clone, Copy, Debug, Default)]
+struct Buttons {
+    fresh: [bool; 4],
+    down: [bool; 4],
+}
+
+/// The protocol's interaction type for one of the input's.
+fn wire_type(ty: InteractionType) -> proto::InteractionType {
+    proto::InteractionType(ty.wire() as i32)
+}
+
+/// The rest of the client as the interaction input sees it: the roots
+/// come from the chain runner's registries, in spec client-09's order;
+/// the runner runs one chain at a time, so a running chain refuses a new
+/// one.
+struct Env<'a> {
+    actor: &'a Actor,
+    own: Option<&'a OwnInteractions>,
+}
+
+impl InteractionEnv for Env<'_> {
+    fn root_interaction(&self, ty: InteractionType, item_id: Option<&str>) -> Option<RootInfo> {
+        let id = self.actor.root_for(wire_type(ty), item_id, self.own)?;
+        let settings = self.actor.root_settings(id);
+        Some(RootInfo {
+            id,
+            operation_count: self.actor.operation_count(id),
+            require_new_click: settings.require_new_click,
+            click_queuing_timeout: settings.click_queuing_timeout,
+        })
+    }
+    fn rules_allow(&self, _ty: InteractionType, _root: &RootInfo) -> bool {
+        !self.actor.busy()
+    }
+    fn cooldown_ready(&self, _root: &RootInfo) -> bool {
+        // The runner keeps the cooldowns of the chains it runs.
+        true
+    }
+}
 
 /// What a block type is to the body and the crosshair.
 #[derive(Clone, Copy, Default)]
@@ -160,12 +212,8 @@ pub struct Play {
     pub hud_hits: Vec<(crate::ui::Rect, hud::Hit)>,
     /// The body has been placed by the server (until then it waits).
     pub placed: bool,
-    /// Seconds since the last placement.
-    since_place: f32,
     /// A hotbar slot asked for, waiting for the chain that runs to end.
     pending_slot: Option<i32>,
-    /// A place waiting for the chain that runs to end, and what it aimed at.
-    queued_place: Option<Option<Hit>>,
     /// Health, stamina and the other stats of the player.
     pub stats: stats::Stats,
     /// The chat's lines, newest last, with when they came.
@@ -211,9 +259,20 @@ pub struct Play {
     pub ticker: aerie_game::FixedTicker,
     /// The feet at the start of the last tick (the camera eases from there).
     prev_feet: [f64; 3],
-    /// Presses made since the last tick, waiting for it (a frame may run
-    /// no tick at all).
-    pending: Intent,
+    /// The bindings polled by the tick; a press waits for it (a frame may
+    /// run no tick at all).
+    buttons: Buttons,
+    /// What a tap that places aimed at (the finger, not the crosshair).
+    tap_target: Option<Option<Hit>>,
+    /// Interaction input (spec client-09): per-type new-click state, the
+    /// chain ids, the click queue.
+    interaction: Interaction,
+    /// The chain syncs of a tick, sent as one packet at its end.
+    syncs: SyncQueue<proto::SyncInteractionChain>,
+    /// The player entity's own interactions, when the server set them.
+    own_interactions: Option<OwnInteractions>,
+    /// Ticks run (the clock queued clicks are aged by).
+    ticks: u64,
     /// The movement the tick reports to the server (spec client-17).
     movement: aerie_game::MovementSender<proto::MovementStates>,
 }
@@ -251,8 +310,6 @@ impl Play {
             picked: None,
             hud_hits: Vec::new(),
             placed: false,
-            since_place: 1.0,
-            queued_place: None,
             pending_slot: None,
             stats: stats::Stats::default(),
             chat_lines: Vec::new(),
@@ -277,7 +334,12 @@ impl Play {
             fall_speed: 0.0,
             ticker: aerie_game::FixedTicker::default(),
             prev_feet: feet,
-            pending: Intent::default(),
+            buttons: Buttons::default(),
+            tap_target: None,
+            interaction: Interaction::default(),
+            syncs: SyncQueue::default(),
+            own_interactions: None,
+            ticks: 0,
             movement: aerie_game::MovementSender::default(),
         }
     }
@@ -495,9 +557,11 @@ impl Play {
                 72 => self
                     .stats
                     .update_types(&proto::UpdateEntityStatTypes::decode(p, 0)?.0),
-                161 => self
-                    .stats
-                    .update_entities(&proto::EntityUpdates::decode(p, 0)?.0, self.network_id),
+                161 => {
+                    let m = proto::EntityUpdates::decode(p, 0)?.0;
+                    self.own_interactions_from(&m);
+                    self.stats.update_entities(&m, self.network_id);
+                }
                 59 => self
                     .crafting
                     .update_resources(&proto::UpdateResourceTypes::decode(p, 0)?.0),
@@ -679,7 +743,11 @@ impl Play {
                 290 => {
                     let m = proto::SyncInteractionChains::decode(p, 0)?.0;
                     log::debug!("server chains: {m:?}");
-                    self.actor.seen_server(&m);
+                    // Our chain ids go on from the highest the server took.
+                    let top = m.updates.iter().map(|u| u.chain_id).max();
+                    if let Some(top) = top.filter(|t| *t > self.interaction.chain_ids.last()) {
+                        self.interaction.chain_ids = ChainIds::after(top);
+                    }
                 }
                 _ => {}
             }
@@ -829,20 +897,26 @@ impl Play {
         }
         self.select(&i);
         self.sync_pocket();
-        // Presses wait for the next tick.
-        self.pending.place += i.place;
-        if i.place > 0 {
-            self.pending.place_at = i.place_at;
+        // The bindings: presses wait for the next tick.
+        let use_tapped = std::mem::take(&mut self.use_tapped);
+        let down = [i.breaking, i.place_held, i.use_held, i.pick_held];
+        let pressed = [
+            i.break_pressed || (i.breaking && !self.buttons.down[0]),
+            i.place > 0,
+            i.use_block || use_tapped,
+            i.pick || (i.pick_held && !self.buttons.down[3]),
+        ];
+        for k in 0..BINDINGS.len() {
+            self.buttons.fresh[k] |= pressed[k];
+            self.buttons.down[k] = down[k];
         }
-        self.pending.use_block |= i.use_block;
+        if i.place > 0 && i.place_at.is_some() {
+            self.tap_target = Some(self.aim(world, c, i.place_at, size));
+        }
         // Fixed ticks, then the interpolation alpha.
         let ticks = self.ticker.advance(dt as f64);
         for _ in 0..ticks {
-            let mut t = i.clone();
-            t.place = std::mem::take(&mut self.pending.place);
-            t.place_at = self.pending.place_at.take();
-            t.use_block = std::mem::take(&mut self.pending.use_block);
-            self.tick(&t, (c.yaw, c.pitch), world);
+            self.tick(&i, (c.yaw, c.pitch), world);
         }
         if self.placed {
             c.pos = self.eye_of(self.drawn_feet(self.ticker.alpha()));
@@ -941,8 +1015,7 @@ impl Play {
             self.body = b;
             self.send_movement(i, yaw, pitch);
         }
-        self.since_place += dt;
-        self.act(dt, i, world);
+        self.act(dt, world);
         if self.placed {
             self.body_fx(dt, i, world);
         }
@@ -1154,84 +1227,173 @@ impl Play {
         }
     }
 
-    /// Breaking while held, placing on a press: a chain each, one at a time.
-    fn act(&mut self, dt: f32, i: &Intent, world: &World) {
+    /// The player entity's `InteractionsUpdate` (the first place a root
+    /// is looked up).
+    fn own_interactions_from(&mut self, m: &proto::EntityUpdates) {
+        for u in m.updates.iter().flatten() {
+            if u.network_id != self.network_id {
+                continue;
+            }
+            let gone = u
+                .removed
+                .iter()
+                .flatten()
+                .any(|r| *r == proto::ComponentUpdateType::INTERACTIONS);
+            if gone {
+                self.own_interactions = None;
+            }
+            for c in u.updates.iter().flatten() {
+                if let proto::ComponentUpdate::InteractionsUpdate(x) = c {
+                    self.own_interactions = Some(OwnInteractions {
+                        map: x.interactions.clone(),
+                        override_all: x.override_all,
+                    });
+                }
+            }
+        }
+    }
+
+    /// The item and slots a chain starts with.
+    fn origin(&self) -> ChainOrigin {
+        ChainOrigin {
+            item_id: self.items.held().map(|s| s.id.clone()),
+            hotbar_slot: self.items.slot(),
+            utility_slot: -1,
+        }
+    }
+
+    /// The interaction module's tick (spec client-09): the bindings, fresh
+    /// or held, start chains through the input rules; a queued click
+    /// starts when no chain runs; the runner runs the chain; the tick's
+    /// syncs go out as one packet.
+    fn act(&mut self, dt: f32, world: &World) {
         let block = |p: (i32, i32, i32)| world.block(p.0, p.1, p.2).map(i32::from);
+        let fresh = std::mem::take(&mut self.buttons.fresh);
+        let down = self.buttons.down;
+        let tap_target = self.tap_target.take();
+        self.ticks += 1;
         if !self.actor.ready() {
             return;
         }
-        let use_block = i.use_block || std::mem::take(&mut self.use_tapped);
-        if use_block
-            && !self.actor.busy()
-            && !self.wants_pointer()
-            && let Some(t) = self.target
-        {
-            let view = self.view(&block);
-            if self.actor.start(
-                Start {
-                    ty: proto::InteractionType::USE,
-                    target: Some(t.cell),
-                    slot: None,
-                },
-                &view,
-            ) {
-                log::info!("use {:?}", t.cell);
+        if !self.wants_pointer() {
+            for (k, ty) in BINDINGS.into_iter().enumerate() {
+                let Some(press) = Press::from_button(fresh[k], down[k]) else {
+                    continue;
+                };
+                let target = match ty {
+                    InteractionType::Secondary => tap_target.unwrap_or(self.target),
+                    _ => self.target,
+                };
+                self.try_start(ty, press, target, None, &block);
             }
         }
-        if i.place > 0 && self.since_place >= PLACE_REPEAT {
-            self.queued_place = Some(self.target);
-            log::debug!("place asked at {:?}: {:?}", i.place_at, self.target);
-        }
-        if let Some(s) = self.pending_slot
-            && !self.actor.busy()
-        {
-            let view = self.view(&block);
-            let swap = Start {
-                ty: proto::InteractionType::SWAP_FROM,
-                target: None,
-                slot: Some(s),
-            };
-            if self.actor.start(swap, &view) {
-                self.items.set_active(HOTBAR, s);
-            } else {
-                // Nothing to run for it: the server's rule is that the
-                // hotbar changes only through one, so the choice is dropped.
-                log::warn!("no swap interaction for {:?}", view.held);
-            }
-            self.pending_slot = None;
-        }
-        if !self.actor.busy() && !self.wants_pointer() {
-            if let Some(target) = self.queued_place.take() {
-                self.since_place = 0.0;
-                if let Some(t) = target {
-                    self.start_place(t, &block);
+        // A hotbar key: a swap chain for the slot left (only through one
+        // may the hotbar change), as soon as no chain runs.
+        if let Some(s) = self.pending_slot {
+            let ty = InteractionType::SwapFrom;
+            match self.try_start(ty, Press::Fresh, None, Some(s), &block) {
+                Some(true) => {
+                    self.items.set_active(HOTBAR, s);
+                    self.pending_slot = None;
                 }
-            } else if i.breaking
-                && let Some(t) = self.target
-            {
-                let view = self.view(&block);
-                self.actor.start(
-                    Start {
-                        ty: proto::InteractionType::PRIMARY,
-                        target: Some(t.cell),
-                        slot: None,
-                    },
-                    &view,
-                );
+                // Refused while a chain runs: tried again next tick.
+                None => {}
+                Some(false) => {
+                    log::warn!("no swap interaction for {:?}", self.origin().item_id);
+                    self.pending_slot = None;
+                }
+            }
+        }
+        // A click refused while a chain ran starts once none runs.
+        if !self.actor.busy() {
+            let now = self.ticks as f64 * aerie_game::TICK_LENGTH;
+            if let Some(click) = self.interaction.click_queue.take_ready(now, 1.0) {
+                let target = self.target;
+                self.try_start(click.ty, Press::Fresh, target, click.equip_slot, &block);
             }
         }
         let view = self.view(&block);
         if let Some(m) = self.actor.tick(dt, &view) {
-            log::debug!("chain -> {m:?}");
+            for u in m.updates {
+                self.syncs.push(u);
+            }
+        }
+        if let Some(batch) = self.syncs.drain() {
+            if batch.dropped > 0 {
+                log::warn!("{} chain syncs over the cap dropped", batch.dropped);
+            }
+            let m = proto::SyncInteractionChains {
+                updates: batch.chains,
+            };
+            log::debug!("chains -> {m:?}");
             self.send(290, &m);
         }
     }
 
-    /// A secondary chain on the block aimed at: the block's own use, or the
-    /// held block placed against the face aimed at.
-    fn start_place(&mut self, t: Hit, block: &dyn Fn((i32, i32, i32)) -> Option<i32>) {
+    /// Tries to start a chain of `ty` (spec client-09): `Some(true)` when
+    /// it started, `None` when the running chain refused it (or its
+    /// cooldown), `Some(false)` when there is nothing to run.
+    fn try_start(
+        &mut self,
+        ty: InteractionType,
+        press: Press,
+        target: Option<Hit>,
+        slot: Option<i32>,
+        block: &dyn Fn((i32, i32, i32)) -> Option<i32>,
+    ) -> Option<bool> {
+        let origin = self.origin();
+        let now = self.ticks as f64 * aerie_game::TICK_LENGTH;
+        let mut env = Env {
+            actor: &self.actor,
+            own: self.own_interactions.as_ref(),
+        };
+        let outcome = self
+            .interaction
+            .try_start(ty, press, &origin, None, now, &mut env);
+        let (chain_id, root) = match outcome {
+            StartOutcome::Started { chain_id, root_id } => (chain_id, root_id),
+            StartOutcome::RefusedByRules { .. } | StartOutcome::OnCooldown { .. } => return None,
+            StartOutcome::NeedsNewClick => return Some(false),
+            StartOutcome::NoRoot | StartOutcome::EmptyRoot => {
+                if press == Press::Fresh {
+                    log::debug!(
+                        "no interactions defined for {ty:?} with {:?}",
+                        origin.item_id
+                    );
+                }
+                return Some(false);
+            }
+        };
+        let mut view = self.view(block);
+        if ty == InteractionType::Secondary
+            && let Some(t) = target
+        {
+            view.placement = self.placement(t);
+        }
+        let placement = view.placement;
+        let start = Start {
+            ty: wire_type(ty),
+            root,
+            chain_id,
+            target: target.map(|t| t.cell),
+            normal: target.map(|t| t.normal),
+            slot,
+        };
+        let ok = self.actor.start(start, &view);
+        if ok && press == Press::Fresh {
+            log::info!(
+                "{ty:?} on {:?}{}",
+                target.map(|t| t.cell),
+                placement.map_or(String::new(), |p| format!(", place {} at {:?}", p.1, p.0))
+            );
+        }
+        Some(ok)
+    }
+
+    /// Where the held block goes when a secondary chain places it: against
+    /// the face aimed at, never into the player's own body.
+    fn placement(&self, t: Hit) -> Option<((i32, i32, i32), i32, proto::BlockFace)> {
         let cell = t.before();
-        // Not into the player's own body.
         let inside = |p: [i32; 3]| {
             let (lo, hi) = (
                 [
@@ -1247,28 +1409,10 @@ impl Play {
             );
             (0..3).all(|k| (p[k] as f64) < hi[k] && (p[k] as f64 + 1.0) > lo[k])
         };
-        let placement = self
-            .items
+        self.items
             .held_block()
             .filter(|_| !inside(cell))
-            .map(|id| ((cell[0], cell[1], cell[2]), id, act::face(t.normal)));
-        let mut view = self.view(block);
-        view.placement = placement;
-        let ok = self.actor.start(
-            Start {
-                ty: proto::InteractionType::SECONDARY,
-                target: Some(t.cell),
-                slot: None,
-            },
-            &view,
-        );
-        if ok {
-            log::info!(
-                "use {:?}{}",
-                t.cell,
-                placement.map_or(String::new(), |p| format!(", place {} at {:?}", p.1, p.0))
-            );
-        }
+            .map(|id| ((cell[0], cell[1], cell[2]), id, act::face(t.normal)))
     }
 
     /// The HUD: the crosshair, the outline of the block aimed at, the
@@ -1398,13 +1542,39 @@ mod tests {
         let world = World::default();
         c.intent.place = 1;
         p.update(0.001, &mut c, &world, (100.0, 100.0));
-        assert_eq!(p.pending.place, 1, "kept: no tick ran");
+        assert!(p.buttons.fresh[1], "kept: no tick ran");
         p.update(
             aerie_game::TICK_LENGTH as f32,
             &mut c,
             &world,
             (100.0, 100.0),
         );
-        assert_eq!(p.pending.place, 0, "taken by the tick");
+        assert!(!p.buttons.fresh[1], "taken by the tick");
+    }
+
+    #[test]
+    fn bindings_are_primary_secondary_use_and_pick() {
+        let wire: Vec<i32> = BINDINGS.iter().map(|t| wire_type(*t).0).collect();
+        assert_eq!(wire, [0, 1, 6, 7]);
+    }
+
+    #[test]
+    fn a_held_button_is_fresh_once_then_held() {
+        let (mut p, mut c) = walking_play();
+        let world = World::default();
+        c.intent.breaking = true;
+        p.update(0.0, &mut c, &world, (100.0, 100.0));
+        assert!(p.buttons.fresh[0] && p.buttons.down[0]);
+        p.update(
+            aerie_game::TICK_LENGTH as f32,
+            &mut c,
+            &world,
+            (100.0, 100.0),
+        );
+        assert!(!p.buttons.fresh[0]);
+        // Still down the next frame: held, not a new press.
+        p.update(0.0, &mut c, &world, (100.0, 100.0));
+        let b = p.buttons;
+        assert_eq!(Press::from_button(b.fresh[0], b.down[0]), Some(Press::Held));
     }
 }

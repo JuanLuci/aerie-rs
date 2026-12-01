@@ -29,25 +29,46 @@ pub struct View<'a> {
     pub network_id: i32,
 }
 
-/// A chain about to start.
+/// A chain about to start: its type, root and id come from the
+/// interaction input (spec client-09, `aerie_game::interaction`).
 pub struct Start {
     pub ty: proto::InteractionType,
+    pub root: i32,
+    pub chain_id: i32,
     pub target: Option<[i32; 3]>,
+    /// The side of the target block the ray came in through.
+    pub normal: Option<[i32; 3]>,
     /// The hotbar slot a swap goes to.
     pub slot: Option<i32>,
+}
+
+/// The player entity's own interactions (its `InteractionsUpdate`
+/// component): they come first when a root is looked up.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct OwnInteractions {
+    pub map: Vec<(proto::InteractionType, i32)>,
+    pub override_all: bool,
+}
+
+/// What the input needs of a root interaction besides its id.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct RootSettings {
+    pub require_new_click: bool,
+    pub click_queuing_timeout: f32,
 }
 
 #[derive(Default)]
 pub struct Actor {
     raw: HashMap<u32, Vec<u8>>,
-    building: Option<mpsc::Receiver<Option<Book>>>,
+    building: Option<mpsc::Receiver<Option<(Book, HashMap<i32, RootSettings>)>>>,
     book: Option<Book>,
+    /// `requireNewClick` and `clickQueuingTimeout` of each root.
+    settings: HashMap<i32, RootSettings>,
     manager: Manager,
     /// The id of the chain that runs, as the server knows it.
     chain: i32,
     /// The next chain's first packet has not gone yet.
     first: bool,
-    last_id: i32,
     /// Placement asked for by the chain that runs.
     placement: Option<(Pos, i32, proto::BlockFace)>,
     /// The slot and the item the chain started with (its first packet
@@ -86,10 +107,11 @@ impl Actor {
     pub fn ready(&mut self) -> bool {
         if let Some(b) = self.building.as_ref().and_then(|rx| rx.try_recv().ok()) {
             self.building = None;
-            if b.is_some() {
+            if let Some((book, settings)) = b {
                 log::info!("interaction chains ready");
+                self.book = Some(book);
+                self.settings = settings;
             }
-            self.book = b;
         }
         self.book.is_some()
     }
@@ -99,19 +121,48 @@ impl Actor {
         self.manager.has_chains()
     }
 
-    /// Starts the chain of `start.ty` for what the player holds; false when
-    /// there is none or one is still running.
+    /// The root interaction of a type (spec client-09, "Starting a
+    /// chain"): the player entity's own map first (an entry for the type
+    /// wins; `overrideAll` stops there), then the held item's, with no
+    /// fall back to the empty hand, and with an empty hand the unarmed
+    /// ones.
+    pub fn root_for(
+        &self,
+        ty: proto::InteractionType,
+        held: Option<&str>,
+        own: Option<&OwnInteractions>,
+    ) -> Option<i32> {
+        if let Some(own) = own {
+            if let Some((_, root)) = own.map.iter().find(|(t, _)| *t == ty) {
+                return Some(*root);
+            }
+            if own.override_all {
+                return None;
+            }
+        }
+        self.book.as_ref()?.held_root(held, ty)
+    }
+
+    /// How many operations a root runs (0: unknown or empty).
+    pub fn operation_count(&self, root: i32) -> usize {
+        self.book
+            .as_ref()
+            .and_then(|b| b.root(root))
+            .map_or(0, |r| r.ops.len())
+    }
+
+    /// A root's input settings.
+    pub fn root_settings(&self, root: i32) -> RootSettings {
+        self.settings.get(&root).copied().unwrap_or_default()
+    }
+
+    /// Starts a chain of `start.root` with the id the input gave it; false
+    /// when the chains cannot run yet or one is still running.
     pub fn start(&mut self, start: Start, view: &View) -> bool {
         if !self.ready() || self.busy() {
             return false;
         }
-        let book = self.book.as_ref().unwrap();
-        let root = book
-            .held_root(view.held.as_deref(), start.ty)
-            .or_else(|| book.held_root(None, start.ty));
-        let Some(root) = root else {
-            return false;
-        };
+        let root = start.root;
         let target = start.target.map(|t| (t[0], t[1], t[2]));
         let ctx = Ctx {
             section: -1,
@@ -131,13 +182,13 @@ impl Actor {
                 y: t[1],
                 z: t[2],
             }),
+            hit_normal: start.normal.map(|n| n.map(|v| v as f32)),
             ..Default::default()
         };
         self.manager = Manager::default();
         self.manager.act_as_client = true;
         self.manager.start_local(start.ty, ctx, root, data);
-        self.last_id += 1;
-        self.chain = self.last_id;
+        self.chain = start.chain_id;
         self.first = true;
         self.placement = view.placement;
         self.started = (view.slot, view.held.clone());
@@ -172,20 +223,28 @@ impl Actor {
         }
         (!p.updates.is_empty()).then_some(p)
     }
-
-    /// The server said which chain ids it took: ours go on from there.
-    pub fn seen_server(&mut self, m: &proto::SyncInteractionChains) {
-        for c in &m.updates {
-            if c.chain_id > self.last_id {
-                self.last_id = c.chain_id;
-            }
-        }
-    }
 }
 
 /// The runner's book from the registries, with each interaction's type
 /// taken from its packet kind (as the probe does).
-fn build(raw: &HashMap<u32, Vec<u8>>) -> anyhow::Result<Book> {
+fn build(raw: &HashMap<u32, Vec<u8>>) -> anyhow::Result<(Book, HashMap<i32, RootSettings>)> {
+    let (roots, _) = proto::UpdateRootInteractions::decode(&raw[&67], 0)?;
+    let settings = roots
+        .interactions
+        .iter()
+        .flatten()
+        .map(|(id, r)| {
+            let s = RootSettings {
+                require_new_click: r.require_new_click,
+                click_queuing_timeout: r.click_queuing_timeout,
+            };
+            (*id, s)
+        })
+        .collect();
+    Ok((book(raw)?, settings))
+}
+
+fn book(raw: &HashMap<u32, Vec<u8>>) -> anyhow::Result<Book> {
     let (m, _) = proto::UpdateInteractions::decode(&raw[&66], 0)?;
     let mut table = String::new();
     for (i, x) in m.interactions.iter().flatten() {

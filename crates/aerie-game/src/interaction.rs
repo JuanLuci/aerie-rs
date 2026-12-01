@@ -202,6 +202,11 @@ impl ChainIds {
         Self { last }
     }
 
+    /// The last id given out (0 before the first).
+    pub fn last(&self) -> i32 {
+        self.last
+    }
+
     /// The next id: one more, or back to 1 when that would overflow.
     pub fn next_id(&mut self) -> i32 {
         self.last = self.last.checked_add(1).unwrap_or(1);
@@ -347,24 +352,42 @@ pub struct ChainSync {
     pub interaction_data: Vec<StepSync>,
 }
 
-/// One tick's syncs, sent as one packet.
-#[derive(Debug, Clone, PartialEq, Default)]
-pub struct SyncBatch {
-    pub chains: Vec<ChainSync>,
+/// One tick's syncs, sent as one packet. `S` is the sync type: this
+/// crate's [`ChainSync`], or a client's own (its protocol type).
+#[derive(Debug, Clone, PartialEq)]
+pub struct SyncBatch<S = ChainSync> {
+    pub chains: Vec<S>,
     /// Syncs over the cap, dropped (the sender logs them).
     pub dropped: usize,
 }
 
-/// The syncs queued during a tick.
-#[derive(Debug, Clone, Default)]
-pub struct SyncQueue {
-    pending: SyncBatch,
+impl<S> Default for SyncBatch<S> {
+    fn default() -> Self {
+        Self {
+            chains: Vec::new(),
+            dropped: 0,
+        }
+    }
 }
 
-impl SyncQueue {
+/// The syncs queued during a tick.
+#[derive(Debug, Clone)]
+pub struct SyncQueue<S = ChainSync> {
+    pending: SyncBatch<S>,
+}
+
+impl<S> Default for SyncQueue<S> {
+    fn default() -> Self {
+        Self {
+            pending: SyncBatch::default(),
+        }
+    }
+}
+
+impl<S> SyncQueue<S> {
     /// Queues a sync; past [`MAX_SYNCS_PER_TICK`] it is dropped and
     /// counted. Returns whether it was kept.
-    pub fn push(&mut self, sync: ChainSync) -> bool {
+    pub fn push(&mut self, sync: S) -> bool {
         if self.pending.chains.len() < MAX_SYNCS_PER_TICK {
             self.pending.chains.push(sync);
             true
@@ -375,7 +398,7 @@ impl SyncQueue {
     }
 
     /// Takes the tick's batch, if anything was queued.
-    pub fn drain(&mut self) -> Option<SyncBatch> {
+    pub fn drain(&mut self) -> Option<SyncBatch<S>> {
         if self.pending.chains.is_empty() && self.pending.dropped == 0 {
             None
         } else {

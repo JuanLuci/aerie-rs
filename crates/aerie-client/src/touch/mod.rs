@@ -388,6 +388,7 @@ impl TouchControls {
         s.place = pending.place;
         s.inventory = pending.inventory;
         s.fly = pending.fly;
+        s.use_block = pending.use_block;
         s.tap = pending.tap;
         s.double_tap = pending.double_tap;
         for (role, point) in self.fingers.values_mut() {

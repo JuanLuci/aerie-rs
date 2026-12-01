@@ -324,6 +324,15 @@ fn play_buttons_break_while_held_and_place_once() {
 }
 
 #[test]
+fn the_use_button_uses_once() {
+    // It used to be set and then lost on the way out (issue #191).
+    let mut t = phone();
+    t.update(5, t.placement(Control::Use).center, true, false);
+    assert!(t.poll().use_block);
+    assert!(!t.poll().use_block, "one use per press");
+}
+
+#[test]
 fn the_down_button_shows_while_flying() {
     let mut t = phone();
     let down = t.placement(Control::Down).center;

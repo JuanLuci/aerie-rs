@@ -1931,14 +1931,18 @@ impl ApplicationHandler for App {
                 let left = button == MouseButton::Left;
                 if let Some(s) = self.session.as_mut() {
                     if self.grabbed && s.playing && !s.play.inventory_open {
-                        // Left breaks while held, right places.
-                        if matches!(button, MouseButton::Left | MouseButton::Right) {
-                            s.controls.mouse_button(left, down);
+                        // Left breaks while held, right places, middle picks.
+                        match button {
+                            MouseButton::Left | MouseButton::Right => {
+                                s.controls.mouse_button(left, down)
+                            }
+                            MouseButton::Middle => s.controls.mouse_pick(down),
+                            _ => {}
                         }
                         return;
                     }
                     if !down {
-                        s.controls.mouse_button(true, false);
+                        s.controls.release_mouse();
                         return;
                     }
                     // A panel over the controls takes the click, then the HUD.

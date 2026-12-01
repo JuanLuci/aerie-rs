@@ -16,6 +16,7 @@ use crate::input::Controls;
 use crate::particles::{Incoming, Particles, event};
 use crate::play::items::{HOTBAR, Section as Slots, Stack};
 use crate::world::{Section, World};
+use aerie_game::interaction::InteractionType;
 
 struct Game {
     path: PathBuf,
@@ -110,7 +111,7 @@ fn floor(stone: u16, put: &[([i32; 3], u16)]) -> World {
 /// Stands the player at (0.5, 1, 0.5) and turns them to aim at `cell`.
 fn aim_at(p: &mut Play, c: &mut Controls, w: &World, cell: [i32; 3]) {
     p.placed = true;
-    p.body.feet = [0.5, 1.0, 0.5];
+    p.teleport([0.5, 1.0, 0.5], None, c);
     look_at(p, c, cell);
     p.update(0.0, c, w, (1280.0, 720.0));
     assert_eq!(p.target.map(|t| t.cell), Some(cell), "aimed at");
@@ -332,7 +333,7 @@ fn a_door_is_outlined_from_its_own_cell() {
     w.set_cell(0, 2, 3, door, 1 << 10, 0);
     let mut c = Controls::new();
     p.placed = true;
-    p.body.feet = [0.5, 1.0, 0.5];
+    p.teleport([0.5, 1.0, 0.5], None, &mut c);
     look_at(&p, &mut c, [0, 2, 3]);
     p.update(0.0, &mut c, &w, (1280.0, 720.0));
     let (cell, boxes) = p.target_boxes.clone().expect("an outline");
@@ -541,7 +542,7 @@ fn reach_is_five_in_adventure_and_ten_in_creative() {
     let mut hits = |p: &mut Play, creative: bool, eye_to_face: f64| {
         p.creative = creative;
         let eye_y = p.eye_of([0.5, 1.0, 0.5])[1];
-        p.body.feet = [0.5, 1.0, -5.0 + eye_to_face];
+        p.teleport([0.5, 1.0, -5.0 + eye_to_face], None, &mut c);
         c.yaw = 0.0;
         c.pitch = 0.0;
         let _ = eye_y;
@@ -589,4 +590,144 @@ fn a_player_without_a_skin_wears_the_default_pieces() {
         .find(|p| p.model.contains("Morning"))
         .expect("the haircut");
     assert_eq!(hair.gradient, Some(("Hair".into(), "Brown".into())));
+}
+
+/// The chain syncs sent since the last look: one entry per packet.
+fn sent_chains(
+    rx: &mut tokio::sync::mpsc::UnboundedReceiver<Vec<u8>>,
+) -> Vec<proto::SyncInteractionChains> {
+    let mut out = Vec::new();
+    while let Ok(bytes) = rx.try_recv() {
+        let mut d = aerie_protocol::frame::FrameDecoder::new(true);
+        d.push(&bytes);
+        while let Ok(Some(f)) = d.next() {
+            if f.id == 290 {
+                out.push(
+                    proto::SyncInteractionChains::decode(&f.payload, 0)
+                        .unwrap()
+                        .0,
+                );
+            }
+        }
+    }
+    out
+}
+
+// client-09 (issue #191): Use on a berry bush with an empty hand starts a
+// Use chain (type 6) of the unarmed Use root, numbered from 1, the
+// bush's cell as its block, one packet per tick.
+#[test]
+fn use_on_a_berry_bush_starts_the_empty_hands_use_chain() {
+    let Some(g) = game() else { return };
+    let (mut p, mut rx) = g.play();
+    let stone = g.named(|n| n == "Rock_Stone");
+    let bush = g.named(|n| n == "*Plant_Crop_Berry_Block_State_Definitions_StageFinal");
+    let cell = [0, 1, 2];
+    let w = floor(stone, &[(cell, bush)]);
+    let mut c = Controls::new();
+    hold(&mut p, None);
+    aim_at(&mut p, &mut c, &w, cell);
+    ready(&mut p);
+    let unarmed = p
+        .actor
+        .root_for(proto::InteractionType::USE, None, None)
+        .expect("an unarmed Use root");
+    sent_chains(&mut rx);
+    c.intent.use_block = true;
+    p.update(1.0 / 60.0, &mut c, &w, (1280.0, 720.0));
+    let sent = sent_chains(&mut rx);
+    assert_eq!(sent.len(), 1, "one packet in the tick");
+    let first = &sent[0].updates[0];
+    assert_eq!(first.interaction_type, proto::InteractionType::USE);
+    assert_eq!(first.chain_id, 1);
+    assert!(first.initial);
+    let at = first.data.as_ref().and_then(|d| d.block_position.as_ref());
+    assert_eq!(at.map(|b| [b.x, b.y, b.z]), Some(cell));
+    let root = first
+        .interaction_data
+        .iter()
+        .flatten()
+        .flatten()
+        .next()
+        .map(|d| d.root_interaction);
+    assert_eq!(root, Some(unarmed));
+}
+
+// client-09: the root lookup order. The entity's own map wins, then
+// overrideAll stops, then the held item (no fall back to the empty hand),
+// then the empty hand.
+#[test]
+fn the_root_comes_from_the_entity_then_the_item_then_the_hand() {
+    let Some(g) = game() else { return };
+    let (mut p, _rx) = g.play();
+    ready(&mut p);
+    let a = &p.actor;
+    let use_ = proto::InteractionType::USE;
+    let unarmed = a.root_for(use_, None, None).expect("unarmed Use");
+    // An item with no Use of its own: no root, not the empty hand's.
+    let book_items = g.items();
+    let plain = book_items
+        .iter()
+        .map(|(n, _)| n.as_str())
+        .find(|n| a.root_for(use_, Some(n), None).is_none())
+        .expect("an item without Use");
+    assert_eq!(a.root_for(use_, Some(plain), None), None);
+    // The entity's map comes first, for any item.
+    let own = super::act::OwnInteractions {
+        map: vec![(use_, 4242)],
+        override_all: false,
+    };
+    assert_eq!(a.root_for(use_, Some(plain), Some(&own)), Some(4242));
+    // No entry for the type: on to the item or the hand...
+    let other = super::act::OwnInteractions {
+        map: vec![(proto::InteractionType::PICK, 7)],
+        override_all: false,
+    };
+    assert_eq!(a.root_for(use_, None, Some(&other)), Some(unarmed));
+    // ...unless overrideAll.
+    let all = super::act::OwnInteractions {
+        override_all: true,
+        ..other
+    };
+    assert_eq!(a.root_for(use_, None, Some(&all)), None);
+}
+
+// client-09: a held break button retriggers once the chain ended; a new
+// press is needed after the item changed.
+#[test]
+fn holding_break_retriggers_until_the_item_changes() {
+    let Some(g) = game() else { return };
+    let (mut p, mut rx) = g.play();
+    let stone = g.named(|n| n == "Rock_Stone");
+    let cell = [0, 0, 2];
+    let w = floor(stone, &[]);
+    let mut c = Controls::new();
+    let pick = g.item(|i| i.id.as_deref().is_some_and(|n| n.contains("Pickaxe")));
+    hold(&mut p, Some(&pick));
+    aim_at(&mut p, &mut c, &w, cell);
+    ready(&mut p);
+    sent_chains(&mut rx);
+    c.intent.breaking = true;
+    let mut ids = std::collections::BTreeSet::new();
+    for _ in 0..240 {
+        p.update(1.0 / 60.0, &mut c, &w, (1280.0, 720.0));
+        for m in sent_chains(&mut rx) {
+            ids.extend(m.updates.iter().map(|u| u.chain_id));
+        }
+    }
+    assert!(ids.len() >= 2, "held: chain after chain, {ids:?}");
+    // Another item while still holding: nothing new starts.
+    let last = *ids.last().unwrap();
+    hold(&mut p, None);
+    for _ in 0..240 {
+        p.update(1.0 / 60.0, &mut c, &w, (1280.0, 720.0));
+        for m in sent_chains(&mut rx) {
+            assert!(m.updates.iter().all(|u| u.chain_id <= last), "a new chain");
+        }
+    }
+    assert!(
+        p.interaction
+            .type_state(InteractionType::Primary)
+            .need_new_click
+    );
 }

@@ -44,6 +44,15 @@ pub struct Intent {
     pub fly: bool,
     /// Use the block aimed at (F, or the touch prompt), since the last frame.
     pub use_block: bool,
+    /// The bindings still down (spec client-09: a held button may start
+    /// its chain again): place (secondary), use, pick.
+    pub place_held: bool,
+    pub use_held: bool,
+    pub pick_held: bool,
+    /// The break (primary) button and the pick button went down since the
+    /// last frame (a click quicker than a frame still counts).
+    pub break_pressed: bool,
+    pub pick: bool,
     /// F3: the debug screen; F4: the frame graph (toggled).
     pub debug_screen: bool,
     pub debug_graph: bool,
@@ -77,8 +86,10 @@ pub struct Controls {
     /// and fills `intent`. Off: the free camera.
     pub playing: bool,
     pub intent: Intent,
-    /// Mouse buttons held: break (left).
+    /// Mouse buttons held: break (left), place (right), pick (middle).
     mouse_break: bool,
+    mouse_place: bool,
+    mouse_pick: bool,
     last_jump: Option<std::time::Instant>,
 }
 
@@ -102,6 +113,8 @@ impl Controls {
             playing: false,
             intent: Intent::default(),
             mouse_break: false,
+            mouse_place: false,
+            mouse_pick: false,
             last_jump: None,
         }
     }
@@ -204,10 +217,27 @@ impl Controls {
     pub fn mouse_button(&mut self, left: bool, down: bool) {
         if left {
             self.mouse_break = down;
-        } else if down {
-            self.intent.place += 1;
-            self.intent.place_at = None;
+            self.intent.break_pressed |= down;
+        } else {
+            self.mouse_place = down;
+            if down {
+                self.intent.place += 1;
+                self.intent.place_at = None;
+            }
         }
+    }
+
+    /// The middle mouse button: pick the block aimed at.
+    pub fn mouse_pick(&mut self, down: bool) {
+        self.mouse_pick = down;
+        self.intent.pick |= down;
+    }
+
+    /// Lets go of every mouse button (the mouse was released).
+    pub fn release_mouse(&mut self) {
+        self.mouse_break = false;
+        self.mouse_place = false;
+        self.mouse_pick = false;
     }
 
     /// Turns the camera: `dx` right, `dy` down, in radians.
@@ -240,6 +270,8 @@ impl Controls {
         self.intent.inventory = false;
         self.intent.fly = false;
         self.intent.use_block = false;
+        self.intent.break_pressed = false;
+        self.intent.pick = false;
         self.intent.debug_screen = false;
         self.intent.debug_graph = false;
         i
@@ -386,6 +418,9 @@ impl Controls {
             i.inventory |= t.inventory;
             i.fly |= t.fly;
             i.use_block |= t.use_block;
+            i.place_held = self.mouse_place;
+            i.use_held = held(KeyCode::KeyF);
+            i.pick_held = self.mouse_pick;
             return;
         }
         let mut speed = self.speed;

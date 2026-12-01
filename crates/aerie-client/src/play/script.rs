@@ -217,6 +217,42 @@ impl<'a> Runner<'a> {
                 self.s.controls.use_block();
                 self.frames_for(1.0);
             }
+            // The touch controls' Use button.
+            "use-button" => {
+                let c = self
+                    .s
+                    .controls
+                    .touch
+                    .placement(crate::touch::layout::Control::Use)
+                    .center;
+                self.finger += 1;
+                self.touch(0, c);
+                self.frame();
+                self.touch(2, c);
+                self.frames_for(1.0);
+            }
+            // A tap on the use prompt under the crosshair (the touch screen's
+            // way to use what is aimed at).
+            "tap-use" => {
+                self.s.controls.touch_seen = true;
+                let size = self.fsize();
+                self.frame();
+                let _ = self.s.ui(size);
+                let r = self
+                    .s
+                    .play
+                    .hud_hits
+                    .iter()
+                    .find(|(_, h)| *h == crate::play::hud::Hit::Use)
+                    .map(|(r, _)| *r)
+                    .context("tap-use: no use prompt shown")?;
+                let at = [(r.x + r.w / 2.0) / size.0, (r.y + r.h / 2.0) / size.1];
+                self.finger += 1;
+                self.touch(0, at);
+                self.frame();
+                self.touch(2, at);
+                self.frames_for(1.0);
+            }
             "inventory" => {
                 self.s.controls.key(KeyCode::KeyE, true);
                 self.frame();
