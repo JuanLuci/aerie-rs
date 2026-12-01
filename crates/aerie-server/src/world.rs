@@ -7976,6 +7976,34 @@ impl crate::chains::Host for ChainHost<'_> {
         self.hub.melee(self.g, self.pid, damage, ctx, self.out)
     }
 
+    fn farm(&mut self, farm: &crate::chains::Farm, ctx: &crate::chains::Ctx) -> bool {
+        use crate::chains::Farm;
+        let Some(at) = ctx.target_block else {
+            return false;
+        };
+        match farm {
+            Farm::Change(list, sound) => {
+                let (id, rot) = self.hub.cell_at(self.g, self.ground, at);
+                let Some(&(_, to)) = list.iter().find(|(from, _)| *from == id) else {
+                    return false;
+                };
+                let how = How {
+                    physics: true,
+                    ..Default::default()
+                };
+                self.hub
+                    .change(self.g, self.ground, at, to, rot, how, self.out);
+                if *sound > 0 {
+                    let c = [at.0 as f64 + 0.5, at.1 as f64 + 0.5, at.2 as f64 + 0.5];
+                    self.hub.sound_near(self.g, *sound, c, self.out);
+                }
+                true
+            }
+            Farm::Fertilize => self.hub.fertilize(self.g, self.ground, at),
+            Farm::Water(secs) => self.hub.water(self.g, self.ground, at, *secs),
+        }
+    }
+
     fn other(&mut self, ty: &str, ctx: &crate::chains::Ctx) -> bool {
         if ty == "LearnRecipe" {
             return self.learn_recipe(ctx);

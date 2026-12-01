@@ -124,7 +124,7 @@ impl Hub {
         self
     }
 
-    fn cell_at(&self, g: &Inner, ground: &Ground, p: Pos) -> (i32, i32) {
+    pub(super) fn cell_at(&self, g: &Inner, ground: &Ground, p: Pos) -> (i32, i32) {
         use crate::support::World;
         View {
             g,
@@ -924,5 +924,39 @@ mod tests {
                 .contains_key(&(1, 4, 1))
         );
         assert_eq!(hub.block_at(3, 3, 3), Some(7), "the soil dried out");
+    }
+
+    #[test]
+    fn crop_and_soil_state_go_with_their_column() {
+        let hub = soil_and_crop_hub();
+        let mut g = hub.inner.lock().unwrap();
+        let crop = Crop {
+            set: "Harvested".into(),
+            progress: 2.25,
+            last: 500,
+            generation: 3,
+            next: 520.0,
+        };
+        g.living.crops.insert((3, 70, 4), crop.clone());
+        g.living.soils.insert(
+            (3, 69, 4),
+            Soil {
+                fertilized: true,
+                ..Default::default()
+            },
+        );
+        g.living.crops.insert((40, 70, 4), crop.clone());
+        let data = save(&hub, &mut g, (0, 0), true).unwrap();
+        assert!(
+            !g.living.crops.contains_key(&(3, 70, 4)),
+            "left with its column"
+        );
+        assert!(
+            g.living.crops.contains_key(&(40, 70, 4)),
+            "another column's stays"
+        );
+        load(&hub, &mut g, (0, 0), &data);
+        assert_eq!(g.living.crops.get(&(3, 70, 4)), Some(&crop));
+        assert!(g.living.soils[&(3, 69, 4)].fertilized);
     }
 }

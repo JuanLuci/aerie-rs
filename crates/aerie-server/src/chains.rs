@@ -360,6 +360,18 @@ pub struct Inter {
     pub launch: Option<Launch>,
     /// Which entity a remove entity step removes: true for its `User`.
     pub remove_user: Option<bool>,
+    /// What a farming step does to its target block (spec 50).
+    pub farm: Option<Farm>,
+}
+
+/// A step that tends blocks (spec 50).
+#[derive(Clone, Debug, PartialEq)]
+pub enum Farm {
+    /// A hoe: blocks that turn into others (from, to) and the sound.
+    Change(Vec<(i32, i32)>, i32),
+    Fertilize,
+    /// A watering can: game seconds the soil stays watered.
+    Water(i64),
 }
 
 #[derive(Clone, Debug)]
@@ -866,6 +878,17 @@ impl Book {
             },
         };
         let launch = Self::launch_of(x, &ty, extra);
+        let farm = match (x, ty.as_str()) {
+            (I::ChangeBlockInteraction(s), _) => Some(Farm::Change(
+                s.block_changes.clone().unwrap_or_default(),
+                s.world_sound_event_index,
+            )),
+            (_, "FertilizeSoil") => Some(Farm::Fertilize),
+            (_, "UseWateringCan") => Some(Farm::Water(
+                extra.get("Duration").and_then(|v| v.as_i64()).unwrap_or(0),
+            )),
+            _ => None,
+        };
         let remove_user = match x {
             I::RemoveEntityInteraction(s) => Some(s.entity_target != p::InteractionTarget::TARGET),
             _ => None,
@@ -953,6 +976,7 @@ impl Book {
             remote,
             launch,
             remove_user,
+            farm,
         }
     }
 
@@ -1394,6 +1418,12 @@ pub trait Host {
     fn proxy_root(&self, copy: uuid::Uuid, ty: IT) -> Option<(i32, i32)> {
         let _ = (copy, ty);
         None
+    }
+    /// A farming step on the chain's target block (spec 50); false when
+    /// it does nothing there.
+    fn farm(&mut self, farm: &Farm, ctx: &Ctx) -> bool {
+        let _ = (farm, ctx);
+        true
     }
     /// The durability of the stack in a slot.
     fn durability_at(&self, section: i32, slot: i32) -> Option<f64> {
@@ -4032,6 +4062,11 @@ impl Manager {
             }
             self.block_step(book, host, chain, e, x, &client);
             if chain.entries[e].state() != St::FAILED {
+                if let Some(f) = &x.farm
+                    && !host.farm(f, &chain.ctx)
+                {
+                    chain.entries[e].server.lock().unwrap().state = St::FAILED;
+                }
                 if !host.other(&x.ty, &chain.ctx) {
                     chain.entries[e].server.lock().unwrap().state = St::FAILED;
                 }
@@ -4277,6 +4312,7 @@ mod tests {
             remote: Some(false),
             launch: None,
             remove_user: None,
+            farm: None,
         })
     }
 
