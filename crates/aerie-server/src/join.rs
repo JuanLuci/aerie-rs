@@ -157,10 +157,17 @@ pub struct PlayerParts {
 impl PlayerParts {
     /// The gameplay, time and movement settings of the configuration the
     /// world is set to now (it can change while the world runs).
-    pub fn with_gameplay(&mut self, c: crate::gameplay::Config) {
+    /// The world's gameplay configuration, with the movement settings of
+    /// the player's game mode (fly allowed only in creative, spec 30).
+    pub fn with_gameplay(&mut self, c: crate::gameplay::Config, creative: bool) {
         self.gameplay = c.gameplay.or(self.gameplay.take());
         self.time = c.time.or(self.time.take());
-        self.movement = c.creative_movement.or(self.movement.take());
+        let movement = if creative {
+            c.creative_movement
+        } else {
+            c.adventure_movement
+        };
+        self.movement = movement.or(self.movement.take());
         self.sound_set = c.creative_sound_set.or(self.sound_set.take());
     }
 
@@ -1357,7 +1364,6 @@ async fn in_world(
                 &{
                     // The player's own stats as saved (spec 17).
                     let mut p = settings.player.clone();
-                    p.with_gameplay(hub.gameplay_config());
                     let (settings, at, dilation) = hub.clock_for_join();
                     p.with_clock(settings, at, dilation);
                     if let Some(s) = hub.stat_values(client_id) {
@@ -1369,6 +1375,7 @@ async fn in_world(
                     p.invulnerable = joined
                         .as_ref()
                         .map_or(hub.default_creative(), |j| j.creative);
+                    p.with_gameplay(hub.gameplay_config(), p.invulnerable);
                     p.nameplate = joined
                         .as_ref()
                         .filter(|j| j.returning)

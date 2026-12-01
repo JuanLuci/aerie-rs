@@ -56,7 +56,8 @@ client                                  server
   the world: movement states, its own entity, game mode, the builder tools'
   sound set, the inventory, the three active slots, the block placement
   override (off), the spawn particles, the memories feature (locked) and
-  count (0), movement settings, visible HUD components, known recipes, time
+  count (0), movement settings (the game mode's: fly disabled in adventure,
+  as `/gamemode` sends them, spec 30), visible HUD components, known recipes, time
   settings and the time; then the join message (to everyone), `ClearWorldMap`
   (WorldMap stream), `ArgCacheInvalidation` for the player argument type (also
   to every other player), the world map settings twice, and a network tick.
