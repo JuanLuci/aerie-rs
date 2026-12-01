@@ -59,7 +59,7 @@ const READY_TIMEOUT: Duration = Duration::from_secs(30);
 /// The spawn area made ahead at start-up, so the first joins find it made:
 /// the columns within 7 of the spawn's (a client asks for a view radius of
 /// 224 blocks, 7 chunks). Players are then sent terrain by their own view
-/// radius (spec 41).
+/// radius (spec 43).
 const WARM_RADIUS: i32 = 7;
 /// The column a position is in.
 fn column_of(p: (f64, f64, f64)) -> (i32, i32) {
@@ -948,7 +948,7 @@ impl Terrain<'_> {
         chunk::heightmap(&sections, self.opaque)
     }
 
-    /// A column's `SetColumn` (spec 41: it goes before any of its
+    /// A column's `SetColumn` (spec 43: it goes before any of its
     /// sections).
     fn head(&self, cx: i32, cz: i32) -> Result<Out> {
         let extras = self
@@ -1637,7 +1637,7 @@ async fn in_world(
             hub.spawn_teleport(client_id, at)?;
         }
         // The terrain follows in the play loop, by the view radius
-        // (spec 41).
+        // (spec 43).
     }
     info!(
         "world sent: {} game, {} chunk and {} map packets (client ready after {:?})",
@@ -1649,7 +1649,7 @@ async fn in_world(
 
     // In the world: ping, deliver what other players cause, and read the client.
     let mut report = tokio::time::interval(Duration::from_secs(10));
-    // The terrain this client has, and the rate it gets more at (spec 41).
+    // The terrain this client has, and the rate it gets more at (spec 43).
     let per_second = crate::streaming::rate_for(conn.remote_address().ip());
     let mut tracker = crate::streaming::Tracker::new(per_second);
     let mut ground = Ground(generator.as_ref().and(crate::terrain::real()));

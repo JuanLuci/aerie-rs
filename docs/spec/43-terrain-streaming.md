@@ -1,4 +1,4 @@
-# 41 · Terrain by view radius
+# 43 · Terrain by view radius
 
 How the official server decides which terrain a player gets, in what order,
 how fast, and what it tells the client to forget. Learned from the

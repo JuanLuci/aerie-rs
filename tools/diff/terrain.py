@@ -1,4 +1,4 @@
-"""The terrain a probe capture received (spec 41): which columns and
+"""The terrain a probe capture received (spec 43): which columns and
 sections came, in what order, how fast, and what the server said to
 unload. Needs the arrival times the probe writes in `index.tsv`.
 

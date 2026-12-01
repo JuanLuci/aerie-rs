@@ -1983,7 +1983,7 @@ impl Hub {
         }
     }
 
-    /// Columns a player's client was told to forget (spec 41). Returns
+    /// Columns a player's client was told to forget (spec 43). Returns
     /// those no player has any more.
     pub fn columns_unloaded(&self, id: i32, cols: &[(i32, i32)]) -> Vec<(i32, i32)> {
         let mut g = self.inner.lock().unwrap();
@@ -2000,7 +2000,7 @@ impl Hub {
     }
 
     /// The view radius in chunks that applies to a player: what its client
-    /// asked for, up to the server's limit (spec 41).
+    /// asked for, up to the server's limit (spec 43).
     pub fn view_chunks(&self, id: i32) -> Option<i32> {
         let g = self.inner.lock().unwrap();
         g.players

@@ -143,7 +143,7 @@ waiting for `ClientReady`, and sent as soon as it says it is ready for
 chunks, in the official order. The join message is sent there (it used to
 be sent when the connection was accepted). Terrain follows in the play
 loop, by the player's view radius, section by section and nearest first, at
-the official rate (spec 41): the first columns arrive after the in-world
+the official rate (spec 43): the first columns arrive after the in-world
 packets, as on the official server.
 
 The generated sections are kept for the server's lifetime, keyed by the
@@ -199,7 +199,7 @@ resolves into its block (a chest) when the chunk comes in, which Aerie
 does not do yet; fluids differ only where the official world's water and
 lava had already flowed (levels 2 to 7 next to their sources), as Aerie
 does not run fluids yet. On a fresh server the 225 columns of a join were
-out (before terrain went by view radius, spec 41) in about 4.6 s with three threads on 4 cores (the client is ready for
+out (before terrain went by view radius, spec 43) in about 4.6 s with three threads on 4 cores (the client is ready for
 gameplay after about 2 s); after a restart they are read back in about
 10 ms.
 

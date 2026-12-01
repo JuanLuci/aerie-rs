@@ -42,7 +42,7 @@ server).
 ## Terrain by view radius (#18)
 
 Compared with `tools/diff/terrain.py` on a walk at radius 4 far from the
-spawn and on radius changes and a climb (spec 41). The columns, sections and
+spawn and on radius changes and a climb (spec 43). The columns, sections and
 unloads after arriving are the same on both servers.
 
 - **timing — sections come faster.** The official server averages about

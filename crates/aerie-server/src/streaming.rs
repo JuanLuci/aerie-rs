@@ -1,5 +1,5 @@
 //! Which terrain a player is sent, in what order, how fast, and what it is
-//! told to forget (spec 41).
+//! told to forget (spec 43).
 //!
 //! The rules are kept apart from the network here: the play loop
 //! (`join.rs`) ticks a `Tracker` 30 times a second with where the player

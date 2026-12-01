@@ -64,7 +64,7 @@ Other facts from the reference:
   does the same); `Defaults.GameMode` is the mode the built world starts
   players in. The file's own `Version` is not interpreted: Aerie neither
   upgrades nor downgrades it. The view radius a client asks for is clamped
-  to `MaxViewRadius` for the terrain it is sent (spec 41) and the entities
+  to `MaxViewRadius` for the terrain it is sent (spec 43) and the entities
   it sees (spec 34).
 
 ## Aerie's own settings
