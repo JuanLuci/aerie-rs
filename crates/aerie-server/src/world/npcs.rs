@@ -349,9 +349,12 @@ impl Hub {
         }
         // The clock as the behaviours read it this tick (their Time
         // sensors).
-        let clock = {
-            let (s, n) = self.time.lock().unwrap().instant();
-            crate::worldtime::WorldTime::at(s, n)
+        let shared = Shared {
+            clock: {
+                let (s, n) = self.time.lock().unwrap().instant();
+                crate::worldtime::WorldTime::at(s, n)
+            },
+            boxes: Default::default(),
         };
         // Kills since the last tick, for the killers' Kill sensors.
         for (killer, victim, at) in std::mem::take(&mut g.npc_kills) {
@@ -375,7 +378,7 @@ impl Hub {
                 // still falls and is pushed.
                 ai.walk.dead = c.corpse.is_some();
                 if !c.frozen {
-                    self.npc_think(g, ground, &clock, id, &mut c, &mut ai, dt, updates);
+                    self.npc_think(g, ground, &shared, id, &mut c, &mut ai, dt, updates);
                 }
                 // Damage is sensed once: the official damage data is
                 // cleared after the steering of every tick.
@@ -513,7 +516,7 @@ impl Hub {
         &self,
         g: &mut Inner,
         ground: &super::Ground,
-        clock: &crate::worldtime::WorldTime,
+        shared: &Shared,
         id: i32,
         c: &mut Npc,
         ai: &mut crate::npc_ai::Ai,
@@ -527,6 +530,7 @@ impl Hub {
                 hub_rules: &self.rules,
             },
             rules: &self.rules,
+            boxes: &shared.boxes,
         };
         let mut seer = Seer {
             g,
@@ -566,7 +570,7 @@ impl Hub {
             leave: false,
             particles: Vec::new(),
             inventory: Vec::new(),
-            clock,
+            clock: &shared.clock,
         };
         let dead = ai.walk.dead;
         if !dead {
@@ -836,16 +840,26 @@ fn movement_states(s: &crate::walk::States) -> proto::MovementStates {
 struct Live<'a> {
     view: super::View<'a>,
     rules: &'a crate::support::Rules,
+    /// Collision boxes by block and rotation, made once per tick.
+    boxes: &'a BoxCache,
+}
+
+type BoxCache = std::cell::RefCell<std::collections::HashMap<(i32, i32), crate::collision::Boxes>>;
+
+/// What the creatures share in one tick: the clock their Time sensors
+/// read, and the collision boxes of the blocks they test.
+struct Shared {
+    clock: crate::worldtime::WorldTime,
+    boxes: BoxCache,
 }
 
 impl crate::collision::World for Live<'_> {
     fn cell(&self, x: i32, y: i32, z: i32) -> Option<crate::collision::Cell> {
-        use crate::support::World;
-        let (id, rot) = self.view.block(x, y, z);
+        let (id, rot, filler) = cell_at(self.view.g, self.view.ground, (x, y, z));
         Some(crate::collision::Cell {
             id,
             rot,
-            filler: self.view.g.filler_at((x, y, z)),
+            filler,
             ..Default::default()
         })
     }
@@ -875,6 +889,17 @@ impl crate::collision::World for Live<'_> {
         }
     }
     fn boxes(&self, id: i32, rot: i32) -> crate::collision::Boxes {
+        if let Some(b) = self.boxes.borrow().get(&(id, rot)) {
+            return b.clone();
+        }
+        let b = self.make_boxes(id, rot);
+        self.boxes.borrow_mut().insert((id, rot), b.clone());
+        b
+    }
+}
+
+impl Live<'_> {
+    fn make_boxes(&self, id: i32, rot: i32) -> crate::collision::Boxes {
         let list = self
             .rules
             .hit_boxes(id, rot)
@@ -894,6 +919,41 @@ impl crate::collision::World for Live<'_> {
 }
 
 impl crate::walk::Env for Live<'_> {}
+
+/// A cell's block, rotation and filler in one go: what `View::block` and
+/// `Inner::filler_at` give, with the placed block looked up once and the
+/// generated cell read once (the creatures' collision tests read many
+/// cells every tick).
+fn cell_at(g: &Inner, ground: &super::Ground, p: super::Pos) -> (i32, i32, i32) {
+    let (x, y, z) = p;
+    let in_world = (0..crate::support::WORLD_HEIGHT).contains(&y);
+    if let Some(&b) = g.placed.get(&p) {
+        let (id, rot) = if in_world {
+            (b, g.rotations.get(&p).copied().unwrap_or(0))
+        } else {
+            (0, 0)
+        };
+        return (id, rot, g.fillers.get(&p).copied().unwrap_or(0));
+    }
+    let rot = g.rotations.get(&p).copied();
+    let filler = g.fillers.get(&p).copied();
+    match ground {
+        Some((_, Some(made))) => {
+            if !in_world {
+                return (0, 0, filler.unwrap_or(0));
+            }
+            let c = made.cell(x, y, z);
+            (c.0, rot.unwrap_or(c.1), filler.unwrap_or(c.2))
+        }
+        _ => {
+            if !in_world {
+                return (0, 0, filler.unwrap_or(0));
+            }
+            let id = super::ground_block(ground, x, y, z);
+            (id, rot.unwrap_or(0), filler.unwrap_or(0))
+        }
+    }
+}
 
 /// What a creature's brain sees of the world.
 struct Seer<'a, 'b> {
@@ -1309,6 +1369,65 @@ fn join_flock(g: &mut Inner, me: i32, ai: &mut crate::npc_ai::Ai, target: i32) {
             } else {
                 join(g, ai, target, id);
                 join(g, ai, me, id);
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// One look at a cell gives what the block, rotation and filler
+    /// lookups give one by one: placed blocks, changed rotations and
+    /// fillers, the generated terrain, and above and below the world.
+    #[test]
+    fn a_cell_in_one_look() {
+        use crate::support::World;
+        let palette = crate::terrain::Palette {
+            bedrock: 1,
+            stone: 2,
+            dirt: 3,
+            grass: 4,
+            trunk: 5,
+            leaves: 6,
+        };
+        let made = crate::terrain::Generator { seed: 7, palette };
+        let mut g = Inner::default();
+        g.placed.insert((3, 70, 3), 9);
+        g.placed.insert((4, 400, 4), 9);
+        g.rotations.insert((3, 70, 3), 2);
+        g.rotations.insert((5, 60, 5), 1);
+        g.fillers.insert((3, 70, 3), 33);
+        g.fillers.insert((6, 66, 6), 12);
+        g.fillers.insert((7, -3, 7), 5);
+        g.ground_gen = Some(made.clone());
+        let rules = crate::support::Rules::default();
+        for ground in [
+            Some((vec![1, 2, 2, 3, 4], Some(made.clone()))),
+            Some((vec![1, 2, 2, 3, 4], None)),
+            None,
+        ] {
+            if ground.as_ref().is_none_or(|g| g.1.is_none()) {
+                g.ground_gen = None;
+            }
+            let view = super::super::View {
+                g: &g,
+                ground: &ground,
+                hub_rules: &rules,
+            };
+            for x in 0..8 {
+                for z in 0..8 {
+                    for y in [-3, 0, 2, 4, 60, 64, 66, 70, 75, 319, 320, 400] {
+                        let (id, rot) = view.block(x, y, z);
+                        let filler = g.filler_at((x, y, z));
+                        assert_eq!(
+                            cell_at(&g, &ground, (x, y, z)),
+                            (id, rot, filler),
+                            "{x} {y} {z}"
+                        );
+                    }
+                }
             }
         }
     }

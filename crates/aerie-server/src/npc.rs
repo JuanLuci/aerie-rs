@@ -948,4 +948,38 @@ mod tests {
         assert_eq!(m.eye_height, 0.25);
         assert_eq!(m.hitbox.unwrap().max_y, 0.4);
     }
+
+    /// A creature's hands under Inventory actions: equipping a hotbar or
+    /// off-hand slot, setting a slot, removing and clearing what it holds.
+    #[test]
+    fn hands_follow_inventory_actions() {
+        use crate::brain::InventoryOp as Op;
+        let mut h = Hands::new(
+            3,
+            1,
+            &[Some("Bow".into()), None],
+            &[Some("Torch".into())],
+            -1,
+        );
+        assert_eq!((h.main(), h.off()), (Some("Bow"), None));
+        h.run(Op::EquipOffHand, None, false, 1, 0);
+        assert_eq!(h.off(), Some("Torch"));
+        h.run(Op::EquipOffHand, None, false, 1, -1);
+        assert_eq!(h.off(), None);
+        h.run(Op::SetHotbar, Some("Club"), true, 1, 1);
+        assert_eq!(h.main(), Some("Bow"));
+        h.run(Op::EquipHotbar, None, false, 1, 1);
+        assert_eq!(h.main(), Some("Club"));
+        // A slot past the hotbar is refused; an unknown item changes nothing.
+        h.run(Op::EquipHotbar, None, false, 1, 5);
+        h.run(Op::SetHotbar, None, true, 1, 0);
+        assert_eq!((h.active, h.main()), (1, Some("Club")));
+        h.run(Op::RemoveHeldItem, None, false, 1, 0);
+        assert_eq!(h.main(), None);
+        h.run(Op::Equip, Some("Bow"), true, 1, 0);
+        assert_eq!((h.active, h.main()), (0, Some("Bow")));
+        // Clearing the hand goes to an empty slot.
+        h.run(Op::ClearHeldItem, None, false, 1, 0);
+        assert_eq!((h.active, h.main()), (1, None));
+    }
 }

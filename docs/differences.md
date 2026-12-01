@@ -90,7 +90,29 @@ unloads after arriving are the same on both servers.
 - **uncompared — the killing blow's push on a dead body**, `SetStat` and
   the Self sensor's `Stat` filter live (unit tested), `PickupDropOnDeath`,
   nested drop lists and drop conditions, creature-on-creature hits.
-- **missing — friendly-fire avoidance, ballistic aiming, aim claiming.**
+- **missing — friendly-fire avoidance and ballistic aiming** of an
+  Attack action whose own instruction aims (`AvoidFriendlyFire`,
+  `BallisticMode`: goblin lobbers and burners, elite skeletons). The
+  skeleton scout, goblin scrapper and trork warrior do not use them (their
+  aiming instruction is not their attack's), and match the official
+  server: in the live comparison (night, probe 7 blocks from a scout, 5
+  from a scrapper and a warrior, spec 46) the alert, the first shot or
+  swing, the damage (13 an arrow, 23 an axe swing, 11–13 a club swing)
+  and the kill after 8 arrows, 9 club hits or 5 axe swings are the same;
+  arrows came every 1.74 s against 1.76 s on average. Strafing and
+  wandering sides are random on both.
+- **missing — Inventory actions on a player** (`UseTarget` on a player:
+  milking, harvesting, giving) change nothing; a creature's own hotbar and
+  off hand follow them (spec 46). A hotbar drop list entry is not rolled.
+- **value — the goblin scrapper's overhead swing** hit 15 three times in
+  Aerie against 16–17 on the official server (two runs); its damage is
+  16 ± 10 %, drawn per hit on both.
+- **missing — the creature sensors and actions not supported yet** that
+  intelligent roles hold in idle states: `Animation`, `AdjustPosition`,
+  `Block`, `BlockType`, `ApplyEntityEffect`, `EntityEffect` filters,
+  `ResetBlockSensors`, `PlaySound`, `Notify`, `Beacon` (to a group),
+  `MatchLook` body and `Observe` head motions. They never match or run;
+  the combat states do not need them.
 - **missing — world-spawned creatures are not saved with their chunk**
   (spec 42). Aerie removes one once its chunk is outside every player's
   view radius and places new ones when a player comes back; the official
@@ -143,11 +165,9 @@ unloads after arriving are the same on both servers.
   floating), piercing, spectral and ground-following projectiles,
   directional hit boxes, impact modifiers, the older kind's explosions,
   and a config's projectile-spawn root (spec 44).
-- **missing — ballistic aiming** of ranged creatures. Creature launches
-  work through the same steps (a creature's chain launches from its eyes
-  along its look), but intelligent roles (skeleton scouts, goblins) do not
-  reach their attack in Aerie yet, so creature shots are uncompared: on the
-  official server a skeleton scout shot an arrow at the probe every 4 s.
+- **missing — ballistic aiming** of ranged creatures whose attack aims
+  (see Creatures). A skeleton scout's arrows spawn 2.47 blocks in front of
+  it at the same height on both servers and kill the probe in 8 hits.
 - **uncompared — the end of a miss chain** (the arrow's removal 5 s after
   it lands): neither server removed it within the probe's 7 s, the probe's
   miss chain is still running then.
