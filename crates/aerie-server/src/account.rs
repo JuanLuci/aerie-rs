@@ -14,6 +14,14 @@ use tracing::{info, warn};
 /// minutes before expiry; a fixed half-hour keeps Aerie well inside that.
 const SESSION_REFRESH: Duration = Duration::from_secs(30 * 60);
 
+/// How often the account's own login (OAuth) is renewed while the server
+/// runs, so that it stays good for days without a manual login.
+const LOGIN_REFRESH: Duration = Duration::from_secs(12 * 60 * 60);
+
+/// A saved game session is used at start, without the network, when it
+/// still has at least this long to go.
+const SAVED_SESSION_MIN: i64 = 5 * 60;
+
 pub struct ServerAccount {
     pub http: reqwest::Client,
     pub verifier: TokenVerifier,
@@ -24,8 +32,54 @@ pub struct ServerAccount {
     pub cert_fingerprint: String,
 }
 
+/// A few tries of `f`, 5 s apart: mobile connections drop for a moment now
+/// and then.
+async fn retry<T, F, Fut>(what: &str, mut f: F) -> Result<T>
+where
+    F: FnMut() -> Fut,
+    Fut: std::future::Future<Output = aerie_auth::Result<T>>,
+{
+    let mut tries = 0;
+    loop {
+        tries += 1;
+        match f().await {
+            Ok(v) => return Ok(v),
+            Err(e) if tries < 5 => {
+                warn!("{what} failed ({e:#}); retrying in 5 s");
+                tokio::time::sleep(Duration::from_secs(5)).await;
+            }
+            Err(e) => return Err(e).context(what.to_owned()),
+        }
+    }
+}
+
+/// A fresh game session from the saved login (renewing the login first
+/// when it is about to end), saved with it.
+async fn open_session(
+    http: &reqwest::Client,
+    path: &Path,
+    saved: &mut Saved,
+) -> Result<GameSession> {
+    let oauth = OAuth::server(http.clone());
+    if saved.tokens.expires_soon() {
+        saved.tokens = retry("refreshing the login", || oauth.refresh(&saved.tokens))
+            .await
+            .context("run `aerie-server login` again")?;
+    }
+    let session = retry("opening the game session", || {
+        account::new_session(http, &saved.tokens, saved.profile.uuid)
+    })
+    .await?;
+    saved.session = Some(session.clone());
+    saved.save(path).await?;
+    Ok(session)
+}
+
 impl ServerAccount {
-    /// Loads the saved login, if any, and opens a game session with it.
+    /// Loads the saved login, if any, and opens a game session with it. A
+    /// saved session that still lasts is used at once (a start without the
+    /// network works while it does); the session and the login are then
+    /// kept fresh in the background, and saved.
     pub async fn start(path: &Path, server_cert_der: &[u8]) -> Result<Option<Arc<Self>>> {
         let Some(mut saved) = Saved::load(path).await? else {
             tracing::warn!(
@@ -37,59 +91,94 @@ impl ServerAccount {
             return Ok(None);
         };
         let http = aerie_auth::http();
-        let oauth = OAuth::server(http.clone());
-        if saved.tokens.expires_soon() {
-            let mut tries = 0;
-            saved.tokens = loop {
-                tries += 1;
-                match oauth.refresh(&saved.tokens).await {
-                    Ok(t) => break t,
-                    Err(e) if tries < 5 => {
-                        tracing::warn!("refreshing the login failed ({e:#}); retrying in 5 s");
-                        tokio::time::sleep(std::time::Duration::from_secs(5)).await;
-                    }
-                    Err(e) => {
-                        return Err(e)
-                            .context("refreshing the saved login; run `aerie-server login` again");
-                    }
-                }
-            };
-            saved.save(path).await?;
-        }
-        // Mobile connections drop for a moment now and then: a few tries.
-        let mut tries = 0;
-        let session = loop {
-            tries += 1;
-            match account::new_session(&http, &saved.tokens, saved.profile.uuid).await {
-                Ok(s) => break s,
-                Err(e) if tries < 5 => {
-                    tracing::warn!("opening the game session failed ({e:#}); retrying in 5 s");
-                    tokio::time::sleep(std::time::Duration::from_secs(5)).await;
-                }
-                Err(e) => return Err(e).context("opening the game session"),
+        let session = match saved.session.clone() {
+            Some(s) if s.valid_for(SAVED_SESSION_MIN) => {
+                info!("using the saved game session");
+                s
             }
+            _ => match open_session(&http, path, &mut saved).await {
+                Ok(s) => s,
+                // No network: the saved session, while it has not ended.
+                Err(e) => match saved.session.clone().filter(|s| s.valid_for(0)) {
+                    Some(s) => {
+                        warn!("{e:#}; using the saved game session meanwhile");
+                        s
+                    }
+                    None => return Err(e),
+                },
+            },
         };
         info!(
             "logged in as {} ({})",
             saved.profile.username, saved.profile.uuid
         );
 
+        let keys = path.with_extension("keys.json");
         let me = Arc::new(Self {
-            verifier: TokenVerifier::new(http.clone()),
+            verifier: TokenVerifier::with_cache(http.clone(), keys),
             http,
             session: RwLock::new(session),
             audience: uuid::Uuid::new_v4().to_string(),
             cert_fingerprint: aerie_auth::cert_fingerprint(server_cert_der),
         });
+        // The keys players' tokens are checked with, ahead of the first
+        // join (a join that had to fetch them could time out).
         let weak = Arc::downgrade(&me);
         tokio::spawn(async move {
+            if let Some(me) = weak.upgrade() {
+                me.verifier.prefetch().await;
+            }
+        });
+        let weak = Arc::downgrade(&me);
+        let path = path.to_owned();
+        tokio::spawn(async move {
+            let mut since_login = Duration::ZERO;
             loop {
-                tokio::time::sleep(SESSION_REFRESH).await;
+                // Sooner when the session ends before the next round.
+                let current = match weak.upgrade() {
+                    Some(me) => me.session().await,
+                    None => return,
+                };
+                let wait = if current.valid_for(SESSION_REFRESH.as_secs() as i64 + 60) {
+                    SESSION_REFRESH
+                } else {
+                    Duration::from_secs(60)
+                };
+                tokio::time::sleep(wait).await;
+                since_login += wait;
                 let Some(me) = weak.upgrade() else { return };
+                if since_login >= LOGIN_REFRESH {
+                    let oauth = OAuth::server(me.http.clone());
+                    match oauth.refresh(&saved.tokens).await {
+                        Ok(t) => {
+                            saved.tokens = t;
+                            since_login = Duration::ZERO;
+                            if let Err(e) = saved.save(&path).await {
+                                warn!("saving the login failed: {e}");
+                            }
+                        }
+                        Err(e) => warn!("login refresh failed: {e}"),
+                    }
+                }
                 let current = me.session().await;
-                match account::refresh_session(&me.http, &current).await {
-                    Ok(s) => *me.session.write().await = s,
-                    Err(e) => warn!("game session refresh failed: {e}"),
+                let next = match account::refresh_session(&me.http, &current).await {
+                    Ok(s) => Some(s),
+                    // An ended session cannot be renewed: a new one.
+                    Err(e) => {
+                        warn!("game session refresh failed: {e}");
+                        if current.valid_for(0) {
+                            None
+                        } else {
+                            open_session(&me.http, &path, &mut saved).await.ok()
+                        }
+                    }
+                };
+                if let Some(s) = next {
+                    saved.session = Some(s.clone());
+                    if let Err(e) = saved.save(&path).await {
+                        warn!("saving the login failed: {e}");
+                    }
+                    *me.session.write().await = s;
                 }
             }
         });
@@ -138,6 +227,7 @@ pub async fn login_command(path: &Path, profile_name: Option<String>) -> Result<
     Saved {
         tokens,
         profile: profile.clone(),
+        session: None,
     }
     .save(path)
     .await?;
