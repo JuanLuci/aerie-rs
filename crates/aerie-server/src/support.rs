@@ -1189,7 +1189,7 @@ fn offers(sups: &[Sup], face_type: &str, filler: [i32; 3]) -> bool {
         .any(|s| s.face_type == face_type && s.filler.as_ref().is_none_or(|f| f.contains(&filler)))
 }
 
-fn rotate_f(v: [f32; 3], yaw: i32, pitch: i32, roll: i32) -> [f32; 3] {
+pub(crate) fn rotate_f(v: [f32; 3], yaw: i32, pitch: i32, roll: i32) -> [f32; 3] {
     let mut p = v;
     for _ in 0..roll.rem_euclid(4) {
         p = [-p[1], p[0], p[2]];
