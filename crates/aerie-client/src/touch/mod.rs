@@ -49,6 +49,13 @@ pub struct TouchInput {
     pub up: bool,
     pub down: bool,
     pub sprint: bool,
+    /// The break button is held.
+    pub break_held: bool,
+    /// The place button was pressed since the last poll.
+    pub place: bool,
+    /// The inventory or fly button was tapped since the last poll.
+    pub inventory: bool,
+    pub fly: bool,
     /// A short tap on the world since the last poll, where it landed (0..1).
     pub tap: Option<[f32; 2]>,
     /// The second of two quick taps at the same place.
@@ -83,6 +90,8 @@ pub struct TouchControls {
     pub settings: Settings,
     /// The settings button was pressed; the app opens the panel and clears it.
     pub settings_requested: bool,
+    /// The player flies (the down button shows only then, with the joystick).
+    pub flying: bool,
     fingers: BTreeMap<u64, (Role, [f32; 2])>,
     /// Presses that reach the next poll even when released before it.
     pending: TouchInput,
@@ -100,6 +109,7 @@ impl Default for TouchControls {
         Self {
             settings: Settings::default(),
             settings_requested: false,
+            flying: false,
             fingers: BTreeMap::new(),
             pending: TouchInput::default(),
             sprint_latched: false,
@@ -147,6 +157,13 @@ impl TouchControls {
     }
 
     fn visible(&self, c: Control) -> bool {
+        if c == Control::Down
+            && !self.flying
+            && self.settings.mode != Mode::Dpad
+            && self.settings.visibility[c as usize] == layout::FOLLOW_SCHEME
+        {
+            return false;
+        }
         self.settings.visible(c)
     }
 
@@ -280,6 +297,14 @@ impl TouchControls {
                 self.sprint_latched = !self.sprint_latched;
                 Role::Ignore
             }
+            Some(Control::Inventory) => {
+                self.pending.inventory = true;
+                Role::Ignore
+            }
+            Some(Control::Fly) => {
+                self.pending.fly = true;
+                Role::Ignore
+            }
             Some(c) => Role::Button(c),
             None => Role::Look {
                 start: point,
@@ -330,6 +355,8 @@ impl TouchControls {
             Control::Up => input.up = true,
             Control::Down => input.down = true,
             Control::Sprint => input.sprint = true,
+            Control::Break => input.break_held = true,
+            Control::Place => input.place = true,
             _ => {}
         }
     }
@@ -351,6 +378,10 @@ impl TouchControls {
         s.up |= pending.up;
         s.down |= pending.down;
         s.sprint |= pending.sprint;
+        s.break_held |= pending.break_held;
+        s.place = pending.place;
+        s.inventory = pending.inventory;
+        s.fly = pending.fly;
         s.tap = pending.tap;
         s.double_tap = pending.double_tap;
         for (role, point) in self.fingers.values_mut() {
@@ -401,6 +432,8 @@ impl TouchControls {
                         s.sprint = true;
                     }
                 }
+                // A held place button places once (its press is latched).
+                Role::Button(Control::Place) => {}
                 Role::Button(c) => Self::press(&mut s, *c),
                 Role::Look { .. } | Role::Ignore => {}
             }
@@ -415,7 +448,13 @@ impl TouchControls {
             Control::Down => s.down,
             Control::Sprint => s.sprint,
             Control::Move => self.moving(),
-            Control::Settings => false,
+            Control::Break => s.break_held,
+            Control::Place => self
+                .fingers
+                .values()
+                .any(|(r, _)| matches!(r, Role::Button(Control::Place))),
+            Control::Settings | Control::Inventory => false,
+            Control::Fly => self.flying,
         }
     }
 

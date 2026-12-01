@@ -20,6 +20,7 @@ mod meshjobs;
 mod mips;
 mod net;
 mod platform;
+mod play;
 mod setup;
 mod touch;
 mod ui;
@@ -33,7 +34,15 @@ use anyhow::Result;
 /// Runs what the configuration asks for: a window, or a screenshot.
 pub fn run(cfg: Config) -> Result<()> {
     if cfg.shot.is_some() {
-        // A screenshot is a tool, not a run to keep a log of.
+        // A screenshot is a tool, not a run to keep a log of; a scripted one
+        // says what it did on the console.
+        #[cfg(not(target_os = "android"))]
+        if !cfg.steps.is_empty() {
+            let _ = env_logger::Builder::from_env(
+                env_logger::Env::default().default_filter_or("aerie_client=info"),
+            )
+            .try_init();
+        }
         return app::screenshot(&cfg);
     }
     #[cfg(not(target_os = "android"))]

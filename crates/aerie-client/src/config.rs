@@ -32,10 +32,15 @@ pub struct Config {
     pub fps: u32,
     /// `--dp N` with `--screen touch...`: the density (pixels per dp) to lay the controls out for.
     pub dp: Option<f32>,
+    /// `--uuid`: the player's id (a server knows the player again by it).
+    pub uuid: Option<uuid::Uuid>,
+    /// `--do "step; step"` with `--screenshot`: what the player does once in
+    /// the world, before the last frame is saved (see [`USAGE`]).
+    pub steps: Vec<String>,
 }
 
 pub const USAGE: &str = "aerie-client [--server HOST:PORT] [--assets Assets.zip] [--data DIR] [--name NAME] [--view BLOCKS]
-             [--at X Y Z YAW PITCH] [--fps N] [--screenshot FILE [--size W H]]
+             [--at X Y Z YAW PITCH] [--fps N] [--uuid UUID] [--screenshot FILE [--size W H] [--do STEPS]]
 
   --server      join this server at once; without it the menus ask for sign-in, download and server
   --data        the folder for the account, Assets.zip and the last server (a private folder by default)
@@ -45,9 +50,16 @@ pub const USAGE: &str = "aerie-client [--server HOST:PORT] [--assets Assets.zip]
   --fps         the frame rate to ask of the system (a display hint and the performance hint's target); 0 or none: no preference
   --at          where the camera starts (yaw and pitch in radians; yaw 0 looks toward -Z)
   --screenshot  connect, wait for the terrain, save one frame as a PNG and exit (no window needed)
-  desktop: WASD fly, Space/Shift up/down, Ctrl fast, wheel speed, click grabs the mouse, Esc releases
-  touch:   a joystick (or D-pad) moves, a drag on the world looks, buttons fly up, down and fast;
-           the gear opens the touch settings (touch.json in the app's folder)";
+  --do          with --screenshot: steps the player takes first, `;` between them: wait S, look YAW PITCH,
+                turn DYAW DPITCH, walk S, back S, jump, fly, break S, place, tap X Y, hold X Y S, slot N,
+                inventory, move SEC SLOT SEC SLOT, chat TEXT, shot FILE, log
+  --uuid        the player's id (without a signed-in account: a new one each time)
+  desktop: WASD walk, Space jump (twice quickly or F: fly, then Space/Shift up/down), Ctrl sprint,
+           left mouse breaks (held), right places, 1-9 or the wheel choose the slot, E the inventory,
+           click grabs the mouse, Esc releases
+  touch:   a joystick (or D-pad) moves, a drag on the world looks, a tap places, a hold breaks;
+           buttons jump (or fly up), break, place, fly, the bag opens the inventory, the hotbar's
+           slots are tapped; the gear opens the touch settings (touch.json in the app's folder)";
 
 impl Config {
     pub fn parse(args: impl IntoIterator<Item = String>) -> Result<Self> {
@@ -63,6 +75,8 @@ impl Config {
             at: None,
             fps: 0,
             dp: None,
+            uuid: None,
+            steps: Vec::new(),
         };
         let mut shot_file = None;
         let mut size = (1280, 720);
@@ -94,6 +108,21 @@ impl Config {
                     c.at = Some(([v[0], v[1], v[2]], v[3] as f32, v[4] as f32));
                 }
                 "--screenshot" => shot_file = it.next().map(PathBuf::from),
+                "--uuid" => {
+                    let u = it.next().unwrap_or_default();
+                    match u.parse() {
+                        Ok(u) => c.uuid = Some(u),
+                        Err(_) => bail!("--uuid wants a UUID"),
+                    }
+                }
+                "--do" => {
+                    let s = it.next().unwrap_or_default();
+                    c.steps.extend(
+                        s.split(';')
+                            .map(|x| x.trim().to_owned())
+                            .filter(|x| !x.is_empty()),
+                    );
+                }
                 "--size" => {
                     size = (
                         num(&mut it, "--size")? as u32,
