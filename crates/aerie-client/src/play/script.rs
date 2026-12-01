@@ -50,6 +50,10 @@ impl<'a> Runner<'a> {
         self.s.mesh_for(Duration::from_millis(4));
         // Laid out as in a window: the HUD's buttons are where taps find them.
         let _ = self.s.ui(size);
+        // The frame graph counts the work, as a window's frame would.
+        let busy = t.elapsed().as_secs_f32() * 1000.0;
+        self.s.play.perf.frame(busy.max(dt * 1000.0));
+        self.s.play.perf.cpu_ms = busy;
         let left = Duration::from_secs_f32(dt).saturating_sub(t.elapsed());
         std::thread::sleep(left);
     }
@@ -217,6 +221,11 @@ impl<'a> Runner<'a> {
                 self.s.controls.key(KeyCode::KeyE, true);
                 self.frame();
                 self.s.controls.key(KeyCode::KeyE, false);
+            }
+            // The frame rate's tap: the graph, then the debug screen too.
+            "perf" => {
+                self.s.play.perf.cycle();
+                self.frame();
             }
             "move" => {
                 let from = (num(1)? as i32, num(2)? as i32);

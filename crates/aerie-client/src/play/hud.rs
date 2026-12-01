@@ -36,6 +36,8 @@ pub enum Hit {
     Craft,
     /// The interaction prompt (touch): use the block aimed at.
     Use,
+    /// The frame rate in the corner: shows the graph and the debug screen.
+    Perf,
 }
 
 fn white(a: f32) -> Color {
@@ -49,6 +51,7 @@ pub fn draw(p: &mut Play, size: (f32, f32), c: &Controls) -> Vec<UiVertex> {
     let mut ui: Ui<Hit> = Ui::new(size, false);
     ui.set_insets(crate::platform::safe_insets());
     nameplates(&mut ui, p, size, c);
+    perf(&mut ui, p);
     if !p.wants_pointer() {
         crosshair(&mut ui);
         if let Some(h) = p.hint.clone() {
@@ -360,6 +363,82 @@ fn page(ui: &mut Ui<Hit>, p: &mut Play, size: (f32, f32), touch: bool) {
         ui.hit(px_rect(ui, b), Hit::Page(i));
     }
     p.page = Some(page);
+}
+
+/// The frame rate in the top left corner; under it, when asked, the last
+/// frames' times as bars, and the debug screen's lines.
+fn perf(ui: &mut Ui<Hit>, p: &Play) {
+    let safe = ui.safe();
+    let (x, y) = (safe.x + 6.0, safe.y + 6.0);
+    let f = &p.perf;
+    let st = Style::new(Face::SemiBold, 10.0, white(0.95));
+    let text = format!("{:.0} FPS", f.fps);
+    let w = ui.measure(st, &text);
+    let r = Rect::new(x, y, w + 10.0, 16.0);
+    ui.rounded(r, 3.0, black(0.45));
+    ui.text(x + 5.0, y + 2.0, st, &text);
+    // Tapped (or clicked) to show more.
+    ui.hit(
+        Rect::new(r.x - 6.0, r.y - 6.0, r.w + 12.0, r.h + 12.0),
+        Hit::Perf,
+    );
+    let mut y = y + 20.0;
+    if f.graph {
+        // One bar a frame, 2 px a ms up to 50 ms; lines at 60 and 30 fps.
+        let (gw, gh) = (f.frames.len().max(1) as f32, 60.0);
+        let g = Rect::new(x, y, gw + 4.0, gh + 4.0);
+        ui.fill(g, black(0.45));
+        let n = f.frames.len();
+        for (k, ms) in f.frames.iter().enumerate() {
+            let h = (ms * 1.2).min(gh);
+            let col = if *ms <= 17.0 {
+                rgba_hud(0x6cc070)
+            } else if *ms <= 34.0 {
+                rgba_hud(0xe9b934)
+            } else {
+                rgba_hud(0xd9364f)
+            };
+            let bx = x + 2.0 + (k + crate::play::debug::GRAPH_FRAMES - n) as f32
+                - (crate::play::debug::GRAPH_FRAMES - n) as f32;
+            ui.fill(Rect::new(bx, y + 2.0 + gh - h, 1.0, h), col);
+        }
+        for ms in [1000.0 / 60.0, 1000.0 / 30.0] {
+            ui.fill(
+                Rect::new(x + 2.0, y + 2.0 + gh - ms * 1.2, gw, 0.5),
+                white(0.35),
+            );
+        }
+        let small = Style::new(Face::Regular, 8.0, white(0.85));
+        let line = format!(
+            "frame {:.1} ms (worst {:.0}) · cpu {:.1} ms · gpu {}",
+            f.frames.back().copied().unwrap_or(0.0),
+            f.worst(),
+            f.cpu_ms,
+            f.gpu_ms.map_or("–".to_owned(), |g| format!("{g:.1} ms")),
+        );
+        ui.text(x + 4.0, y + gh + 6.0, small, &line);
+        y += gh + 20.0;
+    }
+    if f.screen {
+        let st = Style::new(Face::Regular, 9.0, white(0.95));
+        let lh = ui.line_h(st) + 1.0;
+        let w = p
+            .debug_lines
+            .iter()
+            .map(|l| ui.measure(st, l))
+            .fold(0.0, f32::max);
+        ui.fill(
+            Rect::new(x, y, w + 10.0, lh * p.debug_lines.len() as f32 + 6.0),
+            black(0.45),
+        );
+        for (k, l) in p.debug_lines.iter().enumerate() {
+            ui.text(x + 5.0, y + 3.0 + k as f32 * lh, st, l);
+        }
+    }
+}
+
+fn rgba_hud(c: u32) -> Color {
+    crate::ui::theme::rgba(c, 1.0)
 }
 
 /// Names over the entities that have one, nearest last (on top).
@@ -940,6 +1019,10 @@ impl Play {
             self.use_tapped = true;
             return true;
         }
+        if hit == Some(Hit::Perf) {
+            self.perf.cycle();
+            return true;
+        }
         if hit == Some(Hit::Chat) {
             self.open_chat("");
             return true;
@@ -973,7 +1056,13 @@ impl Play {
             }
             Some(Hit::Craft) => self.craft(),
             Some(
-                Hit::Panel | Hit::Page(_) | Hit::Chat | Hit::PauseButton | Hit::Pause(_) | Hit::Use,
+                Hit::Panel
+                | Hit::Page(_)
+                | Hit::Chat
+                | Hit::PauseButton
+                | Hit::Pause(_)
+                | Hit::Use
+                | Hit::Perf,
             ) => {}
         }
         true

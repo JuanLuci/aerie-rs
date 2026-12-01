@@ -124,6 +124,8 @@ pub struct Blocks {
     taken: Vec<u64>,
     /// Pictures made narrower to fit the atlas: their texels' scale.
     texel_scale: HashMap<String, f32>,
+    /// Each block type's name (the debug screen shows it).
+    names: HashMap<u16, String>,
     /// The character creator's gradient sets, and gradients read.
     gradient_sets: Option<serde_json::Value>,
     gradients: HashMap<String, Option<Vec<[u8; 3]>>>,
@@ -144,6 +146,7 @@ impl Blocks {
             taken: Vec::new(),
             texel_scale: HashMap::new(),
             gradient_sets: None,
+            names: HashMap::new(),
             gradients: HashMap::new(),
         };
         // Tile (0, 0): the stand-in for a texture that cannot be read.
@@ -236,6 +239,11 @@ impl Blocks {
         };
         self.images.insert(key, spot);
         spot.unwrap_or([0, 0])
+    }
+
+    /// A block type's name.
+    pub fn name(&self, id: u16) -> Option<&str> {
+        self.names.get(&id).map(String::as_str)
     }
 
     /// A file of the assets at their root (`Cosmetics/...`).
@@ -405,6 +413,9 @@ impl Blocks {
             return;
         }
         for (id, t) in u.block_types.iter().flatten() {
+            if let Some(n) = &t.name {
+                self.names.insert(*id as u16, n.clone());
+            }
             let (info, wanted) = describe(*id, t);
             self.info.insert(*id as u16, info);
             match wanted {

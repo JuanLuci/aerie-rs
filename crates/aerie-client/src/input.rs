@@ -44,6 +44,9 @@ pub struct Intent {
     pub fly: bool,
     /// Use the block aimed at (F, or the touch prompt), since the last frame.
     pub use_block: bool,
+    /// F3: the debug screen; F4: the frame graph (toggled).
+    pub debug_screen: bool,
+    pub debug_graph: bool,
 }
 /// The touch settings, in the app's folder.
 pub const TOUCH_FILE: &str = "touch.json";
@@ -181,6 +184,8 @@ impl Controls {
             // F uses what is aimed at (doors, benches, chests), as in the
             // game; flying is a double jump.
             KeyCode::KeyF => self.intent.use_block = true,
+            KeyCode::F3 => self.intent.debug_screen = true,
+            KeyCode::F4 => self.intent.debug_graph = true,
             KeyCode::Space => {
                 let now = std::time::Instant::now();
                 if self.last_jump.is_some_and(|t| now - t < DOUBLE_JUMP) {
@@ -235,6 +240,8 @@ impl Controls {
         self.intent.inventory = false;
         self.intent.fly = false;
         self.intent.use_block = false;
+        self.intent.debug_screen = false;
+        self.intent.debug_graph = false;
         i
     }
 

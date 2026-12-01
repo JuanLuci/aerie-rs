@@ -599,6 +599,9 @@ impl Session {
                 )
             })
             .collect();
+        if self.play.perf.screen {
+            self.play.debug_lines = self.debug_lines();
+        }
         let mut ui = if self.playing {
             self.play.hud(size, &self.controls)
         } else {
@@ -610,6 +613,104 @@ impl Session {
             ui.extend(self.controls.ui(size));
         }
         ui
+    }
+
+    /// The debug screen (F3): where the player is and looks, what it aims
+    /// at, the time, and what the client holds and draws.
+    fn debug_lines(&self) -> Vec<String> {
+        use crate::play::debug::facing;
+        let p = self.play.body.feet;
+        let (bx, by, bz) = (
+            p[0].floor() as i32,
+            p[1].floor() as i32,
+            p[2].floor() as i32,
+        );
+        let f = &self.play.perf;
+        let mut l = vec![
+            format!(
+                "Aerie {} · {:.0} fps · render {}%",
+                env!("CARGO_PKG_VERSION"),
+                f.fps,
+                f.render_scale
+            ),
+            format!("XYZ {:.3} / {:.3} / {:.3}", p[0], p[1], p[2]),
+            format!(
+                "Block {bx} {by} {bz} · section {} {} {} · column {} {}",
+                bx.div_euclid(32),
+                by.div_euclid(32),
+                bz.div_euclid(32),
+                bx.div_euclid(32),
+                bz.div_euclid(32)
+            ),
+            format!(
+                "Facing {} · yaw {:.1}° pitch {:.1}°",
+                facing(self.controls.yaw),
+                self.controls.yaw.to_degrees(),
+                self.controls.pitch.to_degrees()
+            ),
+        ];
+        if let Some(t) = self.play.target {
+            let [x, y, z] = t.cell;
+            let id = self.world.block(x, y, z).unwrap_or(0);
+            let name = self.blocks.name(id).unwrap_or("?").to_owned();
+            l.push(format!(
+                "Target {x} {y} {z}: {name} (#{id}, rotation {}, filler {}) at {:.1} m",
+                self.world.rotation(x, y, z),
+                self.world.filler(x, y, z),
+                t.distance
+            ));
+        }
+        if let Some(c) = self.world.biome(bx, bz) {
+            l.push(format!(
+                "Biome colour #{:02x}{:02x}{:02x} · environment {}",
+                c[0],
+                c[1],
+                c[2],
+                self.world.env(bx, by, bz)
+            ));
+        }
+        let clock = &self.play.clock;
+        let h = clock.secs / 3600.0;
+        l.push(format!(
+            "Time {:02}:{:02} · sun {:.2}{} · {}",
+            h as u32,
+            ((h.fract()) * 60.0) as u32,
+            clock.sun_y(),
+            if clock.paused { " (paused)" } else { "" },
+            if self.play.creative {
+                "creative"
+            } else {
+                "adventure"
+            }
+        ));
+        l.push(format!(
+            "Sections {} loaded · {} meshed · {} drawn · {} waiting",
+            self.world.sections.len(),
+            f.sections_meshed,
+            f.sections_drawn,
+            self.jobs.pending()
+        ));
+        let drawn = self
+            .entities
+            .list
+            .values()
+            .filter(|e| e.at.distance(self.controls.eye()) < crate::entities::DRAW_DISTANCE)
+            .count();
+        l.push(format!(
+            "Entities {} ({} near) · particles {} · cracks {}",
+            self.entities.list.len(),
+            drawn,
+            f.particles,
+            self.play.cracks.health.len()
+        ));
+        l.push(format!(
+            "Frame {:.1} ms (worst {:.0}) · cpu {:.1} ms · gpu {}",
+            f.frames.back().copied().unwrap_or(0.0),
+            f.worst(),
+            f.cpu_ms,
+            f.gpu_ms.map_or("–".to_owned(), |g| format!("{g:.1} ms"))
+        ));
+        l
     }
 
     /// The colour a block's particles take at `at` when the biome sets it
@@ -1623,6 +1724,16 @@ impl App {
             window.pre_present_notify();
             g.queue.present(frame);
             self.frames += 1;
+            if let Some(s) = self.session.as_mut() {
+                let pf = &mut s.play.perf;
+                pf.frame(dt * 1000.0);
+                pf.cpu_ms = cpu_start.elapsed().as_secs_f32() * 1000.0;
+                pf.gpu_ms = r.gpu_ms;
+                pf.sections_drawn = r.drawn;
+                pf.sections_meshed = r.mesh_count();
+                pf.render_scale = r.render_scale();
+                pf.particles = s.particles.live();
+            }
             if !self.shown {
                 self.shown = true;
                 platform::first_frame();

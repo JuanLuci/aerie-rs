@@ -8,6 +8,7 @@ pub mod act;
 pub mod body;
 pub mod cracks;
 pub mod craft;
+pub mod debug;
 pub mod hud;
 pub mod icons;
 pub mod items;
@@ -132,6 +133,10 @@ pub struct Play {
     /// section of that id) and the block's item, for its title.
     pub container: Option<(i32, Option<String>)>,
     pub cracks: cracks::Cracks,
+    /// The frame rate, its graph and the debug screen.
+    pub perf: debug::Perf,
+    /// The debug screen's lines (made by the app, which holds the world).
+    pub debug_lines: Vec<String>,
     /// The time of day.
     pub clock: time::Clock,
     pub predict: predict::Predict,
@@ -219,6 +224,8 @@ impl Play {
             damage_hits: Vec::new(),
             shapes: shapes::Shapes::default(),
             cracks: cracks::Cracks::default(),
+            perf: debug::Perf::default(),
+            debug_lines: Vec::new(),
             container: None,
             clock: time::Clock::default(),
             predict: predict::Predict::default(),
@@ -782,6 +789,12 @@ impl Play {
         c.playing = true;
         c.touch.flying = self.body.flying;
         let i = c.take_actions();
+        if i.debug_screen {
+            self.perf.screen = !self.perf.screen;
+        }
+        if i.debug_graph {
+            self.perf.graph = !self.perf.graph;
+        }
         if i.inventory && self.page.is_none() {
             self.inventory_open = !self.inventory_open;
             self.picked = None;
