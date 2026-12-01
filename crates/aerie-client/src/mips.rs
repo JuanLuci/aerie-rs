@@ -124,7 +124,10 @@ pub fn atlas_levels(px: &[u8], dims: (u32, u32)) -> Vec<Vec<u8>> {
                     tile.push([px[at], px[at + 1], px[at + 2], px[at + 3]]);
                 }
             }
-            let cutout = tile.iter().any(|p| p[3] < 255);
+            // Only a tile with pixels the test drops is a cutout; one whose
+            // pixels all pass (water: translucent all over) keeps its alpha,
+            // which blending uses as it is.
+            let cutout = tile.iter().any(|p| p[3] < CUTOFF);
             let want = coverage(&tile, 1.0);
             for l in 1..LEVELS as usize {
                 let edge = edge0 >> (l - 1);
@@ -177,6 +180,15 @@ mod tests {
         let last = &l[LEVELS as usize - 1];
         assert_eq!(&last[..4], &[10, 20, 30, 255]);
         assert_eq!(&last[4..8], &[200, 100, 50, 255]);
+    }
+
+    #[test]
+    fn translucent_tiles_keep_their_alpha() {
+        let (px, dims) = atlas(&[flat([200, 200, 200, 224])]);
+        let l = atlas_levels(&px, dims);
+        for level in &l {
+            assert_eq!(level[3], 224);
+        }
     }
 
     #[test]

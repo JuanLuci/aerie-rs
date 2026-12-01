@@ -2,6 +2,7 @@ struct Globals {
     view_proj: mat4x4<f32>,
     // Atlas columns and rows, fog start and end (blocks).
     atlas: vec4<f32>,
+    // The eye, and seconds (for the fluids' drift).
     cam: vec4<f32>,
     fog_color: vec4<f32>,
 };
@@ -15,6 +16,7 @@ struct VOut {
     @location(0) uv: vec2<f32>,
     @location(1) color: vec3<f32>,
     @location(2) dist: f32,
+    @location(3) alpha: f32,
 };
 
 @vertex
@@ -24,11 +26,31 @@ fn vs_main(
     @location(1) uv: vec2<f32>,
     @location(2) color: vec4<f32>,
 ) -> VOut {
+    return terrain_vertex(pos, uv, color);
+}
+
+fn terrain_vertex(pos: vec3<f32>, uv: vec2<f32>, color: vec4<f32>) -> VOut {
     var o: VOut;
     o.clip = g.view_proj * vec4<f32>(pos, 1.0);
     o.uv = uv / vec2<f32>(g.atlas.x, g.atlas.y);
     o.color = pow(color.rgb, vec3<f32>(2.2));
     o.dist = distance(pos, g.cam.xyz);
+    o.alpha = color.a;
+    return o;
+}
+
+// Fluid faces: `uv` is the tile times FLUID_TILE (mesh/fluid.rs) plus the
+// place on the face in blocks; the fragment wraps it inside the tile.
+const FLUID_TILE: f32 = 64.0;
+
+@vertex
+fn vs_fluid(
+    @location(0) pos: vec3<f32>,
+    @location(1) uv: vec2<f32>,
+    @location(2) color: vec4<f32>,
+) -> VOut {
+    var o = terrain_vertex(pos, vec2<f32>(0.0), color);
+    o.uv = uv;
     return o;
 }
 
@@ -52,6 +74,22 @@ fn fs_cutout(i: VOut) -> @location(0) vec4<f32> {
         discard;
     }
     return shade(i, t);
+}
+
+// Fluids: the texture repeats once a block and drifts slowly; blended
+// with its own alpha times the vertex's.
+@fragment
+fn fs_fluid(i: VOut) -> @location(0) vec4<f32> {
+    let tile = floor(i.uv / FLUID_TILE);
+    let local = i.uv - tile * FLUID_TILE + vec2<f32>(0.11, 0.07) * g.cam.w;
+    // Half a texel inside the tile, as the other faces keep.
+    let inset = 0.5 / 32.0;
+    let f = clamp(fract(local), vec2<f32>(inset), vec2<f32>(1.0 - inset));
+    let size = vec2<f32>(g.atlas.x, g.atlas.y);
+    // The gradient of the unwrapped place: no seam where it wraps.
+    let t = textureSampleGrad(atlas_tex, atlas_samp, (tile + f) / size, dpdx(local) / size, dpdy(local) / size);
+    let c = shade(i, t);
+    return vec4<f32>(c.rgb, t.a * i.alpha);
 }
 
 // The touch controls and the menus: coloured shapes in clip space, each

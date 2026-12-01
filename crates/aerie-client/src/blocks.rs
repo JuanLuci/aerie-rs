@@ -282,6 +282,21 @@ impl Blocks {
         }
     }
 
+    /// Places the textures of the drawn fluids in the atlas (read once:
+    /// the same path keeps its tile); returns whether any was new.
+    pub fn fluid_textures(&mut self, t: &mut crate::fluids::FluidTable) -> bool {
+        let before = self.placed.len();
+        for f in t.kinds.values_mut().filter(|f| f.drawn) {
+            let any = f.paths.iter().flatten().next().cloned();
+            for (face, p) in f.paths.clone().iter().enumerate() {
+                if let Some(p) = p.as_ref().or(any.as_ref()) {
+                    f.tiles[face] = self.tile(p);
+                }
+            }
+        }
+        self.placed.len() != before
+    }
+
     /// Reads what the blocks among `ids` need to be drawn (textures, models)
     /// and have not got yet; returns whether anything changed.
     pub fn load(&mut self, ids: &[u16]) -> bool {

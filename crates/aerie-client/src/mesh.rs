@@ -4,7 +4,8 @@
 //!
 //! Indices come in two runs: the opaque faces (solid cubes, drawn without an
 //! alpha test so the GPU can reject hidden pixels early), then the faces with
-//! transparent parts (cutout cubes and models).
+//! transparent parts (cutout cubes and models), then the fluids' faces
+//! (drawn last, blended; see `fluid`).
 
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -15,7 +16,10 @@ use glam::{Mat3, Quat, Vec3};
 #[cfg(test)]
 use crate::blocks::Blocks;
 use crate::blocks::{BlockInfo, FACES, Kind, ModelLook, Spot, TILE};
+use crate::fluids::{Envs, FluidTable, Fluids};
 use crate::world::{SIZE, VOLUME, World, index};
+
+mod fluid;
 
 #[repr(C)]
 #[derive(Clone, Copy, Pod, Zeroable)]
@@ -31,8 +35,10 @@ pub struct Vertex {
 pub struct Mesh {
     pub vertices: Vec<Vertex>,
     pub indices: Vec<u32>,
-    /// The first `opaque` indices are opaque faces, the rest have cutouts.
+    /// The first `opaque` indices are opaque faces, those up to `fluid`
+    /// have cutouts, the rest are fluid faces.
     pub opaque: u32,
+    pub fluid: u32,
 }
 
 /// A face: where the neighbour is, the corner the quad starts at and the two
@@ -166,7 +172,7 @@ fn random_turn(m: &ModelLook, h: u32) -> Quat {
 /// `None` when nothing in it shows.
 #[cfg(test)]
 pub fn build(world: &World, blocks: &Blocks, key: (i32, i32, i32)) -> Option<Mesh> {
-    Snapshot::take(world, key)?.build(&blocks.info)
+    Snapshot::take(world, key)?.build(&blocks.info, &FluidTable::default())
 }
 
 /// What one neighbouring section holds, as a mesh job needs it.
@@ -188,21 +194,40 @@ pub struct Snapshot {
     rotations: Option<Arc<Vec<u16>>>,
     /// By `(dx + 1) + 3 (dy + 1) + 9 (dz + 1)`; the middle one is unused.
     around: Vec<Side>,
+    /// The fluids of the section and those around, the same order (the
+    /// middle one is the section's own).
+    fluids: Vec<Option<Arc<Fluids>>>,
+    envs: Option<Arc<Envs>>,
+}
+
+/// The ids of a section of air that holds fluids.
+fn air() -> Arc<Vec<u16>> {
+    static AIR: std::sync::OnceLock<Arc<Vec<u16>>> = std::sync::OnceLock::new();
+    AIR.get_or_init(|| Arc::new(vec![0; VOLUME])).clone()
 }
 
 impl Snapshot {
-    /// `None` when the section is not loaded or is air (it has no mesh).
+    /// `None` when the section is not loaded or is air without fluids (it
+    /// has no mesh).
     pub fn take(world: &World, key: (i32, i32, i32)) -> Option<Self> {
         let s = world.sections.get(&key)?;
-        let ids = s.blocks.clone()?;
+        let ids = match (&s.blocks, &s.fluids) {
+            (Some(b), _) => b.clone(),
+            (None, Some(_)) => air(),
+            (None, None) => return None,
+        };
+        let near = |i: i32| {
+            let k = (key.0 + i % 3 - 1, key.1 + i / 3 % 3 - 1, key.2 + i / 9 - 1);
+            world.sections.get(&k)
+        };
         let around = (0..27)
-            .map(|i| {
-                let k = (key.0 + i % 3 - 1, key.1 + i / 3 % 3 - 1, key.2 + i / 9 - 1);
-                match world.sections.get(&k) {
-                    None => Side::Missing,
-                    Some(s) => s.blocks.clone().map_or(Side::Air, Side::Blocks),
-                }
+            .map(|i| match near(i) {
+                None => Side::Missing,
+                Some(s) => s.blocks.clone().map_or(Side::Air, Side::Blocks),
             })
+            .collect();
+        let fluids = (0..27)
+            .map(|i| near(i).and_then(|s| s.fluids.clone()))
             .collect();
         Some(Self {
             key,
@@ -210,6 +235,8 @@ impl Snapshot {
             fillers: s.fillers.clone(),
             rotations: s.rotations.clone(),
             around,
+            fluids,
+            envs: s.envs.clone(),
         })
     }
 
@@ -235,7 +262,7 @@ impl Snapshot {
     }
 
     /// Meshes the section.
-    pub fn build(&self, info: &HashMap<u16, BlockInfo>) -> Option<Mesh> {
+    pub fn build(&self, info: &HashMap<u16, BlockInfo>, fluids: &FluidTable) -> Option<Mesh> {
         debug_assert_eq!(self.ids.len(), VOLUME);
         let mut b = Builder::default();
         let kind = |id: Option<u16>| match id {
@@ -291,6 +318,7 @@ impl Snapshot {
                 }
             }
         }
+        self.fluids(&mut b, fluids, &kind);
         b.finish()
     }
 
@@ -416,6 +444,7 @@ struct Builder {
     vertices: Vec<Vertex>,
     opaque: Vec<u32>,
     cutout: Vec<u32>,
+    fluid: Vec<u32>,
 }
 
 impl Builder {
@@ -453,10 +482,13 @@ impl Builder {
     fn finish(mut self) -> Option<Mesh> {
         let opaque = self.opaque.len() as u32;
         self.opaque.append(&mut self.cutout);
+        let fluid = self.opaque.len() as u32;
+        self.opaque.append(&mut self.fluid);
         (!self.opaque.is_empty()).then_some(Mesh {
             vertices: self.vertices,
             indices: self.opaque,
             opaque,
+            fluid,
         })
     }
 }
@@ -617,7 +649,7 @@ mod tests {
         let s = Snapshot::take(&w, (0, 0, 0)).unwrap();
         // The world may change after the snapshot: the snapshot does not.
         w.set_block(31, 31, 31, 0);
-        let c = s.build(&b.info).unwrap();
+        let c = s.build(&b.info, &FluidTable::default()).unwrap();
         assert_eq!(a.indices, c.indices);
         assert_eq!(
             bytemuck::cast_slice::<_, u8>(&a.vertices),

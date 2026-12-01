@@ -6,6 +6,8 @@ use std::sync::Arc;
 
 use anyhow::{Result, bail};
 
+use crate::fluids::{Envs, Fluids};
+
 pub const SIZE: i32 = 32;
 pub const VOLUME: usize = (SIZE * SIZE * SIZE) as usize;
 
@@ -25,6 +27,10 @@ pub struct Section {
     pub fillers: Option<Arc<Vec<u16>>>,
     /// Per cell: the rotation index (yaw + 4 pitch + 16 roll, quarter turns).
     pub rotations: Option<Arc<Vec<u16>>>,
+    /// The section's fluids (`SetFluids`), `None` when it has none.
+    pub fluids: Option<Arc<Fluids>>,
+    /// The environments of its cells (`SetChunkEnvironments`).
+    pub envs: Option<Arc<Envs>>,
 }
 
 impl Section {
@@ -34,6 +40,8 @@ impl Section {
             blocks,
             fillers: None,
             rotations: None,
+            fluids: None,
+            envs: None,
         }
     }
 
@@ -58,6 +66,8 @@ impl Section {
             blocks: Some(Arc::new(blocks)),
             fillers,
             rotations,
+            fluids: None,
+            envs: None,
         })
     }
 }
@@ -73,7 +83,7 @@ pub fn filler_offset(f: u16) -> [i32; 3] {
 }
 
 /// One paletted array (spec 08, "`data`: three paletted arrays").
-fn unpalette(data: &[u8], p: &mut usize) -> Result<Vec<u16>> {
+pub fn unpalette(data: &[u8], p: &mut usize) -> Result<Vec<u16>> {
     let take = |p: &mut usize, n: usize| -> Result<&[u8]> {
         let Some(s) = data.get(*p..*p + n) else {
             bail!("section data ends early");
@@ -164,6 +174,55 @@ impl World {
             if v != 0 || arr.is_some() {
                 Arc::make_mut(arr.get_or_insert_with(|| Arc::new(vec![0; VOLUME])))[i] = v;
             }
+        }
+        Some((sx, sy, sz))
+    }
+
+    /// The fluid at a world position and its level, `None` where nothing
+    /// is loaded.
+    pub fn fluid(&self, x: i32, y: i32, z: i32) -> Option<(u16, u8)> {
+        let ((sx, lx), (sy, ly), (sz, lz)) = (split(x), split(y), split(z));
+        let s = self.sections.get(&(sx, sy, sz))?;
+        Some(
+            s.fluids
+                .as_ref()
+                .map_or((0, 0), |f| f.at(index(lx, ly, lz))),
+        )
+    }
+
+    /// The environment at a world position (0 where none is known).
+    pub fn env(&self, x: i32, y: i32, z: i32) -> u16 {
+        let ((sx, lx), (sy, ly), (sz, lz)) = (split(x), split(y), split(z));
+        self.sections
+            .get(&(sx, sy, sz))
+            .and_then(|s| s.envs.as_ref())
+            .map_or(0, |e| e.at(lx, ly, lz))
+    }
+
+    /// Puts a fluid in a cell; returns its section.
+    pub fn set_fluid(
+        &mut self,
+        x: i32,
+        y: i32,
+        z: i32,
+        id: u16,
+        level: u8,
+    ) -> Option<(i32, i32, i32)> {
+        let ((sx, lx), (sy, ly), (sz, lz)) = (split(x), split(y), split(z));
+        let s = self.sections.get_mut(&(sx, sy, sz))?;
+        let i = index(lx, ly, lz);
+        if s.fluids.is_none() && id == 0 {
+            return Some((sx, sy, sz));
+        }
+        let f = Arc::make_mut(s.fluids.get_or_insert_with(|| {
+            Arc::new(Fluids {
+                ids: vec![0; VOLUME],
+                levels: None,
+            })
+        }));
+        f.set(i, id, level);
+        if f.is_empty() {
+            s.fluids = None;
         }
         Some((sx, sy, sz))
     }

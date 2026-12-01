@@ -37,6 +37,20 @@ pub enum Event {
     SetBlock(proto::ServerSetBlock),
     /// Blocks of one section changed.
     SetBlocks(proto::ServerSetBlocks),
+    /// The fluid types (`UpdateFluids`).
+    FluidTypes(proto::UpdateFluids),
+    /// The fluids' effects (`UpdateFluidFX`): the fog inside them.
+    FluidEffects(proto::UpdateFluidFX),
+    /// The environment types (`UpdateEnvironments`): their water tints.
+    EnvTypes(proto::UpdateEnvironments),
+    /// One section's fluids.
+    Fluids(proto::SetFluids),
+    /// One section's environments.
+    SectionEnvs(proto::SetChunkEnvironments),
+    /// One fluid cell changed.
+    SetFluid(proto::ServerSetFluid),
+    /// Fluid cells of one section changed.
+    SetFluids(proto::ServerSetFluids),
     /// The server put the player somewhere (the spawn, a correction): where
     /// the feet are, and the look (yaw, pitch) when it set one.
     Teleport([f64; 3], Option<(f32, f32)>),
@@ -412,9 +426,31 @@ async fn session(
     }
 }
 
-/// The chunk packets (they come on the Chunks stream).
+/// The chunk packets (they come on the Chunks stream) and the registries
+/// the world is drawn with.
 fn chunk_event(id: u32, payload: &[u8]) -> Option<Event> {
     match id {
+        61 => proto::UpdateEnvironments::decode(payload, 0)
+            .ok()
+            .map(|(c, _)| Event::EnvTypes(c)),
+        63 => proto::UpdateFluidFX::decode(payload, 0)
+            .ok()
+            .map(|(c, _)| Event::FluidEffects(c)),
+        83 => proto::UpdateFluids::decode(payload, 0)
+            .ok()
+            .map(|(c, _)| Event::FluidTypes(c)),
+        134 => proto::SetChunkEnvironments::decode(payload, 0)
+            .ok()
+            .map(|(c, _)| Event::SectionEnvs(c)),
+        136 => proto::SetFluids::decode(payload, 0)
+            .ok()
+            .map(|(c, _)| Event::Fluids(c)),
+        142 => proto::ServerSetFluid::decode(payload, 0)
+            .ok()
+            .map(|(c, _)| Event::SetFluid(c)),
+        143 => proto::ServerSetFluids::decode(payload, 0)
+            .ok()
+            .map(|(c, _)| Event::SetFluids(c)),
         131 => proto::SetChunk::decode(payload, 0)
             .ok()
             .map(|(c, _)| Event::Chunk(c)),
