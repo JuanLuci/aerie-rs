@@ -83,7 +83,10 @@ The options (world folder, seed, view radius, game mode, worldgen threads,
 memory limits) are listed at the top of
 [`crates/aerie-server/src/main.rs`](crates/aerie-server/src/main.rs). Hosting Aerie servers for money
 is allowed: see [License](#license). Running a server is also subject to the
-game's own rules for servers.
+game's own rules for servers: the
+[server operator policies](https://hytale.com/server-policies) and the
+[EULA](https://hytale.com/eula) (what may be sold, no gambling, disclosed
+prices and odds).
 
 ## Build from source
 
