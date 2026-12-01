@@ -1210,6 +1210,12 @@ pub trait Host {
     fn place_mode(&self) -> usize {
         0
     }
+    /// A client running its own chain (`act_as_client`): where it places a
+    /// block, as it reports it: the cell, its rotation, the block id and
+    /// the face of the block it was placed against. `None`: it places none.
+    fn client_placement(&self) -> Option<(Pos, p::BlockRotation, i32, p::BlockFace)> {
+        None
+    }
     /// The block id of a cell, `None` when its section is not loaded.
     fn block(&self, pos: Pos) -> Option<i32>;
     /// A cell's block id and rotation, for a step's state.
@@ -3320,7 +3326,19 @@ impl Manager {
                 per_tick,
                 per_gesture,
             } => {
-                let Some(c) = client else { return };
+                let Some(c) = client else {
+                    // A client's click places one block: one fork, done.
+                    if self.act_as_client && first {
+                        Self::fork(chain, e, chain.ty, chain.ctx.clone(), *fork, true, None);
+                        chain.entries[e].forked = 1;
+                        let mut s = chain.entries[e].server.lock().unwrap();
+                        s.fork_counts = Some(vec![(chain.ty, 1)]);
+                        s.state = St::FINISHED;
+                        drop(s);
+                        tail(chain);
+                    }
+                    return;
+                };
                 if first {
                     chain.entries[e].forked = 0;
                 }
@@ -3354,7 +3372,26 @@ impl Manager {
                 quick_retype,
                 no_physics,
             } => {
-                let Some(c) = client else { return };
+                let Some(c) = client else {
+                    // A client's own placement, as it reports it.
+                    if self.act_as_client && first {
+                        match host.client_placement() {
+                            Some((at, rot, id, face)) => {
+                                let mut s = chain.entries[e].server.lock().unwrap();
+                                s.block_position = Some(p::BlockPosition {
+                                    x: at.0,
+                                    y: at.1,
+                                    z: at.2,
+                                });
+                                s.block_rotation = Some(rot);
+                                s.placed_block_id = id;
+                                s.block_face = face;
+                            }
+                            None => set(chain, St::FAILED),
+                        }
+                    }
+                    return;
+                };
                 if !first {
                     return set(chain, c.state);
                 }
@@ -3750,12 +3787,16 @@ impl Manager {
     ) {
         let fail = |chain: &Chain| chain.entries[e].server.lock().unwrap().state = St::FAILED;
         if x.use_latest {
-            let Some(b) = client.as_ref().and_then(|c| c.block_position.as_ref()) else {
-                return fail(chain);
-            };
-            let raw = (b.x, b.y, b.z);
-            chain.ctx.target_block = Some(host.base_of(raw));
-            chain.ctx.target_raw = Some(raw);
+            match client.as_ref().and_then(|c| c.block_position.as_ref()) {
+                Some(b) => {
+                    let raw = (b.x, b.y, b.z);
+                    chain.ctx.target_block = Some(host.base_of(raw));
+                    chain.ctx.target_raw = Some(raw);
+                }
+                // Run as a client: the latest target is the one it started on.
+                None if self.act_as_client => {}
+                None => return fail(chain),
+            }
         }
         let Some(target) = chain.ctx.target_block else {
             return fail(chain);

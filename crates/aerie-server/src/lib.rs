@@ -7,7 +7,8 @@ mod astar;
 mod block_spawners;
 mod brain;
 mod cache;
-mod chains;
+/// The interaction chain runner; the client runs its own chains with it.
+pub mod chains;
 mod changes;
 mod chunk;
 mod collision;
