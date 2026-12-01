@@ -47,7 +47,9 @@ pub const USAGE: &str = "aerie-client [--server HOST:PORT] [--assets Assets.zip]
   --server      join this server at once; without it the menus ask for sign-in, download and server
   --data        the folder for the account, Assets.zip and the last server (a private folder by default)
   --screen      with --screenshot: draw a menu screen (signin, download, retrying, unpacking, server, keys, failed;
-                download-popup, unpacking-popup, server-popup: with the Bedrock buttons question)
+                server-empty, server-error, local, hosting, keyboard: the home's states;
+                download-popup, unpacking-popup, server-popup: with the Bedrock buttons question;
+                any of these with -dark: in the dark look)
                 or the touch controls (touch, touch-held, touch-dpad, touch-popup, touch-settings; --dp N: density)
   --fps         the frame rate to ask of the system (a display hint and the performance hint's target); 0 or none: no preference
   --at          where the camera starts (yaw and pitch in radians; yaw 0 looks toward -Z)

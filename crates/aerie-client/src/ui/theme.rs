@@ -56,6 +56,113 @@ pub const DARK: Palette = Palette {
     warn: 0xf0b84f,
 };
 
+/// The colours of a backdrop scene: sky, sun, three ranges of mountains,
+/// the rock the player stands on.
+pub struct Scene {
+    pub sky1: u32,
+    pub sky2: u32,
+    pub sky3: u32,
+    pub sun: u32,
+    pub far: u32,
+    pub mid: u32,
+    pub near: u32,
+    pub rock: u32,
+    pub rock_top: u32,
+    pub ground: u32,
+    /// How much the stars show, 0 to 1.
+    pub stars: f32,
+    /// Text drawn straight on the sky.
+    pub on_scene: u32,
+}
+
+/// The launcher's look (the Aerie launcher design): ink and glass over a
+/// mountain scene, light (dawn) or dark (night).
+pub struct Launcher {
+    pub ink: u32,
+    pub ink2: u32,
+    pub muted: u32,
+    /// The frosted panels over the scene and their edge.
+    pub glass: (u32, f32),
+    pub line: (u32, f32),
+    /// Opaque panels (dialogs, the code) and tracks.
+    pub panel: u32,
+    pub track: u32,
+    pub rule: u32,
+    pub accent: u32,
+    pub accent_ink: u32,
+    pub amber: u32,
+    pub amber_deep: u32,
+    /// What the avatar's letter is drawn in.
+    pub amber_ink: u32,
+    pub danger: u32,
+    pub warn: u32,
+    pub scene: Scene,
+}
+
+pub const LIGHT: Launcher = Launcher {
+    ink: 0x16324f,
+    ink2: 0x3a5670,
+    muted: 0x5e7891,
+    glass: (0xf6fafd, 0.74),
+    line: (0xffffff, 0.92),
+    panel: 0xf6fafd,
+    track: 0xe3edf6,
+    rule: 0xd3e2ef,
+    accent: 0x2f6fa3,
+    accent_ink: 0xffffff,
+    amber: 0xf2a65a,
+    amber_deep: 0xd98a3f,
+    amber_ink: 0x3a1e05,
+    danger: 0xb3412f,
+    warn: 0x7a4210,
+    scene: Scene {
+        sky1: 0xbbd6ee,
+        sky2: 0xe4eef7,
+        sky3: 0xf9dcbd,
+        sun: 0xfce6cf,
+        far: 0xa3c0da,
+        mid: 0x6593bb,
+        near: 0x2f6390,
+        rock: 0x24507a,
+        rock_top: 0x3b76a8,
+        ground: 0x1a3a58,
+        stars: 0.0,
+        on_scene: 0x16324f,
+    },
+};
+
+pub const NIGHT: Launcher = Launcher {
+    ink: 0xe6f0f9,
+    ink2: 0xa9bfd3,
+    muted: 0x8ba3ba,
+    glass: (0x0c1826, 0.62),
+    line: (0x96bee1, 0.2),
+    panel: 0x152739,
+    track: 0x1c3147,
+    rule: 0x253b52,
+    accent: 0x6fa8d8,
+    accent_ink: 0x0b1626,
+    amber: 0xf2a65a,
+    amber_deep: 0xd98a3f,
+    amber_ink: 0x3a1e05,
+    danger: 0xf07a68,
+    warn: 0xf7c18c,
+    scene: Scene {
+        sky1: 0x0a1424,
+        sky2: 0x1a2f4d,
+        sky3: 0x4b3f5a,
+        sun: 0x7c5b70,
+        far: 0x2a4566,
+        mid: 0x1e3755,
+        near: 0x142841,
+        rock: 0x10233a,
+        rock_top: 0x1e3b5c,
+        ground: 0x0a1828,
+        stars: 0.9,
+        on_scene: 0xe6f0f9,
+    },
+};
+
 /// Text sizes, dp.
 pub mod size {
     pub const CAPTION: f32 = 14.0;
@@ -83,7 +190,6 @@ pub mod radius {
 /// Control heights, dp. At least 48 where a finger lands.
 pub mod control {
     pub const BUTTON: f32 = 48.0;
-    pub const FIELD: f32 = 52.0;
     pub const BAR: f32 = 10.0;
 }
 

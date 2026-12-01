@@ -1,14 +1,19 @@
-//! The screens before the game: sign in, download, choose a server, and the
-//! failure screen, laid out with the UI toolkit (`ui/`).
+//! The screens before the game, laid out with the UI toolkit (`ui/`) after
+//! the Aerie launcher design: the first-run steps (sign in, download, the
+//! failure screen) as one card over the mountain scene, then the home
+//! (`home.rs`) where the person picks where to play and joins.
 
-use std::time::{Duration, Instant};
+mod home;
+
+use std::time::{Duration, Instant, SystemTime};
 
 use crate::gfx::UiVertex;
 use crate::platform;
 use crate::setup::Setup;
 use crate::touch::popup;
-use crate::ui::theme::{Color, control, radius, size, space};
-use crate::ui::{Face, Look, Rect, Style, Ui};
+use crate::ui::art::{self, Shape};
+use crate::ui::theme::{Color, LIGHT, Launcher, NIGHT, control, radius, rgba, size, space};
+use crate::ui::{Face, Look, Rect, Style, Ui, launcher_colors};
 
 /// The port of an address typed without one.
 pub const DEFAULT_PORT: u16 = 5540;
@@ -40,11 +45,22 @@ pub enum Action {
     BedrockButtons(bool),
 }
 
+/// Where Join on the home goes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Dest {
+    /// The server whose address is typed on the card.
+    Server,
+    /// A world hosted on this device.
+    Local,
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Hit {
     Field,
     Join,
     Host,
+    /// A destination picked on the home.
+    Pick(Dest),
     Retry,
     OpenLink,
     CopyCode,
@@ -71,7 +87,8 @@ pub struct Menu {
     note: Option<(String, Instant)>,
     /// Show the "Copy code" button.
     pub can_copy: bool,
-    user: Option<String>,
+    /// The account's player name, once known.
+    pub user: Option<String>,
     done: u64,
     total: Option<u64>,
     /// When the first byte of this run arrived, and how many bytes it held already.
@@ -97,6 +114,12 @@ pub struct Menu {
     pub ask_buttons: bool,
     /// The world hosted on this device is starting: what it is doing.
     pub hosting: Option<String>,
+    /// Where Join goes on the home.
+    pub dest: Dest,
+    /// The server joined last and when (from the app's folder).
+    pub last: Option<(String, SystemTime)>,
+    /// The dark look (the system asks for it).
+    pub dark: bool,
     hits: Vec<(Rect, Hit)>,
     opened: Instant,
 }
@@ -125,6 +148,9 @@ impl Menu {
             notice: None,
             ask_buttons: false,
             hosting: None,
+            dest: Dest::Server,
+            last: None,
+            dark: false,
             hits: Vec::new(),
             opened: Instant::now(),
         }
@@ -183,7 +209,10 @@ impl Menu {
             self.notice.take(),
             self.ask_buttons,
         );
+        let (last, dark) = (self.last.take(), self.dark);
         *self = Self::new(Screen::SignIn);
+        self.last = last;
+        self.dark = dark;
         self.ask_buttons = ask;
         self.cursor = address.chars().count();
         self.address = address;
@@ -199,6 +228,7 @@ impl Menu {
             self.address.insert(self.cursor, c.to_ascii_lowercase());
             self.cursor += 1;
             self.error = None;
+            self.dest = Dest::Server;
         }
     }
 
@@ -234,6 +264,7 @@ impl Menu {
         let changed = kept != text || at != cursor;
         if kept != self.address {
             self.error = None;
+            self.dest = Dest::Server;
         }
         self.address = kept;
         self.cursor = at;
@@ -250,11 +281,12 @@ impl Menu {
         if self.asking() {
             return None;
         }
-        match self.screen {
-            Screen::Server if !self.address.trim().is_empty() => {
+        match (self.screen, self.dest) {
+            (Screen::Server, Dest::Server) if !self.address.trim().is_empty() => {
                 Some(Action::Join(self.address.trim().to_owned()))
             }
-            Screen::Failed => Some(Action::Retry),
+            (Screen::Server, Dest::Local) if self.hosting.is_none() => Some(Action::Host),
+            (Screen::Failed, _) => Some(Action::Retry),
             _ => None,
         }
     }
@@ -273,7 +305,14 @@ impl Menu {
                 Some(Action::BedrockButtons(false))
             }
             Hit::Ask(_) => None,
-            Hit::Field => Some(Action::EditAddress),
+            Hit::Field => {
+                self.dest = Dest::Server;
+                Some(Action::EditAddress)
+            }
+            Hit::Pick(d) => {
+                self.dest = d;
+                None
+            }
             Hit::Join => self.enter(),
             Hit::Host if self.hosting.is_none() => Some(Action::Host),
             Hit::Host => None,
@@ -300,39 +339,31 @@ impl Menu {
         self.note = Some((text.into(), Instant::now() + Duration::from_secs(4)));
     }
 
+    /// The look in use.
+    fn look(&self) -> &'static Launcher {
+        if self.dark { &NIGHT } else { &LIGHT }
+    }
+
     /// Lays out and draws the screen for a window of `size` pixels, and
     /// remembers what a tap lands on.
     pub fn draw(&mut self, size: (f32, f32)) -> Vec<UiVertex> {
+        let t = self.look();
         let mut ui: Ui<Hit> = Ui::new(size, false);
-        ui.backdrop();
-        // The content stays in the safe area (clear of the cutout, the bars and the keyboard).
+        ui.set_colors(launcher_colors(t));
+        // The scene fills the window; the content stays in the safe area
+        // (clear of the cutout, the bars and the keyboard).
         ui.set_insets(self.insets);
-        let safe = ui.safe();
-        let (x0, cw) = ui.column();
-        let cx = x0 + cw / 2.0;
-        let mut y = safe.y + space::XL;
-        // A short screen (a phone with the keyboard up) gets a smaller name.
-        let name = if safe.h < 400.0 {
-            size::HEADING
+        let shape = shape_for(ui.size_dp());
+        let m = home::Metrics::for_screen(&ui, shape);
+        if self.screen == Screen::Server {
+            self.home(&mut ui, t, shape, &m);
         } else {
-            size::DISPLAY
-        };
-        let st = Style::new(Face::SemiBold, name, ui.c.ink);
-        ui.text_centered(cx, y, st, "Aerie");
-        y += ui.line_h(st) + space::M;
-        match self.screen {
-            Screen::SignIn => self.sign_in(&mut ui, y),
-            Screen::Download => self.download(&mut ui, y),
-            Screen::Server => self.server(&mut ui, y),
-            Screen::Failed => self.failed(&mut ui, y),
+            // One card at a time over the scene, the rock left empty.
+            art::scene(&mut ui, t, shape, false);
+            self.steps(&mut ui, t, size, &m);
         }
         if let Some(n) = self.notice.clone() {
-            let st = Style::new(Face::Regular, size::CAPTION, ui.c.warn);
-            let lines = ui.wrap(st, cw, &n);
-            let at = safe.y + safe.h - space::L - lines.len() as f32 * ui.line_h(st);
-            for (i, l) in lines.iter().enumerate() {
-                ui.text_centered(cx, at + i as f32 * ui.line_h(st), st, l);
-            }
+            home::news(&mut ui, t, &m, &n);
         }
         if self.asking() {
             popup::ask(&mut ui, Hit::Ask);
@@ -340,6 +371,38 @@ impl Menu {
         let (verts, hits) = ui.finish();
         self.hits = hits;
         verts
+    }
+
+    /// A first-run step: its content on a card in the middle, the mark in
+    /// the corner when there is room for it.
+    fn steps(&mut self, ui: &mut Ui<Hit>, t: &Launcher, size: (f32, f32), m: &home::Metrics) {
+        // Measured first, so the card can be centred.
+        let mut dry: Ui<Hit> = Ui::new(size, true);
+        dry.set_insets(self.insets);
+        let h = self.step(&mut dry, 0.0);
+        let safe = ui.safe();
+        let (x0, cw) = ui.column();
+        let pad = space::XL;
+        let top = safe.y + ((safe.h - h - 2.0 * pad) / 2.0).max(0.0) + pad;
+        let card = Rect::new(x0 - pad, top - pad, cw + 2.0 * pad, h + 2.0 * pad);
+        let (glass, a) = t.glass;
+        ui.rounded(card, m.radius, rgba(glass, (a + 0.14).min(1.0)));
+        ui.border(card, m.radius, 1.0, rgba(t.line.0, t.line.1));
+        let brand = home::brand_rect(ui, m, safe.x + m.gutter);
+        if brand.y + brand.h + space::S < card.y || brand.x + brand.w + space::S < card.x {
+            home::brand(ui, t, m, brand);
+        }
+        self.step(ui, top);
+    }
+
+    /// The content of a first-run step from `y`; the y below it.
+    fn step(&mut self, ui: &mut Ui<Hit>, y: f32) -> f32 {
+        match self.screen {
+            Screen::SignIn => self.sign_in(ui, y),
+            Screen::Download => self.download(ui, y),
+            Screen::Failed => self.failed(ui, y),
+            Screen::Server => y,
+        }
     }
 
     /// A heading, wrapped to the column; the y below it.
@@ -355,7 +418,7 @@ impl Menu {
         ui.paragraph(x0 + cw / 2.0, y, cw, st, text)
     }
 
-    fn sign_in(&mut self, ui: &mut Ui<Hit>, mut y: f32) {
+    fn sign_in(&mut self, ui: &mut Ui<Hit>, mut y: f32) -> f32 {
         let (x0, cw) = ui.column();
         let cx = x0 + cw / 2.0;
         y = Self::heading(ui, y, "Sign in with your Hytale account");
@@ -378,8 +441,7 @@ impl Menu {
             } else {
                 ui.c.ink_soft
             };
-            Self::lines(ui, y, t, size::BODY, color);
-            return;
+            return Self::lines(ui, y, t, size::BODY, color);
         };
         y = Self::lines(
             ui,
@@ -459,10 +521,10 @@ impl Menu {
             &format!("The code works for {minutes} minutes."),
             size::CAPTION,
             ui.c.muted,
-        );
+        )
     }
 
-    fn download(&mut self, ui: &mut Ui<Hit>, mut y: f32) {
+    fn download(&mut self, ui: &mut Ui<Hit>, mut y: f32) -> f32 {
         let (x0, cw) = ui.column();
         if let Some(name) = &self.user {
             y = Self::lines(
@@ -481,7 +543,7 @@ impl Menu {
         };
         y = Self::heading(ui, y, title);
         if self.unpacking {
-            return;
+            return y;
         }
         let w = cw.min(480.0);
         let frac = match self.total {
@@ -520,73 +582,10 @@ impl Menu {
             "This happens once. If it stops, open the app again: it continues where it left off.",
             size::CAPTION,
             ui.c.muted,
-        );
+        )
     }
 
-    fn server(&mut self, ui: &mut Ui<Hit>, mut y: f32) {
-        let (x0, cw) = ui.column();
-        y = Self::heading(ui, y, "Choose a server");
-        // The field and the Join button side by side.
-        let join_w = 96.0;
-        let field_w = cw - join_w - space::S;
-        let blink = (self.opened.elapsed().as_millis() / 500) % 2 == 0;
-        let field = Rect::new(x0, y, field_w, control::FIELD);
-        let cursor = self.cursor.min(self.address.len());
-        ui.field(
-            field,
-            &self.address,
-            "host:port",
-            cursor,
-            (self.editing || !self.touch) && blink,
-        );
-        ui.hit(field, Hit::Field);
-        let ready = !self.address.trim().is_empty();
-        ui.button(
-            Rect::new(x0 + field_w + space::S, y, join_w, control::FIELD),
-            "Join",
-            if ready { Look::Primary } else { Look::Dim },
-            size::LABEL,
-            Hit::Join,
-        );
-        y += control::FIELD + space::M;
-        if let Some(e) = self.error.clone() {
-            y = Self::lines(ui, y, &e, size::BODY, ui.c.danger);
-        } else {
-            let how = if self.touch {
-                "Tap the field to type the address."
-            } else {
-                "Type the address and press Enter."
-            };
-            y = Self::lines(
-                ui,
-                y,
-                &format!("{how} Without a port, {DEFAULT_PORT} is used."),
-                size::CAPTION,
-                ui.c.muted,
-            );
-        }
-        // Or a world on this device, that others on the network can join.
-        y += space::XL;
-        let starting = self.hosting.is_some();
-        ui.button(
-            Rect::new(x0, y, cw, control::BUTTON),
-            if starting {
-                "Starting the world..."
-            } else {
-                "Play on this device"
-            },
-            if starting { Look::Dim } else { Look::Primary },
-            size::LABEL,
-            Hit::Host,
-        );
-        y += control::BUTTON + space::M;
-        let line = self.hosting.clone().unwrap_or_else(|| {
-            format!("Hosts a world here; others on the same network join it at this device's address (port {DEFAULT_PORT}).")
-        });
-        Self::lines(ui, y, &line, size::CAPTION, ui.c.muted);
-    }
-
-    fn failed(&mut self, ui: &mut Ui<Hit>, mut y: f32) {
+    fn failed(&mut self, ui: &mut Ui<Hit>, mut y: f32) -> f32 {
         let (x0, cw) = ui.column();
         let cx = x0 + cw / 2.0;
         y = Self::heading(ui, y, "Something went wrong");
@@ -600,6 +599,32 @@ impl Menu {
             size::LABEL,
             Hit::Retry,
         );
+        y + space::XL + control::BUTTON
+    }
+}
+
+/// Which drawing of the home a screen of `size` dp gets: the phone's for a
+/// screen held sideways (wider than about 1.85 to 1) or upright, the
+/// desktop's for a window.
+fn shape_for(size: (f32, f32)) -> Shape {
+    let (w, h) = size;
+    if w >= h && w / h < 1.85 {
+        Shape::Desk
+    } else {
+        Shape::Phone
+    }
+}
+
+/// How long ago `when` was, in a few words.
+fn ago(when: SystemTime, now: SystemTime) -> String {
+    let s = now.duration_since(when).map_or(0, |d| d.as_secs());
+    match s {
+        0..60 => "just now".into(),
+        60..3600 => format!("{} min ago", s / 60),
+        3600..86_400 => format!("{} h ago", s / 3600),
+        86_400..172_800 => "yesterday".into(),
+        172_800..1_209_600 => format!("{} days ago", s / 86_400),
+        _ => format!("{} weeks ago", s / 604_800),
     }
 }
 

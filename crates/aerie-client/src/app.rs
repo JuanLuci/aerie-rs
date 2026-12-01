@@ -23,7 +23,7 @@ use crate::config::{Config, default_data_dir};
 use crate::device;
 use crate::gfx::{Gfx, Renderer, render_to_pixels};
 use crate::input::{Controls, TOUCH_FILE};
-use crate::menu::{Action, Menu, Screen, with_port};
+use crate::menu::{Action, Dest, Menu, Screen, with_port};
 use crate::mesh::{Mesh, Snapshot};
 use crate::meshjobs::MeshJobs;
 use crate::net::{self, Event, Pose};
@@ -365,10 +365,19 @@ fn data_dir(cfg: &Config) -> PathBuf {
     cfg.data.clone().unwrap_or_else(default_data_dir)
 }
 
-/// A menu screen with sample text, for `--screenshot --screen NAME`.
-fn demo_menu(name: &str) -> Result<Menu> {
+/// A menu screen with sample text, for `--screenshot --screen NAME` on a
+/// screen of `size` pixels.
+fn demo_menu(name: &str, size: (f32, f32)) -> Result<Menu> {
     let mut m = Menu::new(Screen::SignIn);
     m.touch = false;
+    // `-dark`: the same screen in the dark look.
+    let name = match name.strip_suffix("-dark") {
+        Some(base) => {
+            m.dark = true;
+            base
+        }
+        None => name,
+    };
     let code = |m: &mut Menu| {
         m.apply(Setup::Code {
             code: "ABCD-1234".into(),
@@ -401,11 +410,39 @@ fn demo_menu(name: &str) -> Result<Menu> {
                 m.apply(Setup::Unpacking);
             }
         }
-        "server" | "keys" | "server-popup" => {
+        "server" | "keys" | "server-popup" | "server-empty" | "server-error" | "local"
+        | "hosting" | "keyboard" => {
             m.apply(Setup::Ready);
-            m.address = "play.example.org:5540".into();
+            m.user = Some("Player".into());
+            if name != "server-empty" {
+                m.address = "play.example.org:5540".into();
+                m.last = Some((
+                    m.address.clone(),
+                    std::time::SystemTime::now() - Duration::from_secs(2 * 3600 + 60),
+                ));
+            }
             m.cursor = m.address.len();
-            m.touch = name == "keys";
+            m.touch = matches!(name, "keys" | "keyboard");
+            match name {
+                "server-error" => {
+                    m.error = Some(
+                        "Disconnected: the server closed the connection (timed out)".into(),
+                    )
+                }
+                "local" => m.dest = Dest::Local,
+                "hosting" => {
+                    m.dest = Dest::Local;
+                    m.hosting = Some(
+                        "Getting the world ready. The first time takes a minute or two.".into(),
+                    );
+                }
+                "keyboard" => {
+                    // The system keyboard up over the lower part.
+                    m.editing = true;
+                    m.insets = [0.0, 0.0, 0.0, size.1 * 0.55];
+                }
+                _ => {}
+            }
         }
         "failed" => m.apply(Setup::Failed(
             "http: error sending request for url (https://account-data.example.invalid/): connection refused".into(),
@@ -486,7 +523,7 @@ pub fn screenshot(cfg: &Config) -> Result<()> {
         return Ok(());
     }
     if let Some(name) = &cfg.screen {
-        let mut menu = demo_menu(name)?;
+        let mut menu = demo_menu(name, (shot.size.0 as f32, shot.size.1 as f32))?;
         let g = Gfx::headless()?;
         let mut r = Renderer::new(&g.device, wgpu::TextureFormat::Rgba8UnormSrgb);
         let ui = menu.draw((shot.size.0 as f32, shot.size.1 as f32));
@@ -590,6 +627,12 @@ pub fn run_window(cfg: Config, event_loop: EventLoop<()>) -> Result<()> {
         .map(|t| t.trim().to_owned())
         .unwrap_or_default();
     menu.cursor = menu.address.len();
+    menu.last = std::fs::metadata(data.join(SERVER_FILE))
+        .and_then(|m| m.modified())
+        .ok()
+        .filter(|_| !menu.address.is_empty())
+        .map(|when| (menu.address.clone(), when));
+    menu.user = saved_user(&data);
     let failures = platform::startup_failures();
     if failures > 0 {
         log::warn!("the last {failures} start(s) were cut short before the first frame");
@@ -635,6 +678,13 @@ pub fn run_window(cfg: Config, event_loop: EventLoop<()>) -> Result<()> {
 
 /// The last server joined, in the app's folder.
 const SERVER_FILE: &str = "server.txt";
+
+/// The player name of the account saved in the app's folder, if any.
+fn saved_user(data: &Path) -> Option<String> {
+    let text = std::fs::read(setup::account_file(data)).ok()?;
+    let v: serde_json::Value = serde_json::from_slice(&text).ok()?;
+    v["profile"]["username"].as_str().map(str::to_owned)
+}
 
 struct App {
     cfg: Config,
@@ -749,6 +799,7 @@ impl App {
                     if let Err(e) = std::fs::write(self.data.join(SERVER_FILE), &address) {
                         log::warn!("could not remember the server: {e}");
                     }
+                    self.menu.last = Some((address, std::time::SystemTime::now()));
                 }
             }
             Action::Host => {
@@ -1068,6 +1119,7 @@ impl ApplicationHandler for App {
             event_loop.exit();
             return;
         }
+        self.menu.dark = window.theme() == Some(winit::window::Theme::Dark);
         window.request_redraw();
         self.window = Some(window);
     }
@@ -1084,6 +1136,9 @@ impl ApplicationHandler for App {
     fn window_event(&mut self, event_loop: &ActiveEventLoop, _: WindowId, event: WindowEvent) {
         match event {
             WindowEvent::CloseRequested => event_loop.exit(),
+            WindowEvent::ThemeChanged(theme) => {
+                self.menu.dark = theme == winit::window::Theme::Dark;
+            }
             WindowEvent::Resized(size) => {
                 if let Some(g) = self.gfx.as_mut() {
                     g.resize(size);
