@@ -115,6 +115,33 @@ pub struct Type {
     pub reset_max: bool,
     pub ignore_invulnerability: bool,
     pub regen: Vec<Regen>,
+    /// Interactions run when it reaches its minimum and its maximum: for
+    /// each, whether crossing zero counts instead.
+    pub value_effects: [Option<bool>; 2],
+}
+
+impl Type {
+    /// Whether a change from `before` to `now` reaches the minimum and
+    /// the maximum, for their interactions: crossing zero when the effect
+    /// triggers at zero and the bound is past it, else arriving at the
+    /// bound.
+    pub fn reached(&self, before: f32, now: f32) -> [bool; 2] {
+        let min = self.value_effects[0].is_some_and(|zero| {
+            if zero && self.min < 0.0 {
+                before > 0.0 && now < 0.0
+            } else {
+                before != self.min && now == self.min
+            }
+        });
+        let max = self.value_effects[1].is_some_and(|zero| {
+            if zero && self.max > 0.0 {
+                before < 0.0 && now >= 0.0
+            } else {
+                before != self.max && now == self.max
+            }
+        });
+        [min, max]
+    }
 }
 
 /// The stat types, by index.
@@ -199,8 +226,18 @@ impl Types {
                             reset_max: reset == "1",
                             ignore_invulnerability: ignore == "1",
                             regen: Vec::new(),
+                            value_effects: [None; 2],
                         };
                         t.by_key.insert(key.to_owned(), i);
+                    }
+                }
+                Some("V") => {
+                    let v: Vec<&str> = l.split_whitespace().collect();
+                    if let [_, i, side, zero] = v[..]
+                        && let Some(ty) = i.parse::<usize>().ok().and_then(|i| t.types.get_mut(i))
+                    {
+                        let at = usize::from(side == "max");
+                        ty.value_effects[at] = Some(zero == "1");
                     }
                 }
                 Some("D") => {
@@ -833,6 +870,31 @@ impl StatMap {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_stat_reaches_its_bounds_for_their_interactions() {
+        let t = Types::parse(
+            "S 0 Unknown 0 0 0 0 0 0\n\
+             S 1 Stamina 10 -4 10 0 0 0\n\
+             V 1 min 1\n\
+             V 1 max 0\n\
+             S 2 Oxygen 100 0 100 0 0 0\n\
+             V 2 min 0\n",
+        );
+        let stamina = &t.types[1];
+        assert_eq!(stamina.value_effects, [Some(true), Some(false)]);
+        // Triggering at zero with a negative minimum: crossing below zero.
+        assert_eq!(stamina.reached(1.0, -0.5), [true, false]);
+        assert_eq!(stamina.reached(0.0, -0.5), [false, false]);
+        assert_eq!(stamina.reached(-1.0, -4.0), [false, false]);
+        // The maximum: arriving at it.
+        assert_eq!(stamina.reached(9.5, 10.0), [false, true]);
+        assert_eq!(stamina.reached(10.0, 10.0), [false, false]);
+        let oxygen = &t.types[2];
+        assert_eq!(oxygen.reached(5.0, 0.0), [true, false]);
+        assert_eq!(oxygen.reached(5.0, 100.0), [false, false]);
+        assert_eq!(t.types[0].reached(1.0, 0.0), [false, false]);
+    }
 
     const T: &str = "S 0 Unknown 0 0 0 0 0 0\n\
         S 1 Health 100 0 100 1 1 0\n\

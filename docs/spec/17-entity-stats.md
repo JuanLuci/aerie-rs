@@ -100,6 +100,20 @@ The tick after, everyone who sees the entity gets its equipment: the four
 armor ids (empty for none), the held item and the utility item (`Empty`
 for none).
 
+## Interactions at the bounds
+
+A stat type may run interactions when it reaches its minimum or its
+maximum. Each tick a player's stat that changed is checked: the minimum
+is reached when the value comes to it from another value, or, when its
+effect triggers at zero and the minimum is below zero, when it goes from
+above zero to below zero; the maximum the same way (from below zero to
+zero or more, for one that triggers at zero above a positive maximum).
+The stat's root for that bound then starts as a server chain of the
+*entity stat effect* type, sent to the player's client. Stamina's minimum
+puts *Stamina_Broken* on the player (unless immune) and holds
+regeneration back; its maximum clears it. While *Stamina_Broken* is on, a
+player's guard does not block (spec 39).
+
 ## Commands
 
 `/player stats add|set|get|reset|settomax <stat> [value]` with the
@@ -117,9 +131,7 @@ joins.
 
 The official server ignores movement packets until it takes the client
 for ready (a join detail, with the players system).
-The interactions a stat runs when it reaches its minimum or maximum, and
-death at no health, need interactions run on the server and the damage
-system. Blocking, damage times and suffocation are never true yet.
+Death at no health needs the damage system. Blocking, damage times and suffocation are never true yet.
 Modifiers from effects; regeneration rules on armor pieces; armor hidden
 by the player's settings; the held item follows the slot the client's
 chains name until chains run on the server. Modifier maps list their keys

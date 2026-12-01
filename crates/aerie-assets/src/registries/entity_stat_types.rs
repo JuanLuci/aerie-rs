@@ -137,6 +137,17 @@ pub fn table(ctx: &Ctx) -> Result<String> {
             (a.str_at("ResetType").as_deref() == Some("MaxValue")) as u8,
             a.bool_or("IgnoreInvulnerability", false) as u8,
         );
+        // Interactions run when the stat reaches its minimum or maximum.
+        for (side, key) in [("min", "MinValueEffects"), ("max", "MaxValueEffects")] {
+            if let Some(fx) = a.obj(key)
+                && fx.get("Interactions").is_some()
+            {
+                out += &format!(
+                    "V {i} {side} {}\n",
+                    fx.bool_or("TriggerAtZero", false) as u8
+                );
+            }
+        }
         for r in a
             .get("Regenerating")
             .and_then(Value::as_array)

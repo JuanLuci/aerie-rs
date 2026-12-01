@@ -73,8 +73,14 @@ server).
   watcher's step plays of a melee hit land in other ticks.
 - **value — hit locations and particle yaws** differ slightly (the
   selector sweep and the creature's random model scale).
-- **missing — running out of stamina does not break a guard**
-  (`Stamina_Broken` is never applied).
+- **uncompared — a guard broken by running out of stamina.** The
+  stamina's minimum chain runs and puts `Stamina_Broken` on (spec 17), and
+  a hit is not blocked while it is on, but the guard step is not failed
+  in the chain states the client is sent (the official server fails it).
+  In the probe's run (`block 25` against a black wolf) the official
+  player's stamina went below zero and its guard broke; Aerie's player
+  died before its stamina ran out, so only the maximum's chain (both
+  servers: one step, finished) was compared.
 - **value — older projectiles (thrown spears) drift by up to 2·10⁻⁷ of a
   block** from the official path: the official server flies them with the
   measured tick length, Aerie with a fixed 1/30 s (a miss 3.5 blocks away

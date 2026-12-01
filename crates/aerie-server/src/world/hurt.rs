@@ -21,6 +21,10 @@ pub(super) const BLOCKED: usize = 2;
 /// Packets made while the world is locked, sent once it is not.
 type Sends = Vec<(i32, Packet)>;
 
+/// The effect that breaks a guard once stamina ran out (the gameplay
+/// configuration's default).
+const STAMINA_BROKEN: &str = "Stamina_Broken";
+
 impl Hub {
     fn send_all(&self, sends: Sends) {
         for (to, p) in sends {
@@ -889,9 +893,11 @@ impl Hub {
         let target_armor = self.worn(g, target);
         // A player holding a guard (a wielding step) against an entity
         // that stands somewhere.
+        let broken = self.effects.index_of(STAMINA_BROKEN);
         let guard = g
             .players
             .get(&target)
+            .filter(|e| broken.is_none_or(|b| !e.effects.has(b)))
             .and_then(|e| e.chains.wielding(&self.chains))
             .cloned()
             .zip(from)

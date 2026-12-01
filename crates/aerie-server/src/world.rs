@@ -195,6 +195,9 @@ struct Entry {
     placed_ops: std::collections::HashSet<(i32, String, i32)>,
     /// The interaction chains it runs (spec 18).
     chains: crate::chains::Manager,
+    /// Its stat values as of the last tick, for the interactions a stat
+    /// runs at its minimum or maximum.
+    stat_last: Vec<f32>,
     /// The effects active on it (spec 19).
     effects: crate::effects::Controller,
     /// The movement states the client last reported.
@@ -1630,6 +1633,7 @@ impl Hub {
             if e.view.is_none() {
                 continue;
             }
+            self.stat_value_effects(e);
             let (own, others) = e.stats.take_updates();
             if let Some(u) = own {
                 g.stat_updates.push((
@@ -1687,6 +1691,48 @@ impl Hub {
                 });
                 if !(first && empty) {
                     e.equipment_pending = Some(u);
+                }
+            }
+        }
+    }
+
+    /// A stat that reached its minimum or maximum since the last tick runs
+    /// its interactions (spec 17): stamina run out breaks a guard.
+    fn stat_value_effects(&self, e: &mut Entry) {
+        let types = &self.stat_types.types;
+        if e.stat_last.len() != types.len() {
+            e.stat_last = (0..types.len())
+                .map(|i| e.stats.get(i).unwrap_or(0.0))
+                .collect();
+            return;
+        }
+        for (i, ty) in types.iter().enumerate() {
+            let now = e.stats.get(i).unwrap_or(0.0);
+            let before = std::mem::replace(&mut e.stat_last[i], now);
+            if ty.value_effects == [None; 2] || before == now {
+                continue;
+            }
+            for (side, hit) in ["Min", "Max"].into_iter().zip(ty.reached(before, now)) {
+                let name = format!("*{}_{side}ValueEffects_Interactions", ty.key);
+                if hit && let Some(root) = self.chains.root_named(&name) {
+                    let held = e.inv.get(inventory::HOTBAR, e.hotbar_slot).map(|s| s.item);
+                    let ctx = crate::chains::Ctx {
+                        section: inventory::HOTBAR,
+                        slot: e.hotbar_slot,
+                        original: held.clone(),
+                        held,
+                        ..Default::default()
+                    };
+                    e.chains.start_server_synced(
+                        proto::InteractionType::ENTITY_STAT_EFFECT,
+                        ctx,
+                        root,
+                        proto::InteractionChainData {
+                            entity_id: -1,
+                            target_slot: i32::MIN,
+                            ..Default::default()
+                        },
+                    );
                 }
             }
         }
@@ -2131,6 +2177,7 @@ impl Hub {
                     no_physics: false,
                     placed_ops: Default::default(),
                     chains: Default::default(),
+                    stat_last: Vec::new(),
                     effects: {
                         let mut c = crate::effects::Controller::default();
                         c.restore(&self.effects, &data.effects);
