@@ -1024,6 +1024,18 @@ impl Book {
     }
 
     /// The root interaction with this name (inline ones are `*Owner_Field`).
+    /// The first projectile step of a root tagged with `tag` (the step a
+    /// creature aims by), in the order the root runs its steps.
+    pub fn tagged_launch(&self, root: i32, tag: i32) -> Option<&Launch> {
+        self.root(root)?.ops.iter().find_map(|op| match op {
+            Op::Run { inter, .. } => {
+                let x = self.inter_at(*inter)?;
+                x.tags.contains(&tag).then_some(x.launch.as_ref()).flatten()
+            }
+            _ => None,
+        })
+    }
+
     pub fn root_named(&self, name: &str) -> Option<i32> {
         self.roots
             .iter()
@@ -1827,6 +1839,8 @@ pub struct CombatTags {
     pub melee: Option<i32>,
     pub ranged: Option<i32>,
     pub block: Option<i32>,
+    /// The step a creature aims a ranged attack by (spec 51).
+    pub aiming: Option<i32>,
 }
 
 /// One running attack as creatures see it.

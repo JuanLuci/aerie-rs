@@ -84,6 +84,15 @@ pub trait World {
     fn nav(&self) -> (u8, f64, f64) {
         (crate::walk::nav::INIT, 0.0, 0.0)
     }
+    /// Sends a beacon message to a creature, about `target`, lasting
+    /// `age` seconds.
+    fn beacon(&mut self, _to: u64, _message: &str, _target: u64, _age: f64) {}
+    /// What aiming needs of the projectile the attack throws (the first
+    /// step of its chain tagged as the aiming reference), for the named
+    /// root interaction or else the held weapon's of the type (spec 51).
+    fn ballistic(&self, _attack: Option<&str>, _ty: &str) -> Option<crate::aim::Ballistic> {
+        None
+    }
     /// Starts an attack: the named root interaction (else the held
     /// weapon's of the type), charging for `charge_for` seconds, then no
     /// new attack for `pause` seconds.
@@ -319,6 +328,8 @@ pub struct States {
     pub los: HashMap<u64, bool>,
     /// Inverse line of sight results (from the entity to the NPC).
     pub los_back: HashMap<u64, bool>,
+    /// Whether a friend stands in the line to a target, kept as long.
+    pub friend_in_line: HashMap<u64, bool>,
     /// A RecomputePath action ran this tick.
     pub recompute_path: bool,
     pub los_ttl: f32,
@@ -455,21 +466,56 @@ impl TargetMemory {
 /// What an Aim head motion tells the attacks of its instruction: the
 /// orientation to aim at, whether it is a solution (towards a target),
 /// the target, and the charge distance and hit angle an attack asked for.
+///
+/// A ranged attack whose projectile falls (spec 51) aims with two
+/// solutions, the flatter and the higher arc (`yaws`, `pitches`, flatter
+/// first), and uses one (`flat`).
 #[derive(Clone, Debug, Default)]
 pub struct Aiming {
-    pub yaw: f32,
-    pub pitch: f32,
+    pub yaws: [f32; 2],
+    pub pitches: [f32; 2],
     pub have_orientation: bool,
     pub have_solution: bool,
     pub target: Option<u64>,
     pub charge_distance: f64,
     pub hit_angle: f64,
     pub have_attacked: bool,
+    /// The projectile of the attack that claimed it, when it throws one.
+    pub ballistic: Option<crate::aim::Ballistic>,
+    /// The flatter arc is used (else the higher one).
+    pub flat: bool,
+    /// How far forward the projectile starts, taken off the horizontal
+    /// distance unless the offset turns with the pitch.
+    depth_offset: f64,
+    pitch_adjust_offset: bool,
+    /// The target aimed at last, and the random point picked on it (or
+    /// the miss), kept until the next shot.
+    last_target: Option<u64>,
+    target_offset: [f64; 3],
+    spread_offset: [f64; 3],
 }
 
 impl Aiming {
     fn oriented(&self) -> bool {
         self.have_orientation || self.have_solution
+    }
+
+    fn arc(&self) -> usize {
+        if self.flat { 0 } else { 1 }
+    }
+
+    pub fn yaw(&self) -> f32 {
+        self.yaws[self.arc()]
+    }
+
+    pub fn pitch(&self) -> f32 {
+        self.pitches[self.arc()]
+    }
+
+    fn set_orientation(&mut self, yaw: f32, pitch: f32) {
+        self.yaws = [yaw; 2];
+        self.pitches = [pitch; 2];
+        self.have_orientation = true;
     }
 
     fn clear_solution(&mut self) {
@@ -478,14 +524,70 @@ impl Aiming {
         self.target = None;
     }
 
-    /// Whether a melee attack facing `yaw` is within `hit_angle` of the
-    /// aim.
-    fn on_target(&self, yaw: f32, hit_angle: f64) -> bool {
+    /// Aims with a projectile: a new solution is needed.
+    fn require_ballistic(&mut self, b: crate::aim::Ballistic) {
+        self.ballistic = Some(b);
+        self.have_solution = false;
+        self.have_orientation = false;
+    }
+
+    fn require_close_combat(&mut self) {
+        self.ballistic = None;
+        self.have_solution = false;
+        self.have_orientation = false;
+    }
+
+    fn set_depth_offset(&mut self, depth: f64, pitch_adjust: bool) {
+        self.depth_offset = depth;
+        self.pitch_adjust_offset = depth != 0.0 && pitch_adjust;
+    }
+
+    /// The orientation towards (x, y, z) from the start: straight at it,
+    /// or the two arcs that land on it with a projectile. None when the
+    /// projectile cannot reach (or the target is where it starts).
+    fn compute_solution(&mut self, mut x: f64, y: f64, mut z: f64) -> bool {
+        let mut xxzz = x * x + z * z;
+        if xxzz + y * y < 1.0e-4 {
+            self.have_solution = false;
+            return false;
+        }
+        let Some(b) = self.ballistic else {
+            self.yaws = [crate::trig::normalize_turn(crate::trig::heading_from(x, z)); 2];
+            self.pitches = [crate::trig::pitch_from(x, y, z); 2];
+            self.have_solution = true;
+            return true;
+        };
+        if !self.pitch_adjust_offset && xxzz > self.depth_offset * self.depth_offset {
+            let len = xxzz.sqrt();
+            let scale = (len - self.depth_offset) / len;
+            x *= scale;
+            z *= scale;
+            xxzz = (len - self.depth_offset) * (len - self.depth_offset);
+        }
+        match crate::aim::pitches(xxzz.sqrt(), y, b.muzzle, b.gravity) {
+            Some(p) => {
+                self.pitches = p;
+                self.yaws = [crate::trig::normalize_turn(crate::trig::heading_from(x, z)); 2];
+                self.have_solution = true;
+            }
+            None => self.have_solution = false,
+        }
+        self.have_solution
+    }
+
+    /// Whether an attack facing `yaw` and `pitch` is on target: a melee
+    /// one within `hit_angle` of the aim's yaw, a ranged one within 0.1
+    /// of its yaw and pitch.
+    fn on_target(&self, yaw: f32, pitch: f32, hit_angle: f64) -> bool {
         if !self.oriented() {
             return false;
         }
-        let d = crate::trig::turn_angle(yaw, self.yaw) as f64;
-        -hit_angle <= d && d <= hit_angle
+        let d = crate::trig::turn_angle(yaw, self.yaw()) as f64;
+        if self.ballistic.is_none() {
+            return -hit_angle <= d && d <= hit_angle;
+        }
+        let dp = crate::trig::turn_angle(pitch, self.pitch()) as f64;
+        (-0.1..=0.1).contains(&dp) && (-0.1..=0.1).contains(&d)
     }
 }
 
@@ -723,6 +825,12 @@ enum ActionKind {
         cone: f64,
         charge_distance: f64,
         line_of_sight: bool,
+        /// Holds fire while a friend stands in the line to the target.
+        avoid_friendly_fire: bool,
+        /// Which arc a ranged attack uses, and whether its last was the
+        /// flatter one.
+        ballistic_mode: crate::aim::Mode,
+        ballistic_short: bool,
         ready: bool,
         aiming_left: f64,
     },
@@ -761,6 +869,17 @@ enum ActionKind {
         age: f64,
         to_self: bool,
         leader_only: bool,
+    },
+    /// Sends a message to the creatures of some groups within range (all,
+    /// or `count` of them picked at random), about the entity in a slot
+    /// (the sender itself without one).
+    Beacon {
+        message: String,
+        range: f64,
+        groups: Vec<String>,
+        slot: Option<String>,
+        age: f64,
+        count: i64,
     },
     Unsupported(String),
 }
@@ -876,6 +995,10 @@ pub enum Head {
     /// and deflection only matter for ranged (ballistic) attacks.
     Aim {
         relative_turn_speed: f64,
+        /// How far a missed shot may go (a ranged attack's).
+        spread: f64,
+        /// The chance a ranged shot is aimed at the target's box.
+        hit_probability: f64,
     },
     Unsupported(String),
 }
@@ -1483,6 +1606,30 @@ impl Builder<'_> {
                     },
                 }
             }
+            "Beacon" => ActionKind::Beacon {
+                message: v
+                    .get("Message")
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .to_owned(),
+                range: v.get("Range").and_then(Value::as_f64).unwrap_or(64.0),
+                groups: v
+                    .get("TargetGroups")
+                    .and_then(Value::as_array)
+                    .into_iter()
+                    .flatten()
+                    .filter_map(|g| g.as_str().map(str::to_owned))
+                    .collect(),
+                slot: v
+                    .get("SendTargetSlot")
+                    .and_then(Value::as_str)
+                    .map(str::to_owned),
+                age: v
+                    .get("ExpirationTime")
+                    .and_then(Value::as_f64)
+                    .unwrap_or(1.0),
+                count: v.get("SendCount").and_then(Value::as_i64).unwrap_or(-1),
+            },
             "FlockBeacon" => ActionKind::FlockBeacon {
                 message: v
                     .get("Message")
@@ -1553,6 +1700,11 @@ impl Builder<'_> {
                     .and_then(Value::as_f64)
                     .unwrap_or(0.0),
                 line_of_sight: b(v, "LineOfSight", false),
+                avoid_friendly_fire: b(v, "AvoidFriendlyFire", true),
+                ballistic_mode: crate::aim::Mode::parse(
+                    v.get("BallisticMode").and_then(Value::as_str),
+                ),
+                ballistic_short: false,
                 ready: false,
                 aiming_left: 0.0,
             },
@@ -1659,6 +1811,11 @@ impl Builder<'_> {
                     .get("RelativeTurnSpeed")
                     .and_then(Value::as_f64)
                     .unwrap_or(1.0),
+                spread: v.get("Spread").and_then(Value::as_f64).unwrap_or(1.0),
+                hit_probability: v
+                    .get("HitProbability")
+                    .and_then(Value::as_f64)
+                    .unwrap_or(0.33),
             },
             _ => Head::Unsupported(self.note("head motion", ty)),
         })
@@ -2070,6 +2227,36 @@ fn sees(r: &mut Run, t: &Seen) -> bool {
         )
     };
     r.states.los.insert(t.id, v);
+    v
+}
+
+/// Whether a player or creature this NPC must not hurt (its flock, or a
+/// group its role takes no damage from) stands in the straight line from
+/// its eyes to the target's eyes (spec 51).
+fn friend_in_the_line(r: &mut Run, t: &Seen) -> bool {
+    if let Some(&v) = r.states.friend_in_line.get(&t.id) {
+        return v;
+    }
+    let me = r.world.position();
+    let from = [me[0], me[1] + r.world.eye_height(), me[2]];
+    let to = [t.position[0], t.position[1] + t.eye_height, t.position[2]];
+    let dir = [to[0] - from[0], to[1] - from[1], to[2] - from[2]];
+    let len2 = dir[0] * dir[0] + dir[1] * dir[1] + dir[2] * dir[2];
+    let mut v = false;
+    if len2 >= 1.0e-6 {
+        let reach = len2.sqrt();
+        let near = [r.world.near(reach, true), r.world.near(reach, false)].concat();
+        v = near.iter().any(|e| {
+            crate::sense::dist2(e.position, me) < len2
+                && (e.same_flock
+                    || r.states
+                        .disable_damage_groups
+                        .iter()
+                        .any(|g| r.world.in_group(g, e)))
+                && crate::aim::in_the_line(from, dir, e.position, e.hit_box)
+        });
+    }
+    r.states.friend_in_line.insert(t.id, v);
     v
 }
 
@@ -2904,6 +3091,11 @@ impl Action {
                     && (i.op.item_free() || i.item.is_some())
             }
             ActionKind::LeaveFlock => base && r.world.flock().is_some(),
+            ActionKind::Beacon { slot, .. } => {
+                base && slot
+                    .as_ref()
+                    .is_none_or(|s| r.states.marked.contains_key(s.as_str()))
+            }
             ActionKind::JoinFlock
             | ActionKind::StorePosition(_)
             | ActionKind::OverrideAttitude { .. }
@@ -3058,6 +3250,9 @@ impl Action {
                 cone,
                 charge_distance,
                 line_of_sight,
+                avoid_friendly_fire,
+                ballistic_mode,
+                ballistic_short,
                 ready,
                 aiming_left,
             } => {
@@ -3069,14 +3264,32 @@ impl Action {
                     } else {
                         0.0
                     };
-                    // With an Aim head motion: aim first (close combat).
-                    if !*skip_aiming && let Some(aim) = r.states.aims.get_mut(&node) {
-                        if *charge_distance > 0.0 {
-                            aim.charge_distance = *charge_distance;
-                            aim.hit_angle = *cone;
+                    // With an Aim head motion: aim first, with the arc of
+                    // the projectile the attack throws (spec 51), else for
+                    // close combat.
+                    if !*skip_aiming && r.states.aims.contains_key(&node) {
+                        let ballistic = r.world.ballistic(attack.as_deref(), ty);
+                        let random = r.rng.next() < 0.5;
+                        let aim = r.states.aims.get_mut(&node).unwrap();
+                        match ballistic {
+                            Some(b) => {
+                                aim.require_ballistic(b);
+                                *ballistic_short = match ballistic_mode {
+                                    crate::aim::Mode::Short => true,
+                                    crate::aim::Mode::Long => false,
+                                    crate::aim::Mode::Alternate => !*ballistic_short,
+                                    crate::aim::Mode::Random => random,
+                                };
+                                aim.flat = *ballistic_short;
+                            }
+                            None => {
+                                if *charge_distance > 0.0 {
+                                    aim.charge_distance = *charge_distance;
+                                    aim.hit_angle = *cone;
+                                }
+                                aim.require_close_combat();
+                            }
                         }
-                        aim.have_solution = false;
-                        aim.have_orientation = false;
                         return false;
                     }
                 }
@@ -3085,10 +3298,10 @@ impl Action {
                     .aims
                     .get(&node)
                     .is_some_and(|a| a.charge_distance > 0.0);
-                let yaw = if charging {
-                    r.world.rotation().1
+                let (yaw, pitch) = if charging {
+                    (r.world.rotation().1, r.world.rotation().0)
                 } else {
-                    r.world.head_yaw()
+                    (r.world.head_yaw(), r.world.head_pitch())
                 };
                 let has_time = if *aiming_left > 0.0 {
                     *aiming_left -= r.dt;
@@ -3098,7 +3311,7 @@ impl Action {
                 };
                 if has_time
                     && let Some(aim) = r.states.aims.get_mut(&node)
-                    && !aim.on_target(yaw, *cone)
+                    && !aim.on_target(yaw, pitch, *cone)
                 {
                     aim.clear_solution();
                     return false;
@@ -3106,7 +3319,28 @@ impl Action {
                 let target = r.states.aims.get(&node).and_then(|a| a.target);
                 let seen = target.and_then(|t| r.world.entity(t));
                 if !*line_of_sight || seen.as_ref().is_some_and(|s| sees(r, s)) {
+                    // A friend in the line to the target: no shot this time.
+                    if *avoid_friendly_fire
+                        && let Some(s) = &seen
+                        && friend_in_the_line(r, s)
+                    {
+                        tracing::debug!("attack {:?}: a friend is in the line", attack);
+                        if let Some(aim) = r.states.aims.get_mut(&node) {
+                            aim.clear_solution();
+                        }
+                        return true;
+                    }
                     let p = pause[0] + r.rng.next() * (pause[1] - pause[0]);
+                    tracing::debug!(
+                        "attack {:?}: target {:?}, aim {:?}",
+                        attack,
+                        target,
+                        r.states.aims.get(&node).map(|a| (
+                            a.yaw(),
+                            a.pitch(),
+                            a.ballistic.is_some()
+                        ))
+                    );
                     r.world
                         .attack(attack.as_deref(), ty, *charge_for, p, *friendly);
                     if let Some(aim) = r.states.aims.get_mut(&node) {
@@ -3158,6 +3392,42 @@ impl Action {
                 };
                 r.world
                     .flock_beacon(message, target, *age, *to_self, *leader_only);
+            }
+            ActionKind::Beacon {
+                message,
+                range,
+                groups,
+                slot,
+                age,
+                count,
+            } => {
+                let me = r.world.id();
+                let target = match slot {
+                    Some(s) => r.states.marked.get(s.as_str()).copied(),
+                    None => None,
+                }
+                .unwrap_or(me);
+                let mut to: Vec<u64> = r
+                    .world
+                    .near(*range, false)
+                    .into_iter()
+                    .filter(|e| groups.iter().any(|g| r.world.in_group(g, e)))
+                    .map(|e| e.id)
+                    .collect();
+                // A random few: reservoir sampling.
+                if *count > 0 && to.len() > *count as usize {
+                    let n = *count as usize;
+                    for i in n..to.len() {
+                        let j = (r.rng.next() * (i + 1) as f64) as usize;
+                        if j < n {
+                            to.swap(i, j);
+                        }
+                    }
+                    to.truncate(n);
+                }
+                for id in to {
+                    r.world.beacon(id, message, target, *age);
+                }
             }
             ActionKind::PickUp {
                 range,
@@ -3708,6 +3978,7 @@ impl Brain {
             self.states.los_ttl = 0.09 + cx.rng.next() as f32 * 0.02;
             self.states.los.clear();
             self.states.los_back.clear();
+            self.states.friend_in_line.clear();
         }
         if let Some(n) = self.next_head
             && let Some(h) = &self.nodes[n].head
@@ -3742,17 +4013,23 @@ impl Brain {
                 }
                 Head::Aim {
                     relative_turn_speed,
+                    spread,
+                    hit_probability,
                 } => {
                     let info = &self.nodes[n].sensor.info;
                     let aim = self.states.aims.entry(n).or_default();
                     match info.position {
                         Some(p) => {
                             let me = world.position();
-                            let start = [me[0], me[1] + world.eye_height(), me[2]];
+                            let mut start = [me[0], me[1] + world.eye_height(), me[2]];
+                            let (look_yaw, look_pitch) = (world.head_yaw(), world.head_pitch());
                             let mut t = p;
-                            // At its own height within the target's box.
-                            if let Some(s) = info.target.and_then(|id| world.entity(id)) {
-                                let (lo, hi) = (t[1] + s.box_y[0], t[1] + s.box_y[1]);
+                            let seen = info.target.and_then(|id| world.entity(id));
+                            let bx = seen.as_ref().map_or([0.0; 6], |s| s.hit_box);
+                            // Close combat: at its own height within the
+                            // target's box.
+                            if aim.ballistic.is_none() && seen.is_some() {
+                                let (lo, hi) = (t[1] + bx[1], t[1] + bx[4]);
                                 t[1] = if lo > start[1] {
                                     lo
                                 } else if hi < start[1] {
@@ -3761,29 +4038,93 @@ impl Brain {
                                     start[1]
                                 };
                             }
-                            let (x, y, z) = (t[0] - start[0], t[1] - start[1], t[2] - start[2]);
-                            let xz = x * x + z * z;
-                            let d2 = xz + y * y;
-                            if d2 >= 1.0e-4 {
-                                aim.yaw =
-                                    crate::trig::normalize_turn(crate::trig::heading_from(x, z));
-                                aim.pitch = crate::trig::pitch_from(x, y, z);
-                                aim.have_solution = true;
+                            let near = crate::sense::dist2(start, t) <= 16.0;
+                            if let Some(b) = aim.ballistic {
+                                // A projectile: from where it leaves, at a
+                                // point of the target's box picked for each
+                                // shot (or beside it, a miss).
+                                aim.set_depth_offset(b.depth, b.pitch_adjust);
+                                let off = if near {
+                                    [0.0; 3]
+                                } else {
+                                    crate::aim::start_offset(&b, look_yaw, look_pitch)
+                                };
+                                if info.target.is_some() && info.target != aim.last_target {
+                                    aim.last_target = info.target;
+                                    aim.have_attacked = true;
+                                }
+                                if aim.have_attacked {
+                                    aim.spread_offset = [0.0; 3];
+                                    aim.target_offset = [0.0; 3];
+                                    if *spread > 0.0 && cx.rng.next() > *hit_probability {
+                                        let s2 =
+                                            2.0 * spread * crate::sense::dist2(start, t).sqrt()
+                                                / 10.0;
+                                        for a in 0..3 {
+                                            aim.spread_offset[a] = (cx.rng.next() - 0.5) * s2;
+                                        }
+                                    } else {
+                                        for a in 0..3 {
+                                            let f = 0.1 + 0.8 * cx.rng.next();
+                                            aim.target_offset[a] = bx[a] + (bx[a + 3] - bx[a]) * f;
+                                        }
+                                    }
+                                    aim.have_attacked = false;
+                                }
+                                for a in 0..3 {
+                                    t[a] += aim.spread_offset[a] + aim.target_offset[a];
+                                    start[a] += off[a];
+                                }
+                            } else {
+                                aim.set_depth_offset(0.0, false);
+                            }
+                            let (mut x, mut y, mut z) =
+                                (t[0] - start[0], t[1] - start[1], t[2] - start[2]);
+                            if near && let Some(b) = aim.ballistic {
+                                // Close by: straight at it, from the side
+                                // the projectile leaves.
+                                let mut yaw = look_yaw;
+                                let mut pitch = look_pitch;
+                                let xz = x * x + z * z;
+                                if xz >= 1.0e-4 {
+                                    yaw = crate::trig::normalize_turn(crate::trig::heading_from(
+                                        x, z,
+                                    ));
+                                    let inv = 1.0 / xz.sqrt();
+                                    let mut h = b.horizontal;
+                                    if b.depth != 0.0 && !b.pitch_adjust {
+                                        h += b.depth;
+                                    }
+                                    let (dx, dy, dz) = (h * x * inv, -b.vertical, h * z * inv);
+                                    x -= dx;
+                                    y -= dy;
+                                    z -= dz;
+                                }
+                                if xz + y * y >= 1.0e-4 {
+                                    pitch = crate::trig::pitch_from(x, y, z);
+                                }
+                                aim.set_orientation(yaw, pitch);
+                                aim.target = info.target;
+                            } else if aim.compute_solution(x, y, z) {
                                 aim.target = info.target;
                             } else {
-                                aim.have_solution = false;
-                                aim.yaw = if xz >= 1.0e-4 {
+                                let xz = x * x + z * z;
+                                let yaw = if xz >= 1.0e-4 {
                                     crate::trig::normalize_turn(crate::trig::heading_from(x, z))
                                 } else {
-                                    world.head_yaw()
+                                    look_yaw
                                 };
-                                aim.pitch = world.head_pitch();
-                                aim.have_orientation = true;
+                                let pitch = if xz + y * y >= 1.0e-4 {
+                                    crate::trig::pitch_from(x, y, z)
+                                } else {
+                                    look_pitch
+                                };
+                                aim.set_orientation(yaw, pitch);
                                 aim.target = None;
                             }
                             head.clear_translation();
-                            head.set_yaw(aim.yaw);
-                            head.set_pitch(aim.pitch);
+                            head.set_yaw(aim.yaw());
+                            head.set_pitch(aim.pitch());
                             head.relative_turn_speed = *relative_turn_speed;
                             head.has_relative_turn_speed = true;
                         }

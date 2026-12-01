@@ -135,9 +135,10 @@ unloads after arriving are the same on both servers.
 - **missing — the creature sensors and actions not supported yet** that
   intelligent roles hold in idle states: `Animation`, `AdjustPosition`,
   `Block`, `BlockType`, `ApplyEntityEffect`, `EntityEffect` filters,
-  `ResetBlockSensors`, `PlaySound`, `Notify`, `Beacon` (to a group),
-  `MatchLook` body and `Observe` head motions. They never match or run;
-  the combat states do not need them.
+  `ResetBlockSensors`, `PlaySound`, `Notify`, `MatchLook` body and
+  `Observe` head motions. They never match or run; the combat states do
+  not need them. (`Beacon` to a group is done: without it a goblin with
+  another goblin near stayed in its rally step and never fought.)
 - **value — what an unloaded creature comes back with** (spec 47). The
   official server writes a section's creatures only when the section was
   marked for saving (a creature entering, leaving, added or removed), so a
@@ -198,9 +199,26 @@ respawn after a kill, and coming back after being put away all match.
   suppressor, and goblin portal ones, exist in generated prefabs), the
   35-second lost-creature timeout, five failed attempts removing a marker,
   and markers whose check fails.
-- **value — a marker's section must be hot** (spec 47) on Aerie the moment
-  it works; the official server keeps a section ticking for 7.5 s after it
-  stops being hot.
+
+### Creature aiming (spec 51)
+
+Goblin lobbers compared on both servers (seed 1796049298795, flat plains,
+the probe 10 blocks away): bombs leave at 13–27° on Aerie and 16–23° on
+the official server, peak 0.3–1 block above the start, land 0.6–1 block in
+front of the probe after 0.9–1.2 s on both.
+
+- **missing — leading a moving target** (`Deflection`): the aim solves
+  for a still target. Almost no game role leads (the dungeon spectator
+  goblin does).
+- **uncompared — holding fire live**: with a ring of frozen goblins around
+  the probe, Aerie's lobber kept aiming and held fire for 40 s (5 throws
+  before the ring, none after). The official runs were not clean (lobbers
+  left from earlier runs, the probe killed by explosions, lobbers that
+  never noticed the probe); in one, official lobbers threw 6 bombs after
+  the ring was complete. The ring boxes may have been lower on the
+  official server (the line from eye to eye passes near their tops).
+- **missing — explosions** (spec 44): a lobber's bomb does not hurt on
+  Aerie, so the probe lives through what kills it on the official server.
 
 ## Combat and damage (#26)
 
