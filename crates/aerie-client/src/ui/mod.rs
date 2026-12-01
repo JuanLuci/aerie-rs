@@ -246,6 +246,27 @@ impl<H> Ui<H> {
         self.verts.extend([p, q, r, p, r, s]);
     }
 
+    /// A picture quad in pixels, `uv0` and `uv1` its texture corners (the
+    /// interface documents' sheet, `uidoc`).
+    pub fn image_px(
+        &mut self,
+        a: (f32, f32),
+        b: (f32, f32),
+        uv0: [f32; 2],
+        uv1: [f32; 2],
+        color: Color,
+    ) {
+        if self.dry || color[3] <= 0.0 || b.0 <= a.0 || b.1 <= a.1 {
+            return;
+        }
+        self.quad(a, b, uv0, uv1, color);
+    }
+
+    /// A pixel rectangle of one colour, in pixels.
+    pub fn fill_px(&mut self, x: f32, y: f32, w: f32, h: f32, color: Color) {
+        self.flat(x, y, w, h, color);
+    }
+
     /// A pixel rectangle of one colour.
     fn flat(&mut self, x: f32, y: f32, w: f32, h: f32, color: Color) {
         if self.dry || w <= 0.0 || h <= 0.0 || color[3] <= 0.0 {

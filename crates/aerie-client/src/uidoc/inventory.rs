@@ -1,0 +1,115 @@
+//! The inventory screen: Aerie's own layout (`assets/ui/Inventory.ui`) in
+//! the game's interface language, with its rows of item slots made here
+//! for the sections the server says the player has.
+
+use std::collections::HashMap;
+
+use super::Library;
+use super::eval::{Ctx, Node, Val, instantiate};
+use super::page::Page;
+
+pub const DOC: &str = include_str!("../../assets/ui/Inventory.ui");
+
+/// A slot's side and the gap after it, in interface units.
+pub const SLOT: f64 = 73.0;
+pub const GAP: f64 = 4.0;
+/// The section the recipe list's slots use (not an inventory section).
+pub const RECIPES: i32 = -100;
+
+fn tuple(f: &[(&str, f64)]) -> Val {
+    Val::Tuple(
+        f.iter()
+            .map(|(k, v)| (k.to_string(), Val::Num(*v)))
+            .collect(),
+    )
+}
+
+fn group(props: Vec<(String, Val)>, children: Vec<Node>) -> Node {
+    Node {
+        kind: "Group".into(),
+        id: None,
+        props,
+        children,
+    }
+}
+
+fn slot(section: i32, index: i32, last: bool) -> Node {
+    Node {
+        kind: "ItemSlot".into(),
+        id: None,
+        props: vec![
+            (
+                "Anchor".into(),
+                tuple(&[("Width", SLOT), ("Right", if last { 0.0 } else { GAP })]),
+            ),
+            ("Section".into(), Val::Num(section as f64)),
+            ("Index".into(), Val::Num(index as f64)),
+        ],
+        children: Vec::new(),
+    }
+}
+
+/// Rows of `cols` slots for `count` slots of `section`.
+fn rows(section: i32, count: i32, cols: i32) -> Vec<Node> {
+    (0..(count + cols - 1) / cols)
+        .map(|r| {
+            let kids = (0..cols)
+                .map(|c| r * cols + c)
+                .filter(|i| *i < count)
+                .map(|i| slot(section, i, (i + 1) % cols == 0))
+                .collect();
+            group(
+                vec![
+                    ("LayoutMode".into(), Val::Word("Left".into())),
+                    ("Anchor".into(), tuple(&[("Height", SLOT), ("Bottom", GAP)])),
+                ],
+                kids,
+            )
+        })
+        .collect()
+}
+
+/// The screen for a player with `storage` and `hotbar` slots and `recipes`
+/// craftable things.
+pub fn page(lib: &Library, storage: i32, hotbar: i32, recipes: i32) -> Option<Page> {
+    let doc = lib.compile("Inventory.ui", DOC)?;
+    let ctx = Ctx::root(doc.clone());
+    let mut p = Page {
+        key: "Inventory".into(),
+        roots: doc
+            .doc
+            .roots
+            .iter()
+            .map(|r| instantiate(r, &ctx, HashMap::new()))
+            .collect(),
+        ..Default::default()
+    };
+    let root = &mut p.roots[0];
+    if let Some(g) = root.find_mut("Grid") {
+        g.children = rows(super::super::play::items::STORAGE, storage, 9);
+    }
+    if let Some(h) = root.find_mut("Hotbar") {
+        h.children = (0..hotbar)
+            .map(|i| slot(super::super::play::items::HOTBAR, i, i + 1 == hotbar))
+            .collect();
+    }
+    if let Some(r) = root.find_mut("Recipes") {
+        r.children = rows(RECIPES, recipes, 3);
+    }
+    Some(p)
+}
+
+/// Puts `text` in the label `id` (its `#Value` child when it has one).
+pub fn set_text(p: &mut Page, id: &str, text: &str) {
+    let Some(n) = p.roots.first_mut().and_then(|r| r.find_mut(id)) else {
+        return;
+    };
+    let n = match n.kind.as_str() {
+        "Label" => n,
+        _ => match n.find_mut("Value") {
+            Some(v) => v,
+            None => return,
+        },
+    };
+    n.set("Text", Val::Str(text.to_owned()));
+}

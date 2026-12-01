@@ -546,6 +546,99 @@ pub fn screenshot(cfg: &Config) -> Result<()> {
         )?;
         return Ok(());
     }
+    // `--screen ui-inventory`: the inventory screen with sample items.
+    if cfg.screen.as_deref() == Some("ui-inventory") {
+        let size = (shot.size.0 as f32, shot.size.1 as f32);
+        let lib = crate::uidoc::Library::new(open_assets(cfg, &data));
+        let mut page =
+            crate::uidoc::inventory::page(&lib, 36, 9, 9).context("the inventory document")?;
+        crate::uidoc::inventory::set_text(&mut page, "Name", "AerieClient");
+        let sample = |section: i32, i: i32| -> crate::uidoc::view::SlotView {
+            const HOT: [(&str, i32); 9] = [
+                ("Wood_Oak_Trunk", 6),
+                ("Ingredient_Stick", 73),
+                ("Rock_Stone", 18),
+                ("Soil_Dirt", 6),
+                ("", 0),
+                ("Furniture_Crude_Torch", 4),
+                ("Tool_Hatchet_Crude", 1),
+                ("Tool_Pickaxe_Crude", 1),
+                ("Weapon_Sword_Crude", 1),
+            ];
+            const RECIPES: [&str; 9] = [
+                "Bench_Campfire",
+                "Furniture_Crude_Torch",
+                "Tool_Pickaxe_Crude",
+                "Tool_Hatchet_Crude",
+                "Weapon_Sword_Crude",
+                "Bench_Anvil",
+                "Ingredient_Stick",
+                "Bench_Alchemy",
+                "",
+            ];
+            let icon =
+                |n: &str| (!n.is_empty()).then(|| format!("Common/Icons/ItemsGenerated/{n}.png"));
+            match section {
+                -1 => crate::uidoc::view::SlotView {
+                    icon: icon(HOT[i as usize].0),
+                    quantity: HOT[i as usize].1,
+                    lit: i == 4,
+                    wear: (i == 7).then_some(0.6),
+                    ..Default::default()
+                },
+                -2 if i < 3 => crate::uidoc::view::SlotView {
+                    icon: icon(["Rubble_Basalt", "Wood_Oak_Trunk", "Rock_Stone"][i as usize]),
+                    quantity: [3, 61, 12][i as usize],
+                    ..Default::default()
+                },
+                crate::uidoc::inventory::RECIPES => crate::uidoc::view::SlotView {
+                    icon: icon(RECIPES[i as usize]),
+                    lit: i == 0,
+                    ..Default::default()
+                },
+                _ => Default::default(),
+            }
+        };
+        let mut ui: crate::ui::Ui<()> = crate::ui::Ui::new(size, false);
+        crate::uidoc::view::draw(&lib, &mut ui, &page.roots, size, None, &sample);
+        let (ui, _) = ui.finish();
+        let g = Gfx::headless()?;
+        let mut r = Renderer::new(&g.device, wgpu::TextureFormat::Rgba8UnormSrgb);
+        let eye = glam::Vec3::new(0.0, 100.0, 0.0);
+        let px = render_to_pixels(&g, &mut r, shot.size, eye, 0.0, -0.3, &ui)?;
+        image::save_buffer(
+            &shot.file,
+            &px,
+            shot.size.0,
+            shot.size.1,
+            image::ColorType::Rgba8,
+        )?;
+        return Ok(());
+    }
+    // `--screen ui:Pages/X.ui`: one of the game's interface documents.
+    if let Some(doc) = cfg.screen.as_ref().and_then(|n| n.strip_prefix("ui:")) {
+        let size = (shot.size.0 as f32, shot.size.1 as f32);
+        let lib = crate::uidoc::Library::new(open_assets(cfg, &data));
+        let mut page = crate::uidoc::page::Page::default();
+        page.demo(&lib, doc);
+        let mut ui: crate::ui::Ui<()> = crate::ui::Ui::new(size, false);
+        crate::uidoc::view::draw(&lib, &mut ui, &page.roots, size, None, &|_, _| {
+            Default::default()
+        });
+        let (ui, _) = ui.finish();
+        let g = Gfx::headless()?;
+        let mut r = Renderer::new(&g.device, wgpu::TextureFormat::Rgba8UnormSrgb);
+        let eye = glam::Vec3::new(0.0, 100.0, 0.0);
+        let px = render_to_pixels(&g, &mut r, shot.size, eye, 0.0, -0.3, &ui)?;
+        image::save_buffer(
+            &shot.file,
+            &px,
+            shot.size.0,
+            shot.size.1,
+            image::ColorType::Rgba8,
+        )?;
+        return Ok(());
+    }
     if let Some(name) = &cfg.screen {
         let mut menu = demo_menu(name, (shot.size.0 as f32, shot.size.1 as f32))?;
         let g = Gfx::headless()?;

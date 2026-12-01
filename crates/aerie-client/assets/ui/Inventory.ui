@@ -1,0 +1,122 @@
+// Aerie's inventory screen, in the game's interface language. The layout
+// is Aerie's own (measured from what the game shows); the templates and
+// pictures it names are read from the player's Assets.zip at run time.
+$C = "Common.ui";
+
+@Stat = Group {
+  @Name = "";
+  @Value = "";
+  @Color = #ffffff;
+  LayoutMode: Left;
+  Anchor: (Height: 40, Width: 170, Right: 10, Bottom: 6);
+  Group #Swatch { Anchor: (Width: 26, Height: 26, Right: 10); Background: @Color; }
+  Group {
+    LayoutMode: Top;
+    FlexWeight: 1;
+    Label { Text: @Name; Style: (FontSize: 12, TextColor: #878e9c); }
+    Label #Value { Text: @Value; Style: (FontSize: 15, RenderBold: true, TextColor: #d3dee3); }
+  }
+};
+
+@Tab = Group {
+  @Text = "";
+  @Key = "";
+  @Color = #878e9c;
+  LayoutMode: Left;
+  Anchor: (Height: 30, Horizontal: 22);
+  Label { Text: @Text; Style: (FontSize: 15, RenderBold: true, RenderUppercase: true, TextColor: @Color, VerticalAlignment: Center); Anchor: (Right: 8); }
+  Label { Text: @Key; Padding: (Horizontal: 6); Background: #2f4c78; Style: (FontSize: 11, RenderBold: true, TextColor: #ffffff, VerticalAlignment: Center); Anchor: (Height: 20, Top: 5); }
+};
+
+@Hint = Group {
+  @Text = "";
+  @Key = "";
+  LayoutMode: Right;
+  Anchor: (Height: 26, Bottom: 6);
+  Label { Text: @Text; Style: (FontSize: 13, RenderBold: true, TextColor: #d3dee3, VerticalAlignment: Center); Anchor: (Right: 8); }
+  Label { Text: @Key; Padding: (Horizontal: 6); Background: #2f4c78; Style: (FontSize: 11, RenderBold: true, TextColor: #ffffff, VerticalAlignment: Center); Anchor: (Height: 20, Top: 3); }
+};
+
+Group #Inventory {
+  Background: #000000(0.45);
+
+  Group #Tabs {
+    LayoutMode: Center;
+    Anchor: (Top: 18, Height: 34);
+    @Tab #InventoryTab { @Text = "Inventory"; @Key = "TAB"; @Color = #e8a93b; }
+    @Tab { @Text = "Map"; @Key = "M"; }
+  }
+
+  Group #Panels {
+    Anchor: (Width: 1180, Height: 940, Top: 90);
+
+    $C.@Container #Character {
+      Anchor: (Left: 0, Top: 30, Width: 413, Height: 727);
+      #Title { $C.@Title #Name { @Text = "Player"; } }
+      #Content {
+        LayoutMode: Top;
+        Group #Preview { FlexWeight: 1; }
+        Group { Anchor: (Height: 1, Bottom: 12); Background: #3c4d63; }
+        Label { Text: "Stats"; Anchor: (Bottom: 8); Style: (FontSize: 13, RenderBold: true, RenderUppercase: true, TextColor: #b4c8c9); }
+        Group {
+          LayoutMode: Left;
+          Anchor: (Height: 46);
+          @Stat #Health { @Name = "Health"; @Value = "100/100"; @Color = #d9364f; }
+          @Stat #Stamina { @Name = "Stamina"; @Value = "10/10"; @Color = #e9b934; }
+        }
+        Group {
+          LayoutMode: Left;
+          Anchor: (Height: 46);
+          @Stat #Mana { @Name = "Mana"; @Value = "0/0"; @Color = #4a90d9; }
+          @Stat #Defense { @Name = "Defense"; @Value = "0%"; @Color = #8a9bb0; }
+        }
+      }
+    }
+
+    $C.@Container #Crafting {
+      Anchor: (Left: 453, Top: 30, Width: 727, Height: 400);
+      #Title { $C.@Title { @Text = "Pocket Crafting"; @Alignment = Start; } }
+      #Content {
+        LayoutMode: Left;
+        Group #Recipes { Anchor: (Width: 260); LayoutMode: Top; }
+        Group #Recipe {
+          FlexWeight: 1;
+          LayoutMode: Top;
+          Padding: (Left: 16);
+          Label #RecipeName { Anchor: (Bottom: 10); Style: (FontSize: 15, RenderBold: true, RenderUppercase: true, HorizontalAlignment: Center, TextColor: #d3dee3); }
+          Group #Ingredients { FlexWeight: 1; LayoutMode: Top; }
+          Group {
+            LayoutMode: Right;
+            Anchor: (Height: 44);
+            $C.@TextButton #Craft { @Text = "Craft"; @Anchor = (Width: 160); }
+          }
+        }
+      }
+    }
+
+    $C.@Container #Storage {
+      Anchor: (Left: 453, Top: 450, Width: 727, Height: 461);
+      #Title { $C.@Title { @Text = "Inventory"; @Alignment = Start; } }
+      #Content {
+        LayoutMode: Top;
+        Group #Grid { LayoutMode: Top; FlexWeight: 1; }
+        Group #Hotbar { LayoutMode: Left; Anchor: (Height: 73, Top: 8); }
+      }
+    }
+  }
+
+  Group #Back {
+    LayoutMode: Left;
+    Anchor: (Left: 40, Bottom: 30, Height: 26, Width: 120);
+    Label { Text: "ESC"; Padding: (Horizontal: 6); Background: #2f4c78; Style: (FontSize: 11, RenderBold: true, TextColor: #ffffff, VerticalAlignment: Center); Anchor: (Height: 20, Top: 3, Right: 8); }
+    Label { Text: "Back"; Style: (FontSize: 13, RenderBold: true, TextColor: #d3dee3, VerticalAlignment: Center); }
+  }
+
+  Group #Hints {
+    LayoutMode: Bottom;
+    Anchor: (Right: 40, Bottom: 30, Width: 260, Height: 110);
+    @Hint { @Text = "Take Half"; @Key = "RMB"; }
+    @Hint { @Text = "Take One"; @Key = "MMB"; }
+    @Hint { @Text = "Transfer"; @Key = "SHIFT"; }
+  }
+}

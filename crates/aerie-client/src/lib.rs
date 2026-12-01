@@ -26,6 +26,7 @@ mod play;
 mod setup;
 mod touch;
 mod ui;
+mod uidoc;
 mod upload;
 mod world;
 

@@ -312,6 +312,9 @@ pub struct Renderer {
     /// The touch controls' pictures and the version that went up.
     icon_tex: wgpu::Texture,
     icon_version: u64,
+    /// The interface documents' pictures (uidoc) and the version that went up.
+    doc_tex: wgpu::Texture,
+    doc_version: u64,
     layout: wgpu::BindGroupLayout,
     globals: wgpu::Buffer,
     sampler: wgpu::Sampler,
@@ -452,6 +455,17 @@ impl Renderer {
                     },
                     count: None,
                 },
+                // The interface documents' pictures (uidoc).
+                wgpu::BindGroupLayoutEntry {
+                    binding: 3,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Texture {
+                        sample_type: wgpu::TextureSampleType::Float { filterable: true },
+                        view_dimension: wgpu::TextureViewDimension::D2,
+                        multisampled: false,
+                    },
+                    count: None,
+                },
             ],
         });
         let ui_pl = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
@@ -487,6 +501,20 @@ impl Renderer {
             usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
             view_formats: &[],
         });
+        let doc_tex = device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("interface pictures"),
+            size: wgpu::Extent3d {
+                width: crate::uidoc::SHEET,
+                height: crate::uidoc::SHEET,
+                depth_or_array_layers: 1,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: wgpu::TextureFormat::Rgba8UnormSrgb,
+            usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+            view_formats: &[],
+        });
         let ui_sampler = device.create_sampler(&wgpu::SamplerDescriptor {
             mag_filter: wgpu::FilterMode::Linear,
             min_filter: wgpu::FilterMode::Linear,
@@ -510,6 +538,12 @@ impl Renderer {
                     binding: 2,
                     resource: wgpu::BindingResource::TextureView(
                         &icon_tex.create_view(&Default::default()),
+                    ),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 3,
+                    resource: wgpu::BindingResource::TextureView(
+                        &doc_tex.create_view(&Default::default()),
                     ),
                 },
             ],
@@ -668,6 +702,8 @@ impl Renderer {
             ui_version: u64::MAX,
             icon_tex,
             icon_version: u64::MAX,
+            doc_tex,
+            doc_version: u64::MAX,
             layout,
             globals,
             sampler,
@@ -969,6 +1005,26 @@ impl Renderer {
                     },
                 );
                 self.icon_version = version;
+            }
+        });
+        crate::uidoc::with_sheet(|version, px| {
+            if version != self.doc_version {
+                let size = crate::uidoc::SHEET;
+                queue.write_texture(
+                    self.doc_tex.as_image_copy(),
+                    px,
+                    wgpu::TexelCopyBufferLayout {
+                        offset: 0,
+                        bytes_per_row: Some(size * 4),
+                        rows_per_image: Some(size),
+                    },
+                    wgpu::Extent3d {
+                        width: size,
+                        height: size,
+                        depth_or_array_layers: 1,
+                    },
+                );
+                self.doc_version = version;
             }
         });
         if !ui.is_empty() {
