@@ -458,7 +458,8 @@ player who still carries a broken item is told
   condition.
 - `world/beds.rs` and `respawn.rs`: beds as respawn points, their pages,
   where a respawn goes; the points are kept in the player's data file
-  (`respawn` lines), claimed beds in `block-state.txt` (`bed` entries).
+  (`respawn` lines), claimed beds with their column's block state in the chunk store
+  (`bed` entries, spec 49); a respawn reads the beds' columns in first.
 
 ## Not done yet
 

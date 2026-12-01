@@ -1736,6 +1736,9 @@ async fn in_world(
                         use crate::streaming::Event;
                         match e {
                             Event::Column(cx, cz) => {
+                                // Its changes come from the chunk store
+                                // first (spec 49).
+                                hub.load_columns(&[(cx, cz)]);
                                 let p = terrain.head(cx, cz)?;
                                 frame::encode(p.id, &p.payload, &mut wire)?;
                                 hub.columns_sent(client_id, [(cx, cz)]);

@@ -16,6 +16,7 @@ use crate::messages::Msg;
 
 mod admin;
 mod beds;
+mod columns;
 mod diagram;
 mod environment;
 mod fluid;
@@ -381,8 +382,11 @@ pub struct Hub {
     blocks: HashMap<String, i32>,
     /// Lower-cased block key → the key as written (item ids are exact).
     names: HashMap<String, String>,
-    /// Where changed blocks are saved (`--world DIR`), if anywhere.
+    /// A file in the world's folder (`--world DIR`), if it is saved
+    /// anywhere: the players' files go next to it.
     save: Option<std::path::PathBuf>,
+    /// Where the columns' changes are kept (spec 49), with a world folder.
+    store: Option<std::sync::Arc<crate::chunkstore::Store>>,
     /// Block damage and drops.
     gather: crate::gather::Table,
     /// The gameplay configuration the world is set to (spec 15, 28).
@@ -547,8 +551,8 @@ struct Inner {
     /// Block state read from the world save, until its block is first
     /// ticked (spec 20).
     saved_states: BTreeMap<Pos, String>,
-    /// The block state as last written to the save.
-    states_written: String,
+    /// The columns whose changes are in memory (spec 49).
+    cols: columns::Columns,
     next_id: i32,
     players: BTreeMap<i32, Entry>,
     /// Blocks changed since the server started, sent to whoever joins.
@@ -2102,6 +2106,8 @@ impl Hub {
         for c in &gone {
             g.fluid.loaded.remove(c);
         }
+        // Their changes are written and leave memory (spec 49).
+        self.unload_columns(&mut g, &gone.iter().copied().collect());
         gone
     }
 
@@ -2318,11 +2324,9 @@ impl Hub {
         }
     }
 
-    /// Saves what players carry and where they are, and the block state,
-    /// with the same code paths as a player leaving (spec 25).
+    /// Saves what players carry and where they are, and the columns'
+    /// changes, with the same code paths as a player leaving (spec 25).
     pub fn save_all(&self) {
-        // The ground before the world, as every step takes them.
-        let ground = self.ground.lock().unwrap();
         let mut g = self.inner.lock().unwrap();
         for e in g.players.values() {
             self.save_inventory(e.uuid, &e.inv);
@@ -2333,9 +2337,16 @@ impl Hub {
                 self.save_position(e.uuid, p);
             }
         }
-        self.save_states(&mut g);
-        self.save_fluids(&mut g, &ground);
+        self.save_players(&mut g);
+        self.save_columns(&mut g);
         self.save_creatures(&mut g, true);
+        drop(g);
+        // Written now, not by the store's thread: the server is stopping.
+        if let Some(store) = &self.store
+            && let Err(e) = store.flush()
+        {
+            warn!("saving the world failed: {e:#}");
+        }
     }
 
     /// The players as the list shows them, in join order.
@@ -4957,156 +4968,100 @@ impl Hub {
         Ok(())
     }
 
-    /// Keeps changed blocks in `<world>/blocks.txt`, one line per change
-    /// (`x y z key`; the last line for a position wins). Blocks are saved
-    /// by key, since ids move when the assets change.
+    /// Keeps the world in `dir`: the columns' changes in the chunk store
+    /// (`chunks/`, spec 49), warps and players' files next to it. A world
+    /// saved before the chunk store is moved into it first.
     pub fn with_world(mut self, dir: std::path::PathBuf) -> Result<Self> {
         std::fs::create_dir_all(&dir)?;
         self.tp.open(dir.join("warps.txt"));
-        let file = dir.join("blocks.txt");
-        if let Ok(text) = std::fs::read_to_string(&file) {
-            let mut n = 0;
-            let mut g = self.inner.lock().unwrap();
-            for line in text.lines() {
-                let w: Vec<&str> = line.split_whitespace().collect();
-                let (x, y, z, key, rot, filler) = match w[..] {
-                    [x, y, z, key] => (x, y, z, key, 0, 0),
-                    [x, y, z, key, r] => (x, y, z, key, r.parse().unwrap_or(0), 0),
-                    [x, y, z, key, r, f] => {
-                        (x, y, z, key, r.parse().unwrap_or(0), f.parse().unwrap_or(0))
-                    }
-                    _ => continue,
-                };
-                let (Ok(x), Ok(y), Ok(z)) = (x.parse(), y.parse(), z.parse()) else {
-                    continue;
-                };
-                let id = if key == "air" {
-                    Some(0)
-                } else {
-                    self.blocks.get(&key.to_lowercase()).copied()
-                };
-                if let Some(id) = id {
-                    g.placed.insert((x, y, z), id);
-                    if rot != 0 {
-                        g.rotations.insert((x, y, z), rot);
-                    } else {
-                        g.rotations.remove(&(x, y, z));
-                    }
-                    if filler != 0 {
-                        g.fillers.insert((x, y, z), filler);
-                    } else {
-                        g.fillers.remove(&(x, y, z));
-                    }
-                    n += 1;
-                }
-            }
-            drop(g);
-            info!("loaded {n} block changes from {}", file.display());
-        }
-        if let Ok(text) = std::fs::read_to_string(dir.join("block-state.txt")) {
-            let mut g = self.inner.lock().unwrap();
-            let mut at = None;
-            let mut chest: Option<Pos> = None;
-            let mut bench: Option<Pos> = None;
-            for l in text.lines() {
-                let w: Vec<&str> = l.split_whitespace().collect();
-                if let ["@", x, y, z, "bed", owner] = w[..] {
-                    if let (Ok(x), Ok(y), Ok(z), Ok(o)) =
-                        (x.parse(), y.parse(), z.parse(), owner.parse())
-                    {
-                        g.beds.insert((x, y, z), o);
-                    }
-                } else if let ["@", x, y, z, "container", n] = w[..] {
-                    at = None;
-                    bench = None;
-                    chest = match (x.parse(), y.parse(), z.parse()) {
-                        (Ok(x), Ok(y), Ok(z)) => Some((x, y, z)),
-                        _ => None,
-                    };
-                    if let Some(c) = chest {
-                        g.containers.insert(c, vec![None; n.parse().unwrap_or(0)]);
-                    }
-                } else if let (Some(c), ["slot", i, item, n, d, m]) = (chest, &w[..]) {
-                    if let (Ok(i), Ok(n), Some(slots)) =
-                        (i.parse::<usize>(), n.parse(), g.containers.get_mut(&c))
-                        && i < slots.len()
-                    {
-                        slots[i] = Some(Stack {
-                            durability: d.parse().unwrap_or(0.0),
-                            max: m.parse().unwrap_or(0.0),
-                            quality: self.book.quality_of(item),
-                            ..Stack::new(item, n, 0.0)
-                        });
-                    }
-                } else if let ["@", x, y, z, "bench"] = w[..] {
-                    chest = None;
-                    at = None;
-                    bench = match (x.parse(), y.parse(), z.parse()) {
-                        (Ok(x), Ok(y), Ok(z)) => Some((x, y, z)),
-                        _ => None,
-                    };
-                    if let Some(b) = bench {
-                        g.benches.insert(
-                            b,
-                            tier::BenchBlock {
-                                level: 1,
-                                items: Vec::new(),
-                            },
-                        );
-                    }
-                } else if let (Some(b), ["level" | "item", ..]) = (bench, &w[..]) {
-                    if let Some(st) = g.benches.get_mut(&b) {
-                        st.load(l);
-                    }
-                } else if l.is_empty() {
-                    chest = None;
-                    at = None;
-                    bench = None;
-                } else if let ["@", x, y, z, "processing"] = w[..] {
-                    chest = None;
-                    bench = None;
-                    at = match (x.parse(), y.parse(), z.parse()) {
-                        (Ok(x), Ok(y), Ok(z)) => Some((x, y, z)),
-                        _ => None,
-                    };
-                } else if l.is_empty() {
-                    at = None;
-                } else if let Some(at) = at {
-                    let e: &mut String = g.saved_states.entry(at).or_default();
-                    e.push_str(l);
-                    e.push('\n');
-                }
-            }
-            g.states_written = text;
-        }
-        if let Ok(text) = std::fs::read_to_string(dir.join("support.txt")) {
-            let mut g = self.inner.lock().unwrap();
-            for line in text.lines() {
-                let w: Vec<&str> = line.split_whitespace().collect();
-                if let [x, y, z, v] = w[..]
-                    && let (Ok(x), Ok(y), Ok(z), Ok(v)) =
-                        (x.parse(), y.parse(), z.parse(), v.parse::<u8>())
-                {
-                    if v == 0 {
-                        g.support.remove(&(x, y, z));
-                    } else {
-                        g.support.insert((x, y, z), v);
-                    }
-                }
-            }
-        }
-        {
-            let mut g = self.inner.lock().unwrap();
-            self.load_fluids(&mut g, &dir);
-        }
+        self.store = Some(crate::chunkstore::Store::open(&dir.join("chunks"))?);
+        self.save = Some(dir.join("blocks.txt"));
+        self.migrate_text_save(&dir)?;
+        // Creatures keep their own file for now (spec 47).
         if let Ok(text) = std::fs::read_to_string(dir.join("creatures.txt")) {
             let mut g = self.inner.lock().unwrap();
             g.kept.load(&text);
             let (n, columns) = g.kept.counts();
             info!("{n} creatures saved in {columns} columns");
         }
-        self.save = Some(file);
         Ok(self)
+    }
+
+    /// Block state as the save writes it (see [`Hub::states_by_column`]),
+    /// put back in the world.
+    fn read_states(&self, g: &mut Inner, text: &str) {
+        let mut at = None;
+        let mut chest: Option<Pos> = None;
+        let mut bench: Option<Pos> = None;
+        for l in text.lines() {
+            let w: Vec<&str> = l.split_whitespace().collect();
+            if let ["@", x, y, z, "bed", owner] = w[..] {
+                if let (Ok(x), Ok(y), Ok(z), Ok(o)) =
+                    (x.parse(), y.parse(), z.parse(), owner.parse())
+                {
+                    g.beds.insert((x, y, z), o);
+                }
+            } else if let ["@", x, y, z, "container", n] = w[..] {
+                at = None;
+                bench = None;
+                chest = match (x.parse(), y.parse(), z.parse()) {
+                    (Ok(x), Ok(y), Ok(z)) => Some((x, y, z)),
+                    _ => None,
+                };
+                if let Some(c) = chest {
+                    g.containers.insert(c, vec![None; n.parse().unwrap_or(0)]);
+                }
+            } else if let (Some(c), ["slot", i, item, n, d, m]) = (chest, &w[..]) {
+                if let (Ok(i), Ok(n), Some(slots)) =
+                    (i.parse::<usize>(), n.parse(), g.containers.get_mut(&c))
+                    && i < slots.len()
+                {
+                    slots[i] = Some(Stack {
+                        durability: d.parse().unwrap_or(0.0),
+                        max: m.parse().unwrap_or(0.0),
+                        quality: self.book.quality_of(item),
+                        ..Stack::new(item, n, 0.0)
+                    });
+                }
+            } else if let ["@", x, y, z, "bench"] = w[..] {
+                chest = None;
+                at = None;
+                bench = match (x.parse(), y.parse(), z.parse()) {
+                    (Ok(x), Ok(y), Ok(z)) => Some((x, y, z)),
+                    _ => None,
+                };
+                if let Some(b) = bench {
+                    g.benches.insert(
+                        b,
+                        tier::BenchBlock {
+                            level: 1,
+                            items: Vec::new(),
+                        },
+                    );
+                }
+            } else if let (Some(b), ["level" | "item", ..]) = (bench, &w[..]) {
+                if let Some(st) = g.benches.get_mut(&b) {
+                    st.load(l);
+                }
+            } else if l.is_empty() {
+                chest = None;
+                at = None;
+                bench = None;
+            } else if let ["@", x, y, z, "processing"] = w[..] {
+                chest = None;
+                bench = None;
+                at = match (x.parse(), y.parse(), z.parse()) {
+                    (Ok(x), Ok(y), Ok(z)) => Some((x, y, z)),
+                    _ => None,
+                };
+            } else if l.is_empty() {
+                at = None;
+            } else if let Some(at) = at {
+                let e: &mut String = g.saved_states.entry(at).or_default();
+                e.push_str(l);
+                e.push('\n');
+            }
+        }
     }
 
     /// Where a player was when it last left (`<world>/players.txt`, one
@@ -5147,31 +5102,11 @@ impl Hub {
         }
     }
 
-    fn save_change(&self, x: i32, y: i32, z: i32, block: i32, rot: i32, filler: i32) {
-        let Some(file) = &self.save else { return };
-        let key = if block == 0 {
-            "air".to_owned()
-        } else {
-            match self.keys_by_id.get(&block) {
-                Some(k) => k.clone(),
-                None => return,
-            }
-        };
-        let line = if filler != 0 {
-            format!("{x} {y} {z} {key} {rot} {filler}")
-        } else if rot != 0 {
-            format!("{x} {y} {z} {key} {rot}")
-        } else {
-            format!("{x} {y} {z} {key}")
-        };
-        append_line(file, &line);
-    }
-
-    /// The state blocks carry (spec 20), written whole to `block-state.txt`
-    /// next to `blocks.txt` when it changed: `@ x y z kind`, the state's
-    /// lines, an empty line.
-    fn save_states(&self, g: &mut Inner) {
-        let Some(file) = &self.save else { return };
+    /// What players carry, their stats and data, written when it changed.
+    fn save_players(&self, g: &mut Inner) {
+        if self.save.is_none() {
+            return;
+        }
         // What players carry, so that a server that stops without
         // warning loses a few seconds at most.
         for e in g.players.values_mut() {
@@ -5191,60 +5126,70 @@ impl Hub {
                 e.saved_data = data;
             }
         }
-        let mut text = String::new();
+    }
+
+    /// The state blocks carry (spec 20), as text per column: `@ x y z
+    /// kind`, the state's lines, an empty line. Only the blocks `keep`
+    /// takes.
+    fn states_by_column(
+        &self,
+        g: &Inner,
+        keep: impl Fn(columns::Col) -> bool,
+    ) -> HashMap<columns::Col, String> {
+        fn text_of<'a>(
+            out: &'a mut HashMap<columns::Col, String>,
+            keep: &impl Fn(columns::Col) -> bool,
+            at: &Pos,
+        ) -> Option<&'a mut String> {
+            let c = (at.0.div_euclid(32), at.2.div_euclid(32));
+            keep(c).then(|| out.entry(c).or_default())
+        }
+        let mut out: HashMap<columns::Col, String> = HashMap::new();
         for (at, st) in &g.processing {
-            text += &format!(
-                "@ {} {} {} processing\n{}\n",
-                at.0,
-                at.1,
-                at.2,
-                st.to_text()
-            );
+            if let Some(text) = text_of(&mut out, &keep, at) {
+                *text += &format!(
+                    "@ {} {} {} processing\n{}\n",
+                    at.0,
+                    at.1,
+                    at.2,
+                    st.to_text()
+                );
+            }
         }
         for (at, st) in &g.saved_states {
-            text += &format!("@ {} {} {} processing\n{}\n", at.0, at.1, at.2, st);
+            if let Some(text) = text_of(&mut out, &keep, at) {
+                *text += &format!("@ {} {} {} processing\n{}\n", at.0, at.1, at.2, st);
+            }
         }
         for (at, b) in &g.benches {
-            text += &format!("@ {} {} {} bench\n{}\n", at.0, at.1, at.2, b.to_text());
+            if let Some(text) = text_of(&mut out, &keep, at) {
+                *text += &format!("@ {} {} {} bench\n{}\n", at.0, at.1, at.2, b.to_text());
+            }
         }
         for (at, slots) in &g.containers {
             if slots.iter().all(Option::is_none) {
                 continue;
             }
-            text += &format!("@ {} {} {} container {}\n", at.0, at.1, at.2, slots.len());
+            let Some(text) = text_of(&mut out, &keep, at) else {
+                continue;
+            };
+            *text += &format!("@ {} {} {} container {}\n", at.0, at.1, at.2, slots.len());
             for (i, st) in slots.iter().enumerate() {
                 if let Some(st) = st {
-                    text += &format!(
+                    *text += &format!(
                         "slot {i} {} {} {} {}\n",
                         st.item, st.n, st.durability, st.max
                     );
                 }
             }
-            text += "\n";
+            *text += "\n";
         }
         for (at, owner) in &g.beds {
-            text += &format!("@ {} {} {} bed {owner}\n\n", at.0, at.1, at.2);
+            if let Some(text) = text_of(&mut out, &keep, at) {
+                *text += &format!("@ {} {} {} bed {owner}\n\n", at.0, at.1, at.2);
+            }
         }
-        if text == g.states_written {
-            return;
-        }
-        let path = file.with_file_name("block-state.txt");
-        let tmp = file.with_file_name("block-state.txt.tmp");
-        match std::fs::write(&tmp, &text).and_then(|_| std::fs::rename(&tmp, &path)) {
-            Ok(()) => g.states_written = text,
-            Err(e) => warn!("saving to {} failed: {e}", path.display()),
-        }
-    }
-
-    /// Support values that are not 0 (decoration), in `support.txt` next
-    /// to `blocks.txt`.
-    fn save_support(&self, x: i32, y: i32, z: i32, v: u8) {
-        if let Some(file) = &self.save {
-            append_line(
-                &file.with_file_name("support.txt"),
-                &format!("{x} {y} {z} {v}"),
-            );
-        }
+        out
     }
 
     pub fn names(&self) -> Vec<String> {
@@ -5927,7 +5872,6 @@ impl Hub {
             hub.connect(g, ground, p.pos, true, out);
             if no_physics || b.deco_when_placed {
                 g.support.insert(p.pos, crate::support::DECO);
-                hub.save_support(x, y, z, crate::support::DECO);
             }
         }
     }
@@ -5977,12 +5921,12 @@ impl Hub {
         cy: i32,
         cz: i32,
     ) -> Vec<(usize, usize, usize, i32, i32, i32)> {
-        let g = self.inner.lock().unwrap();
+        let mut g = self.inner.lock().unwrap();
+        self.ensure_column(&mut g, (cx, cz));
+        // The column's x range of the changes, then its y and z.
         g.placed
-            .iter()
-            .filter(|((x, y, z), _)| {
-                x.div_euclid(32) == cx && y.div_euclid(32) == cy && z.div_euclid(32) == cz
-            })
+            .range((cx * 32, i32::MIN, i32::MIN)..(cx * 32 + 32, i32::MIN, i32::MIN))
+            .filter(|((_, y, z), _)| y.div_euclid(32) == cy && z.div_euclid(32) == cz)
             .map(|(&(x, y, z), &b)| {
                 (
                     x.rem_euclid(32) as usize,
@@ -5996,9 +5940,11 @@ impl Hub {
             .collect()
     }
 
-    /// A block changed since start, if any.
+    /// A block players changed, if any.
     pub fn block_at(&self, x: i32, y: i32, z: i32) -> Option<i32> {
-        self.inner.lock().unwrap().placed.get(&(x, y, z)).copied()
+        let mut g = self.inner.lock().unwrap();
+        self.ensure_column(&mut g, (x.div_euclid(32), z.div_euclid(32)));
+        g.placed.get(&(x, y, z)).copied()
     }
 
     /// Moves a player (a `ClientTeleport` with a new id).
@@ -7768,24 +7714,13 @@ mod save_tests {
         hub.set_block(1, 2, 3, 7).unwrap();
         hub.set_block(4, 5, 6, 7).unwrap();
         hub.set_block(4, 5, 6, 0).unwrap();
+        hub.save_all();
         let again = Hub::with_names(blocks, names)
             .with_world(dir.clone())
             .unwrap();
         assert_eq!(again.block_at(1, 2, 3), Some(7));
         assert_eq!(again.block_at(4, 5, 6), Some(0));
         let _ = std::fs::remove_dir_all(&dir);
-    }
-}
-
-fn append_line(file: &std::path::Path, line: &str) {
-    use std::io::Write;
-    let r = std::fs::OpenOptions::new()
-        .create(true)
-        .append(true)
-        .open(file)
-        .and_then(|mut f| writeln!(f, "{line}"));
-    if let Err(e) = r {
-        warn!("saving to {} failed: {e}", file.display());
     }
 }
 
@@ -8510,6 +8445,7 @@ impl Hub {
         how: How,
         out: &mut Outgoing,
     ) -> Option<(i32, i32)> {
+        self.ensure_column(g, (x.div_euclid(32), z.div_euclid(32)));
         let old_filler = g.filler_at((x, y, z));
         let (old, old_rot) = self.set_cell(g, ground, (x, y, z), id, rot, 0, how, out)?;
         // A processing bench replaced by anything but one of its own
@@ -8640,6 +8576,7 @@ impl Hub {
         if !(0..crate::support::WORLD_HEIGHT).contains(&y) {
             return None;
         }
+        self.ensure_column(g, (x.div_euclid(32), z.div_euclid(32)));
         let (old, old_rot) = View {
             g,
             ground,
@@ -8727,7 +8664,6 @@ impl Hub {
         if how.physics && filler == 0 {
             self.mark_area(g, x, y, z, id, rot);
         }
-        self.save_change(x, y, z, id, rot, filler);
         Some((old, old_rot))
     }
 
@@ -8827,8 +8763,8 @@ impl Hub {
             g.in_tick = false;
             g.tick += 1;
             if g.tick % 150 == 0 {
-                hub.save_states(g);
-                hub.save_fluids(g, ground);
+                hub.save_players(g);
+                hub.save_columns(g);
                 hub.save_creatures(g, false);
             }
         });

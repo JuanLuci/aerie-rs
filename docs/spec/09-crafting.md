@@ -448,7 +448,8 @@ without it on Aerie.
 `crafting/diagram.rs` holds the diagram's slots, the rules of what they
 make and the ordered taking of inputs; `world/diagram.rs` the actions and the
 window's changes; `world/tier.rs` the level of bench blocks, the upgrade and
-its save (`block-state.txt`, `@ x y z bench`). The assets table gets `D`
+its save (the column's block state in the chunk store, spec 49, `@ x y z
+bench`). The assets table gets `D`
 (item categories), `K` (upgrade sounds) and `T` (levels) lines. Block windows
 are validated by the item of the block (spec 21 had its base key).
 

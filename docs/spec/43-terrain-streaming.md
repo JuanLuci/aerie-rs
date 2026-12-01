@@ -164,6 +164,9 @@ for each player 30 times a second and writes what it returns.
   extras leave the terrain cache at once (not only when the cache is full,
   `--terrain-cache`), except the spawn area. The generator reads it back
   from the world's files when someone comes back.
+- The players' changes in such a column are written to the chunk store
+  and leave memory too (spec 49); they are read back before the column's
+  `SetColumn` when someone comes back.
 
 ## Comparing
 

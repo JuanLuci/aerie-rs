@@ -224,7 +224,17 @@ impl Hub {
     pub(super) fn respawn_move(&self, id: i32) -> crate::teleport::Move {
         let spawn = world_spawn();
         let ground = self.ground.lock().unwrap();
-        let g = self.inner.lock().unwrap();
+        let mut g = self.inner.lock().unwrap();
+        // The beds' columns may have left memory (spec 49).
+        let cols: Vec<(i32, i32)> = g.players.get(&id).map_or(Vec::new(), |e| {
+            e.respawn_points
+                .iter()
+                .map(|p| (p.block[0].div_euclid(32), p.block[2].div_euclid(32)))
+                .collect()
+        });
+        for c in cols {
+            self.ensure_column(&mut g, c);
+        }
         let Some(e) = g.players.get(&id) else {
             return spawn;
         };
