@@ -20,6 +20,11 @@ impl Hub {
     /// `/npc …`: only `spawn` is known.
     pub(super) fn npc_command(&self, id: i32, args: &[&str]) {
         match args.split_first() {
+            // The node the official command system gives the subcommand.
+            Some((&"spawn", _)) if !self.can(id, "hytale.command.npc.spawn") => self.tell_msg(
+                id,
+                crate::messages::Msg::key("server.commands.parsing.error.noPermissionForCommand"),
+            ),
             Some((&"spawn", rest)) => self.npc_spawn(id, rest),
             _ => self.tell(id, "That form of the command is not available in Aerie yet"),
         }
@@ -49,17 +54,7 @@ impl Hub {
             self.tell(id, "That creature has no model in the assets");
             return;
         };
-        // The scale: asked for (kept within the model's range unless
-        // bypassed) or random within it.
-        let scale = match spawn.scale {
-            Some(s) if spawn.bypass_scale_limits => s,
-            Some(s) => s.clamp(min, max),
-            None => min + (max - min) * rand::thread_rng().r#gen::<f32>(),
-        };
-        let Some(model) = self.npc_model(&role, scale) else {
-            self.tell(id, "That creature has no model in the assets");
-            return;
-        };
+        let mut rng = rand::thread_rng();
         let mut g = self.inner.lock().unwrap();
         let Some(me) = g.players.get(&id) else {
             return;
@@ -72,53 +67,80 @@ impl Hub {
             }),
             me.look.clone(),
         );
-        let min_y = model.hitbox.as_ref().map_or(0.0, |h| h.min_y) as f64;
-        // Where it stands: the given place, or the player's feet, a little
-        // above the ground (its hit box starts at its feet).
-        let mut at = match spawn.position {
-            Some(p) => [p[0], p[1] - min_y, p[2]],
-            None => [here.x, here.y + 0.01 - min_y, here.z],
-        };
-        if let Some(o) = spawn.pos_offset {
-            at = [at[0] + o[0], at[1] + o[1], at[2] + o[2]];
-        }
-        at[1] += 0.1;
         let yaw = look.as_ref().map_or(0.0, |d| d.yaw);
-        let mut body = proto::Direction {
-            yaw,
-            pitch: 0.0,
-            roll: 0.0,
-        };
-        if let Some(r) = spawn.body_rotation {
-            body = proto::Direction {
-                pitch: r[0],
-                yaw: r[1],
-                roll: r[2],
+        // `--count` creatures, each its own (scale, model, rotation).
+        for _ in 0..spawn.count {
+            // The scale: asked for (kept within the model's range unless
+            // bypassed) or random within it.
+            let scale = match spawn.scale {
+                Some(s) if spawn.bypass_scale_limits => s,
+                Some(s) => s.clamp(min, max),
+                None => min + (max - min) * rng.r#gen::<f32>(),
             };
-        } else if spawn.random_rotation {
-            body.yaw = (2.0 * rand::thread_rng().r#gen::<f64>() * std::f64::consts::PI) as f32;
-        } else if spawn.facing_rotation {
-            body.yaw -= std::f32::consts::PI;
-        }
-        let head = match spawn.head_rotation {
-            Some(r) => proto::Direction {
-                pitch: r[0],
-                yaw: r[1],
-                roll: r[2],
-            },
-            None => body.clone(),
-        };
-        let frozen = spawn.frozen || spawn.head_rotation.is_some();
-        let key = role.key.clone();
-        let nid = self.make_npc(&mut g, role, model, at, body, head, frozen);
-        if let Some(c) = g.npcs.get(&nid) {
-            tracing::info!(
-                "{key} created with id {} at position {:.2}/{:.2}/{:.2}",
-                c.uuid,
-                at[0],
-                at[1],
-                at[2]
-            );
+            let Some(model) = self.npc_model(&role, scale) else {
+                self.tell(id, "That creature has no model in the assets");
+                return;
+            };
+            let min_y = model.hitbox.as_ref().map_or(0.0, |h| h.min_y) as f64;
+            // Where it stands: the given place, or the player's feet, a
+            // little above the ground (its hit box starts at its feet).
+            let mut at = match spawn.position {
+                Some(p) => [p[0], p[1] - min_y, p[2]],
+                None => [here.x, here.y + 0.01 - min_y, here.z],
+            };
+            if let Some(o) = spawn.pos_offset {
+                at = [at[0] + o[0], at[1] + o[1], at[2] + o[2]];
+            }
+            if spawn.count > 1 {
+                // Several: anywhere within `--radius` on x and z, dropped
+                // from 5 to 7 blocks up unless `--spawnOnGround`.
+                let r = spawn.radius;
+                at[0] += rng.r#gen::<f64>() * 2.0 * r - r;
+                at[2] += rng.r#gen::<f64>() * 2.0 * r - r;
+                at[1] += if spawn.on_ground {
+                    0.1
+                } else {
+                    rng.r#gen::<f64>() * 2.0 + 5.0
+                };
+            } else {
+                at[1] += 0.1;
+            }
+            let mut body = proto::Direction {
+                yaw,
+                pitch: 0.0,
+                roll: 0.0,
+            };
+            if let Some(r) = spawn.body_rotation {
+                body = proto::Direction {
+                    pitch: r[0],
+                    yaw: r[1],
+                    roll: r[2],
+                };
+            } else if spawn.random_rotation {
+                body.yaw = (2.0 * rng.r#gen::<f64>() * std::f64::consts::PI) as f32;
+            } else if spawn.facing_rotation {
+                body.yaw -= std::f32::consts::PI;
+            }
+            let head = match spawn.head_rotation {
+                Some(r) => proto::Direction {
+                    pitch: r[0],
+                    yaw: r[1],
+                    roll: r[2],
+                },
+                None => body.clone(),
+            };
+            let frozen = spawn.frozen || spawn.head_rotation.is_some();
+            let key = role.key.clone();
+            let nid = self.make_npc(&mut g, role.clone(), model, at, body, head, frozen);
+            if let Some(c) = g.npcs.get(&nid) {
+                tracing::info!(
+                    "{key} created with id {} at position {:.2}/{:.2}/{:.2}",
+                    c.uuid,
+                    at[0],
+                    at[1],
+                    at[2]
+                );
+            }
         }
     }
 
@@ -152,26 +174,7 @@ impl Hub {
         head: proto::Direction,
         frozen: bool,
     ) -> i32 {
-        // Its stats: the type's own values, its health maximum moved to
-        // the role's, and full.
-        let mut stats = crate::stats::StatMap::new(&self.stat_types);
-        if let Some(h) = self.stat_types.index("Health") {
-            let base = self.stat_types.types[h].max;
-            stats.put_modifier(
-                &self.stat_types,
-                h,
-                "NPC_Max",
-                crate::stats::Modifier {
-                    max: true,
-                    multiplicative: false,
-                    amount: (role.health as f32) - base,
-                },
-                crate::stats::Predictable::None,
-            );
-            let top = stats.max(h).unwrap_or(base);
-            stats.set(&self.stat_types, h, top, crate::stats::Predictable::None);
-        }
-        let _ = stats.take_updates();
+        let stats = self.npc_stats(&role);
         let equipment = self.npc_equipment(&role);
         let held = equipment.1 != "Empty" || equipment.2 != "Empty";
         let hands = self.npc_hands(&role);
@@ -248,6 +251,30 @@ impl Hub {
         );
         g.npcs.insert(nid, npc);
         nid
+    }
+
+    /// A new creature's stats: the type's own values, its health maximum
+    /// moved to the role's, and full.
+    pub(super) fn npc_stats(&self, role: &crate::npc::Role) -> crate::stats::StatMap {
+        let mut stats = crate::stats::StatMap::new(&self.stat_types);
+        if let Some(h) = self.stat_types.index("Health") {
+            let base = self.stat_types.types[h].max;
+            stats.put_modifier(
+                &self.stat_types,
+                h,
+                "NPC_Max",
+                crate::stats::Modifier {
+                    max: true,
+                    multiplicative: false,
+                    amount: (role.health as f32) - base,
+                },
+                crate::stats::Predictable::None,
+            );
+            let top = stats.max(h).unwrap_or(base);
+            stats.set(&self.stat_types, h, top, crate::stats::Predictable::None);
+        }
+        let _ = stats.take_updates();
+        stats
     }
 
     /// What a creature holds and wears at the start: the first hotbar item,
