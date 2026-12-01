@@ -121,16 +121,15 @@ unloads after arriving are the same on both servers.
   aiming instruction is not their attack's), and match the official
   server: in the live comparison (night, probe 7 blocks from a scout, 5
   from a scrapper and a warrior, spec 46) the alert, the first shot or
-  swing, the damage (13 an arrow, 23 an axe swing, 11–13 a club swing)
-  and the kill after 8 arrows, 9 club hits or 5 axe swings are the same;
-  arrows came every 1.74 s against 1.76 s on average. Strafing and
-  wandering sides are random on both.
+  swing, the damage (13 an arrow, 23 an axe swing, 11–13 a club swing,
+  15–17 the club combo's fourth, overhead swing) and the kill after 8
+  arrows, 7–9 club hits or 5 axe swings are the same; arrows came every
+  1.74 s against 1.76 s on average over one run, 2.02 s against 1.76 s
+  over another (a strafing scout waits longer). Strafing and wandering
+  sides are random on both.
 - **missing — Inventory actions on a player** (`UseTarget` on a player:
   milking, harvesting, giving) change nothing; a creature's own hotbar and
   off hand follow them (spec 46). A hotbar drop list entry is not rolled.
-- **value — the goblin scrapper's overhead swing** hit 15 three times in
-  Aerie against 16–17 on the official server (two runs); its damage is
-  16 ± 10 %, drawn per hit on both.
 - **missing — the creature sensors and actions not supported yet** that
   intelligent roles hold in idle states: `Animation`, `AdjustPosition`,
   `Block`, `BlockType`, `ApplyEntityEffect`, `EntityEffect` filters,
