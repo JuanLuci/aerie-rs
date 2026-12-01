@@ -128,8 +128,10 @@ the modifiers' factors; while the time covers the rest of the stage, the
 crop enters the next stage (its block changes, its sound plays) and the
 leftover time goes on. Entering the last stage the crop has grown: it
 keeps no growth state any more. Otherwise its next check is when the
-stage would end, but at most 15 to 25 real seconds away (in game time,
-picked per crop), so that changes around it are noticed.
+stage would end at the pace of this check: a modifier that starts or
+stops holding counts only from the next check (or when the crop is
+tended). A sunlit crop's first check uses ×1.2 for light, so its first
+stage ends at that pace even if the full ×2 applied from the start.
 
 With the game's assets a wheat crop takes 10 500, then three times 25 300
 game seconds (86 400, one game day): 48 real minutes unhelped.
@@ -170,6 +172,20 @@ data `living`), so they survive a column leaving memory and a restart. A
 column out of memory does not tick; when it comes back the game time
 since a crop's last check is caught up at its next check.
 
+## Checked against the official server
+
+Scripts set blocks with `/block set` at y = 180 near x = 0, z = 12 000,
+after `/time set noon` (crops: `/time set 7`); `tools/diff/living.py`
+lists the changes. Random ticks cannot match cell by cell: the counts and
+times can.
+
+| scenario | official | Aerie |
+|---|---|---|
+| 144 grass blocks under stone, 300 s: turned to dirt | 96 (quartiles 85 / 146 / 235 s) | 97 (73 / 150 / 213 s) |
+| 10 grass blocks each in 8 dirt, 300 s: dirt turned to grass | 39 of 80 | 48 of 80 |
+| a water source on 7 × 7 grass, 300 s: grass turned to dirt | 9 (median 85 s) | 9 (median 70 s) |
+| wheat on tilled soil, sunlit: `Stage1`, `Stage2` | 292.1 s, 597.1 s | 291.9 s, 597.0 s |
+
 ## In Aerie
 
 `living.rs` holds the rules read from the `living` table
@@ -189,3 +205,7 @@ processing benches. The farming steps of interaction chains are
   spreading plants); multi-cell crops are not checked for room.
 - Coops, capture crates, `ChangeFarmingStage`.
 - Areas that stop random ticks (trigger volumes).
+- Water placed next to the soil after the crop: on the official server
+  it did not speed the crop up in our runs (the watered wheat grew like
+  the dry one); Aerie counts it from the crop's next check (`Stage2` at
+  292 s, grown at 576 s).

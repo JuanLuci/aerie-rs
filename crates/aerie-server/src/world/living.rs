@@ -13,10 +13,6 @@ use crate::living::{Crop, Farming, Modifier, Procedure, Show, Soil, Stage};
 const COLUMN_SECTIONS: i32 = 10;
 /// The name of the column data crops and soil are kept under.
 pub(super) const KEEPER: &str = "living";
-/// Real seconds between two growth checks of a crop at most, plus up to
-/// [`CHECK_SPREAD`] more, picked per crop.
-const CHECK_SECONDS: f64 = 15.0;
-const CHECK_SPREAD: f64 = 10.0;
 /// What the light modifier gives a crop lit only by the sun when it is
 /// first placed, of its full factor.
 const FIRST_SUN: f64 = 0.6;
@@ -380,12 +376,6 @@ impl Hub {
         }
     }
 
-    /// Game seconds per real second.
-    fn game_rate(&self) -> f64 {
-        let (day, night, _) = self.time_lengths();
-        f64::from(crate::worldtime::SECONDS_PER_DAY) / f64::from((day + night).max(1))
-    }
-
     fn farming_step(&self, g: &mut Inner, ground: &Ground, sun: f64, out: &mut Outgoing) {
         if g.living.added.is_empty() && g.living.crops.is_empty() && g.living.soils.is_empty() {
             return;
@@ -649,7 +639,7 @@ impl Hub {
 
     /// A crop's growth check: the game time since its last check moves it
     /// on, stage by stage; its next check is when the current stage ends
-    /// (at most a few real seconds away, so that changes around it count).
+    /// at the pace of this check.
     #[allow(clippy::too_many_arguments)]
     fn tick_crop(
         &self,
@@ -690,15 +680,6 @@ impl Hub {
             g.living.crops.remove(&at);
             return;
         }
-        let cap = |c: &Crop| {
-            let r = crate::living::random4(
-                i64::from(c.generation) ^ 3_405_692_655,
-                at.0 as i64,
-                at.1 as i64,
-                at.2 as i64,
-            );
-            (CHECK_SECONDS + CHECK_SPREAD * r) * self.game_rate()
-        };
         let mut elapsed = now_s - crop.last;
         let mut done = false;
         while (stage as usize) < stages.len() {
@@ -720,7 +701,10 @@ impl Hub {
             let left = (left / mult).round() as i64;
             if elapsed < left {
                 crop.progress += (elapsed as f64 / (base / mult)) as f32;
-                crop.next = now + ((left - elapsed) as f64).min(cap(&crop));
+                // The next check is when the stage would end at today's
+                // pace: a modifier that comes or goes later counts from
+                // that check on (as on the official server).
+                crop.next = now + (left - elapsed) as f64;
                 break;
             }
             elapsed -= left;
