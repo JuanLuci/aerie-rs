@@ -115,7 +115,7 @@ Outside the game (menus, loading) only the 2D interface is drawn.
 
 In order: time; entity interpolation; map; character controller (not
 when paused); interaction (sends the queued interaction-chain syncs as
-one packet); movement sounds; machinima; debug status bar; FPS overlay.
+one packet); network (sends the player's movement, client-17); machinima; debug status bar; FPS overlay.
 
 ### Module pre-update (once per frame, with the interpolation alpha)
 
