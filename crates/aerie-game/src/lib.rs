@@ -10,6 +10,7 @@
 //! shell, which drives a [`GameSession`] once per displayed frame.
 
 pub mod interaction;
+pub mod markup;
 pub mod modules;
 pub mod profiling;
 pub mod render;
