@@ -27,8 +27,6 @@ should keep. Written from studying the official client; no code.
 - Rate = stick value × (axis sensitivity setting ÷ 50) × 25 × frame
   time, in radians, scaled by the zoom factor like the mouse. An
   "invert Y" setting flips the vertical axis.
-- When aim assist is on and the stick is not being moved, a small
-  extra turn pulls towards the assisted target.
 
 ## Limits
 
@@ -39,18 +37,19 @@ should keep. Written from studying the official client; no code.
   mount with a yaw limit), yaw is clamped to ±90° around the mount's
   yaw.
 
-## Sending the rotation
+## Applying the rotation
 
-The client applies the new head rotation to the local player entity at
-once, but accumulates the change and hands it to the player's movement
-every 1/60 s (the tick, client-08). If more than 1/12 s piles up, the
-excess is dropped, the same cap as the tick. The part of a tick not yet
-consumed is used as the interpolation alpha for the head rotation.
+The new yaw and pitch are written to the local player entity at once,
+which is what the camera and the movement packets use. Separately, the
+change in yaw and pitch, multiplied by 4, is accumulated and passed to
+the player entity once per 1/60 s (the tick, client-08); we believe it
+drives the body and head turning animation. More than 1/12 s of backlog
+is capped, the same cap as the tick, and the part of a tick not yet
+consumed is used as an interpolation alpha.
 
 ## What our client needs
 
 - Use radians per pixel = 0.01 × speed ÷ 20 with a default speed of 3.5
   for the mouse, and the pitch limit above.
-- A touch client should keep the same pitch limit and the per-tick
-  hand-off, so the server sees the same rotation pace as from the
-  official client. The drag-to-turn speed can be its own setting.
+- A touch client should keep the same pitch and mount limits. The
+  drag-to-turn speed can be its own setting.
