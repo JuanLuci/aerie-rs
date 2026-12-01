@@ -63,7 +63,7 @@ Each displayed frame, while in game:
 3. **Render**: clear colour to opaque black and clear depth. If the
    new-frame step produced scene data (it does whenever the world is
    loaded and the client is rendering): enable depth testing with depth
-   writes, draw the world (client-09), disable blending, set the full
+   writes, draw the world (client-10), disable blending, set the full
    viewport, run post-processing. Then, in every case, disable depth
    testing, enable blending and draw the full-screen screen effects.
 4. Draw the 2D interface on top: premultiplied-style blending (colour
@@ -139,7 +139,7 @@ Built after the module update, before rendering:
 
 ## Render order
 
-The world draw (client-09) runs, in order:
+The world draw (client-10) runs, in order:
 
 1. occlusion query results;
 2. sun occlusion analysis (when enabled);
