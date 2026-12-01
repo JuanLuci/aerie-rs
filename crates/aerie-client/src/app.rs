@@ -697,6 +697,22 @@ impl Session {
 
     /// Gives the renderer the atlas and the meshes that are ready.
     pub fn upload(&mut self, g: &Gfx, r: &mut Renderer) {
+        // Creatures, players, dropped items.
+        let types = &self.play.items.types;
+        let item_look = |id: &str| {
+            let t = types.get(id)?;
+            Some(crate::entities::ItemLook {
+                model: t.model.clone(),
+                texture: t.texture.clone(),
+                scale: t.scale,
+                block: t.block.map(|b| b as u16),
+            })
+        };
+        let (ents, new) = self
+            .entities
+            .quads(&mut self.blocks, self.controls.eye(), &item_look);
+        self.atlas_changed |= new;
+        r.set_entities(&g.device, &g.queue, &ents);
         if self.atlas_changed {
             self.blocks.build_atlas();
         }
@@ -714,24 +730,8 @@ impl Session {
         }
         // The cracks on the blocks being broken.
         let cracks = self.crack_quads();
-        r.set_decals(&g.device, &cracks);
-        // Creatures, players, dropped items.
-        let types = &self.play.items.types;
-        let item_look = |id: &str| {
-            let t = types.get(id)?;
-            Some(crate::entities::ItemLook {
-                model: t.model.clone(),
-                texture: t.texture.clone(),
-                scale: t.scale,
-                block: t.block.map(|b| b as u16),
-            })
-        };
-        let (ents, new) = self
-            .entities
-            .quads(&mut self.blocks, self.controls.eye(), &item_look);
-        r.set_entities(&g.device, &ents);
-        self.atlas_changed |= new;
-        r.set_outline(&g.device, &self.outline_strips());
+        r.set_decals(&g.device, &g.queue, &cracks);
+        r.set_outline(&g.device, &g.queue, &self.outline_strips());
         if self.atlas_changed {
             // A crack stage went into the atlas: up again next frame.
             self.blocks.build_atlas();

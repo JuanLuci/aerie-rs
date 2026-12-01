@@ -319,11 +319,11 @@ pub struct Renderer {
     fluid_pipeline: wgpu::RenderPipeline,
     /// Cracks over blocks being broken, and this frame's quads of them.
     decal_pipeline: wgpu::RenderPipeline,
-    decals: Option<(wgpu::Buffer, wgpu::Buffer, u32)>,
+    decals: QuadStream,
     outline_pipeline: wgpu::RenderPipeline,
-    outline: Option<(wgpu::Buffer, wgpu::Buffer, u32)>,
+    outline: QuadStream,
     /// Creatures, players, dropped items: drawn like cutout terrain.
-    entities: Option<(wgpu::Buffer, wgpu::Buffer, u32)>,
+    entities: QuadStream,
     ui_pipeline: wgpu::RenderPipeline,
     /// The UI atlas: its texture, the group it is bound in and the version
     /// of the pixels that went up.
@@ -776,10 +776,10 @@ impl Renderer {
             cutout_pipeline,
             fluid_pipeline,
             decal_pipeline,
-            decals: None,
+            decals: QuadStream::default(),
             outline_pipeline,
-            outline: None,
-            entities: None,
+            outline: QuadStream::default(),
+            entities: QuadStream::default(),
             ui_pipeline,
             ui_tex,
             ui_bind,
@@ -902,44 +902,74 @@ impl Renderer {
     }
 
     /// This frame's decal quads (four corners each), or none.
-    pub fn set_decals(&mut self, device: &wgpu::Device, quads: &[Vertex]) {
-        self.decals = quad_buffers(device, quads);
+    pub fn set_decals(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, quads: &[Vertex]) {
+        self.decals.set(device, queue, quads);
     }
 
     /// The entities' faces (four corners each).
-    pub fn set_entities(&mut self, device: &wgpu::Device, quads: &[Vertex]) {
-        self.entities = quad_buffers(device, quads);
+    pub fn set_entities(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, quads: &[Vertex]) {
+        self.entities.set(device, queue, quads);
     }
 
     /// The outline's strips (four corners each).
-    pub fn set_outline(&mut self, device: &wgpu::Device, quads: &[Vertex]) {
-        self.outline = quad_buffers(device, quads);
+    pub fn set_outline(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, quads: &[Vertex]) {
+        self.outline.set(device, queue, quads);
     }
 }
 
-fn quad_buffers(
-    device: &wgpu::Device,
-    quads: &[Vertex],
-) -> Option<(wgpu::Buffer, wgpu::Buffer, u32)> {
-    use wgpu::util::DeviceExt;
-    {
-        if quads.is_empty() {
-            return None;
+/// Quads made again every frame (entities, cracks, the outline): one
+/// vertex buffer written in place, grown when too small, and indices
+/// made once for as many quads as it holds.
+#[derive(Default)]
+pub struct QuadStream {
+    buffers: Option<(wgpu::Buffer, wgpu::Buffer)>,
+    /// Quads the buffers hold, and quads to draw.
+    cap: u32,
+    count: u32,
+}
+
+impl QuadStream {
+    pub fn set(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, quads: &[Vertex]) {
+        use wgpu::util::DeviceExt;
+        let n = (quads.len() / 4) as u32;
+        self.count = n;
+        if n == 0 {
+            return;
         }
-        let indices: Vec<u32> = (0..quads.len() as u32 / 4)
-            .flat_map(|q| [0, 1, 2, 0, 2, 3].map(|i| q * 4 + i))
-            .collect();
-        let vb = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
-            label: Some("decals"),
-            contents: bytemuck::cast_slice(quads),
-            usage: wgpu::BufferUsages::VERTEX,
-        });
-        let ib = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
-            label: Some("decal indices"),
-            contents: bytemuck::cast_slice(&indices),
-            usage: wgpu::BufferUsages::INDEX,
-        });
-        Some((vb, ib, indices.len() as u32))
+        if n > self.cap {
+            let cap = n.next_power_of_two().max(64);
+            let indices: Vec<u32> = (0..cap)
+                .flat_map(|q| [0, 1, 2, 0, 2, 3].map(|i| q * 4 + i))
+                .collect();
+            let vb = device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some("quads"),
+                size: cap as u64 * 4 * std::mem::size_of::<Vertex>() as u64,
+                usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
+                mapped_at_creation: false,
+            });
+            let ib = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                label: Some("quad indices"),
+                contents: bytemuck::cast_slice(&indices),
+                usage: wgpu::BufferUsages::INDEX,
+            });
+            self.buffers = Some((vb, ib));
+            self.cap = cap;
+        }
+        if let Some((vb, _)) = &self.buffers {
+            queue.write_buffer(vb, 0, bytemuck::cast_slice(&quads[..n as usize * 4]));
+        }
+    }
+
+    fn draw(&self, pass: &mut wgpu::RenderPass<'_>, pipeline: &wgpu::RenderPipeline) {
+        if self.count == 0 {
+            return;
+        }
+        if let Some((vb, ib)) = &self.buffers {
+            pass.set_pipeline(pipeline);
+            pass.set_vertex_buffer(0, vb.slice(..));
+            pass.set_index_buffer(ib.slice(..), wgpu::IndexFormat::Uint32);
+            pass.draw_indexed(0..self.count * 6, 0, 0..1);
+        }
     }
 }
 
@@ -1268,18 +1298,8 @@ impl Renderer {
                     pass.set_index_buffer(m.ib.slice(..), wgpu::IndexFormat::Uint32);
                     pass.draw_indexed(m.opaque..end, 0, 0..1);
                 }
-                if let Some((vb, ib, n)) = &self.entities {
-                    pass.set_pipeline(&self.cutout_pipeline);
-                    pass.set_vertex_buffer(0, vb.slice(..));
-                    pass.set_index_buffer(ib.slice(..), wgpu::IndexFormat::Uint32);
-                    pass.draw_indexed(0..*n, 0, 0..1);
-                }
-                if let Some((vb, ib, n)) = &self.decals {
-                    pass.set_pipeline(&self.decal_pipeline);
-                    pass.set_vertex_buffer(0, vb.slice(..));
-                    pass.set_index_buffer(ib.slice(..), wgpu::IndexFormat::Uint32);
-                    pass.draw_indexed(0..*n, 0, 0..1);
-                }
+                self.entities.draw(&mut pass, &self.cutout_pipeline);
+                self.decals.draw(&mut pass, &self.decal_pipeline);
                 // Fluids last, the farthest sections first, so nearer water
                 // blends over farther water.
                 let mut fluid: Vec<&&GpuMesh> = seen.iter().filter(|m| m.count > m.fluid).collect();
@@ -1296,12 +1316,7 @@ impl Renderer {
                         pass.draw_indexed(m.fluid..m.count, 0, 0..1);
                     }
                 }
-                if let Some((vb, ib, n)) = &self.outline {
-                    pass.set_pipeline(&self.outline_pipeline);
-                    pass.set_vertex_buffer(0, vb.slice(..));
-                    pass.set_index_buffer(ib.slice(..), wgpu::IndexFormat::Uint32);
-                    pass.draw_indexed(0..*n, 0, 0..1);
-                }
+                self.outline.draw(&mut pass, &self.outline_pipeline);
                 // Particles last: they test the terrain's depth and write none.
                 self.fx.draw(&mut pass);
             }
