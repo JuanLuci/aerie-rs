@@ -81,10 +81,19 @@ impl Session {
             yaw: controls.yaw,
             pitch: controls.pitch,
         }));
+        // The signed-in account's name and id, so that the server knows the
+        // player again (what they carry, where they were).
+        let profile = std::fs::read(crate::setup::account_file(&data_dir(cfg)))
+            .ok()
+            .and_then(|b| serde_json::from_slice::<aerie_auth::account::Saved>(&b).ok())
+            .map(|s| s.profile);
         let rx = net::start(
             net::Options {
                 server,
-                name: cfg.name.clone(),
+                name: profile
+                    .as_ref()
+                    .map_or_else(|| cfg.name.clone(), |p| p.username.clone()),
+                uuid: profile.map(|p| p.uuid),
                 view_radius: cfg.view,
             },
             pose.clone(),
@@ -535,6 +544,8 @@ pub fn run_window(cfg: Config, event_loop: EventLoop<()>) -> Result<()> {
         error: None,
         shown: false,
         working: None,
+        host: None,
+        working_host: false,
     };
     event_loop.run_app(&mut app)?;
     match app.error {
@@ -570,6 +581,10 @@ struct App {
     shown: bool,
     /// The line the background-service notification shows, while the app holds it.
     working: Option<&'static str>,
+    /// The world hosted on this device, once started (it runs until the app ends).
+    host: Option<crate::host::Host>,
+    /// The background service is held for the hosted world.
+    working_host: bool,
 }
 
 impl App {
@@ -618,20 +633,77 @@ impl App {
             }
             Action::Join(address) => {
                 self.stop_editing();
-                let mut cfg = self.cfg.clone();
-                cfg.server = with_port(&address);
-                match Session::start(&cfg, open_assets(&cfg, &self.data)) {
-                    Ok(s) => {
-                        if let Err(e) = std::fs::write(self.data.join(SERVER_FILE), &address) {
-                            log::warn!("could not remember the server: {e}");
-                        }
-                        self.session = Some(s);
-                        // A new renderer: nothing of an earlier visit stays.
-                        self.renderer = None;
+                if self.join(&with_port(&address)) {
+                    if let Err(e) = std::fs::write(self.data.join(SERVER_FILE), &address) {
+                        log::warn!("could not remember the server: {e}");
                     }
-                    Err(e) => self.menu.error = Some(format!("{e:#}")),
                 }
             }
+            Action::Host => {
+                self.stop_editing();
+                self.menu.error = None;
+                if self.host.as_ref().is_some_and(|h| h.ended.is_some()) {
+                    self.host = None;
+                }
+                if self.host.is_none() {
+                    match crate::host::Host::start(&self.data) {
+                        Ok(h) => self.host = Some(h),
+                        Err(e) => {
+                            self.menu.error = Some(format!("Could not start the world: {e:#}"));
+                            return;
+                        }
+                    }
+                }
+                self.menu.hosting =
+                    Some("Getting the world ready. The first time takes a minute or two.".into());
+            }
+        }
+    }
+
+    /// Joins the server at `address` (host:port); false (with the reason on
+    /// the menu) when it cannot.
+    fn join(&mut self, address: &str) -> bool {
+        let mut cfg = self.cfg.clone();
+        cfg.server = address.to_owned();
+        match Session::start(&cfg, open_assets(&cfg, &self.data)) {
+            Ok(s) => {
+                self.session = Some(s);
+                // A new renderer: nothing of an earlier visit stays.
+                self.renderer = None;
+                true
+            }
+            Err(e) => {
+                self.menu.error = Some(format!("{e:#}"));
+                false
+            }
+        }
+    }
+
+    /// The hosted world: joined once it takes connections; its end, if it
+    /// stops on its own, said on the menu.
+    fn watch_host(&mut self) {
+        let Some(h) = self.host.as_mut() else { return };
+        if h.poll() {
+            // It stopped by itself (an error at start-up): back to the choice.
+            self.menu.hosting = None;
+            if let Some(Err(e)) = &h.ended {
+                self.menu.error = Some(format!("The world stopped: {e}"));
+            }
+            self.host = None;
+            if self.working_host {
+                platform::keep_working("host", "", false);
+                self.working_host = false;
+            }
+            return;
+        }
+        // The world keeps running while the app is in the background.
+        if !self.working_host {
+            platform::keep_working("host", "Hosting a world", true);
+            self.working_host = true;
+        }
+        if self.menu.hosting.is_some() && h.ready() {
+            self.menu.hosting = None;
+            self.join(&format!("127.0.0.1:{}", crate::host::PORT));
         }
     }
 
@@ -713,6 +785,7 @@ impl App {
         while let Some(e) = self.setup_rx.as_ref().and_then(|rx| rx.try_recv().ok()) {
             self.menu.apply(e);
         }
+        self.watch_host();
         let (Some(window), Some(g)) = (self.window.clone(), self.gfx.as_mut()) else {
             return;
         };

@@ -26,6 +26,8 @@ pub enum Screen {
 #[derive(Debug, PartialEq, Eq)]
 pub enum Action {
     Join(String),
+    /// Start a world on this device and join it.
+    Host,
     Retry,
     /// Open this link in the browser.
     OpenLink(String),
@@ -42,6 +44,7 @@ pub enum Action {
 enum Hit {
     Field,
     Join,
+    Host,
     Retry,
     OpenLink,
     CopyCode,
@@ -92,6 +95,8 @@ pub struct Menu {
     /// over the download screen (or the server choice when there was nothing
     /// to download), on a touch screen, before the world.
     pub ask_buttons: bool,
+    /// The world hosted on this device is starting: what it is doing.
+    pub hosting: Option<String>,
     hits: Vec<(Rect, Hit)>,
     opened: Instant,
 }
@@ -119,6 +124,7 @@ impl Menu {
             insets: [0.0; 4],
             notice: None,
             ask_buttons: false,
+            hosting: None,
             hits: Vec::new(),
             opened: Instant::now(),
         }
@@ -269,6 +275,8 @@ impl Menu {
             Hit::Ask(_) => None,
             Hit::Field => Some(Action::EditAddress),
             Hit::Join => self.enter(),
+            Hit::Host if self.hosting.is_none() => Some(Action::Host),
+            Hit::Host => None,
             Hit::Retry => Some(Action::Retry),
             Hit::OpenLink => Some(Action::OpenLink(self.code.as_ref()?.open_link.clone())),
             Hit::CopyCode => Some(Action::CopyCode(self.code.as_ref()?.code.clone())),
@@ -542,14 +550,14 @@ impl Menu {
         );
         y += control::FIELD + space::M;
         if let Some(e) = self.error.clone() {
-            Self::lines(ui, y, &e, size::BODY, ui.c.danger);
+            y = Self::lines(ui, y, &e, size::BODY, ui.c.danger);
         } else {
             let how = if self.touch {
                 "Tap the field to type the address."
             } else {
                 "Type the address and press Enter."
             };
-            Self::lines(
+            y = Self::lines(
                 ui,
                 y,
                 &format!("{how} Without a port, {DEFAULT_PORT} is used."),
@@ -557,6 +565,25 @@ impl Menu {
                 ui.c.muted,
             );
         }
+        // Or a world on this device, that others on the network can join.
+        y += space::XL;
+        let starting = self.hosting.is_some();
+        ui.button(
+            Rect::new(x0, y, cw, control::BUTTON),
+            if starting {
+                "Starting the world..."
+            } else {
+                "Play on this device"
+            },
+            if starting { Look::Dim } else { Look::Primary },
+            size::LABEL,
+            Hit::Host,
+        );
+        y += control::BUTTON + space::M;
+        let line = self.hosting.clone().unwrap_or_else(|| {
+            format!("Hosts a world here; others on the same network join it at this device's address (port {DEFAULT_PORT}).")
+        });
+        Self::lines(ui, y, &line, size::CAPTION, ui.c.muted);
     }
 
     fn failed(&mut self, ui: &mut Ui<Hit>, mut y: f32) {

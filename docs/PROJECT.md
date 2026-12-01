@@ -10,12 +10,15 @@ one place, so you do not have to work them out from the code.
 | `aerie-protocol` | packet framing, the wire encoding and every packet type (`proto::*`, generated at build time); the `dump` example decodes captures |
 | `aerie-assets` | reads the player's `Assets.zip`: the registry packets clients get (`registries/*.rs`, one file per registry) and the *server tables* (text lines the server needs beyond the packets) |
 | `aerie-auth` | accounts and tokens for the server login |
-| `aerie-client` | the client (own licence, `crates/aerie-client/LICENSE`): wgpu renderer for Android and desktop, joins a server, meshes the chunks, free camera; `--screenshot` renders offscreen. See its README |
+| `aerie-client` | the client (own licence, `crates/aerie-client/LICENSE`): wgpu renderer for Android and desktop, joins a server or hosts one on the device (the server inside the app), meshes the chunks, free camera; `--screenshot` renders offscreen. See its README |
 | `aerie-server` | the server: connections, the world, every gameplay system, and the probe |
 
 ## The server (`crates/aerie-server/src`)
 
-- `main.rs`: start-up, the world's tick thread, the probe's options.
+- `lib.rs`: start-up (`run`, the whole server, given its command line and
+  what stops it), the world's tick thread, the probe's options. `main.rs`
+  is the program around it; the client calls `run` to host a world on the
+  device it runs on (`aerie-client/src/host.rs`).
 - `world.rs`: the `Hub` (players, blocks, items, entities) and the tick
   (`Hub::tick`: effects, chains, support checks, processing, falling
   blocks, flush, health, stats, items, crafting). Most systems hook in
