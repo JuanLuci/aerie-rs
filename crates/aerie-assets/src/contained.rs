@@ -44,8 +44,23 @@ pub struct Contained {
 }
 
 /// The assets of one type that contained assets can inherit from or be
-/// looked up in, by lower-cased key.
+/// looked up in, by lower-cased key. Only their top-level text fields are
+/// kept (`slim`): a lookup reads nothing else, and whole copies of every
+/// asset took hundreds of megabytes.
 pub type Known = HashMap<String, HashMap<String, Value>>;
+
+/// The top-level text fields of an asset (its `Parent` and type among them).
+fn slim(v: &Value) -> Value {
+    match v {
+        Value::Object(m) => Value::Object(
+            m.iter()
+                .filter(|(_, x)| x.is_string())
+                .map(|(k, x)| (k.clone(), x.clone()))
+                .collect(),
+        ),
+        _ => Value::Null,
+    }
+}
 
 struct Owner<'a> {
     class: &'a str,
@@ -313,7 +328,7 @@ impl Walker<'_> {
         self.known
             .entry(class.to_owned())
             .or_default()
-            .insert(key.to_lowercase(), v.clone());
+            .insert(key.to_lowercase(), slim(v));
         self.found.push(Contained {
             class: class.to_owned(),
             key,
@@ -344,7 +359,7 @@ pub fn discover_named(files: &FileAssets) -> (Vec<Contained>, Vec<(String, Strin
     for (class, assets) in files {
         let m = known.entry(class.clone()).or_default();
         for (k, _, v, _) in assets {
-            m.insert(k.to_lowercase(), v.clone());
+            m.insert(k.to_lowercase(), slim(v));
         }
     }
     let mut w = Walker {
@@ -357,47 +372,56 @@ pub fn discover_named(files: &FileAssets) -> (Vec<Contained>, Vec<(String, Strin
         named: Vec::new(),
     };
     // Breadth first: the file assets, then what they contain, and so on.
-    let mut queue: VecDeque<(String, String, Option<String>, Value, String, String)> =
-        VecDeque::new();
-    for (class, assets) in files {
-        for (k, p, v, f) in assets {
-            queue.push_back((
-                class.clone(),
-                k.clone(),
-                p.clone(),
-                v.clone(),
-                f.clone(),
-                class.clone(),
-            ));
-        }
-    }
-    while let Some((class, key, parent, v, file, root)) = queue.pop_front() {
+    // The contained ones wait as their place in `found` (not copies).
+    let mut queue: VecDeque<usize> = VecDeque::new();
+    let mut visit = |w: &mut Walker,
+                     queue: &mut VecDeque<usize>,
+                     class: &str,
+                     key: &str,
+                     parent: Option<&str>,
+                     v: &Value,
+                     file: String,
+                     root: String| {
         w.file = file;
         w.root_class = root;
-        let Some((file, root)) = schema.root(&class) else {
-            continue;
+        let Some((file, root)) = schema.root(class) else {
+            return;
         };
         let before = w.found.len();
-        let owner = Owner {
-            class: &class,
-            key: &key,
-            parent: parent.as_deref(),
-        };
+        let owner = Owner { class, key, parent };
         if class == "NPCRole" {
-            w.npc_role(&v, &mut Vec::new(), &owner);
+            w.npc_role(v, &mut Vec::new(), &owner);
         } else {
-            w.walk(file, root, &v, &mut Vec::new(), &owner);
+            w.walk(file, root, v, &mut Vec::new(), &owner);
         }
-        for c in &w.found[before..] {
-            queue.push_back((
-                c.class.clone(),
-                c.key.clone(),
-                c.parent.clone(),
-                c.value.clone(),
-                c.file.clone(),
-                c.root_class.clone(),
-            ));
+        queue.extend(before..w.found.len());
+    };
+    for (class, assets) in files {
+        for (k, p, v, f) in assets {
+            visit(
+                &mut w,
+                &mut queue,
+                class,
+                k,
+                p.as_deref(),
+                v,
+                f.clone(),
+                class.clone(),
+            );
         }
+    }
+    while let Some(i) = queue.pop_front() {
+        let c = w.found[i].clone();
+        visit(
+            &mut w,
+            &mut queue,
+            &c.class,
+            &c.key,
+            c.parent.as_deref(),
+            &c.value,
+            c.file,
+            c.root_class,
+        );
     }
     (w.found, w.named)
 }
