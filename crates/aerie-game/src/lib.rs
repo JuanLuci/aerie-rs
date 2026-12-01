@@ -12,6 +12,7 @@
 pub mod anim;
 pub mod interaction;
 pub mod interp;
+pub mod look;
 pub mod markup;
 pub mod modules;
 pub mod profiling;
