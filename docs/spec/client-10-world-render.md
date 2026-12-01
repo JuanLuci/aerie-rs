@@ -108,13 +108,18 @@ and triangle counter (shown in the debug overlay) are updated per draw.
 
 | bytes | attribute | contents |
 |---|---|---|
-| 0–7 | 4 × int16 | position x, y, z (fixed point within the section) and a word holding the double-sided flag and the block id |
-| 8–15 | 4 × uint16 | texture coordinates (atlas position and size) |
-| 16–31 | 4 × uint32 | packed data: tint, light (block RGB + sky), effect id and shading mode, and animation data |
+| 0–5 | 3 × int16 | position in the section, fixed point (value / 512 = blocks) |
+| 6–7 | int16 | the block's cell in the section (x, y, z in 5 bits each, bits 0–14); the sign bit marks a double-sided face |
+| 8–11 | 2 × uint16 | main texture coordinate (atlas position plus a small bias, both packed) |
+| 12–15 | 2 × uint16 | mask texture coordinate, same packing |
+| 16–19 | uint32 | normal, with the model node id in the top 8 bits |
+| 20–23 | uint32 | tint colour (RGB, 8 bits each) and a byte with the effect id (low 6 bits) and shading mode (next 2 bits) |
+| 24–27 | uint32 | glow (block light) colour RGB and sunlight, 8 bits each |
+| 28–31 | uint32 | flags: bit 0 billboard level of detail, bit 1 wind sway, bits 2–5 and 6–9 the atlas pages of the two textures |
 
-The shader unpacks the effect id (low 6 bits) and shading mode (next 2
-bits) from the packed data; water, lava and the other effects use the
-effect id.
+Water, lava and the other surface effects are selected by the effect
+id; the cell index lets the shader find the block for wind and
+per-block lookups.
 
 ## What our client needs
 
