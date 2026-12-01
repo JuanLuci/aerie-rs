@@ -76,8 +76,13 @@ gives the one-tick lag; entities made in the tick use their position at
 once, so items are announced in the tick they appear, as before.
 
 Entering and leaving: `enter_world` sends the new player's entity to the
-players whose view it is in, and sends it the entities in its view, instead
-of everything; `leave` removes it only for the players that were sent it.
+players whose view it is in, and sends it the players, falling blocks and
+dropped items in its view, instead of everything; the creatures and
+projectiles in its view are sent by the next tick, as entities that came
+into view. Only what was sent counts as known: a creature counted as known
+without being sent would get updates the client cannot place, and never
+its full entity. `leave` removes it only for the players that were sent
+it.
 `login.rs` reads the radius a client asks for in setup and `join.rs` passes
 it to the hub, and the `ViewRadius` packet during play is handled by
 `Hub::set_view_radius`. `MaxViewRadius` from the config is the limit

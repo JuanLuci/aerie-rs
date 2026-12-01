@@ -79,7 +79,12 @@ passive and neutral creatures).
 ## When a marker works
 
 A marker is an entity of its chunk: it works while its section is ticking
-(spec 47's hot sections). Each time it is loaded it is first checked:
+(spec 47's hot sections, and for 15 looks, 7.5 seconds, after its section
+stopped being hot). So a marker whose exclusion radius held it while a
+player stood there places its creature in the seconds after the player
+left, and the player finds it there when coming back (measured on both
+servers: a goblin lobber and thief 4 and 5.5 blocks from the player). Each
+time it is loaded it is first checked:
 
 1. with `ValidatePosition`: going up from the marker's cell at most
    ⌈compensation⌉ cells, the first open cell (whose block's material is

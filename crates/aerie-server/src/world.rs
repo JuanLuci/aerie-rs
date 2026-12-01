@@ -5565,6 +5565,9 @@ impl Hub {
         let mut theirs = Vec::new();
         let mut falling = Vec::new();
         let mut items = Vec::new();
+        // Only what is sent here counts as known: creatures and
+        // projectiles in view are sent by the next tick, as arrivals.
+        let mut sent = Vec::new();
         for n in &in_sight {
             if let Some(o) = g.players.get(n) {
                 theirs.extend(self.player_spawn(o, *n));
@@ -5572,12 +5575,15 @@ impl Hub {
                 falling.push(falling_entity(*n, f));
             } else if let Some(d) = g.items.get(n) {
                 items.push(item_entity(*n, &d.stack(), d.pos));
+            } else {
+                continue;
             }
+            sent.push(*n);
         }
         theirs.extend(falling);
         theirs.extend(items);
         if let Some(e) = g.players.get_mut(&id) {
-            e.tracked.extend(in_sight);
+            e.tracked.extend(sent);
         }
         if !theirs.is_empty() {
             let p = packet(
