@@ -163,7 +163,7 @@ What is done, compared with the official server, and what is left. The
 | Interactions | 🟦 Mostly done | A few interaction types still approximated (#1) |
 | Creatures | 🟨 In progress | Spawning on their own (#27), being saved with the world (#23) |
 | Combat and damage | 🟨 In progress | Projectiles, guard breaking (#26), drowning and bed respawn (#25) |
-| Living world | ⬜ Not started | Flowing fluids, farming, weather, random ticks (#29) |
+| Living world | 🟨 In progress | Fluids flow (spec 45); farming, weather, random ticks, buckets (#29) |
 | Phones | 🟦 Mostly done | A memory and start-up budget written down (#21) |
 | Client | 🟨 Early | Water, particles, the rest of the in-game screens |
 

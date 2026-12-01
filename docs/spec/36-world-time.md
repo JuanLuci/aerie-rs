@@ -136,5 +136,5 @@ The usage and wrong-word replies of `/time` (`set` with nothing,
 `1e1`, `12.25f`, `NaN`) were compared packet by packet and are the same
 (the calendar fields of the info line differ with the clock's start day).
 Not compared: `/time --help` (Aerie has no `--help` for any command),
-`/help time` page, and the command tree packet clients get at join (Aerie
-sends none).
+`/help time` page. The command list entry for `time` is compared in
+spec 28.

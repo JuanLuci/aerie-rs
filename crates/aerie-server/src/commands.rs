@@ -592,6 +592,9 @@ struct Arg {
     name: &'static str,
     ty: Ty,
     desc: &'static str,
+    /// Suggestions come from this type instead, over its number of words
+    /// (the three coordinates of a teleport, from the position type).
+    over: Option<Ty>,
 }
 
 /// An option (`--name`): a flag when `ty` is `None`; with `def` it has a
@@ -667,7 +670,19 @@ impl Node {
         self
     }
     fn req(mut self, name: &'static str, ty: Ty, desc: &'static str) -> Self {
-        self.req.push(Arg { name, ty, desc });
+        self.req.push(Arg {
+            name,
+            ty,
+            desc,
+            over: None,
+        });
+        self
+    }
+    /// The last required argument's suggestions come from `ty`.
+    fn over(mut self, ty: Ty) -> Self {
+        if let Some(a) = self.req.last_mut() {
+            a.over = Some(ty);
+        }
         self
     }
     fn opt(mut self, name: &'static str, ty: Ty, desc: &'static str) -> Self {
@@ -934,7 +949,8 @@ fn tree() -> &'static Vec<Node> {
                         Ty::Mode,
                         "server.commands.gamemode.gamemode.desc",
                     )
-                    .req("player", Ty::Player, "server.commands.argtype.player.desc"),
+                    .req("player", Ty::Player, "server.commands.argtype.player.desc")
+                    .done(),
             );
 
         let recipe_arg =
@@ -991,31 +1007,31 @@ fn tree() -> &'static Vec<Node> {
                 .req(
                     "statName",
                     Ty::Stat,
-                    "server.commands.player.stats.add.arg.statName",
+                    "server.commands.player.stats.add.statName.desc",
                 )
                 .req(
                     "statAmount",
                     Ty::Int,
-                    "server.commands.player.stats.add.arg.statAmount",
+                    "server.commands.player.stats.add.statAmount.desc",
                 )
                 .done()))
             .sub(who(stat("get", "server.commands.player.stats.get.desc")
                 .req(
                     "statName",
                     Ty::Stat,
-                    "server.commands.player.stats.get.arg.statName",
+                    "server.commands.player.stats.get.statName.desc",
                 )
                 .done()))
             .sub(who(stat("set", "server.commands.player.stats.set.desc")
                 .req(
                     "statName",
                     Ty::Stat,
-                    "server.commands.player.stats.set.arg.statName",
+                    "server.commands.player.stats.set.statName.desc",
                 )
                 .req(
                     "statValue",
                     Ty::Int,
-                    "server.commands.player.stats.set.arg.statValue",
+                    "server.commands.player.stats.set.statValue.desc",
                 )
                 .done()))
             .sub(who(stat(
@@ -1025,7 +1041,7 @@ fn tree() -> &'static Vec<Node> {
             .req(
                 "statName",
                 Ty::Stat,
-                "server.commands.player.stats.settomax.arg.statName",
+                "server.commands.player.stats.settomax.statName.desc",
             )
             .done()))
             .sub(who(stat("dump", "server.commands.player.stats.dump.desc")))
@@ -1036,7 +1052,7 @@ fn tree() -> &'static Vec<Node> {
             .req(
                 "statName",
                 Ty::Stat,
-                "server.commands.player.stats.reset.arg.statName",
+                "server.commands.player.stats.reset.statName.desc",
             )
             .done()));
         let player = Node::new("player", "server.commands.player.desc")
@@ -1083,10 +1099,10 @@ fn tree() -> &'static Vec<Node> {
                     .grp(BUILDER)
                     .done()
                     .variant(
-                        Node::new("", "")
+                        Node::new("", "server.commands.player.respawn.other.desc")
                             .perm("hytale.command.player.respawn.other")
                             .grp(WORLD_EDITOR)
-                            .req("player", Ty::Player, "")
+                            .req("player", Ty::Player, "server.commands.argtype.player.desc")
                             .done(),
                     ),
             )
@@ -1144,8 +1160,15 @@ fn tree() -> &'static Vec<Node> {
 
         // Teleport (spec 31). The rotation options are listed in the order
         // the official usage prints them.
+        let at_plain = |n: Node| {
+            n.req("x", Ty::Dbl, "server.commands.teleport.x.desc")
+                .req("y", Ty::Dbl, "server.commands.teleport.y.desc")
+                .req("z", Ty::Dbl, "server.commands.teleport.z.desc")
+        };
+        // The forms that teleport the player suggest a whole position at x.
         let at = |n: Node| {
             n.req("x", Ty::Dbl, "server.commands.teleport.x.desc")
+                .over(Ty::Pos3)
                 .req("y", Ty::Dbl, "server.commands.teleport.y.desc")
                 .req("z", Ty::Dbl, "server.commands.teleport.z.desc")
         };
@@ -1196,7 +1219,7 @@ fn tree() -> &'static Vec<Node> {
                 .done(),
             )
             .sub(
-                roll(world(yaw(pitch(at(Node::new(
+                roll(world(yaw(pitch(at_plain(Node::new(
                     "all",
                     "server.commands.tpall.desc",
                 ))))))
@@ -1687,9 +1710,53 @@ fn tree() -> &'static Vec<Node> {
                 )
                 .done(),
         );
+        // Fluids (spec 45): the block looked at, moved by `--offset`.
+        let offset = |n: Node, desc: &'static str| n.opt("offset", Ty::Pos, desc);
+        let fluid = Node::new("fluid", "server.commands.fluid.desc")
+            .perm("hytale.fluid.command.fluid")
+            .grp(WORLD_EDITOR)
+            .group()
+            .sub(
+                offset(
+                    Node::new("set", "server.commands.fluid.set.desc")
+                        .req("fluid", Ty::Str, "server.commands.fluid.set.fluid.desc")
+                        .req("level", Ty::Int, "server.commands.fluid.set.level.desc"),
+                    "server.commands.fluid.set.offset.desc",
+                )
+                .done(),
+            )
+            .sub(
+                offset(
+                    Node::new("get", "server.commands.fluid.get.desc"),
+                    "server.commands.fluid.get.offset.desc",
+                )
+                .done(),
+            )
+            .sub(
+                offset(
+                    Node::new("setradius", "server.commands.fluid.setradius.desc")
+                        .req(
+                            "radius",
+                            Ty::Int,
+                            "server.commands.fluid.setradius.radius.desc",
+                        )
+                        .req(
+                            "fluid",
+                            Ty::Str,
+                            "server.commands.fluid.setradius.fluid.desc",
+                        )
+                        .req(
+                            "level",
+                            Ty::Int,
+                            "server.commands.fluid.setradius.level.desc",
+                        ),
+                    "server.commands.fluid.setradius.offset.desc",
+                )
+                .done(),
+            );
         let mut all = vec![
-            block, damage, gamemode, give, help, kick, kill, maxplayers, op, player, recipe, spawn,
-            stop, time, tp, warp, who_cmd, world_cmd,
+            block, damage, fluid, gamemode, give, help, kick, kill, maxplayers, op, player, recipe,
+            spawn, stop, time, tp, warp, who_cmd, world_cmd,
         ];
         for n in &mut all {
             finalize(n, None);
@@ -2769,6 +2836,432 @@ fn help_page(first: Option<&str>, can: &dyn Fn(&str) -> bool) -> proto::CustomPa
     p.finish("CommandListPage", true)
 }
 
+// ---------------------------------------------------------------------
+// The command list for completion, and suggestions (spec 28)
+
+/// What answers the suggestions of a type. On the official server each type
+/// has an id of its own (random each run), and some types take another's id
+/// because they suggest the same things; Aerie keeps one fixed id for each
+/// group of types that share one there.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Kind {
+    Integer,
+    Double,
+    Float,
+    Text,
+    Boolean,
+    BlockPos,
+    /// A single coordinate, decimal or whole, and a relative rotation.
+    Coord,
+    Block,
+    Item,
+    Quality,
+    /// An online player, and a player looked up by name.
+    Player,
+    PlayerUuid,
+    Connected,
+    GameMode,
+    World,
+    Position,
+    Rotation,
+}
+
+impl Kind {
+    const ALL: [Kind; 17] = [
+        Kind::Integer,
+        Kind::Double,
+        Kind::Float,
+        Kind::Text,
+        Kind::Boolean,
+        Kind::BlockPos,
+        Kind::Coord,
+        Kind::Block,
+        Kind::Item,
+        Kind::Quality,
+        Kind::Player,
+        Kind::PlayerUuid,
+        Kind::Connected,
+        Kind::GameMode,
+        Kind::World,
+        Kind::Position,
+        Kind::Rotation,
+    ];
+
+    /// Its id: a UUID like the official ones, fixed in Aerie.
+    fn id(self) -> &'static str {
+        match self {
+            Kind::Integer => "d88c4189-b5ee-4038-99d5-cef301c12bbd",
+            Kind::Double => "311c3d3f-cf05-4ad0-b95a-445791448cdc",
+            Kind::Float => "c4940e0a-9e2d-4d6d-9da6-874d7240d627",
+            Kind::Text => "8d83afb1-8f5e-421b-93dd-55a086d5826e",
+            Kind::Boolean => "adeb3fab-b935-4803-a1e8-de6d32845547",
+            Kind::BlockPos => "d531a614-5adc-438c-a6be-f95bccbd650a",
+            Kind::Coord => "5ed5a98e-7cf0-4856-9022-835ef3d3e1a7",
+            Kind::Block => "3b75caa2-0412-4187-9263-29fcbc3982ec",
+            Kind::Item => "2a57a754-9c25-48ca-b10d-a3d4c19eb8ff",
+            Kind::Quality => "042e13d3-bb97-44fd-9826-661a60f6cc20",
+            Kind::Player => "d8def7c4-9668-4e83-91b4-83371935aafc",
+            Kind::PlayerUuid => "8723c453-2ad8-44cf-a2bb-627375e2fcf1",
+            Kind::Connected => "8602cf64-f67e-4e63-945a-12cd4faa967e",
+            Kind::GameMode => "adce29a4-33a3-4992-a502-df4199c603ee",
+            Kind::World => "dafb9769-8fb2-4d11-8422-92dca9b3ef32",
+            Kind::Position => "5af81dd4-513d-4e79-bb9e-eded8b133962",
+            Kind::Rotation => "b95b6a39-ca22-4644-862e-94b9d14024e5",
+        }
+    }
+
+    fn of_id(id: &str) -> Option<Kind> {
+        Kind::ALL.into_iter().find(|k| k.id() == id)
+    }
+}
+
+impl Ty {
+    fn kind(self) -> Kind {
+        match self {
+            Ty::Int => Kind::Integer,
+            Ty::Double => Kind::Double,
+            Ty::Hour | Ty::Dilation => Kind::Float,
+            Ty::Str | Ty::Stat => Kind::Text,
+            Ty::Bool => Kind::Boolean,
+            Ty::Pos => Kind::BlockPos,
+            Ty::Coord | Ty::Dbl | Ty::Rel => Kind::Coord,
+            Ty::Block => Kind::Block,
+            Ty::Item => Kind::Item,
+            Ty::Quality => Kind::Quality,
+            Ty::Player => Kind::Player,
+            Ty::PlayerUuid => Kind::PlayerUuid,
+            Ty::Connected => Kind::Connected,
+            Ty::Mode => Kind::GameMode,
+            Ty::World => Kind::World,
+            Ty::Pos3 => Kind::Position,
+            Ty::Rot3 => Kind::Rotation,
+        }
+    }
+}
+
+/// The number of values a type has, where it has a fixed set (-1 if not).
+struct Counts {
+    blocks: i32,
+    items: i32,
+    qualities: i32,
+}
+
+impl Counts {
+    fn of(env: &dyn Env) -> Self {
+        Counts {
+            blocks: env.block_keys().len() as i32,
+            items: env.item_keys().len() as i32,
+            qualities: env.quality_keys().len() as i32,
+        }
+    }
+
+    fn get(&self, ty: Ty) -> i32 {
+        match ty {
+            Ty::Bool => 2,
+            Ty::Mode => GAME_MODES.len() as i32,
+            Ty::Block => self.blocks,
+            Ty::Item => self.items,
+            Ty::Quality => self.qualities,
+            _ => -1,
+        }
+    }
+}
+
+/// The game mode words, in the order the official server suggests them.
+const GAME_MODES: [&str; 4] = ["c", "a", "creative", "adventure"];
+
+/// Whether the list for completion shows this node: Aerie runs it, or one of
+/// its sub-commands or variants.
+fn advertised(n: &Node) -> bool {
+    n.done || n.variants.iter().any(|v| v.done) || n.subs.iter().any(advertised)
+}
+
+/// `<a> <b>`, the required arguments of a form.
+fn arg_pattern(args: &[Arg]) -> String {
+    args.iter()
+        .map(|a| format!("<{}>", a.name))
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+fn arg_usage(prefix: &str, args: &[Arg]) -> String {
+    let mut s = prefix.to_owned();
+    for a in args {
+        s.push_str(&format!(" <{}>", a.name));
+    }
+    s
+}
+
+fn arg_infos(args: &[Arg], counts: &Counts) -> Vec<proto::CommandArgInfo> {
+    args.iter()
+        .map(|a| proto::CommandArgInfo {
+            name: Some(a.name.to_owned()),
+            arg_type_id: Some(a.ty.kind().id().to_owned()),
+            arg_type_name: Some(a.ty.info().0.to_owned()),
+            value_count: counts.get(a.ty),
+            description: Some(a.desc.to_owned()),
+        })
+        .collect()
+}
+
+/// The arguments whose suggestions come from another type; none at all is
+/// written as absent.
+fn arg_overrides(args: &[Arg]) -> Option<Vec<proto::CommandSuggestionOverride>> {
+    let v: Vec<_> = args
+        .iter()
+        .enumerate()
+        .filter_map(|(i, a)| {
+            a.over.map(|t| proto::CommandSuggestionOverride {
+                arg_start: i as i32,
+                arg_count: t.count() as i32,
+                arg_type_id: Some(t.kind().id().to_owned()),
+            })
+        })
+        .collect();
+    (!v.is_empty()).then_some(v)
+}
+
+/// What follows a sub-command's name in its parent's list: ` ...` when it
+/// has forms of its own, else its arguments.
+fn sub_hint(s: &Node) -> String {
+    if s.subs.iter().any(advertised) || s.variants.iter().any(|v| v.done) {
+        " ...".to_owned()
+    } else {
+        arg_pattern(&s.req)
+    }
+}
+
+fn tree_entry(
+    n: &Node,
+    prefix: &str,
+    counts: &Counts,
+    can: &dyn Fn(&str) -> bool,
+) -> proto::CommandTreeEntry {
+    // The command and the variants Aerie runs, fewest arguments first.
+    let mut forms: Vec<&Node> = std::iter::once(n)
+        .chain(n.variants.iter().filter(|v| v.done))
+        .collect();
+    forms.sort_by_key(|f| f.req.len());
+    let (usage, variants) = if forms.len() == 1 {
+        (arg_usage(prefix, &n.req), vec![])
+    } else {
+        let usage = arg_usage(prefix, &forms[forms.len() - 1].req);
+        let variants = forms
+            .iter()
+            // A group with no arguments of its own is no form of its own.
+            .filter(|f| !(std::ptr::eq(**f, n) && n.collection && n.req.is_empty()))
+            .map(|f| proto::CommandVariantEntry {
+                pattern: Some(if f.req.is_empty() {
+                    n.name.to_owned()
+                } else {
+                    arg_pattern(&f.req)
+                }),
+                required_args: Some(arg_infos(&f.req, counts)),
+                usage_text: Some(arg_usage(prefix, &f.req)),
+                suggestion_overrides: arg_overrides(&f.req),
+                description: Some(f.desc.to_owned()),
+            })
+            .collect();
+        (usage, variants)
+    };
+    let subs: Vec<&Node> = n
+        .subs
+        .iter()
+        .filter(|s| allowed(s, Some(true), can) && advertised(s))
+        .collect();
+    let optional = n
+        .opts
+        .iter()
+        .map(|o| proto::CommandOptionalArgEntry {
+            name: Some(format!("--{}", o.name.to_lowercase())),
+            hint: Some(match o.ty {
+                Some(_) => format!("=<{}>", o.name),
+                None => String::new(),
+            }),
+            arg_type_id: o.ty.map(|t| t.kind().id().to_owned()),
+            description: Some(o.desc.to_owned()),
+        })
+        .collect();
+    let aliases: Vec<String> = n.aliases.iter().map(|a| a.to_string()).collect();
+    proto::CommandTreeEntry {
+        name: Some(n.name.to_owned()),
+        aliases: Some(java_set_order(&aliases, 0)),
+        usage_text: Some(usage),
+        description: Some(n.desc.to_owned()),
+        variants: Some(variants),
+        subcommands: Some(
+            subs.iter()
+                .map(|s| tree_entry(s, &format!("{prefix} {}", s.name), counts, can))
+                .collect(),
+        ),
+        subcommand_hints: Some(subs.iter().map(|s| sub_hint(s)).collect()),
+        required_args: Some(arg_infos(&n.req, counts)),
+        optional_args: Some(optional),
+        suggestion_overrides: arg_overrides(&n.req),
+    }
+}
+
+/// Where a command name sits in the official server's table of commands
+/// (an open hash table of 256 slots, read from the last slot down): the
+/// order of the list.
+fn table_slot(name: &str) -> u32 {
+    let h = java_hash(name).wrapping_mul(0x9E37_79B9);
+    (h ^ (h >> 16)) & 255
+}
+
+/// The list of commands a player may run, for the client's completion
+/// (`CommandTreeSync`): sent when the player enters the world and again
+/// when its groups change.
+pub fn command_list(env: &dyn Env, can: &dyn Fn(&str) -> bool) -> proto::CommandTreeSync {
+    let counts = Counts::of(env);
+    let mut top: Vec<&Node> = tree()
+        .iter()
+        .filter(|n| allowed(n, None, can) && advertised(n))
+        .collect();
+    top.sort_by_key(|n| std::cmp::Reverse(table_slot(n.name)));
+    proto::CommandTreeSync {
+        commands: Some(
+            top.iter()
+                .map(|n| tree_entry(n, &format!("/{}", n.name), &counts, can))
+                .collect(),
+        ),
+    }
+}
+
+/// The most values one answer holds.
+const MAX_SUGGESTIONS: usize = 150;
+
+/// The values found for a type, and whether some were left out.
+#[derive(Default)]
+struct Found {
+    values: Vec<String>,
+    cut: bool,
+}
+
+impl Found {
+    fn add(&mut self, v: String) {
+        if self.values.len() >= MAX_SUGGESTIONS {
+            self.cut = true;
+        } else {
+            self.values.push(v);
+        }
+    }
+
+    /// The candidates for `text`: all of them when it is empty; else those
+    /// that begin with it, then those that contain it (each shortest first,
+    /// then by name), then those it fits loosely enough (best first).
+    fn filtered(&mut self, candidates: &[String], text: &str) {
+        let add_all = |list: &[&String], f: &mut Found| {
+            for c in list {
+                if f.values.len() >= MAX_SUGGESTIONS {
+                    f.cut = true;
+                    return false;
+                }
+                f.values.push((*c).clone());
+            }
+            true
+        };
+        if text.is_empty() {
+            add_all(&candidates.iter().collect::<Vec<_>>(), self);
+            return;
+        }
+        let low = text.to_lowercase();
+        let least = text.encode_utf16().count() as i32;
+        let (mut begin, mut contain, mut loose) = (vec![], vec![], vec![]);
+        for c in candidates {
+            let l = c.to_lowercase();
+            if l.starts_with(&low) {
+                begin.push(c);
+            } else if l.contains(&low) {
+                contain.push(c);
+            } else if fuzzy(c, text) >= least {
+                loose.push(c);
+            }
+        }
+        let short_first = |a: &&String, b: &&String| {
+            a.encode_utf16()
+                .count()
+                .cmp(&b.encode_utf16().count())
+                .then_with(|| a.encode_utf16().cmp(b.encode_utf16()))
+        };
+        begin.sort_by(short_first);
+        contain.sort_by(short_first);
+        loose.sort_by_key(|c| std::cmp::Reverse(fuzzy(c, text)));
+        let _ = add_all(&begin, self) && add_all(&contain, self) && add_all(&loose, self);
+    }
+
+    /// The candidates that begin with `text`, any case.
+    fn starting(&mut self, candidates: impl IntoIterator<Item = String>, text: &str) {
+        let low = text.to_lowercase();
+        for c in candidates {
+            if c.to_lowercase().starts_with(&low) {
+                self.add(c);
+            }
+        }
+    }
+}
+
+/// The answer to a client asking for the values of a type while the player
+/// types (`ArgValuesRequest`): the values and whether that is all of them.
+/// `None` for an id that is no type. `at` is where the player stands.
+pub fn suggest(
+    type_id: &str,
+    text: &str,
+    env: &dyn Env,
+    at: Option<[f64; 3]>,
+) -> Option<(Vec<String>, bool)> {
+    let kind = Kind::of_id(type_id)?;
+    let mut f = Found::default();
+    let tilde = text.is_empty() || text.starts_with('~');
+    match kind {
+        Kind::Integer
+        | Kind::Double
+        | Kind::Float
+        | Kind::Text
+        | Kind::PlayerUuid
+        | Kind::Rotation => {}
+        Kind::Boolean => {
+            let order = if "false".starts_with(&text.to_lowercase()) {
+                ["false", "true"]
+            } else {
+                ["true", "false"]
+            };
+            for v in order {
+                f.add(v.to_owned());
+            }
+        }
+        Kind::Coord => {
+            if tilde {
+                f.add("~".to_owned());
+            }
+        }
+        Kind::BlockPos | Kind::Position => {
+            if tilde {
+                f.add("~ ~ ~".to_owned());
+            }
+            if let Some([x, y, z]) = at {
+                f.add(if kind == Kind::BlockPos {
+                    format!(
+                        "{} {} {}",
+                        x.floor() as i32,
+                        y.floor() as i32,
+                        z.floor() as i32
+                    )
+                } else {
+                    format!("{x:.2} {y:.2} {z:.2}")
+                });
+            }
+        }
+        Kind::Block => f.filtered(&env.block_keys(), text),
+        Kind::Item => f.filtered(&env.item_keys(), text),
+        Kind::Quality => f.filtered(&env.quality_keys(), text),
+        Kind::Player | Kind::Connected => f.starting(env.players(), text),
+        Kind::GameMode => f.starting(GAME_MODES.map(String::from), text),
+        Kind::World => f.starting(["default".to_owned()], text),
+    }
+    Some((f.values, !f.cut))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -3054,6 +3547,142 @@ mod tests {
         assert!(has(WORLD_EDITOR, "hytale.command.recipe"));
         assert!(has(BUILDER, "hytale.command.recipe.learn"));
         assert!(has(ADVENTURER, "hytale.command.recipe.list"));
+    }
+
+    fn entry<'a>(l: &'a proto::CommandTreeSync, name: &str) -> &'a proto::CommandTreeEntry {
+        l.commands
+            .as_ref()
+            .unwrap()
+            .iter()
+            .find(|c| c.name.as_deref() == Some(name))
+            .unwrap()
+    }
+
+    #[test]
+    fn the_command_list_holds_what_may_be_run() {
+        let all = command_list(&W, &|_| true);
+        let names: Vec<_> = all
+            .commands
+            .as_ref()
+            .unwrap()
+            .iter()
+            .map(|c| c.name.clone().unwrap())
+            .collect();
+        // The official table's order, from its last slot down.
+        assert_eq!(names[..3], ["warp", "help", "fluid"]);
+        // A group with no arguments is no form of its own; forms sorted by
+        // their number of arguments.
+        let tp = entry(&all, "tp");
+        let pats: Vec<_> = tp
+            .variants
+            .as_ref()
+            .unwrap()
+            .iter()
+            .map(|v| v.pattern.clone().unwrap())
+            .collect();
+        assert_eq!(
+            pats,
+            [
+                "<targetPlayer>",
+                "<player> <targetPlayer>",
+                "<x> <y> <z>",
+                "<player> <x> <y> <z>"
+            ]
+        );
+        assert_eq!(tp.usage_text.as_deref(), Some("/tp <player> <x> <y> <z>"));
+        let over = tp.variants.as_ref().unwrap()[3]
+            .suggestion_overrides
+            .as_ref()
+            .unwrap();
+        assert_eq!((over[0].arg_start, over[0].arg_count), (1, 3));
+        // A command without arguments among its forms is named by itself.
+        let kill = entry(&all, "kill");
+        assert_eq!(
+            kill.variants.as_ref().unwrap()[0].pattern.as_deref(),
+            Some("kill")
+        );
+        // Option names lower-cased, hints with the declared name; flags bare.
+        let spawn = entry(&all, "spawn");
+        let o = &spawn.optional_args.as_ref().unwrap()[0];
+        assert_eq!(
+            (o.name.as_deref(), o.hint.as_deref()),
+            (Some("--spawnindex"), Some("=<spawnIndex>"))
+        );
+        let stop = entry(&all, "stop");
+        let o = &stop.optional_args.as_ref().unwrap()[0];
+        assert_eq!(
+            (o.hint.as_deref(), o.arg_type_id.as_ref()),
+            (Some(""), None)
+        );
+        // Sub-command hints; what Aerie cannot run is left out.
+        let block = entry(&all, "block");
+        assert_eq!(
+            block.subcommand_hints.as_ref().unwrap(),
+            &["<x y z> <block>".to_string(), "<x y z>".into()]
+        );
+        let recipe = entry(&all, "recipe");
+        assert_eq!(recipe.subcommand_hints.as_ref().unwrap()[0], " ...");
+        // The coordinate types share one id, each keeps its own name.
+        let x = &tp.variants.as_ref().unwrap()[2]
+            .required_args
+            .as_ref()
+            .unwrap()[0];
+        assert_eq!(x.arg_type_id.as_deref(), Some(Kind::Coord.id()));
+        assert_eq!(
+            entry(&all, "gamemode").required_args.as_ref().unwrap()[0].value_count,
+            4
+        );
+
+        let adv = can_of(ADVENTURER);
+        let few = command_list(&W, &adv);
+        let names: Vec<_> = few
+            .commands
+            .as_ref()
+            .unwrap()
+            .iter()
+            .map(|c| c.name.clone().unwrap())
+            .collect();
+        assert!(names.contains(&"who".to_string()) && names.contains(&"op".to_string()));
+        assert!(!names.contains(&"block".to_string()));
+        // `/op self` is open to everyone, `/op add` is not.
+        let op = entry(&few, "op");
+        let subs: Vec<_> = op
+            .subcommands
+            .as_ref()
+            .unwrap()
+            .iter()
+            .map(|s| s.name.clone().unwrap())
+            .collect();
+        assert_eq!(subs, ["self"]);
+    }
+
+    #[test]
+    fn suggestions_answer_like_the_official_server() {
+        let ask = |k: Kind, t: &str| suggest(k.id(), t, &W, Some([1.5, 64.0, -2.25])).unwrap();
+        assert!(suggest("nope", "", &W, None).is_none());
+        assert_eq!(
+            ask(Kind::GameMode, "").0,
+            ["c", "a", "creative", "adventure"]
+        );
+        assert_eq!(ask(Kind::GameMode, "C").0, ["c", "creative"]);
+        assert_eq!(ask(Kind::Boolean, "t").0, ["true", "false"]);
+        assert_eq!(ask(Kind::Boolean, "").0, ["false", "true"]);
+        assert_eq!(ask(Kind::Coord, "3").0, Vec::<String>::new());
+        assert_eq!(ask(Kind::BlockPos, "").0, ["~ ~ ~", "1 64 -3"]);
+        assert_eq!(ask(Kind::Position, "5").0, ["1.50 64.00 -2.25"]);
+        assert_eq!(ask(Kind::Player, "pro").0, ["Prober3"]);
+        assert_eq!(ask(Kind::World, "D").0, ["default"]);
+        assert_eq!(ask(Kind::Integer, ""), (vec![], true));
+        // Beginning, then containing, then loose matches.
+        assert_eq!(ask(Kind::Block, "st").0, ["Rock_Stone"]);
+        assert_eq!(ask(Kind::Block, "rk").0, ["Rock_Stone"]);
+        let mut f = Found::default();
+        let many: Vec<String> = (0..200).map(|i| format!("K{i}")).collect();
+        f.filtered(&many, "k1");
+        assert_eq!(&f.values[..3], ["K1", "K10", "K11"]);
+        let mut f = Found::default();
+        f.filtered(&many, "");
+        assert_eq!((f.values.len(), f.cut), (150, true));
     }
 
     #[test]

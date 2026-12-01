@@ -422,6 +422,7 @@ impl Hub {
                 gliding: e.gliding,
                 alive: e.life.dead.is_none(),
                 since_damage: e.life.since_damage,
+                suffocating: e.life.breath.suffocating,
             };
             let ok = e.stats.met(types, &who, &x.conditions);
             if e.effects.add(book, effect, duration, ok) {
@@ -539,6 +540,7 @@ fn npc_who(c: &crate::npc::Npc) -> StatWho {
         gliding: false,
         alive: c.corpse.is_none(),
         since_damage: None,
+        suffocating: false,
     }
 }
 

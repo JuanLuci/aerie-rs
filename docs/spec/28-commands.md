@@ -106,6 +106,85 @@ world's name is `default`.
 typed, whether or not such a configuration exists. What it changes is in
 spec 15 ("Switching the configuration while the world runs").
 
+## The command list for completion
+
+The client completes commands from a list the server sends,
+`CommandTreeSync` (238), and asks the server for argument values while the
+player types.
+
+**When.** Once when the player enters play: right after setup ends, before
+the server tags (spec 05). Again whenever the player's groups change: `/op
+self`, `/op add`, `/op remove`, and the group forms of `/perm`. A change to
+a player's own permission nodes, to a group's nodes, or to the game mode
+does not send it again.
+
+**Which commands.** Every top-level command the player may run, in the
+order of the official command table (an open hash table of 256 slots keyed
+by the lower-cased name; the slot is the name's Java string hash, multiplied
+by `0x9E3779B9`, folded with its upper 16 bits and masked; the table is read
+from the highest slot down). Under each command, its sub-commands the player
+may run, in their declared order. The rule is the one that decides running
+(spec 25): a sub-command needs its own permission, and its parent's unless
+it was put in a group of its own. Variants and options are not filtered.
+
+**One entry** (a command or a sub-command):
+
+- name, aliases (in Java hash-set order), description key;
+- the usage text: `/` and the full path, then ` <arg>` for each required
+  argument of the form with the most arguments (the command itself and its
+  variants, sorted by how many arguments they have, a stable sort);
+- the variants: empty when the command has none. Otherwise the command and
+  its variants in the same order, each with its pattern (`<a> <b>`, or the
+  command's own name for a form without arguments), its arguments, its usage
+  text and its description. A group (a command that only holds sub-commands)
+  is not listed as a form of its own when it takes no arguments;
+- the sub-commands and, beside each, a hint: ` ...` when it has
+  sub-commands or variants of its own, else its arguments as `<a> <b>`, else
+  nothing;
+- the required arguments of the command itself;
+- the options: `--` and the lower-cased name, a hint (`=<name>` with the
+  declared name; empty for a flag), the type id (none for a flag) and the
+  description key;
+- the suggestion overrides: absent unless an argument takes its suggestions
+  from another type. The coordinate forms of `/tp` (not `/tp all`) suggest a
+  whole position at `x`: start = the index of `x`, count 3.
+
+**One argument:** its name, description key, the type's id, the type's name
+key, and the number of values the type has: 2 for booleans, 4 for game modes
+(`c`, `a`, `creative`, `adventure`), the number of keys for blocks, items and
+item qualities, -1 for every other type.
+
+**Type ids.** On the official server each type gets a random UUID at start
+and the client only uses it to ask for values. Some types share one: the
+single coordinates (decimal and whole) and the relative rotation; an online
+player and a player looked up by name; text and the text lists. Aerie gives
+each such group a fixed UUID of its own.
+
+**Asking for values** (`ArgValuesRequest`, 239, a type id and the text typed
+so far). The answer is `ArgValuesResponse` (247): the type id, at most 150
+values, one `false` continuation flag per value, and whether the list is
+complete (nothing was left out). No answer for an unknown id, an id longer
+than 128 characters or a text longer than 256, or when the same type was
+asked by that player less than 50 ms before. What each type answers:
+
+| type | values |
+|---|---|
+| boolean | `false`, `true` when the text starts `false`, else `true`, `false` |
+| game mode | `c`, `a`, `creative`, `adventure` that start with the text (any case) |
+| one coordinate | `~` when the text is empty or starts with `~` |
+| block position | `~ ~ ~` likewise, then the player's position rounded down (`x y z`) |
+| position | `~ ~ ~` likewise, then the player's position with two decimals |
+| player | the names of online players that start with the text (any case) |
+| world | `default` when it starts with the text |
+| block, item, item quality | below |
+| numbers, text, UUIDs, rotations | nothing |
+
+Blocks, items and qualities: with no text, the keys in asset order, the
+first 150. Otherwise the keys that start with the text (any case), then those
+that contain it, each group shortest first and then by name; then the keys
+the text fits loosely (the fuzzy score of "Replies to a bad line" at least
+the text's length), best first, equal scores in asset order.
+
 ## When a command runs
 
 A world command runs on the world's thread during a tick: it makes its
@@ -120,7 +199,7 @@ tick's end (issue #70).
 
 `commands.rs` holds the tree for the commands Aerie knows: `block` (all its
 sub-commands, as usage; `set` and `setticking` run), `give` (self form,
-other form, `armor` as usage), `gamemode` (self form), `player` (the whole
+other form, `armor` as usage), `gamemode` (both forms), `player` (the whole
 tree as usage; `stats add/get/set/settomax/reset` run), `help`, `who`, and
 the management commands `kick`, `maxplayers`, `stop` and `op` (spec 25, which
 also says who may run what). It
@@ -128,6 +207,13 @@ splits the words, finds the command, counts and checks the words and
 answers every failure above. A valid line is handed to `world.rs` with the
 main spelling of the command, players by their real names and the options
 Aerie understands. `/help` opens the page for the commands in the tree.
+
+The list for completion (`command_list`) is built from the same tree, for
+one player, from the nodes Aerie runs (`done`): a command appears when it,
+one of its variants or one of its sub-commands runs; variants Aerie cannot
+run are left out of the forms, and the usage and hints are worked out from
+what is left. `suggest` answers the value requests. `world.rs` sends the
+list at join and from `/op`, and answers 239.
 
 The page builder `/help` uses is shared with the other custom pages
 (spec 33).
@@ -172,8 +258,15 @@ and gives nothing. Without a quality the stack has the item's own;
 - The page of `/help` lists only the commands in Aerie's tree (the official
   one lists all of its commands), uses its own page key, and the client
   events (clicks, search) are not answered.
-- Forms the tree knows but Aerie cannot run: `gamemode <mode> <player>`,
-  `player stats dump`, `block get`, … answer a plain "not available" line.
+- Forms the tree knows but Aerie cannot run: `player stats dump`, `block
+  get`, … answer a plain "not available" line.
+- The command list for completion holds only what Aerie runs, so it is a
+  part of the official one. The order of the top level follows each name's
+  first slot in the official table; where two names collide there, the
+  official order depends on the other commands too.
+- Values for blocks and items: equal scores, and the list for an empty text,
+  follow the official asset maps, which Aerie does not reproduce (as for the
+  "did you mean" lists).
 - "Did you mean" lists for blocks, items and stats: the order of equal
   scores follows the official asset maps, which Aerie does not reproduce,
   so the lists can differ after the first entries. Item qualities are
@@ -201,3 +294,14 @@ commands, missing, wrong and extra arguments, odd quoting, lists), run on
 both servers and compared as decoded chat lines. Same keys, parameter names
 and kinds, order, colours and children for every line of the tree except
 the points under "Not done yet".
+
+The list for completion (`tools/diff/tree.py tree`), types compared by name
+since their ids differ: for a player with every permission, the 18 commands
+Aerie has and their 66 sub-commands, entry for entry (382 lines the same);
+for a player with eleven chosen nodes and a deny of everything else, the
+whole list (8 commands, the same 4556 bytes). Both servers sent it again
+after `/op add` and `/op remove` from another player. `/gamemode MODE
+PLAYER` answers the same lines. Value requests (`tree.py values`) for game
+modes, booleans, coordinates, positions, players, worlds, qualities, numbers,
+text, UUIDs, blocks and items: 24 of 28 the same; the rest differ only where
+asset order decides (above).

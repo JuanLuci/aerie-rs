@@ -15,7 +15,10 @@ use crate::inventory::{self, Inventory, Stack};
 use crate::messages::Msg;
 
 mod admin;
+mod beds;
 mod diagram;
+mod environment;
+mod fluid;
 mod hit;
 mod hurt;
 mod npc_chains;
@@ -71,6 +74,12 @@ pub mod id {
     pub const SEND_WINDOW_ACTION: u32 = 203;
     pub const CLIENT_OPEN_WINDOW: u32 = 204;
     pub const SET_PAGE: u32 = 216;
+    pub const COMMAND_TREE_SYNC: u32 = 238;
+    pub const ARG_VALUES_REQUEST: u32 = 239;
+    pub const ARG_VALUES_RESPONSE: u32 = 247;
+    pub const SET_FLUIDS: u32 = 136;
+    pub const SERVER_SET_FLUID: u32 = 142;
+    pub const SERVER_SET_FLUIDS: u32 = 143;
 }
 
 /// Network ids of dropped items start here, far from players'.
@@ -133,6 +142,8 @@ struct Entry {
     sent: Option<crate::movement::Sent>,
     /// The open custom page and what the client still owes (spec 33).
     pages: crate::pages::Pages,
+    /// When the client last asked for each argument type's values.
+    arg_asks: HashMap<String, std::time::Instant>,
     /// The open crafting window.
     window: Option<crate::crafting::Window>,
     /// Queued crafts (spec 09).
@@ -212,6 +223,8 @@ struct Entry {
     tracked: std::collections::BTreeSet<i32>,
     /// Its death, fall and spawn protection (spec 39).
     life: crate::damage::Life,
+    /// The beds it claimed (spec 39).
+    respawn_points: Vec<crate::respawn::Point>,
 }
 
 /// A block placement a client reports in an interaction chain (spec 15).
@@ -388,8 +401,12 @@ pub struct Hub {
     ground: Mutex<Option<(Vec<i32>, Option<crate::terrain::Generator>)>>,
     /// Block support rules and drops (spec 10).
     rules: crate::support::Rules,
+    /// How fluids flow (spec 45).
+    fluid_book: std::sync::Arc<crate::fluids::Book>,
     /// Eye height of the player model (picked-up items fly to a fifth of it).
     eye_height: f64,
+    /// The level at which each fluid fills its cell (spec 39).
+    fluid_levels: HashMap<i32, u8>,
     /// When the last world tick ran.
     last_tick: Mutex<Option<std::time::Instant>>,
     /// The world clock (spec 37).
@@ -456,6 +473,8 @@ struct StatWho {
     gliding: bool,
     alive: bool,
     since_damage: Option<f32>,
+    /// Out of air (spec 39).
+    suffocating: bool,
 }
 
 impl crate::stats::Who for StatWho {
@@ -476,6 +495,9 @@ impl crate::stats::Who for StatWho {
     }
     fn wielding(&self) -> Option<bool> {
         self.wielding
+    }
+    fn suffocating(&self) -> bool {
+        self.suffocating
     }
 }
 
@@ -604,6 +626,13 @@ struct Inner {
     npc_sends: Vec<(i32, Packet)>,
     /// World spawning's counts and jobs (spec 42).
     spawner: spawns::Spawner,
+    /// Time since breathing and the void were last looked at (spec 39).
+    environment_clock: f32,
+    /// Beds claimed as respawn points, by block, with their owner (spec 39).
+    beds: BTreeMap<Pos, uuid::Uuid>,
+    /// Fluids changed from the generated terrain and their changes for
+    /// clients (spec 45).
+    fluid: fluid::State,
 }
 
 impl Inner {
@@ -654,6 +683,11 @@ impl Hub {
             keys_by_id,
             ..Default::default()
         }
+    }
+
+    pub fn with_fluid_levels(mut self, levels: HashMap<i32, u8>) -> Self {
+        self.fluid_levels = levels;
+        self
     }
 
     pub fn with_book(mut self, b: crate::crafting::Book) -> Self {
@@ -1567,6 +1601,7 @@ impl Hub {
             look: f(&e.look),
             position: e.position.as_ref().map(|p| [p.x, p.y, p.z]),
             effects: e.effects.saved(&self.effects),
+            respawn_points: e.respawn_points.clone(),
         }
     }
 
@@ -1638,6 +1673,7 @@ impl Hub {
                 gliding: e.gliding,
                 alive: e.life.dead.is_none(),
                 since_damage: e.life.since_damage,
+                suffocating: e.life.breath.suffocating,
             };
             self.recalculate_modifiers(e);
             // Creative players are invulnerable.
@@ -2032,8 +2068,15 @@ impl Hub {
 
     /// Columns a player's client now has (for the loaded count).
     pub fn columns_sent(&self, id: i32, cols: impl IntoIterator<Item = (i32, i32)>) {
-        if let Some(e) = self.inner.lock().unwrap().players.get_mut(&id) {
-            e.columns.extend(cols);
+        let ground = self.ground.lock().unwrap();
+        let mut g = self.inner.lock().unwrap();
+        let cols: Vec<(i32, i32)> = cols.into_iter().collect();
+        if let Some(e) = g.players.get_mut(&id) {
+            e.columns.extend(cols.iter().copied());
+        }
+        // A column now loaded: its fluids flow on (spec 45).
+        for (cx, cz) in cols {
+            Self::fluid_column_loaded(&mut g, &ground, cx, cz);
         }
     }
 
@@ -2047,10 +2090,15 @@ impl Hub {
             }
             e.columns.shrink_to(e.columns.len() * 2);
         }
-        cols.iter()
+        let gone: Vec<(i32, i32)> = cols
+            .iter()
             .copied()
             .filter(|c| !g.players.values().any(|e| e.columns.contains(c)))
-            .collect()
+            .collect();
+        for c in &gone {
+            g.fluid.loaded.remove(c);
+        }
+        gone
     }
 
     /// The view radius in chunks that applies to a player: what its client
@@ -2183,6 +2231,7 @@ impl Hub {
                     saved_data: String::new(),
                     sent: None,
                     pages: Default::default(),
+                    arg_asks: HashMap::new(),
                     window: None,
                     queue: Default::default(),
                     next_window: 0,
@@ -2233,6 +2282,7 @@ impl Hub {
                         ),
                     tracked: Default::default(),
                     life: Default::default(),
+                    respawn_points: data.respawn_points.clone(),
                     inv_dirty: Default::default(),
                 },
             );
@@ -2267,6 +2317,8 @@ impl Hub {
     /// Saves what players carry and where they are, and the block state,
     /// with the same code paths as a player leaving (spec 25).
     pub fn save_all(&self) {
+        // The ground before the world, as every step takes them.
+        let ground = self.ground.lock().unwrap();
         let mut g = self.inner.lock().unwrap();
         for e in g.players.values() {
             self.save_inventory(e.uuid, &e.inv);
@@ -2278,6 +2330,7 @@ impl Hub {
             }
         }
         self.save_states(&mut g);
+        self.save_fluids(&mut g, &ground);
     }
 
     /// The players as the list shows them, in join order.
@@ -2426,7 +2479,16 @@ impl Hub {
     }
 
     pub fn leave(&self, id: i32) {
-        let gone = self.inner.lock().unwrap().players.remove(&id);
+        let gone = {
+            let mut g = self.inner.lock().unwrap();
+            let gone = g.players.remove(&id);
+            // Columns no player has any more stop flowing (spec 45).
+            let Inner { fluid, players, .. } = &mut *g;
+            fluid
+                .loaded
+                .retain(|c| players.values().any(|e| e.columns.contains(c)));
+            gone
+        };
         self.tp.forget(id);
         if let Some(e) = gone {
             self.save_inventory(e.uuid, &e.inv);
@@ -4943,7 +5005,13 @@ impl Hub {
             let mut bench: Option<Pos> = None;
             for l in text.lines() {
                 let w: Vec<&str> = l.split_whitespace().collect();
-                if let ["@", x, y, z, "container", n] = w[..] {
+                if let ["@", x, y, z, "bed", owner] = w[..] {
+                    if let (Ok(x), Ok(y), Ok(z), Ok(o)) =
+                        (x.parse(), y.parse(), z.parse(), owner.parse())
+                    {
+                        g.beds.insert((x, y, z), o);
+                    }
+                } else if let ["@", x, y, z, "container", n] = w[..] {
                     at = None;
                     bench = None;
                     chest = match (x.parse(), y.parse(), z.parse()) {
@@ -5021,6 +5089,10 @@ impl Hub {
                     }
                 }
             }
+        }
+        {
+            let mut g = self.inner.lock().unwrap();
+            self.load_fluids(&mut g, &dir);
         }
         self.save = Some(file);
         Ok(self)
@@ -5138,6 +5210,9 @@ impl Hub {
                 }
             }
             text += "\n";
+        }
+        for (at, owner) in &g.beds {
+            text += &format!("@ {} {} {} bed {owner}\n\n", at.0, at.1, at.2);
         }
         if text == g.states_written {
             return;
@@ -5308,6 +5383,7 @@ impl Hub {
                 gliding: e.gliding,
                 alive: e.life.dead.is_none(),
                 since_damage: e.life.since_damage,
+                suffocating: e.life.breath.suffocating,
             };
             self.recalculate_modifiers(e);
             e.stats
@@ -5961,9 +6037,71 @@ impl Hub {
             match hit {
                 Some((crate::pages::Active::Warps, data)) => self.tp.page_event(self, id, &data),
                 Some((crate::pages::Active::Respawn, data)) => self.respawn_page_event(id, &data),
+                Some((crate::pages::Active::Bed { at, replaces }, data)) => {
+                    self.bed_page_event(id, at, replaces, &data)
+                }
                 _ => {}
             }
         }
+    }
+
+    /// The `CommandTreeSync` of the commands this player may run (spec 28).
+    pub fn command_tree_packet(&self, id: i32) -> Option<Packet> {
+        let list = crate::commands::command_list(self, &|n| self.can(id, n));
+        packet(self::id::COMMAND_TREE_SYNC, &list).ok()
+    }
+
+    pub fn send_command_tree(&self, id: i32) {
+        if let Some(p) = self.command_tree_packet(id) {
+            self.send(id, p);
+        }
+    }
+
+    /// `ArgValuesRequest`: the client wants the values of an argument type
+    /// while the player types (spec 28). An unknown type, a long id or text,
+    /// and a type asked again within 50 ms get no answer.
+    pub fn arg_values(&self, id: i32, payload: &[u8]) -> Result<()> {
+        let (m, _) = proto::ArgValuesRequest::decode(payload, 0)?;
+        let Some(type_id) = m.arg_type_id else {
+            return Ok(());
+        };
+        let text = m.partial.unwrap_or_default();
+        if type_id.encode_utf16().count() > 128 || text.encode_utf16().count() > 256 {
+            return Ok(());
+        }
+        let at = {
+            let mut g = self.inner.lock().unwrap();
+            let Some(e) = g.players.get_mut(&id) else {
+                return Ok(());
+            };
+            e.position.as_ref().map(|p| [p.x, p.y, p.z])
+        };
+        let Some((values, complete)) = crate::commands::suggest(&type_id, &text, self, at) else {
+            return Ok(());
+        };
+        {
+            let mut g = self.inner.lock().unwrap();
+            let Some(e) = g.players.get_mut(&id) else {
+                return Ok(());
+            };
+            let now = std::time::Instant::now();
+            if e.arg_asks
+                .get(&type_id)
+                .is_some_and(|t| now.duration_since(*t) < std::time::Duration::from_millis(50))
+            {
+                return Ok(());
+            }
+            e.arg_asks.insert(type_id.clone(), now);
+        }
+        let n = values.len();
+        let answer = proto::ArgValuesResponse {
+            arg_type_id: Some(type_id),
+            values: Some(values),
+            continuations: Some(vec![false; n]),
+            is_complete: complete,
+        };
+        self.send(id, packet(self::id::ARG_VALUES_RESPONSE, &answer)?);
+        Ok(())
     }
 
     /// What a client sent about its custom page (`CustomPageEvent`); it is
@@ -6068,6 +6206,71 @@ impl Hub {
         Ok(())
     }
 
+    /// `/gamemode MODE [PLAYER]`: `by` puts `target` in creative or
+    /// adventure; `other` is the form naming a player (its replies name it).
+    fn change_game_mode(&self, by: i32, target: i32, creative: bool, other: bool) -> Result<()> {
+        let game_mode = if creative {
+            proto::GameMode::CREATIVE
+        } else {
+            proto::GameMode::ADVENTURE
+        };
+        let (was, username) = {
+            let g = self.inner.lock().unwrap();
+            match g.players.get(&target) {
+                Some(e) => (e.creative, e.name.clone()),
+                None => return Ok(()),
+            }
+        };
+        if was == creative {
+            self.tell_msg(
+                by,
+                if other {
+                    Msg::key("server.commands.gamemode.alreadyInMode.other")
+                        .text("username", &username)
+                } else {
+                    Msg::key("server.commands.gamemode.alreadyInMode.self")
+                },
+            );
+            return Ok(());
+        }
+        self.set_creative(target, creative);
+        self.send(
+            target,
+            packet(id::SET_GAME_MODE, &proto::SetGameMode { game_mode })?,
+        );
+        let change = self.gamemodes.on_change(creative);
+        {
+            let mut g = self.inner.lock().unwrap();
+            g.markers.push((target, creative));
+            // Breathing is looked at again at once (spec 39).
+            if let Some(e) = g.players.get_mut(&target) {
+                e.life.breath.recheck = true;
+            }
+        }
+        // The movement of the world's gameplay configuration now in effect
+        // (spec 15).
+        let movement = self.gameplay.lock().unwrap().movement(creative);
+        if let Some(m) = movement.or(change.movement) {
+            self.send(target, crate::gamemode::movement_packet(m));
+        }
+        let name = if creative { "creative" } else { "adventure" };
+        let mode = Msg::key(&format!("server.general.gamemodes.{name}"));
+        self.tell_msg(
+            by,
+            if other {
+                Msg::key("server.commands.gamemode.success.other")
+                    .msg("mode", mode)
+                    .text("username", &username)
+            } else {
+                Msg::key("server.commands.gamemode.success.self").msg("mode", mode)
+            },
+        );
+        if let Some(root) = change.run {
+            self.run_swap_chain(target, &root);
+        }
+        Ok(())
+    }
+
     fn command(&self, id: i32, line: &str) -> Result<()> {
         // Words, types and counts are checked by `commands`; what reaches
         // the match below is a valid line (or one of Aerie's own commands).
@@ -6096,6 +6299,7 @@ impl Hub {
         match (name, args.as_slice()) {
             ("kick" | "maxplayers" | "stop" | "op", _) => self.admin(id, name, &args),
             ("npc", _) => self.npc_command(id, &args),
+            ("fluid", _) => self.fluid_command(id, &args),
             ("spawning", _) => self.spawning_command(id, &args),
             ("damage", _) => self.damage_command(id, &args),
             ("kill", _) => self.kill_command(id, &args),
@@ -6299,55 +6503,15 @@ impl Hub {
             }
             ("player", ["stats", rest @ ..]) => self.stats_command(id, rest)?,
             ("recipe", [sub, rest @ ..]) => self.recipe_command(id, sub, rest)?,
-            ("gamemode", [mode]) => {
-                let m = match mode.to_ascii_lowercase().as_str() {
-                    "creative" | "c" | "1" => Some(proto::GameMode::CREATIVE),
-                    "adventure" | "a" | "0" => Some(proto::GameMode::ADVENTURE),
-                    _ => None,
+            ("gamemode", [mode, rest @ ..]) if rest.len() <= 1 => {
+                let creative = matches!(mode.to_ascii_lowercase().as_str(), "creative" | "c");
+                let target = match rest.first() {
+                    None => Some(id),
+                    Some(who) => crate::teleport::Host::find(self, who),
                 };
-                match m {
-                    Some(game_mode) => {
-                        let creative = game_mode == proto::GameMode::CREATIVE;
-                        let was = self
-                            .inner
-                            .lock()
-                            .unwrap()
-                            .players
-                            .get(&id)
-                            .map(|e| e.creative);
-                        if was == Some(creative) {
-                            self.tell_msg(
-                                id,
-                                Msg::key("server.commands.gamemode.alreadyInMode.self"),
-                            );
-                            return Ok(());
-                        }
-                        self.set_creative(id, creative);
-                        self.send(
-                            id,
-                            packet(id::SET_GAME_MODE, &proto::SetGameMode { game_mode })?,
-                        );
-                        let change = self.gamemodes.on_change(creative);
-                        self.inner.lock().unwrap().markers.push((id, creative));
-                        // The movement of the world's gameplay configuration
-                        // now in effect (spec 15).
-                        let movement = self.gameplay.lock().unwrap().movement(creative);
-                        if let Some(m) = movement.or(change.movement) {
-                            self.send(id, crate::gamemode::movement_packet(m));
-                        }
-                        let name = if creative { "creative" } else { "adventure" };
-                        self.tell_msg(
-                            id,
-                            Msg::key("server.commands.gamemode.success.self").msg(
-                                "mode",
-                                Msg::key(&format!("server.general.gamemodes.{name}")),
-                            ),
-                        );
-                        if let Some(root) = change.run {
-                            self.run_swap_chain(id, &root);
-                        }
-                    }
-                    None => self.tell(id, "Usage: /gamemode <creative|adventure>"),
+                match target {
+                    Some(t) => self.change_game_mode(id, t, creative, !rest.is_empty())?,
+                    None => self.tell_msg(id, Msg::key("server.commands.errors.playerNotInWorld")),
                 }
             }
             ("world", ["settings", "gameplayconfig", rest @ ..]) => {
@@ -7314,16 +7478,17 @@ mod tests {
         hub.chat(a, &chat("/who")).unwrap();
         hub.run_commands();
         assert_ne!(texts(&mut ra), [NO]);
-        // `/op self` makes her an operator, and the command then runs.
+        // `/op self` makes her an operator, and the command then runs. Her
+        // list of commands comes again first (spec 28).
         hub.chat(a, &chat("/op self")).unwrap();
         hub.run_commands();
-        assert_eq!(texts(&mut ra), ["server.commands.op.self.added"]);
+        assert_eq!(texts(&mut ra), ["#238", "server.commands.op.self.added"]);
         hub.chat(a, &chat("/gamemode c")).unwrap();
         hub.run_commands();
         assert_ne!(texts(&mut ra), [NO]);
         hub.chat(a, &chat("/op self")).unwrap();
         hub.run_commands();
-        assert_eq!(texts(&mut ra), ["server.commands.op.self.removed"]);
+        assert_eq!(texts(&mut ra), ["#238", "server.commands.op.self.removed"]);
     }
 
     #[test]
@@ -7355,7 +7520,7 @@ mod tests {
         texts(&mut rb);
         run("/op add bia");
         assert_eq!(texts(&mut ra), ["server.commands.op.added username=[Bia]"]);
-        assert_eq!(texts(&mut rb), ["server.commands.op.added.target"]);
+        assert_eq!(texts(&mut rb), ["#238", "server.commands.op.added.target"]);
         run("/op add Bia");
         assert_eq!(
             texts(&mut ra),
@@ -7861,6 +8026,15 @@ impl crate::chains::Host for ChainHost<'_> {
         if ty == "LearnRecipe" {
             return self.learn_recipe(ctx);
         }
+        // Beds (spec 39): naming one as a respawn point, and only its
+        // owner may break a claimed one.
+        if let Some(at) = ctx.target_block {
+            match ty {
+                "Bed" => self.hub.use_bed(self.g, self.pid, at, &mut self.out.to),
+                "CanBreakRespawnPoint" => return self.hub.may_break_bed(self.g, self.pid, at),
+                _ => {}
+            }
+        }
         // A block's own interaction that opens something: benches.
         if ty.starts_with("Open")
             && let Some(at) = ctx.target_block
@@ -8349,6 +8523,11 @@ impl Hub {
                 self.drop_bench(g, (x, y, z), out);
             }
         }
+        // A claimed bed replaced by another block: its owner loses the
+        // point (spec 39).
+        if id != old && g.beds.contains_key(&(x, y, z)) {
+            self.bed_gone(g, (x, y, z));
+        }
         // A container replaced by anything but one of its own states
         // drops what it held (spec 21).
         if g.containers.contains_key(&(x, y, z)) {
@@ -8610,8 +8789,12 @@ impl Hub {
             hub.chains_step(g, ground, dt, out);
             hub.npc_chains_step(g, ground, dt, out);
             hub.hurt_step(g, dt, out);
+            hub.environment_step(g, ground, dt, out);
             hub.effects_updates(g);
             let todo = std::mem::take(&mut g.ticking);
+            // The marked cells that hold a fluid flow (spec 45); support
+            // checks look at the same marks.
+            hub.fluid_step(g, ground, &todo, out);
             for (sec, index) in todo {
                 hub.check_support(g, ground, block_of(sec, index), out);
             }
@@ -8634,6 +8817,7 @@ impl Hub {
             g.tick += 1;
             if g.tick % 150 == 0 {
                 hub.save_states(g);
+                hub.save_fluids(g, ground);
             }
         });
         self.death_drops();
@@ -8664,6 +8848,7 @@ impl Hub {
             gliding: e.gliding,
             alive: e.life.dead.is_none(),
             since_damage: e.life.since_damage,
+            suffocating: e.life.breath.suffocating,
         };
         let Entry { effects, stats, .. } = e;
         let mut changes = Vec::new();
@@ -9111,6 +9296,7 @@ impl Hub {
                 Err(e) => warn!("block changes not sent: {e:#}"),
             }
         }
+        self.fluid_flush(g, ground, out);
         out.all.append(&mut g.deferred_particles);
         let heights = std::mem::take(&mut g.heights);
         for ((cx, cz), idx) in heights {

@@ -40,6 +40,23 @@ impl Hub {
         self.inner.lock().unwrap().players.get(&id).map(|e| e.uuid)
     }
 
+    /// Changes a player's groups; one who is online gets the list of
+    /// commands it may run again, as on the official server (spec 28).
+    fn set_group(&self, uuid: Uuid, group: &str, add: bool) {
+        let Some(a) = self.access.get() else { return };
+        a.set_group(uuid, group, add);
+        let online = {
+            let g = self.inner.lock().unwrap();
+            g.players
+                .iter()
+                .find(|(_, e)| e.uuid == uuid)
+                .map(|(&id, _)| id)
+        };
+        if let Some(id) = online {
+            self.send_command_tree(id);
+        }
+    }
+
     /// A player online by the word the command checked: a UUID or a name.
     fn online(&self, word: &str) -> Option<(i32, Uuid, String)> {
         let g = self.inner.lock().unwrap();
@@ -128,10 +145,10 @@ impl Hub {
                 self.tell_msg(id, Msg::key("server.commands.op.self.currentlyOpNote"));
             }
         } else if is_op {
-            a.set_group(uuid, ADMIN, false);
+            self.set_group(uuid, ADMIN, false);
             self.tell_msg(id, Msg::key("server.commands.op.self.removed"));
         } else {
-            a.set_group(uuid, ADMIN, true);
+            self.set_group(uuid, ADMIN, true);
             self.tell_msg(id, Msg::key("server.commands.op.self.added"));
         }
     }
@@ -161,7 +178,7 @@ impl Hub {
             (false, false) => ("server.commands.op.notOp", None),
         };
         if told.is_some() {
-            a.set_group(uuid, ADMIN, add);
+            self.set_group(uuid, ADMIN, add);
         }
         self.tell_msg(id, Msg::key(reply).msg("username", name));
         if let (Some(key), Some(t)) = (told, target) {

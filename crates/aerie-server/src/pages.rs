@@ -113,6 +113,9 @@ pub enum Active {
     Warps,
     /// The death screen (spec 39).
     Respawn,
+    /// Naming a bed as a respawn point (spec 39); `replaces`: the player's
+    /// points near it go when this one is set.
+    Bed { at: (i32, i32, i32), replaces: bool },
 }
 
 /// What the client sent about a page.

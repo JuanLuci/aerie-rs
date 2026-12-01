@@ -1,0 +1,84 @@
+# Beds as respawn points and the world's own harm (spec 39), as a probe
+# script: two beds, then drowning, suffocation and the void. Written for the
+# area around x -8000, z 8000 of the shared test world (seed 1796049298795),
+# a sea whose surface is at y 114; on another world pick a sea column and
+# move the coordinates. Compare the runs with damage.py.
+#
+#   aerie-server probe --upstream <server> --capture C --name Prober --script S
+#   python3 tools/diff/damage.py C
+#
+# Beds: name one (`send 219:` is a CustomPageEvent: an acknowledgement,
+# then the name), then a second one near it (the page that replaces it;
+# one more acknowledgement for the first page's close). They come first:
+# a page's answer counts only once every page sent before was
+# acknowledged, the death screens included.
+goto -8037.5 121 8003.5
+sleep 2
+cmd /block set -8040 120 8000 Rock_Stone
+cmd /block set -8040 120 8001 Rock_Stone
+cmd /block set -8036 120 8000 Rock_Stone
+cmd /block set -8036 120 8001 Rock_Stone
+cmd /block set -8040 121 8000 Furniture_Crude_Bed
+cmd /block set -8036 121 8000 Furniture_Crude_Bed
+wait block -8036 121 8000
+use -8040 121 8000
+sleep 1
+send 219:0000
+send 219:01011c7b22405265737061776e506f696e744e616d65223a22486f6d65227d
+sleep 2
+use -8036 121 8000
+sleep 1
+send 219:0000
+send 219:0000
+send 219:01011b7b22405265737061776e506f696e744e616d65223a2254776f227d
+sleep 2
+state named
+# Respawn beside the covered bed.
+cmd /block set -8036 122 8000 Rock_Stone
+cmd /block set -8036 122 8001 Rock_Stone
+goto -8030.5 140 8010.5
+sleep 1
+cmd /kill
+sleep 2
+cmd /player respawn
+wait teleport
+sleep 2
+state respawned
+# The bed gone: the world's spawn.
+cmd /block set -8036 121 8000 Empty
+goto -8030.5 140 8010.5
+sleep 1
+cmd /kill
+sleep 2
+cmd /player respawn
+wait teleport
+sleep 2
+state broken
+# Drowning: under water, oxygen runs out, then health; respawn.
+goto -7999.5 100 8000.5
+sleep 2
+state under
+sleep 40
+state drowned
+cmd /player respawn
+sleep 3
+# Suffocation: stone at the eyes.
+goto -8100.5 150 8000.5
+sleep 2
+cmd /block set -8101 151 8000 Rock_Stone
+wait block -8101 151 8000
+sleep 25
+state suffocated
+cmd /player respawn
+sleep 3
+# The void: a hit below 0, death below -32.
+goto -7999.5 -10 8000.5
+sleep 4
+state low
+cmd /player respawn
+sleep 3
+goto -7999.5 -40 8000.5
+sleep 3
+state void
+cmd /player respawn
+sleep 3

@@ -202,9 +202,9 @@ impl Hub {
         self.respawn(id);
     }
 
-    /// A dead player comes back at the world's spawn: its death screen
-    /// closes, its stats are reset, its effects cleared, and it is safe
-    /// from harm for a moment.
+    /// A dead player comes back at its nearest free bed, else at the
+    /// world's spawn: its death screen closes, its stats are reset, its
+    /// effects cleared, and it is safe from harm for a moment.
     fn respawn(&self, id: i32) {
         let dead = self
             .inner
@@ -216,11 +216,8 @@ impl Hub {
         if !dead {
             return;
         }
-        crate::teleport::Host::move_to(
-            self,
-            id,
-            &crate::teleport::Move::facing(crate::teleport::SPAWN, crate::teleport::SPAWN_HEAD),
-        );
+        let to = self.respawn_move(id);
+        crate::teleport::Host::move_to(self, id, &to);
         self.close_page(id);
         let broken = {
             let mut g = self.inner.lock().unwrap();
@@ -1445,5 +1442,32 @@ mod tests {
         });
         hub.tick();
         assert_eq!(health(&hub, a), 85.0);
+    }
+
+    #[test]
+    fn the_void_hurts_then_kills() {
+        let (hub, a, mut rx) = hub();
+        let go = |y| {
+            let m = proto::ClientMovement {
+                absolute_position: Some(proto::Position { x: 0.0, y, z: 0.0 }),
+                ..Default::default()
+            };
+            hub.movement(a, &packet(id::CLIENT_MOVEMENT, &m).unwrap().1)
+                .unwrap();
+        };
+        let second =
+            || hub.world_step(|hub, g, ground, out| hub.environment_step(g, ground, 1.0, out));
+        go(-10.0);
+        second();
+        assert_eq!(health(&hub, a), 50.0);
+        ids(&mut rx);
+        go(-40.0);
+        second();
+        assert_eq!(health(&hub, a), 0.0);
+        assert!(ids(&mut rx).contains(&KILL_FEED_MESSAGE));
+        // Back at the spawn, out of the void.
+        hub.respawn_command(a, &[]);
+        second();
+        assert_eq!(health(&hub, a), 100.0);
     }
 }
