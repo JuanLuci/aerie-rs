@@ -5,8 +5,8 @@
 
 use glam::{Mat4, Vec3, Vec4};
 
-use super::Play;
 use super::items::{HOTBAR, STORAGE, UTILITY, display_name};
+use super::{Play, craft};
 use crate::gfx::{UiVertex, look_dir};
 use crate::input::Controls;
 use crate::ui::theme::Color;
@@ -32,6 +32,10 @@ pub enum Hit {
     PauseButton,
     /// A button of the pause menu: back, touch controls, leave.
     Pause(u8),
+    /// A recipe of the pocket crafting list.
+    Recipe(i32),
+    /// The craft button.
+    Craft,
 }
 
 fn white(a: f32) -> Color {
@@ -81,9 +85,56 @@ pub fn draw(p: &mut Play, size: (f32, f32), c: &Controls) -> Vec<UiVertex> {
     verts
 }
 
+/// The picture of an item, from the top of the assets.
+fn item_icon(p: &Play, id: &str) -> Option<String> {
+    p.items
+        .types
+        .get(id)
+        .and_then(|t| t.icon.clone())
+        .map(|i| format!("Common/{}", i.trim_start_matches('/')))
+}
+
 /// What an inventory slot shows, for the interface documents.
 fn slot_view(p: &Play, section: i32, index: i32) -> crate::uidoc::view::SlotView {
+    use crate::uidoc::inventory::{INPUTS, RECIPES};
     use crate::uidoc::view::SlotView;
+    if section == RECIPES {
+        let list = p.crafting.pocket();
+        let Some(r) = list.get(index as usize) else {
+            return SlotView::default();
+        };
+        return SlotView {
+            icon: item_icon(p, &r.output.0),
+            name: Some(p.item_name(&r.output.0)),
+            quantity: r.output.1,
+            lit: p.crafting.selected.as_deref() == Some(r.id.as_str()),
+            wear: None,
+        };
+    }
+    if section == INPUTS {
+        let Some((need, _)) = p
+            .crafting
+            .chosen()
+            .and_then(|r| r.inputs.get(index as usize))
+        else {
+            return SlotView::default();
+        };
+        let icon = match need {
+            craft::Need::Item(i) => item_icon(p, i),
+            craft::Need::Resource(r) => p
+                .crafting
+                .resources
+                .get(r)
+                .cloned()
+                .flatten()
+                .map(|i| format!("Common/{}", i.trim_start_matches('/'))),
+            craft::Need::Tag(_) => None,
+        };
+        return SlotView {
+            icon,
+            ..Default::default()
+        };
+    }
     let lit = p.picked == Some((section, index))
         || (section == HOTBAR && index == p.shown_slot() && p.picked.is_none());
     let Some(stack) = p.items.stack(section, index) else {
@@ -116,9 +167,10 @@ fn inventory_doc(ui: &mut Ui<Hit>, p: &mut Play, size: (f32, f32), touch: bool) 
     let counts = (
         p.items.sections.get(&STORAGE).map_or(36, |s| s.capacity),
         p.items.hotbar_size(),
+        p.crafting.pocket().len() as i32,
     );
     if p.inventory_screen.as_ref().map(|s| s.1) != Some(counts) {
-        p.inventory_screen = inventory::page(&p.ui, counts.0, counts.1, 0).map(|mut pg| {
+        p.inventory_screen = inventory::page(&p.ui, counts.0, counts.1, counts.2).map(|mut pg| {
             if touch {
                 inventory::compact(&mut pg);
             }
@@ -139,9 +191,40 @@ fn inventory_doc(ui: &mut Ui<Hit>, p: &mut Play, size: (f32, f32), touch: bool) 
             inventory::set_text(&mut page, id, &format!("{:.0}/{:.0}", b.value, b.max));
         }
     }
+    // The chosen recipe (the first, until one is tapped).
+    if p.crafting.chosen().is_none() {
+        p.crafting.selected = p.crafting.pocket().first().map(|r| r.id.clone());
+    }
+    let shown = p.crafting.chosen().map(|r| {
+        let inputs: Vec<(String, i32, i32)> = r
+            .inputs
+            .iter()
+            .map(|(need, q)| {
+                let name = match need {
+                    craft::Need::Item(i) => p.item_name(i),
+                    craft::Need::Resource(r) => {
+                        format!("Any {}", crate::play::items::display_name(r))
+                    }
+                    craft::Need::Tag(t) => format!("Tag {t}"),
+                };
+                (name, p.crafting.have(need, &p.items), *q)
+            })
+            .collect();
+        (p.item_name(&r.output.0), inputs)
+    });
+    match &shown {
+        Some((name, inputs)) => inventory::show_recipe(&mut page, name, inputs),
+        None => inventory::show_recipe(&mut page, "", &[]),
+    }
     let items = |sec: i32, i: i32| slot_view(p, sec, i);
     let scale = screen_scale(&p.ui, &page.roots, size, touch);
     let drawn = crate::uidoc::view::draw_at(&p.ui, ui, &page.roots, size, None, &items, scale);
+    // The panels first: what is on them is found before them.
+    for (b, id) in &drawn.boxes {
+        if matches!(id.as_str(), "Character" | "Crafting" | "Storage") {
+            ui.hit(px_rect(ui, *b), Hit::Panel);
+        }
+    }
     for (b, path) in &drawn.hits {
         let n = node_at(&page, path);
         let num = |k: &str| {
@@ -149,13 +232,14 @@ fn inventory_doc(ui: &mut Ui<Hit>, p: &mut Play, size: (f32, f32), touch: bool) 
                 .and_then(|v| v.num())
                 .unwrap_or(0.0) as i32
         };
-        if n.is_some_and(|n| n.kind == "ItemSlot") && num("Section") > inventory::RECIPES {
-            ui.hit(px_rect(ui, *b), Hit::Slot(num("Section"), num("Index")));
-        }
-    }
-    for (b, id) in &drawn.boxes {
-        if matches!(id.as_str(), "Character" | "Crafting" | "Storage") {
-            ui.hit(px_rect(ui, *b), Hit::Panel);
+        let slot = n.is_some_and(|n| n.kind == "ItemSlot");
+        let sec = num("Section");
+        if slot && sec > inventory::RECIPES {
+            ui.hit(px_rect(ui, *b), Hit::Slot(sec, num("Index")));
+        } else if slot && sec == inventory::RECIPES {
+            ui.hit(px_rect(ui, *b), Hit::Recipe(num("Index")));
+        } else if n.and_then(|n| n.id.as_deref()) == Some("Craft") {
+            ui.hit(px_rect(ui, *b), Hit::Craft);
         }
     }
     p.inventory_screen = Some((page, counts));
@@ -802,6 +886,11 @@ impl Play {
                 self.inventory_open = false;
                 self.picked = None;
             }
+            Some(Hit::Recipe(i)) => {
+                self.crafting.selected =
+                    self.crafting.pocket().get(i as usize).map(|r| r.id.clone());
+            }
+            Some(Hit::Craft) => self.craft(),
             Some(Hit::Panel | Hit::Page(_) | Hit::Chat | Hit::PauseButton | Hit::Pause(_)) => {}
         }
         true

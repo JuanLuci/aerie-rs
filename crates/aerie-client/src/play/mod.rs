@@ -6,6 +6,7 @@
 
 pub mod act;
 pub mod body;
+pub mod craft;
 pub mod hud;
 pub mod icons;
 pub mod items;
@@ -81,7 +82,7 @@ pub struct Play {
     /// The game's interface documents, pictures and texts (from the assets).
     pub ui: crate::uidoc::Library,
     /// The inventory screen, built for the slot counts it was made for.
-    pub inventory_screen: Option<(crate::uidoc::page::Page, (i32, i32))>,
+    pub inventory_screen: Option<(crate::uidoc::page::Page, (i32, i32, i32))>,
     /// A page the server opened (spec 33), and its controls' paths by hit.
     pub page: Option<crate::uidoc::page::Page>,
     pub page_paths: Vec<Vec<usize>>,
@@ -100,6 +101,10 @@ pub struct Play {
     pub leave: bool,
     /// The player asked for the touch controls' settings (the app opens them).
     pub touch_settings: bool,
+    /// Pocket crafting: the recipes and the one chosen.
+    pub crafting: craft::Crafting,
+    /// The pocket crafting window is open on the server (with the inventory).
+    pocket_open: bool,
 }
 
 /// How many chat lines are kept.
@@ -139,6 +144,8 @@ impl Play {
             pause_page: None,
             leave: false,
             touch_settings: false,
+            crafting: craft::Crafting::default(),
+            pocket_open: false,
         }
     }
 
@@ -192,6 +199,42 @@ impl Play {
         }
     }
 
+    /// The pocket crafting window follows the inventory screen.
+    fn sync_pocket(&mut self) {
+        if self.inventory_open == self.pocket_open {
+            return;
+        }
+        self.pocket_open = self.inventory_open;
+        if self.pocket_open {
+            self.send(
+                204,
+                &proto::ClientOpenWindow {
+                    r#type: proto::WindowType::POCKET_CRAFTING,
+                },
+            );
+        } else {
+            self.send(202, &proto::CloseWindow { id: craft::WINDOW });
+        }
+    }
+
+    /// Crafts the chosen recipe once.
+    pub fn craft(&self) {
+        if let Some(r) = self.crafting.chosen() {
+            log::info!("crafting {}", r.id);
+            self.send(203, &craft::craft_action(&r.id, 1));
+        }
+    }
+
+    /// An item's name in the game's texts, else made from its id.
+    pub fn item_name(&self, id: &str) -> String {
+        let key = format!("server.items.{id}.name");
+        if self.ui.has_text(&key) {
+            self.ui.text(&key, &[])
+        } else {
+            items::display_name(id)
+        }
+    }
+
     /// Says `text` in the chat (a command when it starts with `/`).
     pub fn chat(&self, text: &str) {
         self.send(
@@ -230,6 +273,15 @@ impl Play {
                 161 => self
                     .stats
                     .update_entities(&proto::EntityUpdates::decode(p, 0)?.0, self.network_id),
+                59 => self
+                    .crafting
+                    .update_resources(&proto::UpdateResourceTypes::decode(p, 0)?.0),
+                60 => self
+                    .crafting
+                    .update_recipes(&proto::UpdateRecipes::decode(p, 0)?.0),
+                228 => self
+                    .crafting
+                    .update_known(&proto::UpdateKnownRecipes::decode(p, 0)?.0),
                 100 => self.network_id = proto::SetClientId::decode(p, 0)?.0.client_id,
                 101 => {
                     let m = proto::SetGameMode::decode(p, 0)?.0;
@@ -362,6 +414,7 @@ impl Play {
             self.body.vel[1] = 0.0;
         }
         self.select(&i);
+        self.sync_pocket();
         if self.placed {
             let wish = if self.wants_pointer() {
                 Wish {

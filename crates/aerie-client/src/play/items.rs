@@ -20,6 +20,10 @@ pub struct ItemType {
     /// The block it places, if any.
     pub block: Option<i32>,
     pub max_stack: i32,
+    /// The resource types it counts as, with how much of each (recipes).
+    pub resources: Vec<(String, i32)>,
+    /// Its tags (recipes that take any item with a tag).
+    pub tags: Vec<i32>,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -90,6 +94,13 @@ impl Items {
                     icon: it.icon.clone(),
                     block: (it.block_id > 0).then_some(it.block_id),
                     max_stack: it.max_stack.max(1),
+                    resources: it
+                        .resource_types
+                        .iter()
+                        .flatten()
+                        .filter_map(|r| Some((r.id.clone()?, r.quantity)))
+                        .collect(),
+                    tags: it.tag_indexes.clone().unwrap_or_default(),
                 },
             );
         }

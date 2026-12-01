@@ -62,6 +62,8 @@ pub struct Pose {
 const GAME_PACKETS: &[u32] = &[
     40,  // UpdateBlockTypes (also as `BlockTypes`)
     54,  // UpdateItems
+    59,  // UpdateResourceTypes
+    60,  // UpdateRecipes
     66,  // UpdateInteractions
     67,  // UpdateRootInteractions
     68,  // UpdateUnarmedInteractions
@@ -74,6 +76,7 @@ const GAME_PACKETS: &[u32] = &[
     210, // ServerMessage
     216, // SetPage
     218, // CustomPage
+    228, // UpdateKnownRecipes
     290, // SyncInteractionChains
 ];
 

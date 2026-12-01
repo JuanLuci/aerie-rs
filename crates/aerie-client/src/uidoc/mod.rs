@@ -90,11 +90,7 @@ impl Library {
         let Some(t) = self.lang.get(key) else {
             return key.to_owned();
         };
-        let mut s = t.clone();
-        for (k, v) in params {
-            s = s.replace(&format!("{{{k}}}"), v);
-        }
-        s
+        fill(t, params)
     }
 
     pub fn has_text(&self, key: &str) -> bool {
@@ -105,6 +101,81 @@ impl Library {
     pub fn picture(&self, path: &str) -> Option<Pic> {
         picture(self.pack.as_ref()?, path)
     }
+}
+
+/// A translation's `{name}` placeholders filled from `params`, in the forms
+/// the texts use: `{name}`, `{name, number}` and `{name, plural, one {…}
+/// other {…}}` (`#` is the number).
+pub fn fill(t: &str, params: &[(String, String)]) -> String {
+    let c: Vec<char> = t.chars().collect();
+    let mut out = String::new();
+    let mut i = 0;
+    while i < c.len() {
+        if c[i] != '{' {
+            out.push(c[i]);
+            i += 1;
+            continue;
+        }
+        // The whole `{…}`, nested braces included.
+        let (mut depth, mut j) = (0, i);
+        while j < c.len() {
+            match c[j] {
+                '{' => depth += 1,
+                '}' => {
+                    depth -= 1;
+                    if depth == 0 {
+                        break;
+                    }
+                }
+                _ => {}
+            }
+            j += 1;
+        }
+        let inner: String = c[i + 1..j.min(c.len())].iter().collect();
+        let mut parts = inner.splitn(3, ',').map(str::trim);
+        let name = parts.next().unwrap_or("");
+        let kind = parts.next().unwrap_or("");
+        let value = params
+            .iter()
+            .find(|(k, _)| k == name)
+            .map(|(_, v)| v.as_str());
+        match value {
+            None => out.push_str(&c[i..(j + 1).min(c.len())].iter().collect::<String>()),
+            Some(v) if kind == "plural" => {
+                let cases = parts.next().unwrap_or("");
+                let n: f64 = v.parse().unwrap_or(0.0);
+                let pick = |key: &str| {
+                    let at = cases
+                        .find(&format!("{key} {{"))
+                        .or_else(|| cases.find(&format!("{key}{{")))?;
+                    let open = at + cases[at..].find('{')?;
+                    let mut d = 0;
+                    for (k, ch) in cases[open..].char_indices() {
+                        match ch {
+                            '{' => d += 1,
+                            '}' => {
+                                d -= 1;
+                                if d == 0 {
+                                    return Some(cases[open + 1..open + k].to_owned());
+                                }
+                            }
+                            _ => {}
+                        }
+                    }
+                    None
+                };
+                let exact = format!("={}", n as i64);
+                let text = pick(&exact)
+                    .or_else(|| if n == 1.0 { pick("one") } else { None })
+                    .or_else(|| pick("other"))
+                    .unwrap_or_default();
+                out.push_str(&fill(&text.replace('#', v), params));
+            }
+            Some(v) => out.push_str(v),
+        }
+        i = j + 1;
+    }
+    out
 }
 
 /// `a/b/../c` as `a/c`.
@@ -288,6 +359,23 @@ fn place(path: &str, img: &image::RgbaImage, density: f32) -> Option<Pic> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn placeholders_fill_in_their_forms() {
+        let p = vec![
+            ("quantity".to_string(), "3".to_string()),
+            ("item".to_string(), "Stick".to_string()),
+        ];
+        assert_eq!(
+            fill("Received {quantity, number} of {item}", &p),
+            "Received 3 of Stick"
+        );
+        assert_eq!(
+            fill("{quantity, plural, one {# item} other {# items}} left", &p),
+            "3 items left"
+        );
+        assert_eq!(fill("{missing}", &p), "{missing}");
+    }
 
     #[test]
     fn paths_resolve_their_parents() {

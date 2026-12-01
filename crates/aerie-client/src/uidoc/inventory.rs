@@ -31,8 +31,12 @@ pub fn pause(lib: &Library) -> Option<Page> {
 /// A slot's side and the gap after it, in interface units.
 pub const SLOT: f64 = 73.0;
 pub const GAP: f64 = 4.0;
-/// The section the recipe list's slots use (not an inventory section).
+/// The sections the recipe list's slots and the chosen recipe's inputs use
+/// (not inventory sections).
 pub const RECIPES: i32 = -100;
+pub const INPUTS: i32 = -101;
+/// How many recipes the list shows.
+pub const RECIPES_SHOWN: i32 = 12;
 
 fn tuple(f: &[(&str, f64)]) -> Val {
     Val::Tuple(
@@ -112,7 +116,7 @@ pub fn page(lib: &Library, storage: i32, hotbar: i32, recipes: i32) -> Option<Pa
             .collect();
     }
     if let Some(r) = root.find_mut("Recipes") {
-        r.children = rows(RECIPES, recipes, 3);
+        r.children = rows(RECIPES, recipes.min(RECIPES_SHOWN), 3);
     }
     Some(p)
 }
@@ -148,6 +152,72 @@ pub fn compact(p: &mut Page) {
             n.set("Visible", Val::Word("false".into()));
         }
     }
+}
+
+fn label(text: &str, size: f64, color: [f32; 4], bold: bool) -> Node {
+    Node {
+        kind: "Label".into(),
+        id: None,
+        props: vec![
+            ("Text".into(), Val::Str(text.to_owned())),
+            (
+                "Style".into(),
+                Val::Tuple(vec![
+                    ("FontSize".into(), Val::Num(size)),
+                    ("TextColor".into(), Val::Color(color)),
+                    ("RenderBold".into(), Val::Word(bold.to_string())),
+                ]),
+            ),
+        ],
+        children: Vec::new(),
+    }
+}
+
+/// The chosen recipe: its name and one row per input (its picture, its
+/// name, how many the player has of how many, green when enough).
+pub fn show_recipe(p: &mut Page, name: &str, inputs: &[(String, i32, i32)]) {
+    let Some(root) = p.roots.first_mut() else {
+        return;
+    };
+    if let Some(n) = root.find_mut("RecipeName") {
+        n.set("Text", Val::Str(name.to_owned()));
+    }
+    let Some(list) = root.find_mut("Ingredients") else {
+        return;
+    };
+    let ok = crate::ui::theme::rgba(0x6cc070, 1.0);
+    let short = crate::ui::theme::rgba(0xd9534f, 1.0);
+    let grey = crate::ui::theme::rgba(0x96a9be, 1.0);
+    list.children = inputs
+        .iter()
+        .enumerate()
+        .map(|(i, (what, have, need))| {
+            let mut s = slot(INPUTS, i as i32, false);
+            s.set(
+                "Anchor",
+                tuple(&[("Width", 56.0), ("Height", 56.0), ("Right", 12.0)]),
+            );
+            let count = format!("{have}/{need}");
+            let text = group(
+                vec![
+                    ("LayoutMode".into(), Val::Word("Top".into())),
+                    ("FlexWeight".into(), Val::Num(1.0)),
+                    ("Padding".into(), tuple(&[("Top", 8.0)])),
+                ],
+                vec![
+                    label(what, 14.0, grey, false),
+                    label(&count, 14.0, if have >= need { ok } else { short }, true),
+                ],
+            );
+            group(
+                vec![
+                    ("LayoutMode".into(), Val::Word("Left".into())),
+                    ("Anchor".into(), tuple(&[("Height", 56.0), ("Bottom", 8.0)])),
+                ],
+                vec![s, text],
+            )
+        })
+        .collect();
 }
 
 /// Puts `text` in the label `id` (its `#Value` child when it has one).
