@@ -71,7 +71,9 @@ fn quick_taps_survive_one_poll() {
     t.update(1, up, false, true);
     assert!(t.poll().up);
     assert!(!t.poll().up);
-    // Two fingers on one button: it lets go with the last.
+    // Two fingers on one button: it lets go with the last (down shows
+    // while flying).
+    t.flying = true;
     let down = t.placement(Control::Down).center;
     t.update(2, down, true, false);
     t.update(3, down, true, false);
@@ -296,4 +298,59 @@ fn hidden_controls_take_no_finger() {
     t.update(1, up, true, false);
     assert!(matches!(role(&t, 1), Role::Look { .. }));
     assert!(!t.state().up);
+}
+
+#[test]
+fn play_buttons_break_while_held_and_place_once() {
+    let mut t = phone();
+    let brk = t.placement(Control::Break).center;
+    t.update(1, brk, true, false);
+    assert!(t.poll().break_held);
+    assert!(t.poll().break_held, "held, not latched once");
+    t.update(1, brk, false, true);
+    assert!(!t.poll().break_held);
+    let place = t.placement(Control::Place).center;
+    t.update(2, place, true, false);
+    assert!(t.poll().place);
+    assert!(!t.poll().place, "one placement per press");
+    t.update(2, place, false, true);
+    // The bag and fly buttons act once, at once.
+    t.update(3, t.placement(Control::Inventory).center, true, false);
+    t.update(4, t.placement(Control::Fly).center, true, false);
+    let p = t.poll();
+    assert!(p.inventory && p.fly);
+    let p = t.poll();
+    assert!(!p.inventory && !p.fly);
+}
+
+#[test]
+fn the_down_button_shows_while_flying() {
+    let mut t = phone();
+    let down = t.placement(Control::Down).center;
+    assert_ne!(t.control_at(down), Some(Control::Down));
+    t.flying = true;
+    assert_eq!(t.control_at(down), Some(Control::Down));
+}
+
+#[test]
+fn the_play_buttons_overlap_nothing() {
+    for (w, h) in [(2400.0, 1080.0), (1920.0, 1080.0), (2560.0, 1600.0)] {
+        let mut t = TouchControls::default();
+        t.viewport(w, h, 2.625);
+        t.flying = true;
+        let rects: Vec<_> = Control::ALL
+            .into_iter()
+            .filter(|c| *c != Control::Move)
+            .map(|c| (c, t.rect(c)))
+            .collect();
+        for (i, (a, ra)) in rects.iter().enumerate() {
+            for (b, rb) in &rects[i + 1..] {
+                let apart = ra[0] + ra[2] <= rb[0]
+                    || rb[0] + rb[2] <= ra[0]
+                    || ra[1] + ra[3] <= rb[1]
+                    || rb[1] + rb[3] <= ra[1];
+                assert!(apart, "{w}x{h}: {a:?} {ra:?} and {b:?} {rb:?}");
+            }
+        }
+    }
 }

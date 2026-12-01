@@ -12,7 +12,7 @@ use aerie_assets::pack::Pack;
 use anyhow::{Context, Result, anyhow};
 use winit::{
     application::ApplicationHandler,
-    event::{DeviceEvent, ElementState, MouseScrollDelta, TouchPhase, WindowEvent},
+    event::{DeviceEvent, ElementState, MouseButton, MouseScrollDelta, TouchPhase, WindowEvent},
     event_loop::{ActiveEventLoop, ControlFlow, EventLoop},
     keyboard::{Key, KeyCode, NamedKey, PhysicalKey},
     window::{CursorGrabMode, Window, WindowId},
@@ -28,12 +28,13 @@ use crate::mesh::{Mesh, Snapshot};
 use crate::meshjobs::MeshJobs;
 use crate::net::{self, Event, Pose};
 use crate::platform;
+use crate::play::Play;
 use crate::setup::{self, Setup};
 use crate::touch::{ButtonArt, Settings, bedrock};
 use crate::world::{Dirty, Section, World, with_neighbours};
 
 /// The camera is this far above the position the server gives (feet).
-const EYE_HEIGHT: f64 = 1.6;
+const EYE_HEIGHT: f64 = crate::play::EYE_HEIGHT;
 
 /// Everything the client knows, apart from the GPU.
 pub struct Session {
@@ -58,6 +59,10 @@ pub struct Session {
     pub chunks: usize,
     pub last_chunk: Instant,
     follow_spawn: bool,
+    /// The player in the world: body, items, actions, HUD.
+    pub play: Play,
+    /// Walking and acting (off: the free camera of the screenshots).
+    pub playing: bool,
 }
 
 impl Session {
@@ -76,10 +81,16 @@ impl Session {
             controls.pitch = pitch;
             controls.moved = true;
         }
+        let feet = [
+            controls.pos[0],
+            controls.pos[1] - EYE_HEIGHT,
+            controls.pos[2],
+        ];
         let pose = Arc::new(Mutex::new(Pose {
-            pos: controls.pos,
+            pos: feet,
             yaw: controls.yaw,
             pitch: controls.pitch,
+            ..Pose::default()
         }));
         // The signed-in account's name and id, so that the server knows the
         // player again (what they carry, where they were).
@@ -87,17 +98,24 @@ impl Session {
             .ok()
             .and_then(|b| serde_json::from_slice::<aerie_auth::account::Saved>(&b).ok())
             .map(|s| s.profile);
-        let rx = net::start(
+        let (rx, out) = net::start(
             net::Options {
                 server,
                 name: profile
                     .as_ref()
                     .map_or_else(|| cfg.name.clone(), |p| p.username.clone()),
-                uuid: profile.map(|p| p.uuid),
+                uuid: cfg.uuid.or(profile.map(|p| p.uuid)),
                 view_radius: cfg.view,
             },
             pose.clone(),
         );
+        // Item icons come from the game files too (a handle of their own).
+        let icons = assets
+            .as_ref()
+            .and_then(|_| open_assets(cfg, &data_dir(cfg)));
+        let mut play = Play::new(out, icons, feet);
+        // `--at`: the body starts there, before the server says anything.
+        play.placed = cfg.at.is_some();
         Ok(Self {
             world: World::default(),
             blocks: Blocks::new(assets),
@@ -116,6 +134,8 @@ impl Session {
             closed: None,
             chunks: 0,
             last_chunk: Instant::now(),
+            play,
+            playing: cfg.shot.is_none() || !cfg.steps.is_empty(),
         })
     }
 
@@ -159,17 +179,39 @@ impl Session {
                     self.forget(gone);
                 }
                 Event::SetBlock(b) => {
+                    log::debug!("block {},{},{} is now {}", b.x, b.y, b.z, b.block_id);
                     if let Some(k) = self.world.set_block(b.x, b.y, b.z, b.block_id as u16) {
                         for n in with_neighbours(k) {
                             self.dirty.add(n);
                         }
                     }
                 }
-                Event::Teleport(p) => {
-                    if self.follow_spawn && !self.controls.moved {
+                Event::SetBlocks(b) => {
+                    for c in &b.cmds {
+                        let i = c.index as u16 as i32;
+                        let (x, z, y) = (i & 31, (i >> 5) & 31, i >> 10);
+                        let at = (b.x * 32 + x, b.y * 32 + y, b.z * 32 + z);
+                        if let Some(k) = self.world.set_block(at.0, at.1, at.2, c.block_id as u16) {
+                            for n in with_neighbours(k) {
+                                self.dirty.add(n);
+                            }
+                        }
+                    }
+                }
+                Event::Teleport(p, look) => {
+                    if self.playing && (self.follow_spawn || self.play.placed) {
+                        log::info!(
+                            "the server put the player at {:.1} {:.1} {:.1}",
+                            p[0],
+                            p[1],
+                            p[2]
+                        );
+                        self.play.teleport(p, look, &mut self.controls);
+                    } else if self.follow_spawn && !self.controls.moved {
                         self.controls.pos = [p[0], p[1] + EYE_HEIGHT, p[2]];
                     }
                 }
+                Event::Packet(id, p) => self.play.packet(id, &p),
                 Event::Joined => self.joined = true,
                 Event::Closed(why) => self.closed = Some(why),
             }
@@ -237,13 +279,38 @@ impl Session {
         self.dirty.is_empty() && self.jobs.pending() == 0
     }
 
-    /// Tells the connection where the camera is.
+    /// Tells the connection where the player is.
     pub fn publish_pose(&self) {
+        let (pos, states) = if self.playing {
+            (self.play.body.feet, self.play.states(&self.controls.intent))
+        } else {
+            let p = self.controls.pos;
+            ([p[0], p[1] - EYE_HEIGHT, p[2]], Default::default())
+        };
         *self.pose.lock().unwrap() = Pose {
-            pos: self.controls.pos,
+            pos,
             yaw: self.controls.yaw,
             pitch: self.controls.pitch,
+            states,
         };
+    }
+
+    /// One frame of play: the controls move the body, aim and act.
+    pub fn step(&mut self, dt: f32, size: (f32, f32)) {
+        if self.playing {
+            self.play.update(dt, &mut self.controls, &self.world, size);
+        }
+    }
+
+    /// What is drawn over the world: the HUD under the touch controls.
+    pub fn ui(&mut self, size: (f32, f32)) -> Vec<crate::gfx::UiVertex> {
+        let mut ui = if self.playing {
+            self.play.hud(size, &self.controls)
+        } else {
+            Vec::new()
+        };
+        ui.extend(self.controls.ui(size));
+        ui
     }
 
     /// Gives the renderer the atlas and the meshes that are ready.
@@ -470,6 +537,14 @@ pub fn screenshot(cfg: &Config) -> Result<()> {
         r.mesh_count(),
         began.elapsed().as_secs_f32()
     );
+    if !cfg.steps.is_empty() {
+        // The player acts first; the last frame shows the HUD too.
+        let mut run = crate::play::script::Runner::new(&mut s, &g, &mut r, shot.size);
+        for step in &cfg.steps {
+            run.step(step)?;
+        }
+        return run.shot(&shot.file);
+    }
     // `--at`, or where the server put the player.
     let (eye, yaw, pitch) = (s.controls.eye(), s.controls.yaw, s.controls.pitch);
     let px = render_to_pixels(&g, &mut r, shot.size, eye, yaw, pitch, &[])?;
@@ -605,6 +680,12 @@ impl App {
         match self.session.as_mut() {
             Some(s) => {
                 let size = (size.width as f32, size.height as f32);
+                // The hotbar and the inventory take their own taps.
+                if phase == 0 && s.playing && !s.controls.panel_open() && s.play.press(at) {
+                    s.controls.touch_seen = true;
+                    s.controls.touch.ignore(id);
+                    return;
+                }
                 if let Some(link) = s.controls.touch(phase, id, at, size) {
                     self.act(Action::OpenLink(link));
                 }
@@ -857,9 +938,27 @@ impl App {
                     s.controls.touch_seen = true;
                 }
                 s.controls.update(dt, fsize, window.scale_factor() as f32);
+                let open = s.play.inventory_open;
+                s.step(dt, fsize);
+                if open != s.play.inventory_open && !s.controls.touch_seen {
+                    // The inventory wants the pointer; closing it gives the
+                    // mouse back to the camera.
+                    let close = open;
+                    let w = window.clone();
+                    if close {
+                        let ok = w.set_cursor_grab(CursorGrabMode::Locked).is_ok()
+                            || w.set_cursor_grab(CursorGrabMode::Confined).is_ok();
+                        w.set_cursor_visible(!ok);
+                        self.grabbed = ok;
+                    } else {
+                        let _ = w.set_cursor_grab(CursorGrabMode::None);
+                        w.set_cursor_visible(true);
+                        self.grabbed = false;
+                    }
+                }
                 s.publish_pose();
                 s.mesh_for(Duration::from_millis(6));
-                let ui = s.controls.ui(fsize);
+                let ui = s.ui(fsize);
                 (s.controls.eye(), s.controls.yaw, s.controls.pitch, ui)
             }
             None => (
@@ -1045,18 +1144,29 @@ impl ApplicationHandler for App {
                     }
                 }
             }
-            WindowEvent::MouseInput {
-                state: ElementState::Pressed,
-                ..
-            } => {
+            WindowEvent::MouseInput { state, button, .. } => {
+                let down = state == ElementState::Pressed;
+                let left = button == MouseButton::Left;
                 if let Some(s) = self.session.as_mut() {
-                    // A panel over the controls takes the click.
+                    if self.grabbed && s.playing && !s.play.inventory_open {
+                        // Left breaks while held, right places.
+                        if matches!(button, MouseButton::Left | MouseButton::Right) {
+                            s.controls.mouse_button(left, down);
+                        }
+                        return;
+                    }
+                    if !down {
+                        s.controls.mouse_button(true, false);
+                        return;
+                    }
+                    // A panel over the controls takes the click, then the HUD.
                     let (taken, link) = s.controls.click(self.cursor);
                     if let Some(link) = link {
                         self.act(Action::OpenLink(link));
-                    } else if !taken {
+                    } else if !taken && !(s.playing && s.play.press(self.cursor)) {
                         self.grab(true);
                     }
+                } else if !down {
                 } else if let Some(a) = self.menu.press(self.cursor) {
                     self.act(a);
                 }

@@ -35,20 +35,54 @@ pub enum Event {
     Clear,
     /// One block changed.
     SetBlock(proto::ServerSetBlock),
-    /// The server put the player somewhere (the spawn, mostly).
-    Teleport([f64; 3]),
+    /// Blocks of one section changed.
+    SetBlocks(proto::ServerSetBlocks),
+    /// The server put the player somewhere (the spawn, a correction): where
+    /// the feet are, and the look (yaw, pitch) when it set one.
+    Teleport([f64; 3], Option<(f32, f32)>),
+    /// A packet the game itself reads (`play`): its id and payload.
+    Packet(u32, Vec<u8>),
     /// The server is done with the join: chunks follow.
     Joined,
     /// The connection ended.
     Closed(String),
 }
 
-/// Where the camera is, as the connection reports it to the server.
-#[derive(Clone, Copy, Debug, Default)]
+/// Where the player is, as the connection reports it to the server: the
+/// feet, the look, and what the body is doing (spec 32).
+#[derive(Clone, Debug, Default)]
 pub struct Pose {
     pub pos: [f64; 3],
     pub yaw: f32,
     pub pitch: f32,
+    pub states: proto::MovementStates,
+}
+
+/// Packets the game reads itself, passed on as they come (`Event::Packet`).
+const GAME_PACKETS: &[u32] = &[
+    40,  // UpdateBlockTypes (also as `BlockTypes`)
+    54,  // UpdateItems
+    66,  // UpdateInteractions
+    67,  // UpdateRootInteractions
+    68,  // UpdateUnarmedInteractions
+    100, // SetClientId
+    101, // SetGameMode
+    170, // UpdatePlayerInventory
+    177, // SetActiveSlot
+    210, // ServerMessage
+    290, // SyncInteractionChains
+];
+
+/// Where the game's own packets to the server go (framed, ready to write).
+pub type Outbox = tokio::sync::mpsc::UnboundedSender<Vec<u8>>;
+
+/// One packet, framed.
+pub fn packet<T: Wire>(id: u32, m: &T) -> Result<Vec<u8>> {
+    let mut payload = Vec::new();
+    m.encode(&mut payload)?;
+    let mut w = Vec::new();
+    frame::encode(id, &payload, &mut w)?;
+    Ok(w)
 }
 
 pub struct Options {
@@ -59,9 +93,12 @@ pub struct Options {
     pub view_radius: i32,
 }
 
-/// Starts the connection on its own thread.
-pub fn start(opts: Options, pose: Arc<Mutex<Pose>>) -> mpsc::Receiver<Event> {
+/// Starts the connection on its own thread: what it says, and where the
+/// game's packets to the server go.
+pub fn start(opts: Options, pose: Arc<Mutex<Pose>>) -> (mpsc::Receiver<Event>, Outbox) {
     let (tx, rx) = mpsc::channel();
+    let (out_tx, out_rx) = tokio::sync::mpsc::unbounded_channel::<Vec<u8>>();
+    let outbox = out_tx.clone();
     std::thread::Builder::new()
         .name("net".into())
         .spawn(move || {
@@ -70,7 +107,7 @@ pub fn start(opts: Options, pose: Arc<Mutex<Pose>>) -> mpsc::Receiver<Event> {
                 .enable_all()
                 .build()
                 .expect("tokio runtime");
-            let r = rt.block_on(session(opts, pose, tx.clone()));
+            let r = rt.block_on(session(opts, pose, tx.clone(), (out_tx, out_rx)));
             let why = match r {
                 Ok(()) => "the server closed the connection".to_owned(),
                 Err(e) => format!("{e:#}"),
@@ -78,7 +115,7 @@ pub fn start(opts: Options, pose: Arc<Mutex<Pose>>) -> mpsc::Receiver<Event> {
             let _ = tx.send(Event::Closed(why));
         })
         .expect("net thread");
-    rx
+    (rx, outbox)
 }
 
 fn provider() -> Arc<CryptoProvider> {
@@ -150,24 +187,33 @@ fn movement(pose: &Pose) -> Result<Vec<u8>> {
         pitch: pose.pitch,
         roll: 0.0,
     };
-    let mut payload = Vec::new();
-    proto::ClientMovement {
-        absolute_position: Some(proto::Position {
-            x: pose.pos[0],
-            y: pose.pos[1],
-            z: pose.pos[2],
-        }),
-        look_orientation: Some(d.clone()),
-        body_orientation: Some(proto::Direction { pitch: 0.0, ..d }),
-        ..Default::default()
-    }
-    .encode(&mut payload)?;
-    let mut w = Vec::new();
-    frame::encode(108, &payload, &mut w)?;
-    Ok(w)
+    packet(
+        108,
+        &proto::ClientMovement {
+            movement_states: Some(pose.states.clone()),
+            absolute_position: Some(proto::Position {
+                x: pose.pos[0],
+                y: pose.pos[1],
+                z: pose.pos[2],
+            }),
+            look_orientation: Some(d.clone()),
+            body_orientation: Some(proto::Direction { pitch: 0.0, ..d }),
+            ..Default::default()
+        },
+    )
 }
 
-async fn session(opts: Options, pose: Arc<Mutex<Pose>>, ev: mpsc::Sender<Event>) -> Result<()> {
+type Out = (
+    tokio::sync::mpsc::UnboundedSender<Vec<u8>>,
+    tokio::sync::mpsc::UnboundedReceiver<Vec<u8>>,
+);
+
+async fn session(
+    opts: Options,
+    pose: Arc<Mutex<Pose>>,
+    ev: mpsc::Sender<Event>,
+    (out_tx, mut out_rx): Out,
+) -> Result<()> {
     let mut ep = quinn::Endpoint::client("0.0.0.0:0".parse()?)?;
     ep.set_default_client_config(client_config()?);
     let conn = ep
@@ -175,7 +221,6 @@ async fn session(opts: Options, pose: Arc<Mutex<Pose>>, ev: mpsc::Sender<Event>)
         .await
         .context("connecting")?;
     let (mut send_stream, mut recv) = conn.open_bi().await?;
-    let (out_tx, mut out_rx) = tokio::sync::mpsc::unbounded_channel::<Vec<u8>>();
     tokio::spawn(async move {
         while let Some(w) = out_rx.recv().await {
             if send_stream.write_all(&w).await.is_err() {
@@ -276,6 +321,7 @@ async fn session(opts: Options, pose: Arc<Mutex<Pose>>, ev: mpsc::Sender<Event>)
                     if let Ok((b, _)) = proto::UpdateBlockTypes::decode(&f.payload, 0) {
                         let _ = ev.send(Event::BlockTypes(b));
                     }
+                    let _ = ev.send(Event::Packet(40, f.payload.clone()));
                 }
                 104 => {
                     // Ready for chunks now, for gameplay a moment later
@@ -292,18 +338,26 @@ async fn session(opts: Options, pose: Arc<Mutex<Pose>>, ev: mpsc::Sender<Event>)
                     let _ = ev.send(Event::Joined);
                     if !mover_started {
                         mover_started = true;
-                        // From then on the server hears where the camera is, so
-                        // the chunks it sends are the ones around it.
+                        // From then on the server hears where the player is, so
+                        // the chunks it sends are the ones around it. A report
+                        // that changes nothing is sent less often.
                         let (tx, pose) = (out_tx.clone(), pose.clone());
                         tokio::spawn(async move {
                             tokio::time::sleep(Duration::from_secs(3)).await;
+                            let mut last: Option<Vec<u8>> = None;
+                            let mut quiet = 0;
                             loop {
-                                let p = *pose.lock().unwrap();
+                                let p = pose.lock().unwrap().clone();
                                 let Ok(w) = movement(&p) else { break };
-                                if tx.send(w).is_err() {
-                                    break;
+                                quiet += 1;
+                                if last.as_ref() != Some(&w) || quiet >= 10 {
+                                    quiet = 0;
+                                    last = Some(w.clone());
+                                    if tx.send(w).is_err() {
+                                        break;
+                                    }
                                 }
-                                tokio::time::sleep(Duration::from_millis(100)).await;
+                                tokio::time::sleep(Duration::from_millis(50)).await;
                             }
                         });
                     }
@@ -322,9 +376,19 @@ async fn session(opts: Options, pose: Arc<Mutex<Pose>>, ev: mpsc::Sender<Event>)
                         .encode(&mut payload)?;
                         frame::encode(108, &payload, &mut wire)?;
                         if let Some(p) = t.model_transform.position {
-                            let _ = ev.send(Event::Teleport([p.x, p.y, p.z]));
+                            // Reported from here on, before the game takes it in.
+                            pose.lock().unwrap().pos = [p.x, p.y, p.z];
+                            let look = t
+                                .model_transform
+                                .look_orientation
+                                .as_ref()
+                                .map(|d| (d.yaw, d.pitch));
+                            let _ = ev.send(Event::Teleport([p.x, p.y, p.z], look));
                         }
                     }
+                }
+                id if GAME_PACKETS.contains(&id) => {
+                    let _ = ev.send(Event::Packet(id, f.payload.clone()));
                 }
                 id => {
                     if let Some(e) = chunk_event(id, &f.payload)
@@ -364,6 +428,9 @@ fn chunk_event(id: u32, payload: &[u8]) -> Option<Event> {
         140 => proto::ServerSetBlock::decode(payload, 0)
             .ok()
             .map(|(c, _)| Event::SetBlock(c)),
+        141 => proto::ServerSetBlocks::decode(payload, 0)
+            .ok()
+            .map(|(c, _)| Event::SetBlocks(c)),
         _ => None,
     }
 }

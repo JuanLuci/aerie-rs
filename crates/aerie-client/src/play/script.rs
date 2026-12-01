@@ -1,0 +1,216 @@
+//! `--screenshot --do "step; step"`: the player does things in the world
+//! before the last frame is saved, through the same controls a person
+//! uses (keys, mouse buttons, touches), so a run shows end to end that
+//! walking, breaking, placing and the inventory work against a server.
+
+use std::time::{Duration, Instant};
+
+use anyhow::{Context, Result, bail};
+use winit::keyboard::KeyCode;
+
+use crate::app::Session;
+use crate::gfx::{Gfx, Renderer, render_to_pixels};
+
+/// Frames per second of the scripted run.
+const HZ: f32 = 60.0;
+
+pub struct Runner<'a> {
+    pub s: &'a mut Session,
+    pub g: &'a Gfx,
+    pub r: &'a mut Renderer,
+    pub size: (u32, u32),
+    finger: u64,
+}
+
+impl<'a> Runner<'a> {
+    pub fn new(s: &'a mut Session, g: &'a Gfx, r: &'a mut Renderer, size: (u32, u32)) -> Self {
+        Self {
+            s,
+            g,
+            r,
+            size,
+            finger: 100,
+        }
+    }
+
+    fn fsize(&self) -> (f32, f32) {
+        (self.size.0 as f32, self.size.1 as f32)
+    }
+
+    /// One frame of the game, at the scripted pace.
+    fn frame(&mut self) {
+        let dt = 1.0 / HZ;
+        let t = Instant::now();
+        let size = self.fsize();
+        self.s.pump();
+        self.s.controls.update(dt, size, 1.0);
+        self.s.step(dt, size);
+        self.s.publish_pose();
+        self.s.mesh_for(Duration::from_millis(4));
+        let left = Duration::from_secs_f32(dt).saturating_sub(t.elapsed());
+        std::thread::sleep(left);
+    }
+
+    fn frames_for(&mut self, secs: f32) {
+        let n = (secs * HZ).round().max(1.0) as usize;
+        for _ in 0..n {
+            self.frame();
+        }
+    }
+
+    /// Saves what the screen shows now, HUD included.
+    pub fn shot(&mut self, file: &std::path::Path) -> Result<()> {
+        self.s.mesh_for(Duration::from_secs(10));
+        self.s.upload(self.g, self.r);
+        let size = self.fsize();
+        let ui = self.s.ui(size);
+        let c = &self.s.controls;
+        let px = render_to_pixels(self.g, self.r, self.size, c.eye(), c.yaw, c.pitch, &ui)?;
+        image::save_buffer(file, &px, self.size.0, self.size.1, image::ColorType::Rgba8)?;
+        log::info!("saved {}", file.display());
+        Ok(())
+    }
+
+    fn touch(&mut self, phase: u8, at: [f32; 2]) {
+        let size = self.fsize();
+        let px = (at[0] * size.0, at[1] * size.1);
+        self.s.controls.touch_seen = true;
+        if phase == 0 && self.s.play.press(px) {
+            self.s.controls.touch.ignore(self.finger);
+            return;
+        }
+        self.s.controls.touch(phase, self.finger, px, size);
+    }
+
+    fn log(&self) {
+        let p = &self.s.play;
+        let target = p.target.map(|t| {
+            let b = self.s.world.block(t.cell[0], t.cell[1], t.cell[2]);
+            format!("{:?} (block {b:?}) face {:?}", t.cell, t.normal)
+        });
+        let hotbar: Vec<String> = p
+            .items
+            .sections
+            .get(&crate::play::items::HOTBAR)
+            .map(|s| {
+                s.slots
+                    .iter()
+                    .map(|(i, st)| format!("{i}:{}x{}", st.id, st.quantity))
+                    .collect()
+            })
+            .unwrap_or_default();
+        log::info!(
+            "player: feet {:.2} {:.2} {:.2}, on ground {}, flying {}, {}, slot {} holding {:?}, target {}, hotbar [{}]",
+            p.body.feet[0],
+            p.body.feet[1],
+            p.body.feet[2],
+            p.body.on_ground,
+            p.body.flying,
+            if p.creative { "creative" } else { "adventure" },
+            p.items.slot(),
+            p.items.held().map(|s| (&s.id, s.quantity)),
+            target.unwrap_or_else(|| "none".into()),
+            hotbar.join(", ")
+        );
+    }
+
+    /// Runs one step.
+    pub fn step(&mut self, line: &str) -> Result<()> {
+        log::info!("do: {line}");
+        let words: Vec<&str> = line.split_whitespace().collect();
+        let num = |i: usize| -> Result<f32> {
+            words
+                .get(i)
+                .and_then(|w| w.parse().ok())
+                .with_context(|| format!("`{line}`: a number expected"))
+        };
+        match words.first().copied().unwrap_or("") {
+            "wait" => self.frames_for(num(1)?),
+            "look" => {
+                self.s.controls.yaw = num(1)?;
+                self.s.controls.pitch = num(2)?;
+                self.frame();
+            }
+            "turn" => {
+                self.s.controls.turn(-num(1)?, -num(2)?);
+                self.frame();
+            }
+            "walk" | "back" => {
+                let k = if words[0] == "walk" {
+                    KeyCode::KeyW
+                } else {
+                    KeyCode::KeyS
+                };
+                self.s.controls.key(k, true);
+                self.frames_for(num(1)?);
+                self.s.controls.key(k, false);
+                self.frame();
+            }
+            "jump" => {
+                self.s.controls.key(KeyCode::Space, true);
+                self.frame();
+                self.s.controls.key(KeyCode::Space, false);
+                self.frames_for(0.8);
+            }
+            "fly" => {
+                self.s.controls.key(KeyCode::KeyF, true);
+                self.frame();
+                self.s.controls.key(KeyCode::KeyF, false);
+            }
+            "break" => {
+                self.s.controls.mouse_button(true, true);
+                self.frames_for(num(1)?);
+                self.s.controls.mouse_button(true, false);
+                self.frames_for(0.5);
+            }
+            "place" => {
+                self.s.controls.mouse_button(false, true);
+                self.frames_for(0.6);
+            }
+            "tap" => {
+                let at = [num(1)?, num(2)?];
+                self.finger += 1;
+                self.touch(0, at);
+                self.frame();
+                self.touch(2, at);
+                self.frames_for(0.6);
+            }
+            "hold" => {
+                let at = [num(1)?, num(2)?];
+                self.finger += 1;
+                self.touch(0, at);
+                self.frames_for(num(3)?);
+                self.touch(2, at);
+                self.frames_for(0.5);
+            }
+            "slot" => {
+                let n = num(1)? as i32;
+                self.s.play.choose_slot(n);
+                self.frame();
+            }
+            "inventory" => {
+                self.s.controls.key(KeyCode::KeyE, true);
+                self.frame();
+                self.s.controls.key(KeyCode::KeyE, false);
+            }
+            "move" => {
+                let from = (num(1)? as i32, num(2)? as i32);
+                let to = (num(3)? as i32, num(4)? as i32);
+                self.s.play.move_stack(from, to);
+                self.frames_for(0.5);
+            }
+            "chat" => {
+                let text = line.trim_start()["chat".len()..].trim();
+                self.s.play.chat(text);
+                self.frames_for(1.0);
+            }
+            "shot" => {
+                let f = words.get(1).context("shot: a file name")?;
+                self.shot(std::path::Path::new(f))?;
+            }
+            "log" => self.log(),
+            other => bail!("no step named {other}"),
+        }
+        Ok(())
+    }
+}

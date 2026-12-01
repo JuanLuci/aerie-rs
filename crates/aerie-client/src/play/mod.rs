@@ -1,0 +1,499 @@
+//! Playing in the world rather than flying a camera through it: the body
+//! that walks with gravity among the blocks (`body`), what the crosshair
+//! aims at (`ray`), breaking and placing through the interaction chains
+//! (`act`), the items the server says the player has (`items`, `icons`),
+//! and the hotbar, crosshair and inventory drawn over the world (`hud`).
+
+pub mod act;
+pub mod body;
+pub mod hud;
+pub mod icons;
+pub mod items;
+pub mod ray;
+pub mod script;
+
+use std::collections::HashMap;
+
+use aerie_assets::pack::Pack;
+use aerie_protocol::proto;
+use aerie_protocol::wire::Wire;
+use glam::Vec3;
+
+use crate::gfx::look_dir;
+use crate::input::{Controls, Intent};
+use crate::net::{Outbox, packet};
+use crate::world::World;
+use act::{Actor, Start, View};
+use body::{Body, Wish};
+use items::{HOTBAR, Items};
+use ray::Hit;
+
+/// The eyes are this far above the feet.
+pub const EYE_HEIGHT: f64 = 1.6;
+/// How far blocks can be reached: in adventure, in creative.
+const REACH: f64 = 5.0;
+const REACH_CREATIVE: f64 = 10.0;
+/// The camera's vertical field of view (as `gfx` draws).
+pub const FOV_Y: f32 = 70.0;
+/// Clicks of the place button closer than this make one placement.
+const PLACE_REPEAT: f32 = 0.2;
+
+/// What a block type is to the body and the crosshair.
+#[derive(Clone, Copy, Default)]
+struct Kind {
+    /// It stops the body.
+    solid: bool,
+    /// The crosshair stops at it (anything drawn).
+    aimable: bool,
+}
+
+pub struct Play {
+    pub body: Body,
+    pub items: Items,
+    pub creative: bool,
+    network_id: i32,
+    kinds: HashMap<u16, Kind>,
+    actor: Actor,
+    pub icons: icons::Icons,
+    out: Outbox,
+    /// What the crosshair (or the finger) aims at.
+    pub target: Option<Hit>,
+    /// The inventory screen is open; a slot picked on it (section, slot).
+    pub inventory_open: bool,
+    pub picked: Option<(i32, i32)>,
+    /// Where the HUD's buttons were drawn last (pixels).
+    pub hud_hits: Vec<(crate::ui::Rect, hud::Hit)>,
+    /// The body has been placed by the server (until then it waits).
+    pub placed: bool,
+    /// Seconds since the last placement.
+    since_place: f32,
+    /// A place waiting for the chain that runs to end, and what it aimed at.
+    queued_place: Option<Option<Hit>>,
+}
+
+impl Play {
+    pub fn new(out: Outbox, pack: Option<Pack>, feet: [f64; 3]) -> Self {
+        Self {
+            body: Body::new(feet),
+            items: Items::default(),
+            creative: false,
+            network_id: 0,
+            kinds: HashMap::new(),
+            actor: Actor::default(),
+            icons: icons::Icons::new(pack),
+            out,
+            target: None,
+            inventory_open: false,
+            picked: None,
+            hud_hits: Vec::new(),
+            placed: false,
+            since_place: 1.0,
+            queued_place: None,
+        }
+    }
+
+    fn send<T: Wire>(&self, id: u32, m: &T) {
+        match packet(id, m) {
+            Ok(w) => {
+                let _ = self.out.send(w);
+            }
+            Err(e) => log::warn!("packet {id} not sent: {e}"),
+        }
+    }
+
+    /// Says `text` in the chat (a command when it starts with `/`).
+    pub fn chat(&self, text: &str) {
+        self.send(
+            211,
+            &proto::ChatMessage {
+                message: Some(text.to_owned()),
+            },
+        );
+    }
+
+    /// A packet of the game (`net::Event::Packet`).
+    pub fn packet(&mut self, id: u32, p: &[u8]) {
+        self.actor.registry(id, p);
+        let r: anyhow::Result<()> = (|| {
+            match id {
+                40 => {
+                    let (m, _) = proto::UpdateBlockTypes::decode(p, 0)?;
+                    if m.r#type == proto::UpdateType::INIT {
+                        self.kinds.clear();
+                    }
+                    for (i, b) in m.block_types.iter().flatten() {
+                        let solid = b.material == proto::BlockMaterial::SOLID;
+                        let kind = Kind {
+                            solid,
+                            aimable: solid || b.draw_type != proto::DrawType::EMPTY,
+                        };
+                        self.kinds.insert(*i as u16, kind);
+                    }
+                }
+                54 => self
+                    .items
+                    .update_types(&proto::UpdateItems::decode(p, 0)?.0),
+                100 => self.network_id = proto::SetClientId::decode(p, 0)?.0.client_id,
+                101 => {
+                    let m = proto::SetGameMode::decode(p, 0)?.0;
+                    self.creative = m.game_mode == proto::GameMode::CREATIVE;
+                    log::info!(
+                        "game mode: {}",
+                        if self.creative {
+                            "creative"
+                        } else {
+                            "adventure"
+                        }
+                    );
+                }
+                170 => self
+                    .items
+                    .update_inventory(&proto::UpdatePlayerInventory::decode(p, 0)?.0),
+                177 => {
+                    let m = proto::SetActiveSlot::decode(p, 0)?.0;
+                    self.items.set_active(m.inventory_section_id, m.active_slot);
+                }
+                210 => {
+                    let m = proto::ServerMessage::decode(p, 0)?.0;
+                    if let Some(m) = &m.message {
+                        log::info!("server says: {}", message_text(m));
+                    }
+                }
+                290 => {
+                    let m = proto::SyncInteractionChains::decode(p, 0)?.0;
+                    self.actor.seen_server(&m);
+                }
+                _ => {}
+            }
+            Ok(())
+        })();
+        if let Err(e) = r {
+            log::warn!("packet {id} not understood: {e:#}");
+        }
+    }
+
+    /// The server put the player at `feet` (looking `look`, when it says).
+    pub fn teleport(&mut self, feet: [f64; 3], look: Option<(f32, f32)>, c: &mut Controls) {
+        self.body.feet = feet;
+        self.body.vel = [0.0; 3];
+        self.placed = true;
+        if let Some((yaw, pitch)) = look
+            && yaw.is_finite()
+            && pitch.is_finite()
+        {
+            c.yaw = yaw;
+            c.pitch = pitch.clamp(-1.55, 1.55);
+        }
+        c.pos = self.eye_of(feet);
+    }
+
+    fn eye_of(&self, feet: [f64; 3]) -> [f64; 3] {
+        [feet[0], feet[1] + EYE_HEIGHT, feet[2]]
+    }
+
+    fn kind(&self, world: &World, x: i32, y: i32, z: i32) -> Option<Kind> {
+        let id = world.block(x, y, z)?;
+        Some(if id == 0 {
+            Kind::default()
+        } else {
+            // A type not described yet: a block all the same.
+            self.kinds.get(&id).copied().unwrap_or(Kind {
+                solid: true,
+                aimable: true,
+            })
+        })
+    }
+
+    /// What the body reports to the server: what it is doing (spec 32).
+    pub fn states(&self, i: &Intent) -> proto::MovementStates {
+        let moving = i.forward != 0.0 || i.right != 0.0;
+        let b = &self.body;
+        proto::MovementStates {
+            idle: !moving && b.on_ground,
+            horizontal_idle: !moving,
+            jumping: b.jumping,
+            flying: b.flying,
+            walking: moving && !i.sprint,
+            running: moving && i.sprint,
+            sprinting: moving && i.sprint && !b.flying,
+            falling: !b.on_ground && !b.flying && b.vel[1] < 0.0,
+            on_ground: b.on_ground,
+            ..Default::default()
+        }
+    }
+
+    /// One frame: moves the body as the controls ask, aims, and acts.
+    pub fn update(&mut self, dt: f32, c: &mut Controls, world: &World, size: (f32, f32)) {
+        c.playing = true;
+        c.touch.flying = self.body.flying;
+        let i = c.take_actions();
+        if i.inventory {
+            self.inventory_open = !self.inventory_open;
+            self.picked = None;
+        }
+        if i.fly {
+            self.body.flying = !self.body.flying;
+            self.body.vel[1] = 0.0;
+        }
+        self.select(&i);
+        if self.placed {
+            let wish = if self.inventory_open {
+                Wish {
+                    yaw: c.yaw as f64,
+                    ..Wish::default()
+                }
+            } else {
+                Wish {
+                    forward: i.forward as f64,
+                    right: i.right as f64,
+                    up: i.up as f64,
+                    yaw: c.yaw as f64,
+                    sprint: i.sprint,
+                    jump: i.jump,
+                }
+            };
+            let solid = |x, y, z| self.kind(world, x, y, z).is_some_and(|k| k.solid);
+            let loaded = |x, y, z| world.block(x, y, z).is_some();
+            let mut b = self.body.clone();
+            // Inside a block (put there, or a block placed on it): out on top.
+            for _ in 0..4 {
+                if !b.stuck(&solid) {
+                    break;
+                }
+                b.feet[1] = b.feet[1].floor() + 1.0;
+            }
+            b.step(dt as f64, wish, &solid, &loaded);
+            self.body = b;
+            c.pos = self.eye_of(self.body.feet);
+        }
+        // What is aimed at: through the finger that holds or taps, else the
+        // crosshair.
+        let at = if i.breaking { i.break_at } else { i.place_at };
+        self.target = self.aim(world, c, at, size);
+        self.since_place += dt;
+        self.act(dt, &i, world);
+    }
+
+    /// The hotbar slot the keys, the wheel or a tap chose.
+    fn select(&mut self, i: &Intent) {
+        let n = self.items.hotbar_size();
+        let cur = self.items.slot();
+        let mut want = i.select.filter(|s| *s < n);
+        if i.scroll != 0 {
+            want = Some((cur + i.scroll).rem_euclid(n));
+        }
+        if let Some(s) = want {
+            self.choose_slot(s);
+        }
+    }
+
+    /// Makes hotbar slot `s` active and tells the server.
+    pub fn choose_slot(&mut self, s: i32) {
+        if s == self.items.slot() {
+            return;
+        }
+        self.items.set_active(HOTBAR, s);
+        self.send(
+            177,
+            &proto::SetActiveSlot {
+                inventory_section_id: HOTBAR,
+                active_slot: s,
+            },
+        );
+    }
+
+    /// Moves a stack between slots (spec 14): the server is told, and the
+    /// inventory shows it at once.
+    pub fn move_stack(&mut self, from: (i32, i32), to: (i32, i32)) {
+        let Some(q) = self.items.stack(from.0, from.1).map(|s| s.quantity) else {
+            return;
+        };
+        self.send(
+            175,
+            &proto::MoveItemStack {
+                from_section_id: from.0,
+                from_slot_id: from.1,
+                quantity: q,
+                to_section_id: to.0,
+                to_slot_id: to.1,
+            },
+        );
+        self.items.predict_move(from, q, to);
+    }
+
+    fn aim(
+        &self,
+        world: &World,
+        c: &Controls,
+        at: Option<[f32; 2]>,
+        size: (f32, f32),
+    ) -> Option<Hit> {
+        if !self.placed || self.inventory_open {
+            return None;
+        }
+        let dir = match at {
+            Some(p) => screen_ray(c.yaw, c.pitch, p, size),
+            None => look_dir(c.yaw, c.pitch),
+        };
+        let reach = if self.creative { REACH_CREATIVE } else { REACH };
+        ray::cast(
+            c.pos,
+            [dir.x as f64, dir.y as f64, dir.z as f64],
+            reach,
+            |x, y, z| self.kind(world, x, y, z).is_some_and(|k| k.aimable),
+        )
+    }
+
+    fn view<'a>(&self, block: &'a dyn Fn((i32, i32, i32)) -> Option<i32>) -> View<'a> {
+        View {
+            creative: self.creative,
+            slot: self.items.slot(),
+            held: self.items.held().map(|s| s.id.clone()),
+            movement: proto::MovementStates {
+                on_ground: self.body.on_ground,
+                idle: true,
+                horizontal_idle: true,
+                ..Default::default()
+            },
+            block,
+            placement: None,
+            network_id: self.network_id,
+        }
+    }
+
+    /// Breaking while held, placing on a press: a chain each, one at a time.
+    fn act(&mut self, dt: f32, i: &Intent, world: &World) {
+        let block = |p: (i32, i32, i32)| world.block(p.0, p.1, p.2).map(i32::from);
+        if !self.actor.ready() {
+            return;
+        }
+        if i.place > 0 && self.since_place >= PLACE_REPEAT {
+            self.queued_place = Some(self.target);
+        }
+        if !self.actor.busy() && !self.inventory_open {
+            if let Some(target) = self.queued_place.take() {
+                self.since_place = 0.0;
+                if let Some(t) = target {
+                    self.start_place(t, &block);
+                }
+            } else if i.breaking
+                && let Some(t) = self.target
+            {
+                let view = self.view(&block);
+                self.actor.start(
+                    Start {
+                        ty: proto::InteractionType::PRIMARY,
+                        target: Some(t.cell),
+                    },
+                    &view,
+                );
+            }
+        }
+        let view = self.view(&block);
+        if let Some(m) = self.actor.tick(dt, &view) {
+            log::debug!("chain -> {m:?}");
+            self.send(290, &m);
+        }
+    }
+
+    /// A secondary chain on the block aimed at: the block's own use, or the
+    /// held block placed against the face aimed at.
+    fn start_place(&mut self, t: Hit, block: &dyn Fn((i32, i32, i32)) -> Option<i32>) {
+        let cell = t.before();
+        // Not into the player's own body.
+        let inside = |p: [i32; 3]| {
+            let (lo, hi) = (
+                [
+                    self.body.feet[0] - body::HALF_WIDTH,
+                    self.body.feet[1],
+                    self.body.feet[2] - body::HALF_WIDTH,
+                ],
+                [
+                    self.body.feet[0] + body::HALF_WIDTH,
+                    self.body.feet[1] + body::HEIGHT,
+                    self.body.feet[2] + body::HALF_WIDTH,
+                ],
+            );
+            (0..3).all(|k| (p[k] as f64) < hi[k] && (p[k] as f64 + 1.0) > lo[k])
+        };
+        let placement = self
+            .items
+            .held_block()
+            .filter(|_| !inside(cell))
+            .map(|id| ((cell[0], cell[1], cell[2]), id, act::face(t.normal)));
+        let mut view = self.view(block);
+        view.placement = placement;
+        let ok = self.actor.start(
+            Start {
+                ty: proto::InteractionType::SECONDARY,
+                target: Some(t.cell),
+            },
+            &view,
+        );
+        if ok {
+            log::info!(
+                "use {:?}{}",
+                t.cell,
+                placement.map_or(String::new(), |p| format!(", place {} at {:?}", p.1, p.0))
+            );
+        }
+    }
+
+    /// The HUD: the crosshair, the outline of the block aimed at, the
+    /// hotbar and the inventory screen.
+    pub fn hud(&mut self, size: (f32, f32), c: &Controls) -> Vec<crate::gfx::UiVertex> {
+        hud::draw(self, size, c)
+    }
+}
+
+/// A chat line as text: its words or its message key, with the parameters.
+fn message_text(m: &proto::FormattedMessage) -> String {
+    let mut s = m
+        .raw_text
+        .clone()
+        .or_else(|| m.message_id.clone())
+        .unwrap_or_default();
+    for (k, v) in m.params.iter().flatten() {
+        let v = match v {
+            proto::ParamValue::StringParamValue(v) => v.value.clone().unwrap_or_default(),
+            proto::ParamValue::BoolParamValue(v) => v.value.to_string(),
+            proto::ParamValue::DoubleParamValue(v) => v.value.to_string(),
+            proto::ParamValue::IntParamValue(v) => v.value.to_string(),
+            proto::ParamValue::LongParamValue(v) => v.value.to_string(),
+        };
+        s += &format!(" {k}={v}");
+    }
+    for c in m.children.iter().flatten() {
+        s += &message_text(c);
+    }
+    s
+}
+
+/// The direction through a point of the screen (0..1 each, from the top
+/// left), for a camera looking along `yaw` and `pitch`.
+pub fn screen_ray(yaw: f32, pitch: f32, p: [f32; 2], size: (f32, f32)) -> Vec3 {
+    let f = look_dir(yaw, pitch);
+    let r = f.cross(Vec3::Y).normalize_or(Vec3::X);
+    let u = r.cross(f);
+    let t = (FOV_Y.to_radians() / 2.0).tan();
+    let aspect = size.0 / size.1.max(1.0);
+    let x = (p[0] * 2.0 - 1.0) * t * aspect;
+    let y = (1.0 - p[1] * 2.0) * t;
+    (f + r * x + u * y).normalize()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_middle_of_the_screen_is_where_the_camera_looks() {
+        let d = screen_ray(0.4, -0.3, [0.5, 0.5], (1920.0, 1080.0));
+        assert!((d - look_dir(0.4, -0.3)).length() < 1e-5);
+        // Right of the middle turns right, the top looks up.
+        let r = screen_ray(0.0, 0.0, [0.9, 0.5], (1920.0, 1080.0));
+        assert!(r.x > 0.1 && r.y.abs() < 1e-5);
+        let up = screen_ray(0.0, 0.0, [0.5, 0.0], (1920.0, 1080.0));
+        assert!((up.y.atan2(-up.z).to_degrees() - FOV_Y / 2.0).abs() < 1e-3);
+    }
+}

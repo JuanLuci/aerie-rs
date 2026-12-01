@@ -16,6 +16,12 @@ pub const SIZE: u32 = 1024;
 const CELL: u32 = 128;
 /// A picture's longest side in its cell (the rest is padding).
 const FIT: u32 = 124;
+/// The controls' pictures take the top half of the sheet; item icons the
+/// bottom half, in smaller cells (`item_icon`).
+const HALF: u32 = SIZE / 2;
+const ITEM_CELL: u32 = 64;
+/// How many item icons the bottom half holds.
+pub const ITEM_ICONS: u32 = (SIZE / ITEM_CELL) * (HALF / ITEM_CELL);
 /// Added to the u coordinate of a vertex that samples the sheet.
 pub const SHEET_U: f32 = 2.0;
 
@@ -33,6 +39,11 @@ pub enum Icon {
     Down,
     Sprint,
     Settings,
+    /// The play buttons: no picture of their own yet (a label on a plate).
+    Break,
+    Place,
+    Inventory,
+    Fly,
     /// The plate other icons are drawn on.
     Plate,
 }
@@ -239,11 +250,11 @@ impl Art {
         let mut uvs = HashMap::new();
         let mut g = sheet();
         let s = g.as_mut().unwrap();
-        s.px.fill(0);
+        s.px[..(SIZE * HALF * 4) as usize].fill(0);
         let per_row = SIZE / CELL;
         for (i, (key, img)) in pics.into_iter().enumerate() {
             let i = i as u32;
-            if i >= per_row * per_row {
+            if i >= per_row * (HALF / CELL) {
                 break;
             }
             let img = fit(img);
@@ -309,7 +320,54 @@ impl Art {
     }
 }
 
-fn decode(bytes: &[u8]) -> Option<RgbaImage> {
+/// Puts an item's icon in cell `n` of the sheet's bottom half (below
+/// [`ITEM_ICONS`]) and gives its place; `None` clears the cell.
+pub fn item_icon(n: u32, img: Option<&RgbaImage>) -> Option<Uv> {
+    if n >= ITEM_ICONS {
+        return None;
+    }
+    let per_row = SIZE / ITEM_CELL;
+    let (cx, cy) = ((n % per_row) * ITEM_CELL, HALF + (n / per_row) * ITEM_CELL);
+    let mut g = sheet();
+    let s = g.as_mut().unwrap();
+    for y in cy..cy + ITEM_CELL {
+        let o = ((y * SIZE + cx) * 4) as usize;
+        s.px[o..o + (ITEM_CELL * 4) as usize].fill(0);
+    }
+    s.version += 1;
+    let img = img?;
+    let (w, h) = img.dimensions();
+    let long = w.max(h).max(1);
+    let fit = ITEM_CELL - 4;
+    let img = if long != fit {
+        let (nw, nh) = ((w * fit / long).max(1), (h * fit / long).max(1));
+        let filter = if long < fit {
+            image::imageops::FilterType::Nearest
+        } else {
+            image::imageops::FilterType::Triangle
+        };
+        image::imageops::resize(img, nw, nh, filter)
+    } else {
+        img.clone()
+    };
+    let (w, h) = img.dimensions();
+    let (x0, y0) = (cx + (ITEM_CELL - w) / 2, cy + (ITEM_CELL - h) / 2);
+    for (x, y, p) in img.enumerate_pixels() {
+        let o = (((y0 + y) * SIZE + x0 + x) * 4) as usize;
+        s.px[o..o + 4].copy_from_slice(&p.0);
+    }
+    let sz = SIZE as f32;
+    Some(Uv {
+        a: [SHEET_U + (x0 as f32 + 0.5) / sz, (y0 as f32 + 0.5) / sz],
+        b: [
+            SHEET_U + ((x0 + w) as f32 - 0.5) / sz,
+            ((y0 + h) as f32 - 0.5) / sz,
+        ],
+        aspect: w as f32 / h as f32,
+    })
+}
+
+pub fn decode(bytes: &[u8]) -> Option<RgbaImage> {
     image::load_from_memory_with_format(bytes, image::ImageFormat::Png)
         .ok()
         .map(|i| i.to_rgba8())

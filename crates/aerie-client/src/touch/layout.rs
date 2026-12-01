@@ -46,17 +46,29 @@ pub enum Control {
     Down,
     /// Opens the touch settings.
     Settings,
+    /// Breaks the block aimed at while held.
+    Break,
+    /// Places the held block (or uses what is aimed at).
+    Place,
+    /// Opens the inventory.
+    Inventory,
+    /// Starts or stops flying.
+    Fly,
 }
 
 pub const CONTROLS: usize = Control::ALL.len();
 
 impl Control {
-    pub const ALL: [Self; 5] = [
+    pub const ALL: [Self; 9] = [
         Self::Move,
         Self::Sprint,
         Self::Up,
         Self::Down,
         Self::Settings,
+        Self::Break,
+        Self::Place,
+        Self::Inventory,
+        Self::Fly,
     ];
 }
 
@@ -126,8 +138,10 @@ pub struct Settings {
     /// The dynamic area's height, centred on the joystick (1: all of it).
     pub dynamic_area_y: f32,
     /// Per control: [`FOLLOW_SCHEME`], [`SHOWN`] or [`HIDDEN`].
+    #[serde(deserialize_with = "visibility_or_short")]
     pub visibility: [u8; CONTROLS],
     /// One row of placements per [`Mode`], indexed by [`Control`].
+    #[serde(deserialize_with = "layouts_or_short")]
     pub layouts: [[Placement; CONTROLS]; 2],
     /// Look speed of a drag: 1 turns 180 degrees across the long side.
     pub sensitivity: f32,
@@ -140,14 +154,7 @@ pub struct Settings {
 
 impl Default for Settings {
     fn default() -> Self {
-        let row = [
-            Placement::new(0.14, 0.72, 0.34), // Move
-            Placement::new(0.78, 0.84, 0.13), // Sprint
-            Placement::new(0.90, 0.56, 0.17), // Up
-            Placement::new(0.90, 0.82, 0.17), // Down
-            Placement::new(0.96, 0.07, 0.10), // Settings
-        ];
-        let mut layouts = [row; 2];
+        let mut layouts = [default_row(); 2];
         // The D-pad sits where the joystick does; down is its middle.
         layouts[Mode::Dpad.index()][Control::Down as usize] = Placement::new(0.14, 0.72, 0.113);
         layouts[Mode::Dpad.index()][Control::Up as usize] = Placement::new(0.90, 0.74, 0.17);
@@ -169,6 +176,45 @@ impl Default for Settings {
             button_art: ButtonArt::Ask,
         }
     }
+}
+
+/// The factory placements of the joystick scheme.
+fn default_row() -> [Placement; CONTROLS] {
+    [
+        Placement::new(0.14, 0.72, 0.34), // Move
+        Placement::new(0.78, 0.84, 0.13), // Sprint
+        Placement::new(0.90, 0.56, 0.17), // Up (jumps while walking)
+        Placement::new(0.90, 0.82, 0.17), // Down
+        Placement::new(0.96, 0.07, 0.10), // Settings
+        Placement::new(0.78, 0.45, 0.15), // Break
+        Placement::new(0.90, 0.33, 0.15), // Place
+        Placement::new(0.25, 0.93, 0.10), // Inventory
+        Placement::new(0.78, 0.25, 0.11), // Fly
+    ]
+}
+
+/// A file saved before some controls existed has shorter rows: what it has
+/// is kept, the new controls get their factory values.
+fn visibility_or_short<'de, D: serde::Deserializer<'de>>(d: D) -> Result<[u8; CONTROLS], D::Error> {
+    let v: Vec<u8> = Deserialize::deserialize(d)?;
+    let mut out = [FOLLOW_SCHEME; CONTROLS];
+    for (o, x) in out.iter_mut().zip(v) {
+        *o = x;
+    }
+    Ok(out)
+}
+
+fn layouts_or_short<'de, D: serde::Deserializer<'de>>(
+    d: D,
+) -> Result<[[Placement; CONTROLS]; 2], D::Error> {
+    let v: Vec<Vec<Placement>> = Deserialize::deserialize(d)?;
+    let mut out = Settings::default().layouts;
+    for (row, saved) in out.iter_mut().zip(v) {
+        for (o, p) in row.iter_mut().zip(saved) {
+            *o = p;
+        }
+    }
+    Ok(out)
 }
 
 impl Settings {
@@ -337,6 +383,29 @@ mod tests {
             [1.0, 4.0, 0.1]
         );
         assert_eq!([s.button_scale, s.dynamic_area_x], [1.0, 0.0]);
+    }
+
+    #[test]
+    fn a_file_from_before_the_new_controls_keeps_its_choices() {
+        let mut s = Settings::default();
+        s.layouts[0][Control::Up as usize].center = [0.5, 0.5];
+        s.visibility[Control::Down as usize] = HIDDEN;
+        let mut v = serde_json::to_value(&s).unwrap();
+        // Five controls, as saved before.
+        for row in v["layouts"].as_array_mut().unwrap() {
+            row.as_array_mut().unwrap().truncate(5);
+        }
+        v["visibility"].as_array_mut().unwrap().truncate(5);
+        let file = temp_file("short");
+        std::fs::write(&file, serde_json::to_vec(&v).unwrap()).unwrap();
+        let read = Settings::load(&file);
+        std::fs::remove_file(&file).unwrap();
+        assert_eq!(read.layouts[0][Control::Up as usize].center, [0.5, 0.5]);
+        assert_eq!(read.visibility[Control::Down as usize], HIDDEN);
+        assert_eq!(
+            read.layouts[0][Control::Break as usize],
+            Settings::default().layouts[0][Control::Break as usize]
+        );
     }
 
     #[test]

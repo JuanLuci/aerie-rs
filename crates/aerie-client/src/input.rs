@@ -17,6 +17,32 @@ use crate::ui::Ui;
 
 /// Radians per pixel of mouse motion.
 const MOUSE_LOOK: f32 = 0.0025;
+/// Two presses of the jump key closer than this start or stop flying.
+const DOUBLE_JUMP: std::time::Duration = std::time::Duration::from_millis(300);
+
+/// What the player asks for this frame, beyond looking around: how to
+/// move (each -1 to 1), and the actions since the last frame.
+#[derive(Clone, Debug, Default)]
+pub struct Intent {
+    pub forward: f32,
+    pub right: f32,
+    pub up: f32,
+    pub sprint: bool,
+    /// Jump held (space, or the up button while walking).
+    pub jump: bool,
+    /// Breaking is held, and where (a touch hold: a point of the screen,
+    /// 0..1; `None`: the crosshair).
+    pub breaking: bool,
+    pub break_at: Option<[f32; 2]>,
+    /// Places (or uses) asked for since the last frame, and where.
+    pub place: u32,
+    pub place_at: Option<[f32; 2]>,
+    /// A hotbar slot chosen (number keys), or scrolled by this many.
+    pub select: Option<i32>,
+    pub scroll: i32,
+    pub inventory: bool,
+    pub fly: bool,
+}
 /// The touch settings, in the app's folder.
 pub const TOUCH_FILE: &str = "touch.json";
 
@@ -42,6 +68,13 @@ pub struct Controls {
     /// Set once a touch has been seen (at once on a phone): the controls are
     /// drawn then.
     pub touch_seen: bool,
+    /// The player walks and acts (`play`): `update` leaves the moving to it
+    /// and fills `intent`. Off: the free camera.
+    pub playing: bool,
+    pub intent: Intent,
+    /// Mouse buttons held: break (left).
+    mouse_break: bool,
+    last_jump: Option<std::time::Instant>,
 }
 
 impl Controls {
@@ -61,6 +94,10 @@ impl Controls {
             manifest: bedrock::Manifest::builtin(),
             moved: false,
             touch_seen: cfg!(target_os = "android"),
+            playing: false,
+            intent: Intent::default(),
+            mouse_break: false,
+            last_jump: None,
         }
     }
 
@@ -105,9 +142,52 @@ impl Controls {
     }
 
     pub fn key(&mut self, code: KeyCode, down: bool) {
+        let repeat = down && self.held.contains(&code);
         self.held.retain(|k| *k != code);
         if down {
             self.held.push(code);
+        }
+        if !down || repeat {
+            return;
+        }
+        const DIGITS: [KeyCode; 9] = [
+            KeyCode::Digit1,
+            KeyCode::Digit2,
+            KeyCode::Digit3,
+            KeyCode::Digit4,
+            KeyCode::Digit5,
+            KeyCode::Digit6,
+            KeyCode::Digit7,
+            KeyCode::Digit8,
+            KeyCode::Digit9,
+        ];
+        if let Some(n) = DIGITS.iter().position(|k| *k == code) {
+            self.intent.select = Some(n as i32);
+        }
+        match code {
+            KeyCode::KeyE | KeyCode::Tab => self.intent.inventory = true,
+            KeyCode::KeyF => self.intent.fly = true,
+            KeyCode::Space => {
+                let now = std::time::Instant::now();
+                if self.last_jump.is_some_and(|t| now - t < DOUBLE_JUMP) {
+                    self.intent.fly = true;
+                    self.last_jump = None;
+                } else {
+                    self.last_jump = Some(now);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    /// A mouse button while the mouse is grabbed: left breaks while held,
+    /// right places.
+    pub fn mouse_button(&mut self, left: bool, down: bool) {
+        if left {
+            self.mouse_break = down;
+        } else if down {
+            self.intent.place += 1;
+            self.intent.place_at = None;
         }
     }
 
@@ -123,7 +203,24 @@ impl Controls {
     }
 
     pub fn scroll(&mut self, lines: f32) {
+        if self.playing {
+            // Down the wheel is the next slot.
+            self.intent.scroll -= lines.signum() as i32;
+            return;
+        }
         self.speed = (self.speed * 1.2f32.powf(lines)).clamp(2.0, 400.0);
+    }
+
+    /// Takes this frame's actions (the movement stays until the next update).
+    pub fn take_actions(&mut self) -> Intent {
+        let i = self.intent.clone();
+        self.intent.place = 0;
+        self.intent.place_at = None;
+        self.intent.select = None;
+        self.intent.scroll = 0;
+        self.intent.inventory = false;
+        self.intent.fly = false;
+        i
     }
 
     /// A finger went down (`phase` 0), moved (1) or went up (2), at `at`
@@ -244,12 +341,32 @@ impl Controls {
         let t = self.touch.poll();
         let held = |k: KeyCode| self.held.contains(&k);
         let key = |a: KeyCode, b: KeyCode| held(a) as i32 as f32 - held(b) as i32 as f32;
-        let fwd = key(KeyCode::KeyW, KeyCode::KeyS) + t.stick[1];
-        let right = key(KeyCode::KeyD, KeyCode::KeyA) + t.stick[0];
+        let fwd = (key(KeyCode::KeyW, KeyCode::KeyS) + t.stick[1]).clamp(-1.0, 1.0);
+        let right = (key(KeyCode::KeyD, KeyCode::KeyA) + t.stick[0]).clamp(-1.0, 1.0);
         let up = (held(KeyCode::Space) || t.up) as i32 as f32
             - (held(KeyCode::ShiftLeft) || held(KeyCode::KeyC) || t.down) as i32 as f32;
+        let sprint = held(KeyCode::ControlLeft) || held(KeyCode::ShiftRight) || t.sprint;
+        if self.playing {
+            let i = &mut self.intent;
+            (i.forward, i.right, i.up, i.sprint) = (fwd, right, up, sprint);
+            i.jump = held(KeyCode::Space) || t.up;
+            i.breaking = self.mouse_break || t.break_held || t.hold.is_some();
+            i.break_at = t.hold;
+            if t.place {
+                i.place += 1;
+                i.place_at = None;
+            }
+            if let Some(at) = t.tap {
+                // A tap on the world places (or uses) where it landed.
+                i.place += 1;
+                i.place_at = Some(at);
+            }
+            i.inventory |= t.inventory;
+            i.fly |= t.fly;
+            return;
+        }
         let mut speed = self.speed;
-        if held(KeyCode::ControlLeft) || t.sprint {
+        if sprint {
             speed *= 4.0;
         }
         if fwd == 0.0 && right == 0.0 && up == 0.0 {

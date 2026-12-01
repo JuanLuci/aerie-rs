@@ -41,12 +41,21 @@ impl TouchControls {
                 Control::Sprint => Icon::Sprint,
                 Control::Up => Icon::Up,
                 Control::Down => Icon::Down,
+                Control::Break => Icon::Break,
+                Control::Place => Icon::Place,
+                Control::Inventory => Icon::Inventory,
+                Control::Fly => Icon::Fly,
                 _ => Icon::Settings,
             };
             let label = match c {
                 Control::Sprint => "Fast",
-                Control::Up => "Up",
+                Control::Up if self.flying => "Up",
+                Control::Up => "Jump",
                 Control::Down => "Down",
+                Control::Break => "Break",
+                Control::Place => "Place",
+                Control::Inventory => "Bag",
+                Control::Fly => "Fly",
                 _ => "...",
             };
             button(ui, art, r, icon, label, self.held(c, &s), opacity);
