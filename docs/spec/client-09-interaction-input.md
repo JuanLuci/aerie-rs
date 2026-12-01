@@ -66,10 +66,23 @@ weapon, but switching item while holding stops until the next press.
 
 ## Starting a chain
 
-1. **Root interaction.** From the held item (or the empty hand) and the
-   type, find the root interaction id. No root for this item and type:
-   nothing happens (the client logs "no interactions defined"). A root
-   with no operations is rejected.
+1. **Root interaction.** Find the root interaction id for the type, in
+   this order:
+   1. the player entity's own interaction map (the `interactions` of the
+      last `InteractionsUpdate` component the server sent for it): an
+      entry for the type wins;
+   2. if that component had `overrideAll`, stop: no root;
+   3. with an item in hand: the item's interactions for the type. If the
+      item has no entry for the type there is **no** root (no fallback to
+      the empty hand);
+   4. with an empty hand: the unarmed interactions the server sent
+      (`UpdateUnarmedInteractions`) for the type.
+
+   So Use (and every other type) comes from the item or the hand, not
+   from the block aimed at; block-specific behaviour (opening a door,
+   picking berries) is reached through the root's operations, which read
+   the targeted block. No root: nothing happens (the client logs "no
+   interactions defined"). A root with no operations is rejected.
 2. **Rules.** The new chain is checked against the chains already
    running (the root's `rules`, spec 18). If refused: when the root's
    `clickQueuingTimeout` is above 0 and this was a fresh click, the click
