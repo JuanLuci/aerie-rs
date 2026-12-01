@@ -29,6 +29,7 @@ use serde_json::{Value, json};
 use super::{entity_configs, models, root_interactions};
 use crate::Result;
 use crate::ctx::Ctx;
+use crate::store::Values;
 use crate::values::Get;
 
 pub const ROLES: &str = "NPC/Roles";
@@ -299,7 +300,7 @@ fn defaults(role: &Value) -> Scope {
 
 /// The role that holds the values, and the scope it reads them in.
 fn follow<'a>(
-    roles: &'a BTreeMap<String, Value>,
+    roles: &'a Values,
     name: &str,
     over: Scope,
     depth: u32,
@@ -344,7 +345,7 @@ fn strings(v: Option<V>) -> Vec<String> {
 }
 
 /// What the table keeps of a role, or `None` when it cannot be spawned.
-fn read(roles: &BTreeMap<String, Value>, key: &str, ui: &[String]) -> Option<(Value, String)> {
+fn read(roles: &Values, key: &str, ui: &[String]) -> Option<(Value, String)> {
     let top = roles.get(key)?;
     if !matches!(top.str_at("Type").as_deref(), Some("Variant" | "Generic")) {
         return None;
@@ -532,7 +533,7 @@ fn glob(p: &str, s: &str) -> bool {
 /// plus included roles (glob patterns), minus excluded roles.
 fn group_roles(
     key: &str,
-    groups: &BTreeMap<String, Value>,
+    groups: &Values,
     tags: &[String],
     done: &mut BTreeMap<String, BTreeSet<String>>,
     path: &mut Vec<String>,
@@ -586,7 +587,7 @@ fn group_roles(
 
 /// Each attitude group as `A <group> {"role": "Attitude", …}` lines; roles
 /// named `$player` and `$self` stand for players and the NPC's own role.
-fn attitude_lines(ctx: &Ctx, roles: &BTreeMap<String, Value>) -> String {
+fn attitude_lines(ctx: &Ctx, roles: &Values) -> String {
     let (Ok(groups), Ok(atts)) = (ctx.file_store(GROUPS), ctx.file_store(ATTITUDES)) else {
         return String::new();
     };
@@ -714,7 +715,7 @@ mod tests {
 
     #[test]
     fn a_variant_gives_its_values_to_the_template() {
-        let mut m = BTreeMap::new();
+        let mut m = Values::default();
         m.insert(
             "Template".to_string(),
             json!({"Type": "Abstract",
@@ -745,7 +746,7 @@ mod attitude_tests {
 
     #[test]
     fn groups_include_exclude_and_globs() {
-        let mut groups = BTreeMap::new();
+        let mut groups = Values::default();
         groups.insert(
             "Birds".to_string(),
             json!({"IncludeRoles": ["Crow", "Owl_*"]}),

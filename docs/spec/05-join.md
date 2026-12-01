@@ -144,13 +144,14 @@ later. The official server's chunks also stream over time.
 
 The generated sections are kept for the server's lifetime, keyed by the
 seed and the section's position, in a compact form (one id for a uniform
-section, else its few distinct ids and one byte per block). Columns that no
-player changed are also kept as the packets they encode to, so a join
-sends them as they are; a column with changes is built and encoded again.
-The area around the spawn is made in the background when the server
-starts. Making the terrain for a join then takes about 5 ms instead of
-1.0 s (a `fast` build), and the terrain is out about 0.4 s after the
-player's packets instead of 1.4 s, with the same bytes.
+section, else its few distinct ids and one byte per block; with the game's
+generator, the section's `SetChunk.data`). A generated column that no player
+changed or lit is sent from those bytes and the column's heightmap, worked
+out once when the column is made or read back, without decoding a section;
+a column with changes is decoded, changed and encoded again (its unchanged
+sections still sent as kept). The packets are not kept as well: that held
+the same terrain twice. The area around the spawn is made in the background
+when the server starts; sending its 225 columns then takes about 50 ms.
 
 The terrain comes from the game's world generator (spec 40) when the
 server starts with `Assets.zip` (not `--flat`, not `--stand-in-terrain`):
@@ -175,8 +176,7 @@ generator's output changes. A join and the start-up warm-up ask for their
 whole area at once and the threads share it out. At most `--terrain-cache`
 columns (512 by default) stay in memory, sections and extras together; the
 least recently used go first and are read back from the world's files when
-wanted again (the join's encoded columns are kept only while their terrain
-is). The generator itself keeps at most about 2 million prefab cells and
+wanted again. The generator itself keeps at most about 2 million prefab cells and
 2048 grown caves, the least recently used going first (read or grown again,
 the same). Prefab files are read straight into the few fields used, not
 into a JSON tree, so a large one no longer takes several times its size

@@ -12,6 +12,7 @@
 //!   the assets without a parent, then those with one (see `index_order`).
 
 use std::collections::BTreeMap;
+use std::sync::{Arc, OnceLock};
 
 use serde_json::{Map, Value};
 
@@ -21,10 +22,10 @@ use crate::{Error, Result, chm::Chm, pack::Pack};
 #[derive(Clone)]
 pub struct Store {
     pub path: String,
-    /// Every field merged down the parent chain.
-    pub assets: BTreeMap<String, Value>,
+    /// Every field merged down the parent chain (merged when first read).
+    pub assets: Resolved,
     /// Each file's own fields, without inheritance (`Parent` removed).
-    pub own: BTreeMap<String, Value>,
+    pub own: Values,
     /// File path inside the pack, by key.
     pub files: BTreeMap<String, String>,
     /// Parent key, for assets that name one.
@@ -34,6 +35,185 @@ pub struct Store {
     /// For each contained asset, the type and key of the asset it was
     /// written in.
     pub contained_files: BTreeMap<String, (String, String, String)>,
+    /// Size of the folder's files, in bytes.
+    pub bytes: usize,
+}
+
+/// JSON values by key. Each value is shared (`Arc`): the store of a folder
+/// with its contained assets, and the merged value of an asset without a
+/// parent, point at the same JSON as the file-only store instead of copies.
+#[derive(Clone, Default)]
+pub struct Values(BTreeMap<String, Arc<Value>>);
+
+impl Values {
+    pub fn get<Q>(&self, key: &Q) -> Option<&Value>
+    where
+        String: std::borrow::Borrow<Q>,
+        Q: Ord + ?Sized,
+    {
+        self.0.get(key).map(|v| &**v)
+    }
+
+    pub fn contains_key<Q>(&self, key: &Q) -> bool
+    where
+        String: std::borrow::Borrow<Q>,
+        Q: Ord + ?Sized,
+    {
+        self.0.contains_key(key)
+    }
+
+    pub fn keys(&self) -> std::collections::btree_map::Keys<'_, String, Arc<Value>> {
+        self.0.keys()
+    }
+
+    pub fn values(&self) -> impl DoubleEndedIterator<Item = &Value> {
+        self.0.values().map(|v| &**v)
+    }
+
+    pub fn iter(&self) -> impl DoubleEndedIterator<Item = (&String, &Value)> {
+        self.0.iter().map(|(k, v)| (k, &**v))
+    }
+
+    pub fn len(&self) -> usize {
+        self.0.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+
+    pub fn insert(&mut self, key: String, value: Value) {
+        self.0.insert(key, Arc::new(value));
+    }
+}
+
+impl<Q> std::ops::Index<&Q> for Values
+where
+    String: std::borrow::Borrow<Q>,
+    Q: Ord + ?Sized,
+{
+    type Output = Value;
+    fn index(&self, key: &Q) -> &Value {
+        self.get(key).expect("no asset with this key")
+    }
+}
+
+impl<'a> IntoIterator for &'a Values {
+    type Item = (&'a String, &'a Value);
+    type IntoIter = std::iter::Map<
+        std::collections::btree_map::Iter<'a, String, Arc<Value>>,
+        fn((&'a String, &'a Arc<Value>)) -> (&'a String, &'a Value),
+    >;
+    fn into_iter(self) -> Self::IntoIter {
+        self.0.iter().map(|(k, v)| (k, &**v))
+    }
+}
+
+impl FromIterator<(String, Value)> for Values {
+    fn from_iter<I: IntoIterator<Item = (String, Value)>>(it: I) -> Self {
+        Self(it.into_iter().map(|(k, v)| (k, Arc::new(v))).collect())
+    }
+}
+
+impl From<BTreeMap<String, Value>> for Values {
+    fn from(m: BTreeMap<String, Value>) -> Self {
+        m.into_iter().collect()
+    }
+}
+
+/// Every asset merged down its parent chain, merged the first time it is
+/// read and kept from then on: most folders are read through `resolved` and
+/// `own`, never here, and a merged copy of every asset took hundreds of
+/// megabytes. An asset without a parent is its own value, shared.
+#[derive(Clone, Default)]
+pub struct Resolved(BTreeMap<String, Entry>);
+
+#[derive(Clone)]
+struct Entry {
+    own: Arc<Value>,
+    parent: Option<String>,
+    merged: OnceLock<Arc<Value>>,
+}
+
+impl Resolved {
+    /// `parents` must name only keys of `own`, without cycles (`check_chains`).
+    fn new(own: &Values, parents: &BTreeMap<String, String>) -> Self {
+        Self(
+            own.0
+                .iter()
+                .map(|(k, v)| {
+                    let e = Entry {
+                        own: v.clone(),
+                        parent: parents.get(k).cloned(),
+                        merged: OnceLock::new(),
+                    };
+                    (k.clone(), e)
+                })
+                .collect(),
+        )
+    }
+
+    fn entry_value<'a>(&'a self, e: &'a Entry) -> &'a Value {
+        e.merged.get_or_init(|| match &e.parent {
+            None => e.own.clone(),
+            Some(p) => Arc::new(merge(self.entry_value(&self.0[p]), &e.own)),
+        })
+    }
+
+    pub fn get<Q>(&self, key: &Q) -> Option<&Value>
+    where
+        String: std::borrow::Borrow<Q>,
+        Q: Ord + ?Sized,
+    {
+        self.0.get(key).map(|e| self.entry_value(e))
+    }
+
+    pub fn contains_key<Q>(&self, key: &Q) -> bool
+    where
+        String: std::borrow::Borrow<Q>,
+        Q: Ord + ?Sized,
+    {
+        self.0.contains_key(key)
+    }
+
+    pub fn keys(&self) -> impl DoubleEndedIterator<Item = &String> + ExactSizeIterator + Clone {
+        self.0.keys()
+    }
+
+    pub fn values(&self) -> impl DoubleEndedIterator<Item = &Value> {
+        self.0.values().map(|e| self.entry_value(e))
+    }
+
+    pub fn iter(&self) -> impl DoubleEndedIterator<Item = (&String, &Value)> {
+        self.0.iter().map(|(k, e)| (k, self.entry_value(e)))
+    }
+
+    pub fn len(&self) -> usize {
+        self.0.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+}
+
+impl<Q> std::ops::Index<&Q> for Resolved
+where
+    String: std::borrow::Borrow<Q>,
+    Q: Ord + ?Sized,
+{
+    type Output = Value;
+    fn index(&self, key: &Q) -> &Value {
+        self.get(key).expect("no asset with this key")
+    }
+}
+
+impl<'a> IntoIterator for &'a Resolved {
+    type Item = (&'a String, &'a Value);
+    type IntoIter = Box<dyn Iterator<Item = (&'a String, &'a Value)> + 'a>;
+    fn into_iter(self) -> Self::IntoIter {
+        Box::new(self.iter())
+    }
 }
 
 /// Parses Hytale's JSON, which tolerates comments and trailing commas.
@@ -45,10 +225,27 @@ pub fn parse(file: &str, bytes: &[u8]) -> Result<Value> {
     let text = text.trim_start_matches('\u{feff}');
     serde_json::from_str(text)
         .or_else(|_| json5::from_str(text))
+        .map(compact)
         .map_err(|e| Error::Json {
             file: file.into(),
             msg: e.to_string(),
         })
+}
+
+/// The same JSON with no spare capacity: parsing grows objects and arrays
+/// by doubling, and every asset is kept for the whole build.
+pub fn compact(v: Value) -> Value {
+    match v {
+        Value::Object(m) => {
+            let mut out = Map::with_capacity(m.len());
+            for (k, x) in m {
+                out.insert(k, compact(x));
+            }
+            Value::Object(out)
+        }
+        Value::Array(a) => Value::Array(a.into_iter().map(compact).collect()),
+        v => v,
+    }
 }
 
 /// Child over parent: objects merge key by key, everything else is replaced.
@@ -74,12 +271,13 @@ impl Store {
     pub fn empty(path: &str) -> Self {
         Self {
             path: path.into(),
-            assets: BTreeMap::new(),
-            own: BTreeMap::new(),
+            assets: Resolved::default(),
+            own: Values::default(),
             files: BTreeMap::new(),
             parents: BTreeMap::new(),
             contained: Vec::new(),
             contained_files: BTreeMap::new(),
+            bytes: 0,
         }
     }
 
@@ -89,8 +287,10 @@ impl Store {
 
     /// Assets of `Server/<path>` whose files end in `ext` (most use `.json`).
     pub fn load_ext(pack: &Pack, path: &str, ext: &str) -> Result<Self> {
-        let mut raw: BTreeMap<String, Value> = BTreeMap::new();
+        let mut raw = BTreeMap::new();
+        let mut named = BTreeMap::new();
         let mut files = BTreeMap::new();
+        let mut bytes = 0;
         for name in pack.list(&format!("Server/{path}"), ext) {
             let key = name
                 .rsplit('/')
@@ -98,96 +298,109 @@ impl Store {
                 .unwrap()
                 .trim_end_matches(ext)
                 .to_owned();
-            raw.insert(key.clone(), parse(name, &pack.read(name)?)?);
+            let text = pack.read(name)?;
+            bytes += text.len();
+            let mut v = parse(name, &text)?;
+            match v.get("Parent").and_then(Value::as_str) {
+                Some(p) => {
+                    named.insert(key.clone(), p.to_owned());
+                }
+                None => {
+                    named.remove(&key);
+                }
+            }
+            if let Value::Object(m) = &mut v {
+                m.remove("Parent");
+            }
+            raw.insert(key.clone(), Arc::new(v));
             files.insert(key, name.to_owned());
         }
-        Self::build(path, raw, files, Vec::new(), BTreeMap::new(), false)
+        let mut s = Self::build(path, raw, named, files, Vec::new(), false)?;
+        s.bytes = bytes;
+        Ok(s)
     }
 
     /// This folder's file assets plus the contained assets of its type
     /// (spec 07, "Contained assets"), which come after the files in index
     /// order. A contained asset whose parent is missing inherits nothing.
+    /// The file assets' JSON is shared with `self`, not copied.
     pub fn with_contained(&self, extra: &[crate::contained::Contained]) -> Result<Self> {
         if extra.is_empty() {
             return Ok(self.clone());
         }
-        let mut raw = self.own.clone();
-        for (k, p) in &self.parents {
-            if let (Some(Value::Object(m)), false) = (raw.get_mut(k), self.contained.contains(k)) {
-                m.insert("Parent".into(), Value::String(p.clone()));
-            }
-        }
+        let mut raw = self.own.0.clone();
+        let mut named: BTreeMap<String, String> = self
+            .parents
+            .iter()
+            .filter(|(k, _)| !self.contained.contains(k) && raw.contains_key(*k))
+            .map(|(k, p)| (k.clone(), p.clone()))
+            .collect();
         let mut order = Vec::new();
-        let mut cparents = BTreeMap::new();
         let mut cfiles = BTreeMap::new();
         for c in extra {
             if raw.contains_key(&c.key) {
                 continue;
             }
-            let mut v = c.value.clone();
-            if let Value::Object(m) = &mut v {
-                m.remove("Parent");
-            }
+            let v = match c.value.get("Parent") {
+                Some(_) => {
+                    let mut v = (*c.value).clone();
+                    if let Value::Object(m) = &mut v {
+                        m.remove("Parent");
+                    }
+                    Arc::new(v)
+                }
+                None => c.value.clone(),
+            };
             raw.insert(c.key.clone(), v);
             cfiles.insert(
                 c.key.clone(),
                 (c.owner_class.clone(), c.owner.clone(), c.root_class.clone()),
             );
             if let Some(p) = &c.parent {
-                cparents.insert(c.key.clone(), p.clone());
+                named.insert(c.key.clone(), p.clone());
             }
             order.push(c.key.clone());
         }
-        let mut s = Self::build(&self.path, raw, self.files.clone(), order, cparents, true)?;
+        let mut s = Self::build(&self.path, raw, named, self.files.clone(), order, true)?;
         s.contained_files = cfiles;
+        s.bytes = self.bytes;
         Ok(s)
     }
 
-    /// `raw` holds every asset as written, file assets with their `Parent`;
-    /// `contained` lists the contained keys in order, with their parents in
-    /// `cparents` (their own `Parent` already applied or removed).
+    /// `raw` holds every asset without its `Parent`; `named` the parent each
+    /// one names (a file's `Parent`, or a contained asset's); `contained`
+    /// lists the contained keys in order.
     fn build(
         path: &str,
-        mut raw: BTreeMap<String, Value>,
+        raw: BTreeMap<String, Arc<Value>>,
+        named: BTreeMap<String, String>,
         files: BTreeMap<String, String>,
         contained: Vec<String>,
-        cparents: BTreeMap<String, String>,
         lenient: bool,
     ) -> Result<Self> {
         let lower: std::collections::HashMap<String, String> =
             raw.keys().map(|k| (k.to_lowercase(), k.clone())).collect();
         let mut parents = BTreeMap::new();
-        for (key, v) in &raw {
-            let named = v
-                .get("Parent")
-                .and_then(Value::as_str)
-                .map(str::to_owned)
-                .or_else(|| cparents.get(key).cloned());
-            if let Some(p) = named {
-                let p = lower.get(&p.to_lowercase()).cloned().unwrap_or(p);
-                if lenient && !raw.contains_key(&p) {
-                    continue;
-                }
-                parents.insert(key.clone(), p);
+        for (key, p) in &named {
+            let p = lower.get(&p.to_lowercase()).cloned().unwrap_or(p.clone());
+            if lenient && !raw.contains_key(&p) {
+                continue;
             }
+            parents.insert(key.clone(), p);
         }
-        for v in raw.values_mut() {
-            if let Value::Object(m) = v {
-                m.remove("Parent");
-            }
-        }
-        let mut assets = BTreeMap::new();
         for key in raw.keys() {
-            assets.insert(key.clone(), resolve(&raw, &parents, key, 0)?);
+            check_chain(&raw, &parents, key, 0)?;
         }
+        let own = Values(raw);
         Ok(Self {
             path: path.into(),
-            assets,
-            own: raw,
+            assets: Resolved::new(&own, &parents),
+            own,
             files,
             parents,
             contained,
             contained_files: BTreeMap::new(),
+            bytes: 0,
         })
     }
 
@@ -439,16 +652,16 @@ impl Store {
     }
 }
 
-/// `raw` without `Parent` fields; `parents` holds the resolved parent keys.
-fn resolve(
-    raw: &BTreeMap<String, Value>,
+/// Fails as merging the asset down its parent chain would: a parent that
+/// is missing, or a chain too deep (a cycle).
+fn check_chain(
+    raw: &BTreeMap<String, Arc<Value>>,
     parents: &BTreeMap<String, String>,
     key: &str,
     depth: usize,
-) -> Result<Value> {
-    let v = &raw[key];
+) -> Result<()> {
     let Some(parent) = parents.get(key) else {
-        return Ok(v.clone());
+        return Ok(());
     };
     if depth > 32 {
         return Err(Error::Invalid {
@@ -462,7 +675,7 @@ fn resolve(
             parent: parent.clone(),
         });
     }
-    Ok(merge(&resolve(raw, parents, parent, depth + 1)?, v))
+    check_chain(raw, parents, parent, depth + 1)
 }
 
 #[cfg(test)]

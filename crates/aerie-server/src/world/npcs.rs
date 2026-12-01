@@ -159,7 +159,7 @@ impl Hub {
                     ]
                 });
             let mut ai = Box::new(crate::npc_ai::Ai::new(
-                tree,
+                &tree,
                 hb,
                 model.eye_height,
                 at,

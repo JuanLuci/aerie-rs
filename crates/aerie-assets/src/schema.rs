@@ -38,7 +38,7 @@ impl AssetType<'_> {
 pub fn get() -> &'static Schema {
     static S: OnceLock<Schema> = OnceLock::new();
     S.get_or_init(|| {
-        let v: Value = serde_json::from_str(TEXT).expect("assets.json");
+        let v = crate::store::compact(serde_json::from_str(TEXT).expect("assets.json"));
         let files = match v {
             Value::Object(mut m) => match m.remove("files") {
                 Some(Value::Object(f)) => f,

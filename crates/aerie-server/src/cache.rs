@@ -71,16 +71,20 @@ pub fn key(kind: &str, zip: &Path, capture: Option<&[(u32, Vec<u8>)]>) -> String
     )
 }
 
-struct W(Vec<u8>);
-impl W {
-    fn u32(&mut self, v: u32) {
-        self.0.extend_from_slice(&v.to_le_bytes());
+struct W<T>(T);
+impl<T: Write> W<T> {
+    fn u32(&mut self, v: u32) -> std::io::Result<()> {
+        self.0.write_all(&v.to_le_bytes())
     }
-    fn bytes(&mut self, b: &[u8]) {
-        self.u32(b.len() as u32);
-        self.0.extend_from_slice(b);
+    fn bytes(&mut self, b: &[u8]) -> std::io::Result<()> {
+        self.u32(b.len() as u32)?;
+        self.0.write_all(b)
     }
 }
+
+/// A cache file being written (straight to the file: the registries take
+/// tens of MB, not worth holding twice).
+type Out = W<std::io::BufWriter<std::fs::File>>;
 
 struct R<'a>(&'a [u8]);
 impl R<'_> {
@@ -106,13 +110,14 @@ impl R<'_> {
     }
 }
 
-fn write(key: &str, body: Vec<u8>) -> Result<()> {
+fn write(key: &str, body: impl FnOnce(&mut Out) -> std::io::Result<()>) -> Result<()> {
     std::fs::create_dir_all(dir())?;
     let tmp = dir().join(format!("{key}.tmp"));
-    let mut f = std::fs::File::create(&tmp)?;
-    f.write_all(MAGIC)?;
-    f.write_all(&body)?;
-    drop(f);
+    let mut w = W(std::io::BufWriter::new(std::fs::File::create(&tmp)?));
+    w.0.write_all(MAGIC)?;
+    body(&mut w)?;
+    w.0.flush()?;
+    drop(w);
     std::fs::rename(&tmp, dir().join(key))?;
     prune(key);
     Ok(())
@@ -160,27 +165,29 @@ pub type Registries = (
 );
 
 pub fn save_registries(key: &str, r: &Registries) -> Result<()> {
-    let mut w = W(Vec::new());
-    w.u32(r.0.len() as u32);
-    for (id, p) in &r.0 {
-        w.u32(*id);
-        w.bytes(p);
-    }
-    w.u32(r.1.len() as u32);
-    for (k, i) in &r.1 {
-        w.bytes(k.as_bytes());
-        w.u32(*i as u32);
-    }
-    w.u32(r.2.len() as u32);
-    for n in &r.2 {
-        w.bytes(n.as_bytes());
-    }
-    w.u32(r.3.len() as u32);
-    for (n, b) in &r.3 {
-        w.bytes(n.as_bytes());
-        w.bytes(b);
-    }
-    write(key, w.0).context("saving the registry cache")
+    write(key, |w| {
+        w.u32(r.0.len() as u32)?;
+        for (id, p) in &r.0 {
+            w.u32(*id)?;
+            w.bytes(p)?;
+        }
+        w.u32(r.1.len() as u32)?;
+        for (k, i) in &r.1 {
+            w.bytes(k.as_bytes())?;
+            w.u32(*i as u32)?;
+        }
+        w.u32(r.2.len() as u32)?;
+        for n in &r.2 {
+            w.bytes(n.as_bytes())?;
+        }
+        w.u32(r.3.len() as u32)?;
+        for (n, b) in &r.3 {
+            w.bytes(n.as_bytes())?;
+            w.bytes(b)?;
+        }
+        Ok(())
+    })
+    .context("saving the registry cache")
 }
 
 pub fn load_registries(key: &str) -> Option<Registries> {
@@ -209,13 +216,15 @@ pub fn load_registries(key: &str) -> Option<Registries> {
 }
 
 pub fn save_assets(key: &str, list: &[AssetRef]) -> Result<()> {
-    let mut w = W(Vec::new());
-    w.u32(list.len() as u32);
-    for a in list {
-        w.bytes(a.hash.as_bytes());
-        w.bytes(a.name.as_bytes());
-    }
-    write(key, w.0).context("saving the asset list cache")
+    write(key, |w| {
+        w.u32(list.len() as u32)?;
+        for a in list {
+            w.bytes(a.hash.as_bytes())?;
+            w.bytes(a.name.as_bytes())?;
+        }
+        Ok(())
+    })
+    .context("saving the asset list cache")
 }
 
 pub fn load_assets(key: &str) -> Option<Vec<AssetRef>> {
