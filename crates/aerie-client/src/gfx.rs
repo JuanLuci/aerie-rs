@@ -354,6 +354,8 @@ pub struct Renderer {
     /// The GPU time of the world pass, from the newest timestamps that came back.
     pub gpu_ms: Option<f32>,
     stats_at: std::time::Instant,
+    /// The particles, drawn after the terrain.
+    pub fx: crate::particles::gpu::FxGpu,
 }
 
 /// The smaller target the world is drawn into while the scale is under 100%.
@@ -738,6 +740,12 @@ impl Renderer {
             last_frame: None,
             gpu_ms: None,
             stats_at: std::time::Instant::now(),
+            fx: crate::particles::gpu::FxGpu::new(
+                device,
+                format,
+                crate::particles::sheet_size(),
+                crate::particles::default_cap(),
+            ),
         }
     }
 
@@ -852,6 +860,11 @@ impl Renderer {
                 center,
             },
         );
+    }
+
+    /// The share of the frame's resolution the world is drawn at, in percent.
+    pub fn render_scale(&self) -> u32 {
+        self.scale
     }
 
     pub fn mesh_count(&self) -> usize {
@@ -972,6 +985,8 @@ impl Renderer {
             ],
         };
         queue.write_buffer(&self.globals, 0, bytemuck::bytes_of(&g));
+        self.fx
+            .set_camera(queue, vp, eye, dir, self.fog, g.fog_color);
         let ui = &ui[..ui.len().min(UI_MAX as usize)];
         // New glyphs and corners since the last frame go up first.
         crate::ui::with_atlas(|version, px| {
@@ -1122,6 +1137,8 @@ impl Renderer {
                     pass.set_index_buffer(m.ib.slice(..), wgpu::IndexFormat::Uint32);
                     pass.draw_indexed(m.opaque..end, 0, 0..1);
                 }
+                // Particles last: they test the terrain's depth and write none.
+                self.fx.draw(&mut pass);
             }
             // The controls and the menus, with or without terrain under them (at full
             // resolution: over the stretched world, below).

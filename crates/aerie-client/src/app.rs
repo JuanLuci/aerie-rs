@@ -63,6 +63,8 @@ pub struct Session {
     pub play: Play,
     /// Walking and acting (off: the free camera of the screenshots).
     pub playing: bool,
+    /// The particle effects in the world.
+    pub particles: crate::particles::Particles,
 }
 
 impl Session {
@@ -120,6 +122,10 @@ impl Session {
         let ui_pack = assets
             .as_ref()
             .and_then(|_| open_assets(cfg, &data_dir(cfg)));
+        // And the particle textures (a fourth).
+        let fx_pack = assets
+            .as_ref()
+            .and_then(|_| open_assets(cfg, &data_dir(cfg)));
         let mut play = Play::new(out, icons, ui_pack, feet);
         play.name = profile_name.clone();
         // `--at`: the body starts there, before the server says anything.
@@ -144,6 +150,7 @@ impl Session {
             last_chunk: Instant::now(),
             play,
             playing: cfg.shot.is_none() || !cfg.steps.is_empty(),
+            particles: crate::particles::Particles::new(fx_pack),
         })
     }
 
@@ -152,6 +159,7 @@ impl Session {
         while let Ok(e) = self.rx.try_recv() {
             match e {
                 Event::BlockTypes(b) => {
+                    self.particles.lib.update_blocks(&b);
                     self.blocks.update(&b);
                     self.atlas_changed |= self.blocks.build_atlas();
                     self.info = Arc::new(self.blocks.info.clone());
@@ -227,6 +235,7 @@ impl Session {
                         self.controls.pos = [p[0], p[1] + EYE_HEIGHT, p[2]];
                     }
                 }
+                Event::Fx(m) => self.particles.packet(m),
                 Event::Packet(id, p) => self.play.packet(id, &p),
                 Event::Joined => self.joined = true,
                 Event::Closed(why) => self.closed = Some(why),
@@ -328,7 +337,18 @@ impl Session {
     pub fn step(&mut self, dt: f32, size: (f32, f32)) {
         if self.playing {
             self.play.update(dt, &mut self.controls, &self.world, size);
+            // What the player did that shows: hits, steps, landings.
+            use crate::particles::event::{RUN, SPRINT};
+            for (block, ev, at) in self.play.fx.drain(..) {
+                // A set without a sprint effect may have one for running.
+                if !self.particles.block_event(block, ev, at) && ev == SPRINT {
+                    self.particles.block_event(block, RUN, at);
+                }
+            }
         }
+        let (world, play) = (&self.world, &self.play);
+        let solid = |x, y, z| play.is_solid(world, x, y, z);
+        self.particles.update(dt, self.controls.eye(), &solid);
     }
 
     /// What is drawn over the world: the HUD under the touch controls.
@@ -363,6 +383,9 @@ impl Session {
         for (k, m) in self.ready.drain(..) {
             r.set_mesh(&g.device, k, m.as_ref());
         }
+        // The particles as this frame's camera sees them.
+        self.particles.build(self.controls.eye());
+        r.fx.upload(&g.queue, &mut self.particles);
     }
 }
 
@@ -1222,6 +1245,9 @@ impl App {
         }
         let r = self.renderer.as_mut().unwrap();
         if let Some(s) = self.session.as_mut() {
+            // Fewer particles while the GPU is short of time (the world is
+            // drawn at a lower resolution then).
+            s.particles.set_quality(r.render_scale() as f32 / 100.0);
             s.upload(g, r);
         }
         if let Some(frame) = g.next_frame() {
@@ -1250,10 +1276,12 @@ impl App {
                 let fps = self.frames as f32 / self.fps_at.elapsed().as_secs_f32();
                 let p = s.controls.pos;
                 let text = format!(
-                    "{fps:.0} fps (worst frame {:.0} ms), {} sections drawn of {}, at {:.0} {:.0} {:.0}",
+                    "{fps:.0} fps (worst frame {:.0} ms), {} sections drawn of {}, {} particles ({} us), at {:.0} {:.0} {:.0}",
                     self.worst,
                     r.drawn,
                     r.mesh_count(),
+                    s.particles.live(),
+                    s.particles.cost_us.0 + s.particles.cost_us.1,
                     p[0],
                     p[1],
                     p[2]

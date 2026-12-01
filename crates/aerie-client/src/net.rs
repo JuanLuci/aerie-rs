@@ -40,6 +40,8 @@ pub enum Event {
     /// The server put the player somewhere (the spawn, a correction): where
     /// the feet are, and the look (yaw, pitch) when it set one.
     Teleport([f64; 3], Option<(f32, f32)>),
+    /// A particle registry or effect, decoded here (`particles`).
+    Fx(crate::particles::Incoming),
     /// A packet the game itself reads (`play`): its id and payload.
     Packet(u32, Vec<u8>),
     /// The server is done with the join: chunks follow.
@@ -392,6 +394,11 @@ async fn session(
                                 .map(|d| (d.yaw, d.pitch));
                             let _ = ev.send(Event::Teleport([p.x, p.y, p.z], look));
                         }
+                    }
+                }
+                id if crate::particles::Incoming::IDS.contains(&id) => {
+                    if let Some(m) = crate::particles::Incoming::decode(id, &f.payload) {
+                        let _ = ev.send(Event::Fx(m));
                     }
                 }
                 id if GAME_PACKETS.contains(&id) => {

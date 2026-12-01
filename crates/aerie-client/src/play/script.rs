@@ -115,6 +115,15 @@ impl<'a> Runner<'a> {
             target.unwrap_or_else(|| "none".into()),
             hotbar.join(", ")
         );
+        let fx = &self.s.particles;
+        log::info!(
+            "particles: {} live of {}, {} drawn, update {} us, build {} us",
+            fx.live(),
+            fx.max_live(),
+            fx.instances.len(),
+            fx.cost_us.0,
+            fx.cost_us.1
+        );
     }
 
     /// Runs one step.
@@ -149,6 +158,14 @@ impl<'a> Runner<'a> {
                 self.s.controls.key(k, false);
                 self.frame();
             }
+            "sprint" => {
+                self.s.controls.key(KeyCode::ControlLeft, true);
+                self.s.controls.key(KeyCode::KeyW, true);
+                self.frames_for(num(1)?);
+                self.s.controls.key(KeyCode::KeyW, false);
+                self.s.controls.key(KeyCode::ControlLeft, false);
+                self.frame();
+            }
             "jump" => {
                 self.s.controls.key(KeyCode::Space, true);
                 self.frame();
@@ -164,7 +181,8 @@ impl<'a> Runner<'a> {
                 self.s.controls.mouse_button(true, true);
                 self.frames_for(num(1)?);
                 self.s.controls.mouse_button(true, false);
-                self.frames_for(0.5);
+                // How long to watch after letting go (half a second unless given).
+                self.frames_for(num(2).unwrap_or(0.5));
             }
             "place" => {
                 self.s.controls.mouse_button(false, true);
@@ -214,6 +232,23 @@ impl<'a> Runner<'a> {
             "shot" => {
                 let f = words.get(1).context("shot: a file name")?;
                 self.shot(std::path::Path::new(f))?;
+            }
+            "fx" => {
+                // A particle effect a few blocks in front of the camera, as
+                // if the server had started it there.
+                let name = words.get(1).context("fx: an effect name")?;
+                let dist = num(2).unwrap_or(3.0);
+                let c = &self.s.controls;
+                let at = c.eye() + crate::gfx::look_dir(c.yaw, c.pitch) * dist;
+                let ok = self
+                    .s
+                    .particles
+                    .spawn(name, crate::particles::Place::at(at));
+                log::info!(
+                    "effect {name} at {at:?}: {}",
+                    if ok { "started" } else { "unknown" }
+                );
+                self.frame();
             }
             "log" => self.log(),
             other => bail!("no step named {other}"),
