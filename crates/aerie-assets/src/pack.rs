@@ -43,4 +43,20 @@ impl Pack {
         f.read_to_end(&mut v)?;
         Ok(v)
     }
+
+    /// Gives an entry's bytes to `f` a piece at a time, without holding the
+    /// whole file (some are megabytes).
+    pub fn read_chunks(&self, name: &str, mut f: impl FnMut(&[u8])) -> Result<()> {
+        let mut zip = self.zip.lock().unwrap();
+        let mut file = zip.by_name(name)?;
+        let mut buf = vec![0; 64 << 10];
+        loop {
+            match file.read(&mut buf) {
+                Ok(0) => return Ok(()),
+                Ok(n) => f(&buf[..n]),
+                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
+                Err(e) => return Err(e.into()),
+            }
+        }
+    }
 }
