@@ -11,6 +11,7 @@
 //!   shapes and the hit rectangles of that same pass. A dry [`Ui`] lays out
 //!   and records hits without touching the atlas (tests, no GPU).
 
+pub mod art;
 pub mod atlas;
 pub mod font;
 pub mod theme;
@@ -21,7 +22,7 @@ use std::sync::{Mutex, MutexGuard};
 use atlas::{Atlas, Slot, WHITE_UV};
 pub use font::Face;
 use font::GlyphCache;
-use theme::{Color, DARK, radius, rgba, size, space};
+use theme::{Color, DARK, Launcher, radius, rgba, space};
 
 use crate::gfx::UiVertex;
 
@@ -94,13 +95,10 @@ pub enum Look {
     /// The one main action.
     Primary,
     Secondary,
-    /// Not available yet (it still takes the tap, the screen decides).
-    Dim,
 }
 
 /// The colours of the screens, from the palette.
 pub struct Colors {
-    pub page: Color,
     pub plate: Color,
     pub plate_soft: Color,
     pub rule: Color,
@@ -116,7 +114,6 @@ pub struct Colors {
 pub fn colors() -> Colors {
     let p = &DARK;
     Colors {
-        page: rgba(p.page, 0.96),
         plate: rgba(p.plate, 1.0),
         plate_soft: rgba(p.plate_soft, 1.0),
         rule: rgba(p.rule, 1.0),
@@ -127,6 +124,23 @@ pub fn colors() -> Colors {
         on_accent: rgba(p.on_accent, 1.0),
         danger: rgba(p.danger, 1.0),
         warn: rgba(p.warn, 1.0),
+    }
+}
+
+/// The colours of the launcher's screens in `t` (light or dark), for the
+/// widgets that take theirs from [`Colors`] (fields, buttons, the popup).
+pub fn launcher_colors(t: &Launcher) -> Colors {
+    Colors {
+        plate: rgba(t.track, 1.0),
+        plate_soft: rgba(t.panel, 0.97),
+        rule: rgba(t.rule, 1.0),
+        ink: rgba(t.ink, 1.0),
+        ink_soft: rgba(t.ink2, 1.0),
+        muted: rgba(t.muted, 1.0),
+        accent: rgba(t.accent, 1.0),
+        on_accent: rgba(t.accent_ink, 1.0),
+        danger: rgba(t.danger, 1.0),
+        warn: rgba(t.warn, 1.0),
     }
 }
 
@@ -316,6 +330,102 @@ impl<H> Ui<H> {
         self.quad((x, y), (x + w, y + h), a, b, color);
     }
 
+    /// A point in dp as the vertex of a shape of one colour.
+    fn vert(&self, p: (f32, f32), color: Color) -> UiVertex {
+        UiVertex {
+            pos: [
+                p.0 * self.scale / self.size.0 * 2.0 - 1.0,
+                1.0 - p.1 * self.scale / self.size.1 * 2.0,
+            ],
+            uv: WHITE_UV,
+            color,
+        }
+    }
+
+    /// A triangle, its corners in dp, each with its own colour (the
+    /// colours blend across it).
+    pub fn tri_shaded(&mut self, p: [(f32, f32); 3], c: [Color; 3]) {
+        if self.dry || c.iter().all(|c| c[3] <= 0.0) {
+            return;
+        }
+        let v = [
+            self.vert(p[0], c[0]),
+            self.vert(p[1], c[1]),
+            self.vert(p[2], c[2]),
+        ];
+        self.verts.extend(v);
+    }
+
+    /// A triangle of one colour, corners in dp.
+    pub fn tri(&mut self, a: (f32, f32), b: (f32, f32), c: (f32, f32), color: Color) {
+        self.tri_shaded([a, b, c], [color; 3]);
+    }
+
+    /// A polygon (dp) as a fan around its centre: right for shapes every
+    /// edge of which the centre sees (convex ones, leaves, rocks).
+    pub fn poly(&mut self, pts: &[(f32, f32)], color: Color) {
+        if pts.len() < 3 {
+            return;
+        }
+        let n = pts.len() as f32;
+        let c = pts
+            .iter()
+            .fold((0.0, 0.0), |a, p| (a.0 + p.0 / n, a.1 + p.1 / n));
+        for i in 0..pts.len() {
+            self.tri(c, pts[i], pts[(i + 1) % pts.len()], color);
+        }
+    }
+
+    /// The area under a ridge line (dp, left to right) down to `bottom`.
+    pub fn ridge(&mut self, pts: &[(f32, f32)], bottom: f32, color: Color) {
+        for w in pts.windows(2) {
+            let (p, q) = (w[0], w[1]);
+            self.tri(p, q, (q.0, bottom), color);
+            self.tri(p, (q.0, bottom), (p.0, bottom), color);
+        }
+    }
+
+    /// A straight stroke `width` dp wide from `a` to `b` (dp).
+    pub fn line(&mut self, a: (f32, f32), b: (f32, f32), width: f32, color: Color) {
+        let (dx, dy) = (b.0 - a.0, b.1 - a.1);
+        let len = (dx * dx + dy * dy).sqrt();
+        if len <= 0.0 {
+            return;
+        }
+        let (nx, ny) = (-dy / len * width / 2.0, dx / len * width / 2.0);
+        let (p, q) = ((a.0 + nx, a.1 + ny), (b.0 + nx, b.1 + ny));
+        let (r, s) = ((b.0 - nx, b.1 - ny), (a.0 - nx, a.1 - ny));
+        self.tri(p, q, r, color);
+        self.tri(p, r, s, color);
+    }
+
+    /// A rectangle fading from `top` to `bottom` colour.
+    pub fn vgradient(&mut self, r: Rect, top: Color, bottom: Color) {
+        let (a, b) = ((r.x, r.y), (r.x + r.w, r.y));
+        let (c, d) = ((r.x + r.w, r.y + r.h), (r.x, r.y + r.h));
+        self.tri_shaded([a, b, c], [top, top, bottom]);
+        self.tri_shaded([a, c, d], [top, bottom, bottom]);
+    }
+
+    /// An elliptic glow: `color` at the centre fading to nothing at the
+    /// rim, radii in dp.
+    pub fn glow(&mut self, c: (f32, f32), rx: f32, ry: f32, color: Color) {
+        let rim = [color[0], color[1], color[2], 0.0];
+        const N: usize = 48;
+        let at = |i: usize| {
+            let a = i as f32 / N as f32 * std::f32::consts::TAU;
+            (c.0 + rx * a.cos(), c.1 + ry * a.sin())
+        };
+        for i in 0..N {
+            self.tri_shaded([c, at(i), at(i + 1)], [color, rim, rim]);
+        }
+    }
+
+    /// A filled circle, dp.
+    pub fn disc(&mut self, c: (f32, f32), r: f32, color: Color) {
+        self.rounded(Rect::new(c.0 - r, c.1 - r, 2.0 * r, 2.0 * r), r, color);
+    }
+
     /// A filled rectangle with rounded corners (`radius` dp).
     pub fn rounded(&mut self, r: Rect, radius: f32, color: Color) {
         let (x, y, w, h) = self.px_rect(r);
@@ -442,7 +552,6 @@ impl<H> Ui<H> {
         let (fill, edge, ink) = match look {
             Look::Primary => (self.c.accent, None, self.c.on_accent),
             Look::Secondary => (self.c.plate, Some(self.c.rule), self.c.ink),
-            Look::Dim => (self.c.plate_soft, Some(self.c.rule), self.c.muted),
         };
         self.rounded(r, radius::CONTROL, fill);
         if let Some(e) = edge {
@@ -454,31 +563,37 @@ impl<H> Ui<H> {
         self.hit(r, hit);
     }
 
-    /// A text field: what was typed or the hint, with the caret after the
-    /// first `cursor` characters when `caret` is true. The part around the
-    /// cursor stays in view.
-    pub fn field(&mut self, r: Rect, text: &str, hint: &str, cursor: usize, caret: bool) {
-        self.rounded(r, radius::CONTROL, self.c.plate_soft);
-        self.border(
-            r,
-            radius::CONTROL,
-            if caret { 2.0 } else { 1.0 },
-            if caret { self.c.accent } else { self.c.rule },
-        );
-        let pad = space::L;
-        let style = Style::new(Face::Regular, size::LABEL, self.c.ink);
-        let ty = r.y + (r.h - self.line_h(style)) / 2.0;
-        let room = (r.w - 2.0 * pad - 2.0) * self.scale;
+    /// Text being edited, without a plate: one line at `(x, y)` no wider
+    /// than `w` dp, the hint when it is empty, the caret after `cursor`
+    /// characters when `caret`. The part around the cursor stays in view.
+    #[allow(clippy::too_many_arguments)]
+    pub fn editable(
+        &mut self,
+        x: f32,
+        y: f32,
+        w: f32,
+        (style, text): (Style, &str),
+        (hint_style, hint): (Style, &str),
+        cursor: usize,
+        caret: bool,
+    ) {
+        let room = w * self.scale;
         let px = style.size * self.scale;
         let caret_h = self.line_h(style) - 4.0;
+        let caret_w = (style.size / 12.0).max(1.5);
         if text.is_empty() {
-            let hint_style = Style {
-                color: self.c.muted,
-                ..style
-            };
-            self.text(r.x + pad, ty, hint_style, hint);
+            // A hint too long keeps its start.
+            let mut end = 0;
+            for (i, c) in hint.char_indices() {
+                if font::width(hint_style.face, px, &hint[..i + c.len_utf8()]) > room {
+                    break;
+                }
+                end = i + c.len_utf8();
+            }
+            let shown = &hint[..end];
+            self.text(x, y, hint_style, shown);
             if caret {
-                self.fill(Rect::new(r.x + pad, ty + 2.0, 1.5, caret_h), self.c.ink);
+                self.fill(Rect::new(x, y + 2.0, caret_w, caret_h), style.color);
             }
             return;
         }
@@ -497,11 +612,13 @@ impl<H> Ui<H> {
             }
             tail_end = i + c.len_utf8();
         }
-        let x = r.x + pad;
-        let w = self.text(x, ty, style, head);
-        self.text(x + w, ty, style, &rest[..tail_end]);
+        let hw = self.text(x, y, style, head);
+        self.text(x + hw, y, style, &rest[..tail_end]);
         if caret {
-            self.fill(Rect::new(x + w + 1.0, ty + 2.0, 1.5, caret_h), self.c.ink);
+            self.fill(
+                Rect::new(x + hw + 1.0, y + 2.0, caret_w, caret_h),
+                style.color,
+            );
         }
     }
 
@@ -519,10 +636,9 @@ impl<H> Ui<H> {
         }
     }
 
-    /// The screen's backdrop.
-    pub fn backdrop(&mut self) {
-        let r = Rect::new(0.0, 0.0, self.size.0 / self.scale, self.size.1 / self.scale);
-        self.fill(r, self.c.page);
+    /// Replaces the colours this pass gives widgets.
+    pub fn set_colors(&mut self, c: Colors) {
+        self.c = c;
     }
 }
 
@@ -552,7 +668,7 @@ mod tests {
         ui.button(
             Rect::new(10.0, 10.0, 50.0, 48.0),
             "Over",
-            Look::Dim,
+            Look::Secondary,
             17.0,
             9,
         );
