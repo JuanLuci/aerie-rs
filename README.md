@@ -164,6 +164,18 @@ What is done, compared with the official server, and what is left. The
 | Phones | 🟦 Mostly done | A memory and start-up budget written down (#21) |
 | Client | 🟨 Early | Water, particles, the rest of the in-game screens |
 
+## For Hypixel Studios
+
+Aerie is made by fans who love the game. If anything here concerns you (a
+request to change or remove something, a question about how the project is
+made, or anything else), please
+**[✉️ email the Aerie team](mailto:juanluci2077+aerie@gmail.com)** and we will
+answer quickly and in good faith. We will act on any removal request
+promptly, without arguing.
+
+We would also be glad to talk about the project, what we learned building it,
+or working together.
+
 ## License
 
 The server and the shared crates use the [Apache License 2.0 with the
