@@ -12,6 +12,7 @@ pub mod capture;
 pub mod caves;
 pub mod climate;
 pub mod finish;
+pub mod fx;
 pub mod java;
 pub mod load;
 pub mod noise;
@@ -36,7 +37,10 @@ pub struct World {
     pub wg: std::sync::Arc<Generator>,
     pub seeded: std::sync::Arc<Seeded>,
     pub prefabs: std::sync::Arc<prefabs::Store>,
-    columns: HashMap<(i32, i32), Column>,
+    columns: fx::FxMap<(i32, i32), Column>,
+    /// Columns worked out by any fork, kept between chunks (neighbouring
+    /// chunks need many of the same ones).
+    kept: std::sync::Arc<KeptColumns>,
     /// The unique prefabs, once found (shared by the forks).
     uniques: std::sync::Arc<std::sync::OnceLock<Vec<uniques::Placed>>>,
 }
@@ -59,7 +63,8 @@ impl World {
             wg: std::sync::Arc::new(wg),
             seeded: std::sync::Arc::new(seeded),
             prefabs,
-            columns: HashMap::new(),
+            columns: Default::default(),
+            kept: std::sync::Arc::new(KeptColumns::new()),
             uniques: Default::default(),
         })
     }
@@ -71,7 +76,8 @@ impl World {
             wg: self.wg.clone(),
             seeded: self.seeded.clone(),
             prefabs: self.prefabs.clone(),
-            columns: HashMap::new(),
+            columns: Default::default(),
+            kept: self.kept.clone(),
             uniques: self.uniques.clone(),
         }
     }
@@ -86,6 +92,7 @@ impl World {
             wg: &self.wg,
             seeded: &self.seeded,
             columns: &mut self.columns,
+            kept: &self.kept,
         }
     }
 
@@ -413,7 +420,54 @@ pub struct Generated {
 pub struct Lookup<'a> {
     pub wg: &'a Generator,
     pub seeded: &'a Seeded,
-    columns: &'a mut HashMap<(i32, i32), Column>,
+    columns: &'a mut fx::FxMap<(i32, i32), Column>,
+    kept: &'a KeptColumns,
+}
+
+/// Columns kept for every fork, in shards (each with its own lock); a
+/// shard holding `KEPT_SHARD` new columns starts afresh, keeping the last
+/// lot as old ones (a column found among the old ones is new again).
+pub struct KeptColumns {
+    shards: Vec<std::sync::Mutex<[fx::FxMap<(i32, i32), Column>; 2]>>,
+}
+
+const KEPT_SHARDS: usize = 64;
+const KEPT_SHARD: usize = 2048;
+
+impl KeptColumns {
+    fn new() -> Self {
+        Self {
+            shards: (0..KEPT_SHARDS).map(|_| Default::default()).collect(),
+        }
+    }
+
+    fn shard(&self, x: i32, z: i32) -> &std::sync::Mutex<[fx::FxMap<(i32, i32), Column>; 2]> {
+        // Neighbouring 8x8 blocks of columns share a shard.
+        let h = ((x >> 3) as u32).wrapping_mul(0x9e37_79b1)
+            ^ ((z >> 3) as u32).wrapping_mul(0x85eb_ca6b);
+        &self.shards[(h >> 26) as usize % KEPT_SHARDS]
+    }
+
+    fn get(&self, x: i32, z: i32) -> Option<Column> {
+        let mut s = self.shard(x, z).lock().unwrap();
+        if let Some(c) = s[0].get(&(x, z)) {
+            return Some(*c);
+        }
+        let c = s[1].remove(&(x, z))?;
+        Self::put(&mut s, x, z, c);
+        Some(c)
+    }
+
+    fn insert(&self, x: i32, z: i32, c: Column) {
+        Self::put(&mut self.shard(x, z).lock().unwrap(), x, z, c);
+    }
+
+    fn put(s: &mut [fx::FxMap<(i32, i32), Column>; 2], x: i32, z: i32, c: Column) {
+        if s[0].len() >= KEPT_SHARD {
+            s[1] = std::mem::take(&mut s[0]);
+        }
+        s[0].insert((x, z), c);
+    }
 }
 
 impl Lookup<'_> {
@@ -422,7 +476,14 @@ impl Lookup<'_> {
         if let Some(c) = self.columns.get(&(x, z)) {
             return Ok(*c);
         }
-        let c = self.wg.column(self.seeded, x, z)?;
+        let c = match self.kept.get(x, z) {
+            Some(c) => c,
+            None => {
+                let c = self.wg.column(self.seeded, x, z)?;
+                self.kept.insert(x, z, c);
+                c
+            }
+        };
         self.columns.insert((x, z), c);
         Ok(c)
     }
@@ -700,6 +761,60 @@ pub fn cli(args: &[String]) -> Result<()> {
                 }
                 w.forget();
             }
+        }
+        Some("bench") => {
+            // bench CAPTURE CX,CZ...: makes the chunks one after another
+            // without writing them; prints the time and a hash of all they
+            // hold (blocks, fluids and environments by name, rotations,
+            // fillers, levels, tints), to compare two builds.
+            let dir = rest
+                .get(1)
+                .ok_or_else(|| anyhow::anyhow!("bench CAPTURE CX,CZ..."))?;
+            let cap = capture::Captured::read(Path::new(dir))?;
+            let info = capture::CapturedInfo::new(&cap);
+            let chunks: Vec<(i32, i32)> = rest[2..]
+                .iter()
+                .map(|a| {
+                    let (x, z) = a.split_once(',').unwrap_or(("0", "0"));
+                    (x.parse().unwrap_or(0), z.parse().unwrap_or(0))
+                })
+                .collect();
+            let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+            let mut eat = |b: &[u8]| {
+                for &x in b {
+                    h = (h ^ x as u64).wrapping_mul(0x0100_0000_01b3);
+                }
+            };
+            let mut names: HashMap<(u8, u16), String> = HashMap::new();
+            let mut gen_time = std::time::Duration::ZERO;
+            for &(cx, cz) in &chunks {
+                let t = std::time::Instant::now();
+                let g = w.generate(cx, cz, &info)?;
+                w.forget();
+                gen_time += t.elapsed();
+                for (i, c) in g.cells.iter().enumerate() {
+                    for (kind, id) in [(0u8, c.block), (1, c.fluid), (2, g.env[i])] {
+                        let n = names.entry((kind, id)).or_insert_with(|| match kind {
+                            0 => blocks::block_name(id),
+                            1 => blocks::fluid_name(id),
+                            _ => blocks::env_name(id),
+                        });
+                        eat(n.as_bytes());
+                        eat(&[0]);
+                    }
+                    eat(&[c.rotation, c.level]);
+                    eat(&c.filler.to_le_bytes());
+                }
+                for t in &g.tints {
+                    eat(&t.to_le_bytes());
+                }
+            }
+            println!(
+                "{} chunks in {:.3} s ({:.1} ms each), hash {h:016x}",
+                chunks.len(),
+                gen_time.as_secs_f64(),
+                gen_time.as_secs_f64() * 1000.0 / chunks.len().max(1) as f64
+            );
         }
         Some("spawners") => {
             // spawners CAPTURE CX0 CZ0 CX1 CZ1: the block-spawner cells the
