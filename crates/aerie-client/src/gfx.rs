@@ -1041,7 +1041,7 @@ impl Renderer {
         let dir = look_dir(yaw, pitch);
         let view = Mat4::look_to_rh(eye, dir, Vec3::Y);
         let aspect = size.0 as f32 / size.1 as f32;
-        let proj = Mat4::perspective_rh(70f32.to_radians(), aspect, 0.1, 2000.0);
+        let proj = Mat4::perspective_rh(crate::play::fov_y().to_radians(), aspect, 0.1, 2000.0);
         let vp = proj * view;
         // Inside a fluid the fog is its colour and close.
         let (fog, sky) = match self.underwater {

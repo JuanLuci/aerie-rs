@@ -509,6 +509,9 @@ impl Session {
     /// What is drawn over the world: the HUD under the touch controls.
     pub fn ui(&mut self, size: (f32, f32)) -> Vec<crate::gfx::UiVertex> {
         self.view_px = size;
+        if crate::play::hud_hidden() {
+            return Vec::new();
+        }
         let mut ui = if self.playing {
             self.play.hud(size, &self.controls)
         } else {
@@ -524,7 +527,7 @@ impl Session {
 
     /// The outline of the block aimed at, as strips in the world.
     fn outline_strips(&self) -> Vec<crate::mesh::Vertex> {
-        if !self.playing || self.play.wants_pointer() {
+        if !self.playing || self.play.wants_pointer() || crate::play::hud_hidden() {
             return Vec::new();
         }
         let Some(t) = self.play.target else {
@@ -542,7 +545,7 @@ impl Session {
             self.controls.eye(),
             (h / 400.0).max(1.8),
             h,
-            crate::play::FOV_Y.to_radians(),
+            crate::play::fov_y().to_radians(),
         )
     }
 

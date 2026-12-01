@@ -348,7 +348,7 @@ impl Particles {
         let now = self.clock;
         self.own_hits.retain(|(_, t)| now - t < 1.0);
         self.own_hits.push((at, now));
-        self.block_effect(block, event::HIT, at, 0.55, 0.3)
+        self.block_effect(block, event::HIT, at, 0.5, 0.15)
     }
 
     fn block_effect(&mut self, block: u16, event: usize, at: Vec3, size: f32, amount: f32) -> bool {

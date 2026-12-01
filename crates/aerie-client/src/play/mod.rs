@@ -14,6 +14,8 @@ pub mod items;
 pub mod outline;
 pub mod predict;
 pub mod ray;
+#[cfg(test)]
+mod rules;
 pub mod script;
 pub mod shapes;
 pub mod stats;
@@ -39,8 +41,36 @@ pub const EYE_HEIGHT: f64 = 1.6;
 /// How far blocks can be reached: in adventure, in creative.
 const REACH: f64 = 5.0;
 const REACH_CREATIVE: f64 = 10.0;
-/// The camera's vertical field of view (as `gfx` draws).
+/// The camera's vertical field of view by default, in degrees.
 pub const FOV_Y: f32 = 70.0;
+
+static FOV: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+static NO_HUD: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// The camera's vertical field of view in degrees (`--fov`).
+pub fn fov_y() -> f32 {
+    match FOV.load(std::sync::atomic::Ordering::Relaxed) {
+        0 => FOV_Y,
+        b => f32::from_bits(b),
+    }
+}
+
+pub fn set_fov_y(degrees: f32) {
+    FOV.store(
+        degrees.clamp(20.0, 150.0).to_bits(),
+        std::sync::atomic::Ordering::Relaxed,
+    );
+}
+
+/// Whether nothing is drawn over the world (`--no-hud`, for comparing
+/// pictures of it).
+pub fn hud_hidden() -> bool {
+    NO_HUD.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+pub fn hide_hud(hidden: bool) {
+    NO_HUD.store(hidden, std::sync::atomic::Ordering::Relaxed);
+}
 /// Clicks of the place button closer than this make one placement.
 const PLACE_REPEAT: f32 = 0.2;
 
@@ -345,7 +375,14 @@ impl Play {
                             aimable: solid || b.draw_type != proto::DrawType::EMPTY,
                         };
                         self.kinds.insert(*i as u16, kind);
-                        self.shapes.set_block_hitbox(*i as u16, b.hitbox);
+                        // Aiming (and so the outline) uses the interaction
+                        // hitbox where the type names one.
+                        let aim = if b.interaction_hitbox >= 0 {
+                            b.interaction_hitbox
+                        } else {
+                            b.hitbox
+                        };
+                        self.shapes.set_block_hitbox(*i as u16, aim);
                         self.cracks
                             .set_block_decal(*i as u16, b.block_breaking_decal_id.as_deref());
                         let uses = b
@@ -636,31 +673,6 @@ impl Play {
         }
         self.select(&i);
         self.sync_pocket();
-        let key = if c.touch_seen { "Use" } else { "F" };
-        self.hint = self.use_hint(world, key);
-        // The shape of the block aimed at, for its outline.
-        self.target_boxes = match self.target {
-            Some(t) => {
-                let [x, y, z] = t.cell;
-                let id = world.block(x, y, z).unwrap_or(0);
-                let rot = world.rotation(x, y, z);
-                self.shapes
-                    .boxes(id, rot)
-                    .into_iter()
-                    .map(|b| {
-                        [
-                            b[0] + x as f32,
-                            b[1] + y as f32,
-                            b[2] + z as f32,
-                            b[3] + x as f32,
-                            b[4] + y as f32,
-                            b[5] + z as f32,
-                        ]
-                    })
-                    .collect()
-            }
-            None => Vec::new(),
-        };
         if self.placed {
             let wish = if self.wants_pointer() {
                 Wish {
@@ -696,6 +708,31 @@ impl Play {
         // crosshair.
         let at = if i.breaking { i.break_at } else { i.place_at };
         self.target = self.aim(world, c, at, size);
+        let key = if c.touch_seen { "Use" } else { "F" };
+        self.hint = self.use_hint(world, key);
+        // The shape of the block aimed at, for its outline.
+        self.target_boxes = match self.target {
+            Some(t) => {
+                let [x, y, z] = t.cell;
+                let id = world.block(x, y, z).unwrap_or(0);
+                let rot = world.rotation(x, y, z);
+                self.shapes
+                    .boxes(id, rot)
+                    .into_iter()
+                    .map(|b| {
+                        [
+                            b[0] + x as f32,
+                            b[1] + y as f32,
+                            b[2] + z as f32,
+                            b[3] + x as f32,
+                            b[4] + y as f32,
+                            b[5] + z as f32,
+                        ]
+                    })
+                    .collect()
+            }
+            None => Vec::new(),
+        };
         self.since_place += dt;
         self.act(dt, &i, world);
         if self.placed {
@@ -990,7 +1027,7 @@ pub fn screen_ray(yaw: f32, pitch: f32, p: [f32; 2], size: (f32, f32)) -> Vec3 {
     let f = look_dir(yaw, pitch);
     let r = f.cross(Vec3::Y).normalize_or(Vec3::X);
     let u = r.cross(f);
-    let t = (FOV_Y.to_radians() / 2.0).tan();
+    let t = (fov_y().to_radians() / 2.0).tan();
     let aspect = size.0 / size.1.max(1.0);
     let x = (p[0] * 2.0 - 1.0) * t * aspect;
     let y = (1.0 - p[1] * 2.0) * t;

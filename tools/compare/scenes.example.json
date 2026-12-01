@@ -1,0 +1,28 @@
+{
+  "defaults": {
+    "fov": 70,
+    "fov_axis": "vertical",
+    "time": 12,
+    "view": 32,
+    "settle": 4,
+    "min_score": 0.6
+  },
+  "scenes": [
+    {
+      "name": "meadow_noon",
+      "seed": 44574,
+      "pos": [947.5, 131, 238.5],
+      "yaw": 130,
+      "pitch": -20,
+      "time": 12
+    },
+    {
+      "name": "meadow_evening",
+      "seed": 44574,
+      "pos": [947.5, 131, 238.5],
+      "yaw": 130,
+      "pitch": -20,
+      "time": 19
+    }
+  ]
+}

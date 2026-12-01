@@ -43,6 +43,7 @@ pub struct Config {
 
 pub const USAGE: &str = "aerie-client [--server HOST:PORT] [--assets Assets.zip] [--data DIR] [--name NAME] [--view BLOCKS]
              [--at X Y Z YAW PITCH] [--fps N] [--uuid UUID] [--phone [WxH]] [--screenshot FILE [--size W H] [--do STEPS]]
+             [--fov DEGREES] [--no-hud]
 
   --server      join this server at once; without it the menus ask for sign-in, download and server
   --data        the folder for the account, Assets.zip and the last server (a private folder by default)
@@ -53,6 +54,8 @@ pub const USAGE: &str = "aerie-client [--server HOST:PORT] [--assets Assets.zip]
                 or the touch controls (touch, touch-held, touch-dpad, touch-popup, touch-settings; --dp N: density)
   --fps         the frame rate to ask of the system (a display hint and the performance hint's target); 0 or none: no preference
   --at          where the camera starts (yaw and pitch in radians; yaw 0 looks toward -Z)
+  --fov         the camera's vertical field of view in degrees (70 by default)
+  --no-hud      draw nothing over the world (no HUD, crosshair or touch controls): for comparing pictures
   --phone       a phone-sized window (WxH in dp, default 915x412; 412x915 for portrait) with the touch
                 controls, the mouse as fingers: left button a finger, right button puts down a finger that
                 stays (right-click again lifts it), Esc or the middle button lifts them all
@@ -118,6 +121,8 @@ impl Config {
                     c.phone = Some(size.unwrap_or((915.0, 412.0)));
                 }
                 "--dp" => c.dp = Some(num(&mut it, "--dp")? as f32),
+                "--fov" => crate::play::set_fov_y(num(&mut it, "--fov")? as f32),
+                "--no-hud" => crate::play::hide_hud(true),
                 "--at" => {
                     let mut v = [0.0; 5];
                     for x in &mut v {
