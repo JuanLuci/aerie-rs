@@ -143,10 +143,11 @@ says nothing. Not looking at a block:
   next tick (bounded work for worlds hosted on phones). Generated
   sections read for fluids are kept decoded, at most 192.
 - A column counts as loaded while some player has it.
-- Changed fluids are kept in `fluids.txt` next to `blocks.txt`
-  (`x y z fluid level`, `Empty 0` for an emptied cell, and `mark x y z`
-  for the fluid cells still marked), written whole when they changed, with
-  the generated fluids as the base.
+- Changed fluids are kept with their column in the chunk store (spec
+  49): the cells changed from the generated fluids, and the cells still
+  marked. A world saved before it had them in `fluids.txt` (`x y z fluid
+  level`, `Empty 0` for an emptied cell, `mark x y z`), moved into the
+  store at the first start.
 - The settled columns are kept in the world's terrain files with the
   cells left marked.
 - `tools/diff/fluids.py` lists the fluid changes of a probe capture

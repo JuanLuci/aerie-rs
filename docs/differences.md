@@ -85,7 +85,9 @@ unloads after arriving are the same on both servers.
   official server skips a player's terrain tick while the client's chunk
   stream cannot take more; Aerie's write waits instead.
 - **missing — hot radius.** The official server ticks only sections within
-  8 of a player; Aerie has no section ticking to limit (no packets change).
+  8 of a player; Aerie freezes the creatures beyond it as the official
+  server does (spec 47) but has no other section ticking to limit (no
+  packets change).
 - **uncompared — LAN and remote rates** (1280 and 360 sections a second):
   the probe only connects over loopback. A radius beyond the server's limit
   was checked on Aerie only (`--max-view-radius 3`): the official test
@@ -136,10 +138,19 @@ unloads after arriving are the same on both servers.
   `ResetBlockSensors`, `PlaySound`, `Notify`, `Beacon` (to a group),
   `MatchLook` body and `Observe` head motions. They never match or run;
   the combat states do not need them.
-- **missing — world-spawned creatures are not saved with their chunk**
-  (spec 42). Aerie removes one once its chunk is outside every player's
-  view radius and places new ones when a player comes back; the official
-  server saves them with the chunk and brings the same ones back.
+- **value — what an unloaded creature comes back with** (spec 47). The
+  official server writes a section's creatures only when the section was
+  marked for saving (a creature entering, leaving, added or removed), so a
+  creature read back has the health and position of that moment: a cow hit
+  from 103 to 83 came back with 103 after its column was unloaded, and
+  wandering skeletons came back a few blocks off. Aerie writes the latest
+  state (83). A creature only frozen comes back as it was on both.
+- **value — a server stopped without warning** brings back, on Aerie, the
+  creatures of a loaded column as they were when it was last unloaded (or
+  none if it never was); the official server saves sections soon after
+  they change.
+- **missing — `/npc spawn --flock`**, and the time a creature was made and
+  its behaviour's saved parameters, which the official save keeps.
 - **timing — the first world-spawned creatures after a teleport come up
   to 10 seconds later** than on the official server (probe in creative,
   seed 1796049298795, three fresh places): Aerie's hot chunks only take
@@ -147,9 +158,6 @@ unloads after arriving are the same on both servers.
   hot chunks, every environment's segments and expected count (113.14 in
   all) are the same, the counted creatures 109 against 113 after 3
   minutes, and the creatures the probe sees settle at 64 against 65.
-- **value — world-spawned creatures between the hot radius (8 chunks) and
-  the view radius keep thinking**; the official server freezes them with
-  their chunk.
 - **value — the spawn light test** reads only the sky (full above the
   column's highest opaque block) and no block light. No rule that can
   place anything in the build tests light (the night "Void" rules weigh 0

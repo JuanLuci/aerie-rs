@@ -377,8 +377,39 @@ impl Book {
         Some((f.min, f.max))
     }
 
-    /// The role's model at a scale, with its random attachments picked by
-    /// `pick` (given the weights of a set, the index chosen).
+    /// Which entry of each random attachment set a model of the role
+    /// shows, in the order `model` picks them: given back to `model`, they
+    /// make the same model again (a creature loaded with its chunk).
+    pub fn picks(&self, role: &Role, m: &proto::Model) -> Vec<usize> {
+        let Some(f) = self.facts.get(&role.model.to_lowercase()) else {
+            return Vec::new();
+        };
+        let shown = m.attachments.as_deref().unwrap_or(&[]);
+        let mut sets: Vec<&(String, Vec<Choice>)> = f.sets.iter().collect();
+        sets.sort_by(|a, b| a.0.cmp(&b.0));
+        sets.into_iter()
+            .filter(|(_, list)| !list.is_empty())
+            .map(|(_, list)| {
+                list.iter()
+                    .position(|c| {
+                        c.model.is_some()
+                            && c.texture.is_some()
+                            && shown.iter().any(|a| {
+                                a.model == c.model
+                                    && a.texture == c.texture
+                                    && a.gradient_set == c.gradient_set
+                                    && a.gradient_id == c.gradient_id
+                            })
+                    })
+                    .or_else(|| {
+                        list.iter()
+                            .position(|c| c.model.is_none() || c.texture.is_none())
+                    })
+                    .unwrap_or(0)
+            })
+            .collect()
+    }
+
     /// A model's mass and drag coefficient at a scale.
     pub fn physics(&self, model: &str, scale: f32) -> (f64, f64) {
         let s = scale as f64;
@@ -387,6 +418,8 @@ impl Book {
             .map_or((68.0 * s, 0.5 * s), |f| (f.mass * s, f.drag * s))
     }
 
+    /// The role's model at a scale, with its random attachments picked by
+    /// `pick` (given the weights of a set, the index chosen).
     pub fn model(
         &self,
         role: &Role,
@@ -617,6 +650,12 @@ pub struct Spawn {
     pub facing_rotation: bool,
     pub random_rotation: bool,
     pub non_random: bool,
+    /// How many (`--count`, 1 by default), and how far apart on x and z
+    /// when more than one (`--radius`, 8 by default).
+    pub count: i32,
+    pub radius: f64,
+    /// Several are put on the ground rather than dropped (`--spawnOnGround`).
+    pub on_ground: bool,
 }
 
 fn vec3<T: std::str::FromStr + Copy + Default>(s: &str) -> Option<[T; 3]> {
@@ -637,7 +676,11 @@ fn vec3<T: std::str::FromStr + Copy + Default>(s: &str) -> Option<[T; 3]> {
 impl Spawn {
     /// Reads the words after `spawn`; the error is the reply to give.
     pub fn parse(words: &[&str]) -> Result<Spawn, String> {
-        let mut s = Spawn::default();
+        let mut s = Spawn {
+            count: 1,
+            radius: 8.0,
+            ..Default::default()
+        };
         let mut it = words.iter();
         let next_value = |it: &mut std::slice::Iter<&str>, inline: Option<&str>| {
             inline
@@ -661,6 +704,17 @@ impl Spawn {
                 "facingrotation" => s.facing_rotation = true,
                 "randomrotation" => s.random_rotation = true,
                 "bypassscalelimits" => s.bypass_scale_limits = true,
+                "spawnonground" => s.on_ground = true,
+                "count" => {
+                    s.count = next_value(&mut it, inline)
+                        .and_then(|v| v.parse().ok())
+                        .ok_or("Invalid count: must be a whole number")?
+                }
+                "radius" => {
+                    s.radius = next_value(&mut it, inline)
+                        .and_then(|v| v.parse().ok())
+                        .ok_or("Invalid radius: must be a number")?
+                }
                 "scale" => s.scale = next_value(&mut it, inline).and_then(|v| v.parse().ok()),
                 "position" => {
                     s.position =
@@ -908,6 +962,9 @@ mod tests {
         assert!(s.frozen);
         assert_eq!(s.scale, Some(1.5));
         assert_eq!(s.position, Some([1.0, 2.5, -3.0]));
+        assert_eq!((s.count, s.radius, s.on_ground), (1, 8.0, false));
+        let s = Spawn::parse(&["Pig", "--count=3", "--radius", "2.5", "--spawnOnGround"]).unwrap();
+        assert_eq!((s.count, s.radius, s.on_ground), (3, 2.5, true));
         let bad = Spawn::parse(&["Pig", "--position=1,2"]);
         assert!(bad.unwrap_err().starts_with("Invalid Vector3d"));
     }

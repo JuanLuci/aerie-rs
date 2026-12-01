@@ -22,12 +22,12 @@ server is stopped, so a restart alone adds nothing.
 
 ## In Aerie
 
-The world is kept in memory, so blocks never unload: there is nothing to
-catch up yet. Bench state is written to `block-state.txt` next to the
-changed blocks, whole, every 150 ticks when it changed (`@ x y z kind`,
-the state's lines, an empty line), and read at start; a bench gets its
-saved state back at its first tick, when its block is still a processing
-bench.
+Bench state is kept with its column in the chunk store (spec 49), as
+text (`@ x y z kind`, the state's lines, an empty line), written at the
+periodic save (every 150 ticks) when it changed and when the column leaves
+memory. It comes back when the column does; a bench gets its saved state
+back at its next tick, when its block is still a processing bench. A
+column out of memory does not tick, so its benches do not catch up.
 
 ## Not done yet
 

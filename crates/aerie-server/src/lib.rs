@@ -10,6 +10,7 @@ mod cache;
 mod chains;
 mod changes;
 mod chunk;
+mod chunkstore;
 mod collision;
 mod commands;
 mod common;
