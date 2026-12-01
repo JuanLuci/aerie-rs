@@ -42,6 +42,8 @@ pub struct Intent {
     pub scroll: i32,
     pub inventory: bool,
     pub fly: bool,
+    /// Use the block aimed at (F, or the touch prompt), since the last frame.
+    pub use_block: bool,
 }
 /// The touch settings, in the app's folder.
 pub const TOUCH_FILE: &str = "touch.json";
@@ -141,6 +143,11 @@ impl Controls {
         Vec3::new(self.pos[0] as f32, self.pos[1] as f32, self.pos[2] as f32)
     }
 
+    /// The touch prompt asked to use the block aimed at.
+    pub fn use_block(&mut self) {
+        self.intent.use_block = true;
+    }
+
     /// Lets go of every held key (a screen took the keyboard).
     pub fn release_keys(&mut self) {
         self.held.clear();
@@ -171,7 +178,9 @@ impl Controls {
         }
         match code {
             KeyCode::KeyE | KeyCode::Tab => self.intent.inventory = true,
-            KeyCode::KeyF => self.intent.fly = true,
+            // F uses what is aimed at (doors, benches, chests), as in the
+            // game; flying is a double jump.
+            KeyCode::KeyF => self.intent.use_block = true,
             KeyCode::Space => {
                 let now = std::time::Instant::now();
                 if self.last_jump.is_some_and(|t| now - t < DOUBLE_JUMP) {
@@ -225,6 +234,7 @@ impl Controls {
         self.intent.scroll = 0;
         self.intent.inventory = false;
         self.intent.fly = false;
+        self.intent.use_block = false;
         i
     }
 

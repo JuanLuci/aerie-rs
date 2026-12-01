@@ -36,6 +36,8 @@ pub enum Hit {
     Recipe(i32),
     /// The craft button.
     Craft,
+    /// The interaction prompt (touch): use the block aimed at.
+    Use,
 }
 
 fn white(a: f32) -> Color {
@@ -53,6 +55,9 @@ pub fn draw(p: &mut Play, size: (f32, f32), c: &Controls) -> Vec<UiVertex> {
             outline(&mut ui, size, c, t.cell);
         }
         crosshair(&mut ui);
+        if let Some(h) = p.hint.clone() {
+            prompt(&mut ui, &h, c.touch_seen);
+        }
     }
     let fsize = size;
     if !p.inventory_open {
@@ -650,7 +655,7 @@ fn chat(ui: &mut Ui<Hit>, p: &Play, open: bool) {
     let safe = ui.safe();
     let w = (safe.w * 0.42).clamp(220.0, 420.0);
     // Above the hotbar and its bar; above the typing box while it is open.
-    let mut bottom = safe.y + safe.h - SLOT - 26.0;
+    let mut bottom = chat_floor(ui);
     if open {
         bottom -= chat_box_h(ui) + 8.0;
     }
@@ -693,8 +698,63 @@ fn chat(ui: &mut Ui<Hit>, p: &Play, open: bool) {
     }
 }
 
+/// Where the chat's bottom is: above the hotbar, or above the phone's
+/// keyboard while it is up.
+fn chat_floor(ui: &Ui<Hit>) -> f32 {
+    let safe = ui.safe();
+    let normal = safe.y + safe.h - SLOT - 26.0;
+    let keyboard = crate::platform::ime_height() / ui.scale();
+    if keyboard > 0.0 {
+        let (_, h) = ui.size_dp();
+        normal.min(h - keyboard - 8.0)
+    } else {
+        normal
+    }
+}
+
 fn chat_box_h(ui: &Ui<Hit>) -> f32 {
     ui.line_h(Style::new(Face::Regular, 13.0, white(1.0))) + 10.0
+}
+
+/// The game's interaction hint under the crosshair, its key in a chip
+/// (`Press [F] to open Workbench`). On a touch screen it is a button.
+fn prompt(ui: &mut Ui<Hit>, hint: &str, touch: bool) {
+    let (w, h) = ui.size_dp();
+    let st = Style::new(Face::SemiBold, 13.0, white(0.95));
+    let kst = Style::new(Face::SemiBold, 11.0, white(1.0));
+    // The text before, the key, the text after.
+    let (before, key, after) = match (hint.find('['), hint.find(']')) {
+        (Some(a), Some(b)) if a < b => (&hint[..a], &hint[a + 1..b], &hint[b + 1..]),
+        _ => (hint, "", ""),
+    };
+    let kw = if key.is_empty() {
+        0.0
+    } else {
+        ui.measure(kst, key) + 10.0
+    };
+    let total = ui.measure(st, before) + kw + ui.measure(st, after);
+    let x0 = (w - total) / 2.0;
+    let y = h / 2.0 + 36.0;
+    let lh = ui.line_h(st);
+    let pad = if touch { 10.0 } else { 6.0 };
+    let back = Rect::new(x0 - pad, y - pad / 2.0, total + 2.0 * pad, lh + pad);
+    ui.rounded(back, 4.0, black(if touch { 0.55 } else { 0.35 }));
+    if touch {
+        ui.border(back, 4.0, 1.0, tone::edge());
+        ui.hit(back, Hit::Use);
+    }
+    let mut x = x0;
+    let shadow = Style::new(Face::SemiBold, 13.0, black(0.7));
+    for (i, part) in [before, after].iter().enumerate() {
+        if i == 1 && !key.is_empty() {
+            let chip = Rect::new(x, y + (lh - 16.0) / 2.0, kw, 16.0);
+            ui.rounded(chip, 3.0, tone::key());
+            ui.text_centered(chip.x + kw / 2.0, chip.y + 1.0, kst, key);
+            x += kw;
+        }
+        ui.text(x + 1.0, y + 1.0, shadow, part);
+        x += ui.text(x, y, st, part);
+    }
 }
 
 /// The line being typed, in a box under the chat's lines, with a caret.
@@ -703,7 +763,7 @@ fn chat_input(ui: &mut Ui<Hit>, line: &str) {
     let w = (safe.w * 0.42).clamp(220.0, 420.0);
     let st = Style::new(Face::Regular, 13.0, white(1.0));
     let h = chat_box_h(ui);
-    let y = safe.y + safe.h - SLOT - 26.0 - h;
+    let y = chat_floor(ui) - h;
     let r = Rect::new(safe.x + 4.0, y, w, h);
     ui.rounded(r, 3.0, black(0.6));
     ui.border(r, 3.0, 1.0, tone::edge());
@@ -859,6 +919,10 @@ impl Play {
             }
             return true;
         }
+        if hit == Some(Hit::Use) {
+            self.use_tapped = true;
+            return true;
+        }
         if hit == Some(Hit::Chat) {
             self.open_chat("");
             return true;
@@ -891,7 +955,9 @@ impl Play {
                     self.crafting.pocket().get(i as usize).map(|r| r.id.clone());
             }
             Some(Hit::Craft) => self.craft(),
-            Some(Hit::Panel | Hit::Page(_) | Hit::Chat | Hit::PauseButton | Hit::Pause(_)) => {}
+            Some(
+                Hit::Panel | Hit::Page(_) | Hit::Chat | Hit::PauseButton | Hit::Pause(_) | Hit::Use,
+            ) => {}
         }
         true
     }

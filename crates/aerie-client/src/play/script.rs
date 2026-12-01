@@ -191,6 +191,10 @@ impl<'a> Runner<'a> {
                 self.s.play.choose_slot(n);
                 self.frame();
             }
+            "use" => {
+                self.s.controls.use_block();
+                self.frames_for(1.0);
+            }
             "inventory" => {
                 self.s.controls.key(KeyCode::KeyE, true);
                 self.frame();

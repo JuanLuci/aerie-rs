@@ -30,6 +30,8 @@ pub struct Wish {
     pub yaw: f64,
     pub sprint: bool,
     pub jump: bool,
+    /// Jump by itself onto a one-block step walked into.
+    pub auto_jump: bool,
 }
 
 #[derive(Clone, Debug)]
@@ -103,7 +105,9 @@ impl Body {
         let longest = total.iter().fold(0.0f64, |m, v| m.max(v.abs()));
         let n = (longest / 0.4).ceil().max(1.0) as usize;
         let was_falling = self.vel[1] <= 0.0;
+        let was_on_ground = self.on_ground;
         self.on_ground = false;
+        let mut walled = false;
         for _ in 0..n {
             for axis in [1, 0, 2] {
                 let d = total[axis] / n as f64;
@@ -111,9 +115,23 @@ impl Body {
                     if axis == 1 && d < 0.0 {
                         self.on_ground = true;
                     }
+                    if axis != 1 {
+                        walled = true;
+                    }
                     self.vel[axis] = 0.0;
                 }
             }
+        }
+        // Walked into a step one block high with room above it: jump onto it.
+        if wish.auto_jump
+            && walled
+            && was_on_ground
+            && !self.flying
+            && (h[0] != 0.0 || h[1] != 0.0)
+            && self.step_ahead(h, solid)
+        {
+            self.vel[1] = JUMP;
+            self.jumping = true;
         }
         if !self.on_ground && was_falling && !self.flying {
             // Standing still on a floor: no move down, but still on it.
@@ -164,6 +182,22 @@ impl Body {
             self.feet[axis] = target;
         }
         false
+    }
+
+    /// Whether the way along `dir` (level, at most length 1) is blocked at
+    /// the feet but open one block higher: a step to jump onto.
+    fn step_ahead(&self, dir: [f64; 2], solid: &dyn Fn(i32, i32, i32) -> bool) -> bool {
+        let reach = 0.35;
+        let ahead = [
+            self.feet[0] + dir[0] * reach,
+            self.feet[1] + SKIN * 4.0,
+            self.feet[2] + dir[1] * reach,
+        ];
+        let mut up = ahead;
+        up[1] = self.feet[1] + 1.0 + SKIN * 4.0;
+        let mut above = self.feet;
+        above[1] = up[1];
+        overlaps(ahead, solid) && !overlaps(up, solid) && !overlaps(above, solid)
     }
 
     /// Whether the body stands inside a solid block (a teleport put it there
@@ -249,6 +283,36 @@ mod tests {
         }
         assert!(top > 12.0 && top < 13.0, "{top}");
         assert!(b.on_ground);
+    }
+
+    #[test]
+    fn walking_into_a_step_jumps_onto_it_but_not_onto_a_wall() {
+        // A floor at y 0, a step at x 2 (y 1); a wall two high at z 2.
+        let step = |x: i32, y: i32, _: i32| y <= 0 || (x == 2 && y == 1);
+        let mut b = Body::new([0.5, 1.0, 0.5]);
+        b.on_ground = true;
+        let wish = Wish {
+            right: 1.0,
+            auto_jump: true,
+            ..Wish::default()
+        };
+        // Up onto the step and past it (it is one block long).
+        let mut top: f64 = 0.0;
+        for _ in 0..90 {
+            b.step(1.0 / 60.0, wish, &step, &all);
+            top = top.max(b.feet[1]);
+        }
+        assert!(top >= 2.0 - 1e-6 && b.feet[0] > 3.0, "{top} {:?}", b.feet);
+        let wall = |_: i32, y: i32, z: i32| y <= 0 || (z == 2 && y <= 2);
+        let mut b = Body::new([0.5, 1.0, 0.5]);
+        b.on_ground = true;
+        let wish = Wish {
+            forward: -1.0,
+            auto_jump: true,
+            ..Wish::default()
+        };
+        run(&mut b, wish, 1.0, &wall);
+        assert!(b.feet[1] < 1.2 && b.feet[2] < 1.71, "{:?}", b.feet);
     }
 
     #[test]

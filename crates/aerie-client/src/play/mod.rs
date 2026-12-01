@@ -49,12 +49,26 @@ struct Kind {
     aimable: bool,
 }
 
+/// A block that can be used (its own `Use` interaction): the hint the
+/// game shows for it and the item it is (for the hint's name).
+#[derive(Clone, Debug, Default)]
+pub struct Usable {
+    pub hint: Option<String>,
+    pub item: Option<String>,
+}
+
 pub struct Play {
     pub body: Body,
     pub items: Items,
     pub creative: bool,
     network_id: i32,
     kinds: HashMap<u16, Kind>,
+    /// The block types that can be used, by id.
+    usable: HashMap<u16, Usable>,
+    /// What the block aimed at can be used for (shown under the crosshair).
+    pub hint: Option<String>,
+    /// The prompt was tapped (touch): use the block.
+    pub use_tapped: bool,
     actor: Actor,
     pub icons: icons::Icons,
     out: Outbox,
@@ -118,6 +132,9 @@ impl Play {
             creative: false,
             network_id: 0,
             kinds: HashMap::new(),
+            usable: HashMap::new(),
+            hint: None,
+            use_tapped: false,
             actor: Actor::default(),
             icons: icons::Icons::new(pack),
             out,
@@ -225,6 +242,33 @@ impl Play {
         }
     }
 
+    /// What the block aimed at can be used for, as the game words it
+    /// (`Press [F] to open Workbench`), with `key` for the key's name.
+    pub fn use_hint(&self, world: &World, key: &str) -> Option<String> {
+        let t = self.target?;
+        let id = world.block(t.cell[0], t.cell[1], t.cell[2])?;
+        let u = self.usable.get(&id)?;
+        let name = u
+            .item
+            .as_deref()
+            .map(|i| self.item_name(i))
+            .unwrap_or_default();
+        let params = [
+            ("key".to_string(), key.to_string()),
+            ("name".to_string(), name),
+        ];
+        let hint = u
+            .hint
+            .as_deref()
+            .unwrap_or("server.interactionHints.generic");
+        let key_full = if hint.starts_with("server.") {
+            hint.to_owned()
+        } else {
+            format!("server.{hint}")
+        };
+        Some(self.ui.text(&key_full, &params))
+    }
+
     /// An item's name in the game's texts, else made from its id.
     pub fn item_name(&self, id: &str) -> String {
         let key = format!("server.items.{id}.name");
@@ -254,6 +298,7 @@ impl Play {
                     let (m, _) = proto::UpdateBlockTypes::decode(p, 0)?;
                     if m.r#type == proto::UpdateType::INIT {
                         self.kinds.clear();
+                        self.usable.clear();
                     }
                     for (i, b) in m.block_types.iter().flatten() {
                         let solid = b.material == proto::BlockMaterial::SOLID;
@@ -262,6 +307,22 @@ impl Play {
                             aimable: solid || b.draw_type != proto::DrawType::EMPTY,
                         };
                         self.kinds.insert(*i as u16, kind);
+                        let uses = b
+                            .interactions
+                            .iter()
+                            .flatten()
+                            .any(|(t, _)| *t == proto::InteractionType::USE);
+                        if uses {
+                            self.usable.insert(
+                                *i as u16,
+                                Usable {
+                                    hint: b.interaction_hint.clone(),
+                                    item: b.item.clone(),
+                                },
+                            );
+                        } else {
+                            self.usable.remove(&(*i as u16));
+                        }
                     }
                 }
                 54 => self
@@ -415,6 +476,8 @@ impl Play {
         }
         self.select(&i);
         self.sync_pocket();
+        let key = if c.touch_seen { "Use" } else { "F" };
+        self.hint = self.use_hint(world, key);
         if self.placed {
             let wish = if self.wants_pointer() {
                 Wish {
@@ -429,6 +492,7 @@ impl Play {
                     yaw: c.yaw as f64,
                     sprint: i.sprint,
                     jump: i.jump,
+                    auto_jump: true,
                 }
             };
             let solid = |x, y, z| self.kind(world, x, y, z).is_some_and(|k| k.solid);
@@ -541,6 +605,24 @@ impl Play {
         let block = |p: (i32, i32, i32)| world.block(p.0, p.1, p.2).map(i32::from);
         if !self.actor.ready() {
             return;
+        }
+        let use_block = i.use_block || std::mem::take(&mut self.use_tapped);
+        if use_block
+            && !self.actor.busy()
+            && !self.wants_pointer()
+            && let Some(t) = self.target
+        {
+            let view = self.view(&block);
+            if self.actor.start(
+                Start {
+                    ty: proto::InteractionType::USE,
+                    target: Some(t.cell),
+                    slot: None,
+                },
+                &view,
+            ) {
+                log::info!("use {:?}", t.cell);
+            }
         }
         if i.place > 0 && self.since_place >= PLACE_REPEAT {
             self.queued_place = Some(self.target);

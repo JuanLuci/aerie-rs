@@ -59,9 +59,9 @@ pub const USAGE: &str = "aerie-client [--server HOST:PORT] [--assets Assets.zip]
   --screenshot  connect, wait for the terrain, save one frame as a PNG and exit (no window needed)
   --do          with --screenshot: steps the player takes first, `;` between them: wait S, look YAW PITCH,
                 turn DYAW DPITCH, walk S, back S, jump, fly, break S, place, tap X Y, hold X Y S, slot N,
-                inventory, move SEC SLOT SEC SLOT, chat TEXT, shot FILE, log
+                inventory, use, move SEC SLOT SEC SLOT, chat TEXT, shot FILE, log
   --uuid        the player's id (without a signed-in account: a new one each time)
-  desktop: WASD walk, Space jump (twice quickly or F: fly, then Space/Shift up/down), Ctrl sprint,
+  desktop: WASD walk, Space jump (twice quickly: fly, then Space/Shift up/down), F use, Ctrl sprint,
            left mouse breaks (held), right places, 1-9 or the wheel choose the slot, E the inventory,
            click grabs the mouse, Esc releases
   touch:   a joystick (or D-pad) moves, a drag on the world looks, a tap places, a hold breaks;
