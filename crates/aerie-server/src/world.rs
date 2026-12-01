@@ -23,6 +23,7 @@ mod environment;
 mod fluid;
 mod hit;
 mod hurt;
+mod living;
 mod markers;
 mod npc_chains;
 mod npcs;
@@ -411,6 +412,8 @@ pub struct Hub {
     rules: crate::support::Rules,
     /// How fluids flow (spec 45).
     fluid_book: std::sync::Arc<crate::fluids::Book>,
+    /// Random block ticks and farming (spec 50).
+    living: std::sync::Arc<crate::living::Book>,
     /// Eye height of the player model (picked-up items fly to a fifth of it).
     eye_height: f64,
     /// The level at which each fluid fills its cell (spec 39).
@@ -675,6 +678,8 @@ struct Inner {
     /// Fluids changed from the generated terrain and their changes for
     /// clients (spec 45).
     fluid: fluid::State,
+    /// Crops, tilled soil and random block ticks (spec 50).
+    living: living::State,
 }
 
 impl Inner {
@@ -3489,6 +3494,9 @@ impl Hub {
         self.give_harvest(g, pid, own_item, drop, center, out);
         match regrow {
             Some((state, sound)) => {
+                // Its growth starts again in its set after harvest (spec
+                // 50), before the block shows that set's first stage.
+                self.restart_crop(g, at, block);
                 if sound > 0 {
                     let corner = [at.0 as f64, at.1 as f64, at.2 as f64];
                     self.sound_near(g, sound, corner, out);
@@ -8388,6 +8396,17 @@ impl crate::chains::Host for ChainHost<'_> {
         self.hub.melee(self.g, self.pid, damage, ctx, self.out)
     }
 
+    fn farm(&mut self, farm: &crate::chains::Farm, ctx: &crate::chains::Ctx) -> bool {
+        use crate::chains::Farm;
+        let Some(at) = ctx.target_block else {
+            return false;
+        };
+        match farm {
+            Farm::Fertilize => self.hub.fertilize(self.g, self.ground, at),
+            Farm::Water(secs) => self.hub.water(self.g, self.ground, at, *secs),
+        }
+    }
+
     fn other(&mut self, ty: &str, ctx: &crate::chains::Ctx) -> bool {
         if ty == "LearnRecipe" {
             return self.learn_recipe(ctx);
@@ -9098,6 +9117,9 @@ impl Hub {
         if how.physics && filler == 0 {
             self.mark_area(g, x, y, z, id, rot);
         }
+        if filler == 0 {
+            self.living_set(g, (x, y, z), old, id);
+        }
         Some((old, old_rot))
     }
 
@@ -9182,6 +9204,8 @@ impl Hub {
             // Before the flush: a bench's new block state goes out with
             // this tick's block changes, ahead of its window.
             hub.processing_step(g, ground, dt, out);
+            // Random block ticks, crops and soil (spec 50).
+            hub.living_step(g, ground, out);
             hub.falling_step(g, ground, dt, out);
             // The queues too: a bench's block state they change goes out
             // with the tick's block changes.

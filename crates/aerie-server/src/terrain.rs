@@ -895,6 +895,24 @@ impl Generator {
         }
     }
 
+    /// The blocks section (cx, cy, cz) may hold, without decoding it when
+    /// the game's generator made it.
+    pub fn section_palette(&self, cx: i32, cy: i32, cz: i32) -> Vec<i32> {
+        if real().is_some() {
+            let data = match sections().lock().unwrap().get((self.seed, cx, cy, cz)) {
+                Some(Cached::Encoded(d)) => Some(d.clone()),
+                _ => None,
+            };
+            if let Some(p) = data.and_then(|d| crate::chunk::PackedSection::parse(d).ok()) {
+                return p.block_palette().to_vec();
+            }
+        }
+        let mut out: Vec<i32> = self.section(cx, cy, cz).blocks.to_vec();
+        out.sort_unstable();
+        out.dedup();
+        out
+    }
+
     /// Section (cx, cy, cz).
     pub fn section(&self, cx: i32, cy: i32, cz: i32) -> Section {
         let cache = sections();

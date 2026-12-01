@@ -39,7 +39,11 @@ pub(super) struct Keeper {
 }
 
 /// The systems that keep data with columns.
-pub(super) const KEEPERS: &[Keeper] = &[];
+pub(super) const KEEPERS: &[Keeper] = &[Keeper {
+    name: super::living::KEEPER,
+    save: super::living::save,
+    load: super::living::load,
+}];
 
 /// Which columns' changes are in memory.
 #[derive(Default)]
@@ -449,6 +453,7 @@ impl Hub {
             .retain(|s, _| !cols.contains(&(s.0, s.2)) || touched.contains(s));
         g.lit.forget_columns(cols);
         g.fluid.forget(cols);
+        g.living.forget(cols);
         for c in cols {
             g.cols.loaded.remove(c);
             g.cols.written.remove(c);

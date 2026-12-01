@@ -31,6 +31,7 @@ mod inventory;
 mod items;
 mod join;
 mod light;
+mod living;
 mod login;
 mod markers;
 mod messages;
@@ -565,6 +566,13 @@ pub async fn run(args: Vec<String>, stop: impl std::future::Future<Output = ()>)
                 .with_npc_spawning(!args.iter().any(|a| a == "--no-npc-spawning"))
                 .with_rules(rules)
                 .with_fluids(fluid_book.clone())
+                .with_living(
+                    &extras
+                        .iter()
+                        .find(|(n, _)| n == living::TABLE)
+                        .map(|(_, b)| String::from_utf8_lossy(b).into_owned())
+                        .unwrap_or_default(),
+                )
                 .with_eye_height(eye_height);
             // Changed blocks are kept on disk (`--world DIR`, default `aerie-world`).
             let dir = PathBuf::from(arg(&args, "--world").unwrap_or_else(|| "aerie-world".into()));
@@ -886,6 +894,11 @@ fn build_registries(assets: Option<String>, capture: Option<&[(u32, Vec<u8>)]>) 
     match registries::builder_tools::table(&ctx) {
         Ok(t) => extras.push(("tools".to_string(), t.into_bytes())),
         Err(e) => warn!("tools table not built: {e}"),
+    }
+    // Random block ticks and farming (spec 50).
+    match registries::living::table(&ctx) {
+        Ok(t) => extras.push((living::TABLE.to_string(), t.into_bytes())),
+        Err(e) => warn!("living world table not built: {e}"),
     }
     // Block support: drop types, physics drops, drop lists.
     match registries::physics::table(&ctx) {
