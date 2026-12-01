@@ -507,6 +507,8 @@ pub struct Npc {
     pub corpse: Option<f32>,
     /// The entity effects on it (spec 19).
     pub effects: crate::effects::Controller,
+    /// What it holds, for its behaviour's Inventory actions.
+    pub hands: Hands,
 }
 
 impl Npc {
@@ -518,6 +520,17 @@ impl Npc {
                 .into_iter()
                 .fold(0.0f32, f32::max) as f64
         })
+    }
+
+    /// Puts what its hands hold into its equipment; whether that changed.
+    pub fn hands_to_equipment(&mut self) -> bool {
+        let main = self.hands.main().unwrap_or("Empty").to_owned();
+        let off = self.hands.off().unwrap_or("Empty").to_owned();
+        let changed =
+            (main.as_str(), off.as_str()) != (self.equipment.1.as_str(), self.equipment.2.as_str());
+        self.equipment.1 = main;
+        self.equipment.2 = off;
+        changed
     }
 
     pub fn equipment_update(&self) -> proto::ComponentUpdate {
@@ -674,6 +687,209 @@ impl Spawn {
             }
         }
         Ok(s)
+    }
+}
+
+/// What a creature with a behaviour holds: its hotbar (the weapon slots,
+/// item and count) with the active slot, and its off-hand slots with the
+/// active one (-1: none). Changed by its behaviour's Inventory actions
+/// (spec 41).
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Hands {
+    pub hotbar: Vec<Option<(String, i32)>>,
+    pub active: i8,
+    pub offhand: Vec<Option<(String, i32)>>,
+    pub off_active: i8,
+}
+
+impl Hands {
+    /// `size` hotbar slots (3 to 8) and `off_slots` off-hand slots (up to
+    /// 4) holding the role's items, by slot (an item that is not known,
+    /// `None`, leaves its slot empty).
+    pub fn new(
+        size: usize,
+        off_slots: usize,
+        hotbar: &[Option<String>],
+        offhand: &[Option<String>],
+        off_active: i32,
+    ) -> Hands {
+        let fill = |n: usize, items: &[Option<String>]| -> Vec<Option<(String, i32)>> {
+            (0..n)
+                .map(|i| items.get(i).cloned().flatten().map(|k| (k, 1)))
+                .collect()
+        };
+        let offhand = fill(off_slots.min(4), offhand);
+        Hands {
+            hotbar: fill(size.clamp(3, 8), hotbar),
+            active: 0,
+            off_active: if (0..offhand.len() as i32).contains(&off_active) {
+                off_active as i8
+            } else {
+                -1
+            },
+            offhand,
+        }
+    }
+
+    /// The item in the main hand.
+    pub fn main(&self) -> Option<&str> {
+        self.slot(&self.hotbar, self.active)
+    }
+
+    /// The item in the off hand.
+    pub fn off(&self) -> Option<&str> {
+        self.slot(&self.offhand, self.off_active)
+    }
+
+    fn slot<'a>(&self, l: &'a [Option<(String, i32)>], i: i8) -> Option<&'a str> {
+        l.get(usize::try_from(i).ok()?)?
+            .as_ref()
+            .map(|(k, _)| k.as_str())
+    }
+
+    fn hotbar_slot(&self, slot: i8) -> Option<usize> {
+        usize::try_from(slot)
+            .ok()
+            .filter(|&s| s < self.hotbar.len())
+    }
+
+    /// An off-hand slot may also be -1 (none).
+    fn off_slot(&self, slot: i8) -> bool {
+        slot >= -1 && (slot as i32) < self.offhand.len() as i32
+    }
+
+    /// Runs an Inventory action on its own hands. `given`: the action
+    /// names an item; `item`: that item's key when it is known (an
+    /// unknown item changes nothing). Armor is not equipped.
+    pub fn run(
+        &mut self,
+        op: crate::brain::InventoryOp,
+        item: Option<&str>,
+        given: bool,
+        count: i32,
+        slot: i8,
+    ) {
+        use crate::brain::InventoryOp as Op;
+        match op {
+            Op::ClearHeldItem => {
+                if self.main().is_none() {
+                    return;
+                }
+                if let Some(e) = self.hotbar.iter().position(Option::is_none) {
+                    self.active = e as i8;
+                    return;
+                }
+                self.hotbar[0] = None;
+                self.active = 0;
+            }
+            Op::RemoveHeldItem => {
+                if let Some(s) = self.hotbar_slot(self.active)
+                    && let Some((_, n)) = &mut self.hotbar[s]
+                {
+                    *n -= count;
+                    if *n <= 0 {
+                        self.hotbar[s] = None;
+                    }
+                }
+            }
+            Op::EquipHotbar if !given => {
+                if self.active != slot && self.hotbar_slot(slot).is_some() {
+                    self.active = slot;
+                }
+            }
+            Op::EquipOffHand if !given => {
+                if self.off_active != slot && self.off_slot(slot) {
+                    self.off_active = slot;
+                }
+            }
+            _ => {
+                let Some(key) = item else {
+                    return;
+                };
+                let stack = Some((key.to_owned(), count));
+                match op {
+                    Op::Add => {
+                        if count <= 0 {
+                            return;
+                        }
+                        if let Some(Some((_, n))) = self
+                            .hotbar
+                            .iter_mut()
+                            .find(|s| s.as_ref().is_some_and(|(k, _)| k == key))
+                        {
+                            *n += count;
+                        } else if let Some(e) = self.hotbar.iter_mut().find(|s| s.is_none()) {
+                            *e = stack;
+                        }
+                    }
+                    Op::Remove => {
+                        let mut left = count;
+                        for s in &mut self.hotbar {
+                            if left <= 0 {
+                                break;
+                            }
+                            if let Some((k, n)) = s
+                                && k == key
+                            {
+                                let take = left.min(*n);
+                                *n -= take;
+                                left -= take;
+                                if *n <= 0 {
+                                    *s = None;
+                                }
+                            }
+                        }
+                    }
+                    Op::Equip => {
+                        if self.main() == Some(key) {
+                            return;
+                        }
+                        if let Some(i) = self
+                            .hotbar
+                            .iter()
+                            .position(|s| s.as_ref().is_some_and(|(k, _)| k == key))
+                        {
+                            self.active = i as i8;
+                            return;
+                        }
+                        let i = self.hotbar.iter().position(Option::is_none).unwrap_or(0);
+                        self.hotbar[i] = Some((key.to_owned(), 1));
+                        self.active = i as i8;
+                    }
+                    Op::SetHotbar => {
+                        if let Some(s) = self.hotbar_slot(slot) {
+                            self.hotbar[s] = stack;
+                        }
+                    }
+                    Op::EquipHotbar => {
+                        if let Some(s) = self.hotbar_slot(slot) {
+                            self.hotbar[s] = stack;
+                            self.active = slot;
+                        }
+                    }
+                    Op::SetOffHand => {
+                        if let Some(s) = usize::try_from(slot)
+                            .ok()
+                            .filter(|&s| s < self.offhand.len())
+                        {
+                            self.offhand[s] = stack;
+                        }
+                    }
+                    Op::EquipOffHand => {
+                        if let Some(s) = usize::try_from(slot)
+                            .ok()
+                            .filter(|&s| s < self.offhand.len())
+                        {
+                            self.offhand[s] = stack;
+                        }
+                        if self.off_slot(slot) {
+                            self.off_active = slot;
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
     }
 }
 

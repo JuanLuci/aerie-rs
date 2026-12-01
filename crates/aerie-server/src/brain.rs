@@ -195,6 +195,8 @@ pub trait World {
     /// Spawns particles: on the NPC's model, or (`Sensor` particles) as a
     /// world particle at `at`.
     fn spawn_particles(&mut self, _p: &Particles, _at: [f64; 3]) {}
+    /// Runs an Inventory action on `target` (`None`: the NPC itself).
+    fn inventory(&mut self, _target: Option<u64>, _action: &Inventory) {}
     /// Whether nothing opaque lies between two points.
     fn line_of_sight(&self, _from: [f64; 3], _to: [f64; 3]) -> bool {
         true
@@ -492,6 +494,8 @@ impl Aiming {
 pub struct DamageData {
     pub all: Suffered,
     pub direct: Suffered,
+    /// Entities it killed, and where they were.
+    pub kills: Vec<(u64, [f64; 3])>,
 }
 
 impl DamageData {
@@ -625,6 +629,9 @@ enum SensorKind {
         min: f64,
         range: f64,
     },
+    /// The NPC killed something since the last tick (the entity in the
+    /// slot, if one is given): where it died.
+    Kill(Option<String>),
     /// A sensor type not supported yet: never matches.
     Unsupported(String),
 }
@@ -701,6 +708,8 @@ enum ActionKind {
     AddToHostileMemory,
     /// Makes the path finder compute a new path this tick.
     RecomputePath,
+    /// Changes what the NPC (or its target) holds or carries.
+    Inventory(Inventory),
     /// Starts an attack chain (when no attack runs or pauses).
     Attack {
         attack: Option<String>,
@@ -757,6 +766,59 @@ enum ActionKind {
 }
 
 /// Particles a SpawnParticles action spawns.
+/// An Inventory action's operation.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum InventoryOp {
+    Add,
+    Remove,
+    Equip,
+    ClearHeldItem,
+    RemoveHeldItem,
+    SetHotbar,
+    EquipHotbar,
+    SetOffHand,
+    EquipOffHand,
+}
+
+impl InventoryOp {
+    fn parse(s: &str) -> Option<InventoryOp> {
+        Some(match s {
+            "Add" => InventoryOp::Add,
+            "Remove" => InventoryOp::Remove,
+            "Equip" => InventoryOp::Equip,
+            "ClearHeldItem" => InventoryOp::ClearHeldItem,
+            "RemoveHeldItem" => InventoryOp::RemoveHeldItem,
+            "SetHotbar" => InventoryOp::SetHotbar,
+            "EquipHotbar" => InventoryOp::EquipHotbar,
+            "SetOffHand" => InventoryOp::SetOffHand,
+            "EquipOffHand" => InventoryOp::EquipOffHand,
+            _ => return None,
+        })
+    }
+
+    /// Operations that need no item.
+    fn item_free(self) -> bool {
+        matches!(
+            self,
+            InventoryOp::ClearHeldItem
+                | InventoryOp::RemoveHeldItem
+                | InventoryOp::EquipHotbar
+                | InventoryOp::EquipOffHand
+        )
+    }
+}
+
+/// An Inventory action: what to do, with which item, how many, on whom
+/// (the sensed target or the NPC itself) and in which slot.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Inventory {
+    pub op: InventoryOp,
+    pub item: Option<String>,
+    pub count: i32,
+    pub use_target: bool,
+    pub slot: i8,
+}
+
 #[derive(Clone, Debug)]
 pub struct Particles {
     pub system: String,
@@ -1180,6 +1242,12 @@ impl Builder<'_> {
                     .unwrap_or(0.0)
                     .powi(2),
             },
+            "Kill" => SensorKind::Kill(
+                v.get("TargetSlot")
+                    .and_then(Value::as_str)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_owned),
+            ),
             "Damage" => SensorKind::Damage {
                 combat: b(v, "Combat", true),
                 friendly: b(v, "Friendly", false),
@@ -1509,6 +1577,27 @@ impl Builder<'_> {
                     .to_owned(),
                 value: b(v, "SetTo", true),
             },
+            "Inventory" => {
+                let op = v
+                    .get("Operation")
+                    .and_then(Value::as_str)
+                    .unwrap_or("Add")
+                    .to_owned();
+                match InventoryOp::parse(&op) {
+                    Some(op) => ActionKind::Inventory(Inventory {
+                        op,
+                        item: v
+                            .get("Item")
+                            .and_then(Value::as_str)
+                            .filter(|i| !i.is_empty())
+                            .map(str::to_owned),
+                        count: v.get("Count").and_then(Value::as_f64).unwrap_or(1.0) as i32,
+                        use_target: b(v, "UseTarget", true),
+                        slot: v.get("Slot").and_then(Value::as_f64).unwrap_or(0.0) as i8,
+                    }),
+                    None => ActionKind::Unsupported(self.note("action", "Inventory (operation)")),
+                }
+            }
             other => ActionKind::Unsupported(self.note("action", other)),
         };
         Action {
@@ -2622,6 +2711,28 @@ impl Sensor {
                     .as_ref()
                     .is_some_and(|m| !m.hostiles.is_empty())
             }
+            SensorKind::Kill(slot) => {
+                self.info.target = None;
+                self.info.position = None;
+                if !base || r.states.damage.kills.is_empty() {
+                    return false;
+                }
+                let kill = match slot {
+                    Some(s) => r
+                        .states
+                        .marked
+                        .get(s.as_str())
+                        .and_then(|t| r.states.damage.kills.iter().find(|k| k.0 == *t)),
+                    None => r.states.damage.kills.first(),
+                };
+                match kill {
+                    Some(k) => {
+                        self.info.position = Some(k.1);
+                        true
+                    }
+                    None => false,
+                }
+            }
             SensorKind::Damage {
                 combat,
                 friendly,
@@ -2759,6 +2870,10 @@ impl Action {
                 !available.is_empty()
             }
             ActionKind::SetStat { stat, .. } => base && r.world.has_stat(stat),
+            ActionKind::Inventory(i) => {
+                base && (!i.use_target || r.info.as_ref().is_some_and(|i| i.position.is_some()))
+                    && (i.op.item_free() || i.item.is_some())
+            }
             ActionKind::LeaveFlock => base && r.world.flock().is_some(),
             ActionKind::JoinFlock
             | ActionKind::StorePosition(_)
@@ -2974,6 +3089,17 @@ impl Action {
                 }
             }
             ActionKind::RecomputePath => r.states.recompute_path = true,
+            ActionKind::Inventory(i) => {
+                let target = if i.use_target {
+                    match r.info.as_ref().and_then(|i| i.target) {
+                        Some(t) => Some(t),
+                        None => return false,
+                    }
+                } else {
+                    None
+                };
+                r.world.inventory(target, i);
+            }
             ActionKind::AddToHostileMemory => {
                 if let (Some(m), Some(t)) = (
                     r.states.memory.as_mut(),
@@ -3682,6 +3808,11 @@ impl Brain {
     }
 
     /// Forgets the damage taken, after the NPC's steering (every tick).
+    /// It killed `victim`, which was at `at`.
+    pub fn killed(&mut self, victim: u64, at: [f64; 3]) {
+        self.states.damage.kills.push((victim, at));
+    }
+
     pub fn clear_damage(&mut self) {
         self.states.damage = DamageData::default();
     }
@@ -4600,6 +4731,8 @@ mod tests {
             head: (f32, f32),
             /// Where the player looks (pitch, yaw).
             player_head: (f32, f32),
+            /// Where it was spawned (its leash).
+            home: [f64; 3],
         }
         impl World for One {
             fn play_animation(&mut self, slot: &str, a: Option<&str>) {
@@ -4629,6 +4762,9 @@ mod tests {
             }
             fn position(&self) -> [f64; 3] {
                 self.npc
+            }
+            fn leash(&self) -> [f64; 3] {
+                self.home
             }
             fn eye_height(&self) -> f64 {
                 self.eye
@@ -4682,6 +4818,7 @@ mod tests {
             attacking: 0,
             head: (0.0, 0.0),
             player_head: (0.0, 0.0),
+            home: v3(&case["npc"]),
         };
         let mut rng = Fixed(case["phase"].as_f64().unwrap_or(0.0));
         let mut brain = Brain::build(&role, &mut rng);

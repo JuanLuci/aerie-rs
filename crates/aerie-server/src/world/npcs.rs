@@ -174,6 +174,7 @@ impl Hub {
         let _ = stats.take_updates();
         let equipment = self.npc_equipment(&role);
         let held = equipment.1 != "Empty" || equipment.2 != "Empty";
+        let hands = self.npc_hands(&role);
         g.next_item = g.next_item.max(super::FIRST_ITEM_ID) + 1;
         let nid = g.next_item;
         let ai = self.npc_book.brain(&role.key).map(|tree| {
@@ -235,6 +236,7 @@ impl Hub {
             last_damage: None,
             corpse: None,
             effects: Default::default(),
+            hands,
         };
         tracing::debug!(
             "{} created with id {} at position {:.2}/{:.2}/{:.2}",
@@ -279,6 +281,35 @@ impl Hub {
         (armor, right, left)
     }
 
+    /// What a creature holds for its behaviour: its role's hotbar and
+    /// off-hand items in slots (as many as its behaviour tree gives it), the
+    /// first hotbar slot and the default off-hand slot active.
+    fn npc_hands(&self, role: &crate::npc::Role) -> crate::npc::Hands {
+        let tree = self.npc_book.brain(&role.key);
+        let num = |k: &str, d: usize| {
+            tree.as_ref()
+                .and_then(|t| t.get(k))
+                .and_then(serde_json::Value::as_f64)
+                .map_or(d, |v| v as usize)
+        };
+        let items = |l: &[String]| -> Vec<Option<String>> {
+            l.iter()
+                .map(|n| {
+                    (!n.starts_with("Droplist:"))
+                        .then(|| self.item_key(n))
+                        .flatten()
+                })
+                .collect()
+        };
+        crate::npc::Hands::new(
+            num("HotbarSize", 3),
+            num("OffHandSlots", 0),
+            &items(&role.hotbar),
+            &items(&role.offhand),
+            role.offhand_slot,
+        )
+    }
+
     /// The creatures as the entity tracker looks at them (spec 34).
     pub(super) fn npc_subjects(&self, g: &Inner, v: &mut Vec<Subject>) {
         for (n, c) in &g.npcs {
@@ -316,6 +347,18 @@ impl Hub {
                 });
             }
         }
+        // The clock as the behaviours read it this tick (their Time
+        // sensors).
+        let clock = {
+            let (s, n) = self.time.lock().unwrap().instant();
+            crate::worldtime::WorldTime::at(s, n)
+        };
+        // Kills since the last tick, for the killers' Kill sensors.
+        for (killer, victim, at) in std::mem::take(&mut g.npc_kills) {
+            if let Some(ai) = g.npcs.get_mut(&killer).and_then(|c| c.ai.as_mut()) {
+                ai.brain.killed(victim as u64, at);
+            }
+        }
         let ids: Vec<i32> = g.npcs.keys().copied().collect();
         for id in ids {
             let Some(mut c) = g.npcs.remove(&id) else {
@@ -332,7 +375,7 @@ impl Hub {
                 // still falls and is pushed.
                 ai.walk.dead = c.corpse.is_some();
                 if !c.frozen {
-                    self.npc_think(g, ground, id, &mut c, &mut ai, dt, updates);
+                    self.npc_think(g, ground, &clock, id, &mut c, &mut ai, dt, updates);
                 }
                 // Damage is sensed once: the official damage data is
                 // cleared after the steering of every tick.
@@ -445,7 +488,7 @@ impl Hub {
         };
         let ctx = crate::chains::Ctx {
             section: crate::inventory::HOTBAR,
-            slot: 0,
+            slot: c.hands.active as i32,
             original: held.clone(),
             held,
             role: Some(c.role.key.clone()),
@@ -470,6 +513,7 @@ impl Hub {
         &self,
         g: &mut Inner,
         ground: &super::Ground,
+        clock: &crate::worldtime::WorldTime,
         id: i32,
         c: &mut Npc,
         ai: &mut crate::npc_ai::Ai,
@@ -521,6 +565,8 @@ impl Hub {
             stat_sets: Vec::new(),
             leave: false,
             particles: Vec::new(),
+            inventory: Vec::new(),
+            clock,
         };
         let dead = ai.walk.dead;
         if !dead {
@@ -601,6 +647,7 @@ impl Hub {
         let particles = std::mem::take(&mut seer.particles);
         let beacons = std::mem::take(&mut seer.beacons);
         let taken = std::mem::take(&mut seer.taken);
+        let inventory = std::mem::take(&mut seer.inventory);
         let attack = seer.attack.take();
         if let Some((at, rot)) = seer.new_leash.take() {
             ai.leash = at;
@@ -637,6 +684,32 @@ impl Hub {
         if let Some(d) = landed {
             g.npc_falls.push((id, d));
         }
+        // Inventory actions on itself or on another creature (a player's
+        // inventory is not changed by creatures yet).
+        let mut held_changed = false;
+        for (target, a) in inventory {
+            let key = a.item.as_deref().and_then(|i| self.item_key(i));
+            let run = |n: &mut Npc| {
+                n.hands
+                    .run(a.op, key.as_deref(), a.item.is_some(), a.count, a.slot);
+                n.hands_to_equipment()
+            };
+            match target {
+                None => held_changed |= run(c),
+                Some(t) if t as i32 == id => held_changed |= run(c),
+                Some(t) => {
+                    if let Some(n) = g.npcs.get_mut(&(t as i32))
+                        && run(n)
+                    {
+                        updates.push(proto::EntityUpdate {
+                            network_id: t as i32,
+                            removed: None,
+                            updates: Some(vec![n.equipment_update()]),
+                        });
+                    }
+                }
+            }
+        }
         if let Some((root, ty, charge_for, pause, friendly)) = attack {
             self.npc_attack(c, ai, root.as_deref(), &ty, charge_for, pause, friendly);
         }
@@ -645,7 +718,7 @@ impl Hub {
         if ai.attack_pause > 0.0 {
             ai.attack_pause -= dt as f64;
         }
-        if ai.attacking && !ai.chains.has_chains() {
+        if ai.attacking && !ai.chains.has_own_chains() {
             ai.attacking = false;
         }
         // Its animations and particles go out as its actions run, before
@@ -699,6 +772,9 @@ impl Hub {
                     },
                 },
             )));
+        }
+        if held_changed {
+            parts.push(c.equipment_update());
         }
         if ai.states != before.3 {
             parts.push(proto::ComponentUpdate::MovementStatesUpdate(Box::new(
@@ -864,6 +940,11 @@ struct Seer<'a, 'b> {
     leave: bool,
     /// Particles its behaviour spawned, and where (Sensor particles).
     particles: Vec<(crate::brain::Particles, [f64; 3])>,
+    /// Inventory actions its behaviour ran: (target, action), no target
+    /// for its own.
+    inventory: Vec<(Option<u64>, crate::brain::Inventory)>,
+    /// The world clock.
+    clock: &'a crate::worldtime::WorldTime,
 }
 
 impl Seer<'_, '_> {
@@ -885,6 +966,8 @@ impl Seer<'_, '_> {
             combat: e.chains.combat_view(self.chains, &self.book.combat_tags),
             box_y: self.book.player_box_y,
             head: e.look.as_ref().map_or((0.0, 0.0), |l| (l.pitch, l.yaw)),
+            // A dead player stays until it respawns, but is no target.
+            dead: e.life.dead.is_some(),
             ..Default::default()
         })
     }
@@ -1096,6 +1179,19 @@ impl crate::brain::World for Seer<'_, '_> {
     }
     fn spawn_particles(&mut self, p: &crate::brain::Particles, at: [f64; 3]) {
         self.particles.push((p.clone(), at));
+    }
+    fn game_time(&self) -> (i64, i64) {
+        self.clock.instant()
+    }
+    fn day_time_within(&self, min: f64, max: f64, scaled: bool) -> bool {
+        if scaled {
+            self.clock.scaled_time_within(min, max)
+        } else {
+            self.clock.day_time_within(min, max)
+        }
+    }
+    fn inventory(&mut self, target: Option<u64>, action: &crate::brain::Inventory) {
+        self.inventory.push((target, action.clone()));
     }
     fn stat(&self, id: u64, name: &str) -> Option<(f32, f32, f32)> {
         let i = self.stat_types.index(name)?;

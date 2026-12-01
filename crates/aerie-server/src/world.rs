@@ -584,6 +584,9 @@ struct Inner {
     npc_anims: Vec<proto::PlayAnimation>,
     /// Creatures' landings this tick (id, damage), for the damage stage.
     npc_falls: Vec<(i32, i32)>,
+    /// Kills by creatures (killer, victim, where), for their behaviour's
+    /// Kill sensors.
+    npc_kills: Vec<(i32, i32, [f64; 3])>,
     /// What players' deaths dropped, waiting for the world to be unlocked.
     death_drops: Vec<(Vec<Stack>, [f64; 3])>,
     /// Death animations of creatures killed this tick, played at the

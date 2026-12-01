@@ -393,6 +393,14 @@ impl Hub {
             Vec::new()
         };
         let at = e.position.as_ref().map(|p| [p.x, p.y + 1.0, p.z]);
+        if let Source::Entity(a) = d.source
+            && let Some(p) = e.position.as_ref()
+        {
+            g.npc_kills.push((a, pid, [p.x, p.y, p.z]));
+        }
+        let Some(e) = g.players.get_mut(&pid) else {
+            return;
+        };
         let states = e.movement.clone();
         let name = e.name.clone();
         let cause = book.cause(&d.cause);
@@ -531,7 +539,18 @@ impl Hub {
         if let Some(e) = g.players.get(&id) {
             return Some(Msg::raw(&e.name));
         }
-        g.npcs.get(&id).map(|c| Msg::raw(&c.role.key))
+        // A creature by its role's name key, else its role.
+        g.npcs.get(&id).map(|c| {
+            self.npc_book
+                .brain(&c.role.key)
+                .and_then(|t| {
+                    t.get("NameTranslationKey")
+                        .and_then(serde_json::Value::as_str)
+                        .filter(|k| !k.is_empty())
+                        .map(Msg::key)
+                })
+                .unwrap_or_else(|| Msg::raw(&c.role.key))
+        })
     }
 
     /// A hit on a creature: its health, the hurt animation, what its
@@ -590,6 +609,10 @@ impl Hub {
                 c.stats
                     .set(&self.stat_types, h, 0.0, crate::stats::Predictable::None);
                 c.corpse = Some(c.role.corpse);
+                let at = c.position;
+                if let Source::Entity(a) = d.source {
+                    g.npc_kills.push((a, nid, at));
+                }
             }
             // Played once the tick's chains ran.
             let ids = damage::animation_ids(&cause.death_animation, "Death", &states);
@@ -1263,6 +1286,7 @@ mod tests {
             last_damage: None,
             corpse: None,
             effects: Default::default(),
+            hands: Default::default(),
         }
     }
 
