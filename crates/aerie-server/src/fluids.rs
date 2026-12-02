@@ -444,19 +444,21 @@ pub fn read_defs(zip: &std::path::Path) -> anyhow::Result<HashMap<String, Value>
     let file = std::fs::File::open(zip)?;
     let mut zip = zip::ZipArchive::new(std::io::BufReader::new(file))?;
     let mut defs = HashMap::new();
-    for i in 0..zip.len() {
-        let mut e = zip.by_index(i)?;
-        let Some(name) = e
-            .name()
-            .strip_prefix(DIR)
-            .and_then(|n| n.strip_suffix(".json"))
-            .map(str::to_owned)
-        else {
-            continue;
-        };
-        if name.contains('/') {
-            continue;
-        }
+    // The names from the central directory (no reading); only the fluids'
+    // files are opened (opening every entry reads each one's header: tens
+    // of seconds on a phone).
+    let wanted: Vec<String> = zip
+        .file_names()
+        .filter(|n| {
+            n.strip_prefix(DIR)
+                .and_then(|n| n.strip_suffix(".json"))
+                .is_some_and(|n| !n.contains('/'))
+        })
+        .map(str::to_owned)
+        .collect();
+    for full in wanted {
+        let name = full[DIR.len()..full.len() - ".json".len()].to_owned();
+        let mut e = zip.by_name(&full)?;
         let mut data = Vec::new();
         e.read_to_end(&mut data)?;
         defs.insert(name, crate::worldgen::load::parse_lenient(&data)?);

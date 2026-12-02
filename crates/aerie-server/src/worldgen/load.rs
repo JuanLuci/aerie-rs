@@ -34,6 +34,14 @@ impl Source {
         let mut zip = zip::ZipArchive::new(std::io::BufReader::new(file))?;
         let mut raw = HashMap::new();
         for i in 0..zip.len() {
+            // Names from the central directory; only the world's entries
+            // are opened.
+            if !zip
+                .name_for_index(i)
+                .is_some_and(|n| n.starts_with(WORLD_DIR))
+            {
+                continue;
+            }
             let mut e = zip.by_index(i)?;
             let Some(rel) = e.name().strip_prefix(WORLD_DIR).map(str::to_string) else {
                 continue;
