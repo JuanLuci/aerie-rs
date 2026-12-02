@@ -237,6 +237,8 @@ fn read_lang(pack: &Pack) -> HashMap<String, String> {
 
 /// Width and height of the sheet the documents' pictures go in.
 pub const SHEET: u32 = 2048;
+/// Pictures wider or taller than this go in scaled down.
+const BIG: u32 = 640;
 /// Added to the u coordinate of a vertex that samples it (`shader.wgsl`).
 pub const SHEET_U: f32 = 4.0;
 
@@ -305,6 +307,20 @@ fn picture(pack: &Pack, path: &str) -> Option<Pic> {
     .find_map(|(p, d)| pack.read(&p).ok().map(|b| (b, d)));
     let pic = found.and_then(|(bytes, density)| {
         let img = image::load_from_memory(&bytes).ok()?.to_rgba8();
+        // A screen-sized picture (the damage flash, the low-health
+        // vignette: soft all over) goes in smaller, at the same size in
+        // units, so it leaves the sheet room.
+        let (w, h) = img.dimensions();
+        if w > BIG || h > BIG {
+            let k = (w.max(h) as f32 / BIG as f32).ceil() as u32;
+            let small = image::imageops::resize(
+                &img,
+                (w / k).max(1),
+                (h / k).max(1),
+                image::imageops::FilterType::Triangle,
+            );
+            return place(&key, &small, density / k as f32);
+        }
         place(&key, &img, density)
     });
     if pic.is_none() {
