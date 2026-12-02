@@ -81,6 +81,9 @@ pub struct Session {
     pub particles: crate::particles::Particles,
     pub audio: crate::audio::Audio,
     pub entities: crate::entities::Entities,
+    /// The third-person camera's distance behind the shoulder (eased out)
+    /// and when it was last worked out.
+    cam_back: std::cell::Cell<(f32, Option<Instant>)>,
 }
 
 impl Session {
@@ -178,6 +181,7 @@ impl Session {
             particles: crate::particles::Particles::new(fx_pack),
             audio: crate::audio::Audio::new(sound_pack),
             entities: crate::entities::Entities::named(profile_name.clone()),
+            cam_back: std::cell::Cell::new((0.0, None)),
         })
     }
 
@@ -575,7 +579,19 @@ impl Session {
             far
         };
         let shoulder = eye + right * reach(eye, right, 0.7);
-        (shoulder - dir * reach(shoulder, -dir, 4.0), c.yaw, c.pitch)
+        // In at once when something comes between (never through a wall),
+        // back out smoothly when it is gone.
+        let want = reach(shoulder, -dir, 4.0);
+        let (last, at) = self.cam_back.get();
+        let now = Instant::now();
+        let dt = at.map_or(1.0, |t| (now - t).as_secs_f32().min(0.25));
+        let back = if want <= last {
+            want
+        } else {
+            last + (want - last) * (1.0 - (-dt * 6.0).exp())
+        };
+        self.cam_back.set((back, Some(now)));
+        (shoulder - dir * back, c.yaw, c.pitch)
     }
 
     pub fn publish_pose(&self) {
