@@ -570,8 +570,9 @@ fn model(
     let at = Vec3::new(w[0] as f32 + 0.5, w[1] as f32, w[2] as f32 + 0.5);
     let t = tint;
     let random = random_turn(m, h) != Quat::IDENTITY;
-    // Models turned at random are the small things (grass, flowers, pebbles).
-    b.in_detail = random && b.detail_ok;
+    // Models turned at random are often the small things (grass, flowers,
+    // pebbles); a pot or a barrel turned at random is not one.
+    b.in_detail = random && b.detail_ok && small(m);
     for (qi, q) in m.shape.quads.iter().enumerate() {
         if !random {
             let c = placed(m, q, rot);
@@ -612,6 +613,20 @@ fn model(
         b.quad(pos, uv, [c; 4], cutout, false);
     }
     b.in_detail = false;
+}
+
+/// Whether a model is a small thing drawn only near: flat cards (grass,
+/// flowers: no closed box) or no more than half a block every way.
+pub(crate) fn small(m: &ModelLook) -> bool {
+    let q = &m.shape.quads;
+    if !q.iter().any(|q| q.closed) {
+        return true;
+    }
+    let (lo, hi) = q.iter().flat_map(|q| q.pos).fold(
+        (Vec3::splat(f32::MAX), Vec3::splat(f32::MIN)),
+        |(lo, hi), p| (lo.min(p), hi.max(p)),
+    );
+    (hi.y - lo.y) * m.scale <= 0.5
 }
 
 #[derive(Default)]

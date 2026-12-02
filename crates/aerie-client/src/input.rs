@@ -12,7 +12,7 @@ use winit::keyboard::KeyCode;
 use crate::gfx::{UiVertex, look_dir};
 use crate::touch::art::{Art, Icon};
 use crate::touch::popup::{self, Hit, Overlay, Panel};
-use crate::touch::{ButtonArt, Settings, TouchControls, aim, bedrock};
+use crate::touch::{ButtonArt, Pacing, Settings, TouchControls, aim, bedrock};
 use crate::ui::Ui;
 
 /// Radians per pixel of mouse motion.
@@ -68,6 +68,8 @@ pub struct Controls {
     pub speed: f32,
     held: Vec<KeyCode>,
     pub touch: TouchControls,
+    /// The frame pacings the screen offers (the app fills it in).
+    pub pacings: Vec<Pacing>,
     overlay: Overlay,
     art: Art,
     /// The fallback icons found in Assets.zip (kept to switch back to them).
@@ -102,6 +104,7 @@ impl Controls {
             speed: 14.0,
             held: Vec::new(),
             touch: TouchControls::default(),
+            pacings: Vec::new(),
             overlay: Overlay::default(),
             art: Art::plain(),
             game_icons: Vec::new(),
@@ -370,6 +373,10 @@ impl Controls {
                 self.touch.clear();
                 self.save();
             }
+            Hit::Pacing(p) => {
+                self.touch.settings.pacing = p;
+                self.save();
+            }
             Hit::Close => self.overlay.panel = None,
             Hit::Outside if panel == Some(Panel::Settings) => self.overlay.panel = None,
             Hit::Outside | Hit::Card => {}
@@ -444,7 +451,13 @@ impl Controls {
             self.touch.draw(&mut ui, &self.art);
         }
         let s = &self.touch.settings;
-        let ui = self.overlay.draw(s.button_art, s.mode, ui);
+        let now = popup::Choices {
+            art: s.button_art,
+            mode: s.mode,
+            pacing: s.pacing,
+            offered: &self.pacings,
+        };
+        let ui = self.overlay.draw(now, ui);
         let (verts, hits) = ui.finish();
         self.overlay.take_hits(hits);
         verts

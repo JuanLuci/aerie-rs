@@ -153,6 +153,31 @@ pub struct Settings {
     /// Scales every control without changing the saved sizes (0.5 to 2).
     pub button_scale: f32,
     pub button_art: ButtonArt,
+    /// How frames reach the screen (kept here, with the panel's other
+    /// choices).
+    pub pacing: Pacing,
+}
+
+/// How frames are handed to the screen: `Fifo` waits for the display (the
+/// frame rate is its refresh rate), `Mailbox` and `Immediate` do not.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum Pacing {
+    #[default]
+    Fifo,
+    Mailbox,
+    Immediate,
+}
+
+impl Pacing {
+    pub const ALL: [Pacing; 3] = [Pacing::Fifo, Pacing::Mailbox, Pacing::Immediate];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Pacing::Fifo => "Fifo",
+            Pacing::Mailbox => "Mailbox",
+            Pacing::Immediate => "Immediate",
+        }
+    }
 }
 
 impl Default for Settings {
@@ -177,6 +202,7 @@ impl Default for Settings {
             sensitivity_vertical: 1.0,
             button_scale: 1.0,
             button_art: ButtonArt::Ask,
+            pacing: Pacing::Fifo,
         }
     }
 }

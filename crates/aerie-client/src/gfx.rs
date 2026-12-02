@@ -73,6 +73,8 @@ pub struct Gfx {
 pub struct Surface {
     surface: wgpu::Surface<'static>,
     pub config: wgpu::SurfaceConfiguration,
+    /// The present modes the surface can do.
+    modes: Vec<wgpu::PresentMode>,
 }
 
 fn limits_for(adapter: &wgpu::Adapter) -> wgpu::Limits {
@@ -227,8 +229,36 @@ impl Gfx {
             view_formats: vec![],
         };
         surface.configure(&self.device, &config);
-        self.surface = Some(Surface { surface, config });
+        self.surface = Some(Surface {
+            surface,
+            config,
+            modes: caps.present_modes,
+        });
         Ok(())
+    }
+
+    /// The frame pacings the surface offers (Fifo first).
+    pub fn pacings(&self) -> Vec<crate::touch::Pacing> {
+        let Some(s) = &self.surface else {
+            return Vec::new();
+        };
+        crate::touch::Pacing::ALL
+            .into_iter()
+            .filter(|p| s.modes.contains(&present_mode(*p)))
+            .collect()
+    }
+
+    /// Hands frames to the screen as `p` says, when the surface can (else
+    /// as before).
+    pub fn set_pacing(&mut self, p: crate::touch::Pacing) {
+        let Some(s) = &mut self.surface else { return };
+        let mode = present_mode(p);
+        if s.config.present_mode == mode || !s.modes.contains(&mode) {
+            return;
+        }
+        log::info!("frame pacing: {mode:?}");
+        s.config.present_mode = mode;
+        s.surface.configure(&self.device, &s.config);
     }
 
     pub fn resize(&mut self, size: winit::dpi::PhysicalSize<u32>) {
@@ -1557,6 +1587,14 @@ pub fn render_to_pixels(
 /// conforming one does. Mailbox was seen stalling a Mali driver for seconds inside a present,
 /// long enough for Android to report the app as not responding, so it is never chosen; only a
 /// surface without Fifo gets whatever it lists first.
+pub fn present_mode(p: crate::touch::Pacing) -> wgpu::PresentMode {
+    match p {
+        crate::touch::Pacing::Fifo => wgpu::PresentMode::Fifo,
+        crate::touch::Pacing::Mailbox => wgpu::PresentMode::Mailbox,
+        crate::touch::Pacing::Immediate => wgpu::PresentMode::Immediate,
+    }
+}
+
 pub fn first_present_mode(modes: &[wgpu::PresentMode]) -> wgpu::PresentMode {
     if modes.contains(&wgpu::PresentMode::Fifo) {
         wgpu::PresentMode::Fifo

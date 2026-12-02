@@ -4,7 +4,7 @@
 //! touch settings panel where the choice (and the movement scheme) can be
 //! changed later.
 
-use super::layout::{ButtonArt, Mode};
+use super::layout::{ButtonArt, Mode, Pacing};
 use crate::ui::theme::{control, size, space};
 use crate::ui::{Face, Look, Rect, Style, Ui};
 
@@ -33,11 +33,22 @@ pub enum Hit {
     NoThanks,
     Art(ButtonArt),
     Mode(Mode),
+    Pacing(Pacing),
     Close,
     /// The card itself: the tap is taken, nothing happens.
     Card,
     /// Outside the card: closes the settings (the question stays).
     Outside,
+}
+
+/// What the settings panel shows as chosen, and the frame pacings the
+/// screen offers (the row is left out when there is only one).
+#[derive(Clone, Copy, Debug)]
+pub struct Choices<'a> {
+    pub art: ButtonArt,
+    pub mode: Mode,
+    pub pacing: Pacing,
+    pub offered: &'a [Pacing],
 }
 
 #[derive(Default)]
@@ -54,8 +65,8 @@ impl Overlay {
     }
 
     /// Draws the open panel, if any, over what `ui` holds and remembers its
-    /// hit rectangles. `art` and `mode` are the current choices.
-    pub fn draw(&mut self, art: ButtonArt, mode: Mode, under: Ui<Hit>) -> Ui<Hit> {
+    /// hit rectangles.
+    pub fn draw(&mut self, now: Choices, under: Ui<Hit>) -> Ui<Hit> {
         let mut ui = under;
         let Some(panel) = self.panel else {
             self.hits.clear();
@@ -65,7 +76,7 @@ impl Overlay {
             Panel::Consent => ask(&mut ui, |h| h),
             Panel::Settings => {
                 let (w, h, cw) = shade(&mut ui, Hit::Outside);
-                settings(&mut ui, w, h, cw, art, mode);
+                settings(&mut ui, w, h, cw, now);
             }
         }
         ui
@@ -184,13 +195,22 @@ fn consent<H: Copy>(ui: &mut Ui<H>, w: f32, h: f32, cw: f32, map: &impl Fn(Hit) 
     );
 }
 
-fn settings(ui: &mut Ui<Hit>, w: f32, h: f32, cw: f32, art: ButtonArt, mode: Mode) {
+fn settings(ui: &mut Ui<Hit>, w: f32, h: f32, cw: f32, now: Choices) {
+    let Choices {
+        art, mode, pacing, ..
+    } = now;
+    let pacings = if now.offered.len() > 1 {
+        now.offered
+    } else {
+        &[]
+    };
     let pad = space::XL;
     let inner = cw - 2.0 * pad;
     let title = Style::new(Face::SemiBold, size::HEADING, ui.c.ink);
     let label = Style::new(Face::Regular, size::CAPTION, ui.c.muted);
     let row = ui.line_h(label) + space::XS + control::BUTTON + space::L;
-    let ch = pad + ui.line_h(title) + space::L + 2.0 * row + control::BUTTON + pad;
+    let rows = if pacings.is_empty() { 2.0 } else { 3.0 };
+    let ch = pad + ui.line_h(title) + space::L + rows * row + control::BUTTON + pad;
     let r = card(ui, w, h, cw, ch, Hit::Card);
     let (x, cx) = (r.x + pad, r.x + r.w / 2.0);
     let mut y = r.y + pad;
@@ -231,6 +251,23 @@ fn settings(ui: &mut Ui<Hit>, w: f32, h: f32, cw: f32, art: ButtonArt, mode: Mod
         ("D-pad", Hit::Mode(Mode::Dpad), look(mode == Mode::Dpad)),
     );
     y += control::BUTTON + space::L;
+    if !pacings.is_empty() {
+        ui.text(x, y, label, "Frame pacing");
+        y += ui.line_h(label) + space::XS;
+        let gap = space::M;
+        let n = pacings.len() as f32;
+        let bw = (inner - gap * (n - 1.0)) / n;
+        for (i, p) in pacings.iter().enumerate() {
+            ui.button(
+                Rect::new(x + i as f32 * (bw + gap), y, bw, control::BUTTON),
+                p.label(),
+                look(*p == pacing),
+                size::LABEL,
+                Hit::Pacing(*p),
+            );
+        }
+        y += control::BUTTON + space::L;
+    }
     ui.button(
         Rect::new(x, y, inner, control::BUTTON),
         "Close",
@@ -249,7 +286,13 @@ mod tests {
             panel: Some(panel),
             ..Overlay::default()
         };
-        let ui = o.draw(ButtonArt::Ask, Mode::Joystick, Ui::new(size, true));
+        let now = Choices {
+            art: ButtonArt::Ask,
+            mode: Mode::Joystick,
+            pacing: Pacing::Fifo,
+            offered: &Pacing::ALL,
+        };
+        let ui = o.draw(now, Ui::new(size, true));
         let (_, hits) = ui.finish();
         o.take_hits(hits);
         o
@@ -294,6 +337,9 @@ mod tests {
             Hit::Art(ButtonArt::Game),
             Hit::Mode(Mode::Joystick),
             Hit::Mode(Mode::Dpad),
+            Hit::Pacing(Pacing::Fifo),
+            Hit::Pacing(Pacing::Mailbox),
+            Hit::Pacing(Pacing::Immediate),
             Hit::Close,
         ] {
             assert_eq!(o.press(centre_of(&o, hit)), Some(hit));

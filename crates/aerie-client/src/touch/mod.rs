@@ -23,7 +23,7 @@ mod tests;
 use std::collections::BTreeMap;
 use std::time::{Duration, Instant};
 
-pub use layout::{ButtonArt, Control, Mode, Placement, Settings};
+pub use layout::{ButtonArt, Control, Mode, Pacing, Placement, Settings};
 
 /// A world touch held this long without dragging becomes a hold.
 const HOLD_DELAY: Duration = Duration::from_millis(350);

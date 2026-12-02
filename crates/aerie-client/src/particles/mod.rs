@@ -56,6 +56,22 @@ const ENDLESS: f32 = 30.0;
 /// Effects farther than this (when the effect gives no distance) are not started.
 const CULL: f32 = 96.0;
 
+/// Nearer than this the camera offset brings no quad (a quad on the eye
+/// fills the screen).
+const OFFSET_NEAREST: f32 = 0.3;
+
+/// `CameraOffset`: moved along the view ray, positive away from the camera
+/// (the assets' negative values keep effects in front of surfaces), never
+/// nearer than `OFFSET_NEAREST` unless it already was.
+fn camera_offset(pos: Vec3, eye: Vec3, offset: f32) -> Vec3 {
+    let d = pos.distance(eye);
+    if d < 1e-4 {
+        return pos;
+    }
+    let to = (d + offset).max(d.min(OFFSET_NEAREST));
+    eye + (pos - eye) / d * to
+}
+
 #[derive(Clone, Copy)]
 struct Particle {
     pos: Vec3,
@@ -784,7 +800,7 @@ impl Particles {
             }
             let mut pos = p.pos;
             if def.camera_offset != 0.0 {
-                pos += (eye - pos).normalize_or_zero() * def.camera_offset;
+                pos = camera_offset(pos, eye, def.camera_offset);
             }
             let axis = match def.facing {
                 Facing::Camera => [0.0; 4],
@@ -943,6 +959,19 @@ impl Incoming {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn camera_offset_negative_comes_toward_the_camera_but_not_onto_it() {
+        let eye = Vec3::ZERO;
+        let p = Vec3::new(0.0, 0.0, -2.0);
+        assert!((camera_offset(p, eye, -0.5).z + 1.5).abs() < 1e-5);
+        assert!((camera_offset(p, eye, 0.5).z + 2.5).abs() < 1e-5);
+        // A big pull stops short of the eye.
+        assert!((camera_offset(p, eye, -10.0).z + OFFSET_NEAREST).abs() < 1e-5);
+        // Already nearer: left where it is.
+        let q = Vec3::new(0.0, 0.0, -0.2);
+        assert!((camera_offset(q, eye, -1.0).z + 0.2).abs() < 1e-5);
+    }
     use defs::{GroupDef, SetDef};
 
     fn spawner(burst: bool, total: Option<f32>, rate: f32) -> SpawnerDef {

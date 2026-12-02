@@ -1021,7 +1021,11 @@ fn demo_touch(
             }
         }
         "touch-popup" => c.open_panel(Panel::Consent),
-        "touch-settings" => c.open_panel(Panel::Settings),
+        "touch-settings" => {
+            // No window, so no surface to ask: a sample of all three.
+            c.pacings = crate::touch::Pacing::ALL.to_vec();
+            c.open_panel(Panel::Settings)
+        }
         other => anyhow::bail!("no screen named {other}"),
     }
     c.update(0.0, size, dp);
@@ -1670,6 +1674,10 @@ impl App {
                 if self.phone.is_some() {
                     s.controls.touch_seen = true;
                 }
+                if s.controls.pacings.is_empty() {
+                    s.controls.pacings = g.pacings();
+                }
+                g.set_pacing(s.controls.touch.settings.pacing);
                 s.controls.update(dt, fsize, window.scale_factor() as f32);
                 s.step(dt, fsize);
                 let want = s.play.wants_pointer();

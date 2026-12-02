@@ -786,3 +786,49 @@ fn closed_model_faces_wind_outward() {
         &bad[..bad.len().min(20)]
     );
 }
+
+// Spec client-03's "small things drawn only near" are grass, flowers and
+// pebbles; a pot turned at random is furniture and is drawn as far as the
+// world (it lost its body at a distance).
+#[test]
+fn pots_turned_at_random_are_not_small_details() {
+    let Some(g) = game() else { return };
+    let blocks = crate::blocks::Blocks::new(Some(g.pack()));
+    let types = g.types();
+    let small = |name: &str| {
+        let (_, b) = types
+            .iter()
+            .find(|(_, b)| b.name.as_deref() == Some(name))
+            .unwrap_or_else(|| panic!("{name}"));
+        let path = b.model.clone().expect("a model");
+        let shape = crate::model::parse(&blocks.read(&path).expect("read")).expect("parse");
+        let look = crate::blocks::ModelLook {
+            shape: std::sync::Arc::new(shape),
+            textures: Vec::new(),
+            scale: if b.model_scale > 0.0 {
+                b.model_scale
+            } else {
+                1.0
+            },
+            random: b.random_rotation,
+            tint: [255; 3],
+            opaque: std::sync::Arc::new(Vec::new()),
+        };
+        crate::mesh::small(&look)
+    };
+    for pot in [
+        "Furniture_Village_Pot",
+        "Furniture_Goblin_Pot_Loot",
+        "Furniture_Human_Ruins_Pot",
+        "Furniture_Jungle_Pot",
+    ] {
+        assert!(!small(pot), "{pot}");
+    }
+    for little in [
+        "Plant_Grass_Lush_Short",
+        "Rubble_Stone",
+        "Deco_Pot_Clay_Broken",
+    ] {
+        assert!(small(little), "{little}");
+    }
+}
