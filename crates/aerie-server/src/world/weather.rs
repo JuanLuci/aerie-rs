@@ -15,7 +15,38 @@ use crate::weather::{Book, Tracker};
 /// `UpdateWeather`.
 const UPDATE_WEATHER: u32 = 149;
 
+/// The environment of a cell, from its column's generated data (`None`
+/// without a generator or outside the world).
+pub(super) fn env_of(ground: &Ground, x: i32, y: i32, z: i32) -> Option<i32> {
+    let seed = match ground {
+        Some((_, Some(gen_))) => gen_.seed,
+        _ => return None,
+    };
+    if !(0..crate::terrain::SECTIONS * 32).contains(&y) {
+        return None;
+    }
+    let ex = crate::terrain::extras(seed, x.div_euclid(32), z.div_euclid(32))?;
+    let data = ex.envs.get((y / 32) as usize)?;
+    crate::weather::env_in_section(
+        data,
+        x.rem_euclid(32) as usize,
+        (y % 32) as usize,
+        z.rem_euclid(32) as usize,
+    )
+}
+
 impl Hub {
+    /// The weather over a cell now: the forced one, else its environment's
+    /// (0: none).
+    pub(super) fn weather_at(&self, g: &Inner, ground: &Ground, x: i32, y: i32, z: i32) -> i32 {
+        if g.weather.forced != 0 {
+            return g.weather.forced;
+        }
+        env_of(ground, x, y, z)
+            .and_then(|e| g.weather.weather.get(&e).copied())
+            .unwrap_or(0)
+    }
+
     /// The weather forecasts (aerie-assets `weather_forecasts`) and the
     /// world seed the draws are seeded with.
     pub fn with_weather(mut self, table: &str, world_seed: i64) -> Self {
@@ -88,25 +119,7 @@ impl Hub {
         if !g.weather.tick(&self.weather_book, self.world_seed, &at, dt) {
             return;
         }
-        let terrain_seed = match ground {
-            Some((_, Some(gen_))) => Some(gen_.seed),
-            _ => None,
-        };
-        // The environment of a cell, from its column's generated data.
-        let env_at = |x: i32, y: i32, z: i32| -> Option<i32> {
-            let seed = terrain_seed?;
-            if !(0..crate::terrain::SECTIONS * 32).contains(&y) {
-                return None;
-            }
-            let ex = crate::terrain::extras(seed, x.div_euclid(32), z.div_euclid(32))?;
-            let data = ex.envs.get((y / 32) as usize)?;
-            crate::weather::env_in_section(
-                data,
-                x.rem_euclid(32) as usize,
-                (y % 32) as usize,
-                z.rem_euclid(32) as usize,
-            )
-        };
+        let env_at = |x: i32, y: i32, z: i32| env_of(ground, x, y, z);
         let Inner {
             players, weather, ..
         } = g;

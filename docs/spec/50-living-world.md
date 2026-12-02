@@ -144,7 +144,7 @@ holds:
 | type | holds when |
 |---|---|
 | `Fertilizer` | the soil under the crop is fertilized |
-| `Water` | the soil under the crop has one of `Fluids` in one of its four side neighbours, or it rains there (`Weathers`), or a watering can's time is not over |
+| `Water` | the soil under the crop has one of `Fluids` in one of its four side neighbours, or it rains there (the weather over the crop's cell, the world's forced one else its environment's, is one of `Weathers`, and the column's height is not above the crop), or a watering can's time is not over |
 | `LightLevel` | the sky light at the crop times the sunlight is within `Sunlight`, or (`RequireBoth`: and) the block light's red, green and blue are each within `ArtificialLight` |
 
 With the game's assets: fertilizer ×2, water ×2.5 (`Water_Source`,
@@ -199,7 +199,9 @@ processing benches. Fertilizer and watering cans are the chain steps
 - The sky light is taken as full above the column's highest opaque block
   and none under it; block light is taken as none (no per-cell light is
   kept). Grass under an overhang and crops under lamps differ.
-- Rain: there is no weather yet, so the water modifier never sees rain.
+- Rain: the column is taken as open above the crop when nothing opaque
+  is over it (the same stand-in as the sky light), not by the official
+  heightmap.
 - `Prefab` and `Spread` farming stages (saplings growing into trees,
   spreading plants); multi-cell crops are not checked for room.
 - Coops, capture crates, `ChangeFarmingStage`.

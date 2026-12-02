@@ -70,8 +70,9 @@ server).
   full above a column's highest opaque block and none below, and the
   block light as none: grass under an overhang or a lamp, and crops lit
   by lamps, differ.
-- **missing — rain.** The weather is drawn and sent (spec 36), but the
-  water growth modifier does not read it yet, so it never sees rain.
+- **approximate — rain on crops.** The water growth modifier sees rain
+  when the weather over the crop is one of its `Weathers` and nothing
+  opaque is above the crop (the official heightmap is not kept).
 - **missing — saved forced weather and per-player overrides.**
   `/weather set|get|reset` force a weather on the world, but it is not
   saved (Aerie has no per-world configuration), and entities cannot
