@@ -211,14 +211,18 @@ fn vs_fluid(
 // cell's sky light and twice its block light (the face exposure is in the
 // vertex colour), clamped, then the sky ambient where the sky reaches.
 fn shade(i: VOut, t: vec4<f32>) -> vec4<f32> {
+    return vec4<f32>(out(apply_fog(lit(i, t, sun_shadow(i.rel + g.cam.xyz)), i.rel)), 1.0);
+}
+
+// The lit colour in gamma space, before fog; `shadow` is the sun's reach.
+fn lit(i: VOut, t: vec4<f32>, shadow: f32) -> vec3<f32> {
     let albedo = to_gamma(t.rgb) * i.color;
     let sky = i.light.a;
-    let unshaded = 1.0 - g.shadow.z * (1.0 - sun_shadow(i.rel + g.cam.xyz));
+    let unshaded = 1.0 - g.shadow.z * (1.0 - shadow);
     let sun = g.sunlight.rgb * g.sunlight.a * sky * unshaded;
     let light = clamp(max(sun, i.light.rgb * 2.0), vec3<f32>(0.0), vec3<f32>(1.0));
     let amb = mix(g.amb_back.rgb, g.amb_front.rgb, 0.5) * g.amb_front.w * sky;
-    let lit = albedo * (light + amb);
-    return vec4<f32>(out(apply_fog(lit, i.rel)), 1.0);
+    return albedo * (light + amb);
 }
 
 // Solid cubes: no alpha test, so the GPU can drop hidden pixels early.
@@ -266,8 +270,38 @@ fn fs_fluid(i: VOut) -> @location(0) vec4<f32> {
     let size = vec2<f32>(g.atlas.x, g.atlas.y);
     // The gradient of the unwrapped place: no seam where it wraps.
     let t = textureSampleGrad(atlas_tex, atlas_samp, (tile + f) / size, dpdx(local) / size, dpdy(local) / size);
-    let c = shade(i, t);
-    return vec4<f32>(c.rgb, t.a * i.alpha);
+    let world = i.rel + g.cam.xyz;
+    let shadow = sun_shadow(world);
+    var c = lit(i, t, shadow);
+    var a = t.a * i.alpha;
+    // Water (not glowing fluids like lava) mirrors the sky: more at
+    // grazing angles (Fresnel), with small moving ripples on its top and
+    // the sun's glint. Our own stand-in for the official water shading.
+    if (max(i.light.r, max(i.light.g, i.light.b)) < 0.5) {
+        var n = normalize(cross(dpdx(world), dpdy(world)));
+        if (dot(n, i.rel) > 0.0) {
+            n = -n;
+        }
+        if (n.y > 0.8) {
+            let q = world.xz;
+            let tm = g.cam.w;
+            let r = vec2<f32>(
+                sin(q.x * 1.7 + tm * 1.3) + 0.7 * sin(q.y * 2.3 - tm * 1.1),
+                cos(q.y * 1.9 + tm * 1.2) + 0.6 * cos(q.x * 2.1 + tm * 0.9),
+            ) * 0.035;
+            n = normalize(vec3<f32>(r.x, 1.0, r.y));
+        }
+        let v = normalize(i.rel);
+        let refl = reflect(v, n);
+        let sky_seen = fog_color(g.sky_top.rgb, g.fog_front.rgb, g.fog_back.rgb, refl);
+        let fres = 0.02 + 0.98 * pow(1.0 - max(dot(-v, n), 0.0), 5.0);
+        let open = i.light.a;
+        c = mix(c, sky_seen * (0.35 + 0.65 * g.sunlight.a), fres * open * 0.8);
+        let glint = pow(max(dot(refl, g.sun_dir.xyz), 0.0), 180.0);
+        c += g.sunlight.rgb * g.sunlight.a * glint * open * shadow * 0.8;
+        a = mix(a, 1.0, fres * 0.6);
+    }
+    return vec4<f32>(out(apply_fog(c, i.rel)), a);
 }
 
 // The sky (client-07, client-21): drawn first over the whole frame, from

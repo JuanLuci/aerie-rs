@@ -412,8 +412,12 @@ front of the probe after 0.9–1.2 s on both.
   to 60 % of the sunlight; the official renderer uses cascades and a
   deferred, blurred shadow with its own intensity. `AERIE_NO_SHADOWS`
   turns them off.
-- **missing — point lights, bloom, mood fog, the reflective shininess and
-  the water surface effects** of the official renderer.
+- **stand-in — the water surface**: water mirrors the sky's gradient by a
+  Fresnel term, with small procedural ripples on top and the sun's glint;
+  the official water uses normal maps, screen-space reflections,
+  refraction and caustics.
+- **missing — point lights, bloom, mood fog and the reflective
+  shininess** of the official renderer.
 - **approximate — the wind**: foliage uses the official attached-wind
   motion, but the per-corner strength is ours (height in the cell, or a
   small constant for attached parts); the official mesher's values were
