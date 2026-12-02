@@ -211,90 +211,102 @@ fn settings(ui: &mut Ui<Hit>, w: f32, h: f32, cw: f32, now: Choices) {
         &[]
     };
     let pad = space::XL;
-    let inner = cw - 2.0 * pad;
     let title = Style::new(Face::SemiBold, size::HEADING, ui.c.ink);
     let label = Style::new(Face::Regular, size::CAPTION, ui.c.muted);
     let row = ui.line_h(label) + space::XS + control::BUTTON + space::L;
-    let rows = if pacings.is_empty() { 3.0 } else { 4.0 };
-    let ch = pad + ui.line_h(title) + space::L + rows * row + control::BUTTON + pad;
-    let r = card(ui, w, h, cw, ch, Hit::Card);
-    let (x, cx) = (r.x + pad, r.x + r.w / 2.0);
-    let mut y = r.y + pad;
-    ui.text_centered(cx, y, title, "Touch controls");
-    y += ui.line_h(title) + space::L;
+    let n = if pacings.is_empty() { 3 } else { 4 };
+    let height =
+        |rows: usize| pad + ui.line_h(title) + space::L + rows as f32 * row + control::BUTTON + pad;
+    // Too tall for the screen (a phone on its side): two columns.
+    let two = height(n) > h - 2.0 * space::S && w >= 2.0 * cw;
+    let (cols, card_w) = if two {
+        (2, (2.0 * cw).min(w - 2.0 * space::S))
+    } else {
+        (1, cw)
+    };
+    let per_col = n.div_ceil(cols);
+    let r = card(ui, w, h, card_w, height(per_col), Hit::Card);
+    let inner = r.w - 2.0 * pad;
+    let col_w = (inner - (cols - 1) as f32 * pad) / cols as f32;
+    let cx = r.x + r.w / 2.0;
+    let top = r.y + pad;
+    ui.text_centered(cx, top, title, "Touch controls");
+    let first = top + ui.line_h(title) + space::L;
     let look = |on: bool| if on { Look::Primary } else { Look::Secondary };
-    ui.text(x, y, label, "Buttons");
-    y += ui.line_h(label) + space::XS;
-    pair(
-        ui,
-        x,
-        y,
-        inner,
-        (
-            "Bedrock",
-            Hit::Art(ButtonArt::Bedrock),
-            look(art == ButtonArt::Bedrock),
-        ),
-        (
-            "Game icons",
-            Hit::Art(ButtonArt::Game),
-            look(art != ButtonArt::Bedrock),
-        ),
-    );
-    y += control::BUTTON + space::L;
-    ui.text(x, y, label, "Movement");
-    y += ui.line_h(label) + space::XS;
-    pair(
-        ui,
-        x,
-        y,
-        inner,
-        (
-            "Joystick",
-            Hit::Mode(Mode::Joystick),
-            look(mode == Mode::Joystick),
-        ),
-        ("D-pad", Hit::Mode(Mode::Dpad), look(mode == Mode::Dpad)),
-    );
-    y += control::BUTTON + space::L;
-    ui.text(x, y, label, "Effects");
-    y += ui.line_h(label) + space::XS;
-    pair(
-        ui,
-        x,
-        y,
-        inner,
-        (
-            "Full",
-            Hit::Effects(Effects::Full),
-            look(effects == Effects::Full),
-        ),
-        (
-            "Light",
-            Hit::Effects(Effects::Light),
-            look(effects == Effects::Light),
-        ),
-    );
-    y += control::BUTTON + space::L;
-    if !pacings.is_empty() {
-        ui.text(x, y, label, "Frame pacing");
+    for i in 0..n {
+        let x = r.x + pad + (i / per_col) as f32 * (col_w + pad);
+        let mut y = first + (i % per_col) as f32 * row;
+        let heading = ["Buttons", "Movement", "Effects", "Frame pacing"][i];
+        ui.text(x, y, label, heading);
         y += ui.line_h(label) + space::XS;
-        let gap = space::M;
-        let n = pacings.len() as f32;
-        let bw = (inner - gap * (n - 1.0)) / n;
-        for (i, p) in pacings.iter().enumerate() {
-            ui.button(
-                Rect::new(x + i as f32 * (bw + gap), y, bw, control::BUTTON),
-                p.label(),
-                look(*p == pacing),
-                size::LABEL,
-                Hit::Pacing(*p),
-            );
+        match i {
+            0 => pair(
+                ui,
+                x,
+                y,
+                col_w,
+                (
+                    "Bedrock",
+                    Hit::Art(ButtonArt::Bedrock),
+                    look(art == ButtonArt::Bedrock),
+                ),
+                (
+                    "Game icons",
+                    Hit::Art(ButtonArt::Game),
+                    look(art != ButtonArt::Bedrock),
+                ),
+            ),
+            1 => pair(
+                ui,
+                x,
+                y,
+                col_w,
+                (
+                    "Joystick",
+                    Hit::Mode(Mode::Joystick),
+                    look(mode == Mode::Joystick),
+                ),
+                ("D-pad", Hit::Mode(Mode::Dpad), look(mode == Mode::Dpad)),
+            ),
+            2 => pair(
+                ui,
+                x,
+                y,
+                col_w,
+                (
+                    "Full",
+                    Hit::Effects(Effects::Full),
+                    look(effects == Effects::Full),
+                ),
+                (
+                    "Light",
+                    Hit::Effects(Effects::Light),
+                    look(effects == Effects::Light),
+                ),
+            ),
+            _ => {
+                let gap = space::M;
+                let k = pacings.len() as f32;
+                let bw = (col_w - gap * (k - 1.0)) / k;
+                for (j, p) in pacings.iter().enumerate() {
+                    ui.button(
+                        Rect::new(x + j as f32 * (bw + gap), y, bw, control::BUTTON),
+                        p.label(),
+                        look(*p == pacing),
+                        size::LABEL,
+                        Hit::Pacing(*p),
+                    );
+                }
+            }
         }
-        y += control::BUTTON + space::L;
     }
     ui.button(
-        Rect::new(x, y, inner, control::BUTTON),
+        Rect::new(
+            r.x + pad,
+            first + per_col as f32 * row,
+            inner,
+            control::BUTTON,
+        ),
         "Close",
         Look::Secondary,
         size::LABEL,
@@ -357,18 +369,27 @@ mod tests {
 
     #[test]
     fn the_settings_offer_both_button_sets_and_both_schemes() {
-        let o = laid_out(Panel::Settings, (2400.0, 1080.0));
-        for hit in [
-            Hit::Art(ButtonArt::Bedrock),
-            Hit::Art(ButtonArt::Game),
-            Hit::Mode(Mode::Joystick),
-            Hit::Mode(Mode::Dpad),
-            Hit::Pacing(Pacing::Fifo),
-            Hit::Pacing(Pacing::Mailbox),
-            Hit::Pacing(Pacing::Immediate),
-            Hit::Close,
-        ] {
-            assert_eq!(o.press(centre_of(&o, hit)), Some(hit));
+        for size in [(2400.0, 1080.0), (915.0, 412.0)] {
+            let o = laid_out(Panel::Settings, size);
+            for hit in [
+                Hit::Art(ButtonArt::Bedrock),
+                Hit::Art(ButtonArt::Game),
+                Hit::Mode(Mode::Joystick),
+                Hit::Mode(Mode::Dpad),
+                Hit::Pacing(Pacing::Fifo),
+                Hit::Pacing(Pacing::Mailbox),
+                Hit::Pacing(Pacing::Immediate),
+                Hit::Effects(Effects::Full),
+                Hit::Effects(Effects::Light),
+                Hit::Close,
+            ] {
+                let (x, y) = centre_of(&o, hit);
+                assert!(
+                    y > 0.0 && y < size.1,
+                    "{hit:?} off the screen at {y} ({size:?})"
+                );
+                assert_eq!(o.press((x, y)), Some(hit));
+            }
         }
     }
 }
