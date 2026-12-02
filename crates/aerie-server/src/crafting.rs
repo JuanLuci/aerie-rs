@@ -406,6 +406,8 @@ struct ItemInfo {
     use_distance: (Option<f32>, Option<f32>),
     /// Stat modifiers and stats to clear (spec 17): armor, weapon, utility.
     stat_mods: ItemStats,
+    /// Its own `Light` (spec 11: a dropped item's dynamic light).
+    light: Option<proto::ColorLight>,
 }
 
 /// What an item does to its holder's stats (spec 17).
@@ -569,6 +571,7 @@ impl Book {
                                         3
                                     },
                                     block_id: it.block_id,
+                                    light: it.light.clone(),
                                     stat_mods: ItemStats {
                                         armor: it
                                             .armor
@@ -914,6 +917,11 @@ impl Book {
     /// The block an item places (0 or less: none).
     pub fn block_of(&self, item: &str) -> i32 {
         self.items.get(item).map_or(0, |i| i.block_id)
+    }
+
+    /// The item's own `Light`.
+    pub fn item_light(&self, item: &str) -> Option<&proto::ColorLight> {
+        self.items.get(item)?.light.as_ref()
     }
 
     pub fn ability(&self, item: &str) -> Option<crate::inventory::Ability> {

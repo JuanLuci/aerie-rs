@@ -155,6 +155,8 @@ pub struct Ent {
     pub hurt: f32,
     /// A player's look (`None`: the default pieces).
     pub skin: Option<proto::PlayerSkin>,
+    /// The light it gives (`DynamicLightUpdate`, block light levels).
+    pub light: Option<[u8; 3]>,
     placed: bool,
     /// The server's last states (spec client-16), and the state of the
     /// last fixed tick and the one before (frames draw between them).
@@ -182,6 +184,7 @@ impl Default for Ent {
             clock: 0.0,
             hurt: 0.0,
             skin: None,
+            light: None,
             placed: false,
             snaps: Default::default(),
             last_state: None,
@@ -281,6 +284,7 @@ impl Entities {
                     T::ITEM => e.item = None,
                     T::BLOCK => e.block = None,
                     T::NAMEPLATE => e.name = None,
+                    T::DYNAMIC_LIGHT => e.light = None,
                     _ => {}
                 }
             }
@@ -311,6 +315,11 @@ impl Entities {
                     }
                     C::MovementStatesUpdate(s) => e.states = s.movement_states.clone(),
                     C::CombatTextUpdate(_) => e.hurt = HURT,
+                    C::DynamicLightUpdate(l) => {
+                        let c = &l.dynamic_light;
+                        let rgb = [c.red, c.green, c.blue].map(|v| v.clamp(0, 15) as u8);
+                        e.light = rgb.iter().any(|v| *v > 0).then_some(rgb);
+                    }
                     C::TransformUpdate(t) => {
                         // A snapshot at the server tick it is believed to
                         // be from.

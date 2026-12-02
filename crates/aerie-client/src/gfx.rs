@@ -325,6 +325,21 @@ struct Globals {
     shadow: [f32; 4],
     // World to clip for first person: the view with its own projection.
     fp_vp: [[f32; 4]; 4],
+    // The point lights: place (xyz), then colour (rgb, block light levels).
+    lights: [[f32; 4]; 2 * MAX_LIGHTS],
+    // How many lights.
+    light_count: [f32; 4],
+}
+
+/// The most point lights drawn (the nearest to the eye).
+pub const MAX_LIGHTS: usize = 8;
+
+/// A light that moves: a held torch, a glowing dropped item.
+#[derive(Clone, Copy, Debug)]
+pub struct PointLight {
+    pub at: Vec3,
+    /// Block light levels, 0..=15 each.
+    pub color: [u8; 3],
 }
 
 /// First person's vertical field of view, in degrees (its own projection,
@@ -510,6 +525,8 @@ pub struct Renderer {
     blit: Blit,
     /// The glow around bright things (when on, the world is drawn into it).
     bloom: crate::bloom::Bloom,
+    /// This frame's point lights (set by the game).
+    pub lights: Vec<PointLight>,
     ui_flat: wgpu::RenderPipeline,
     last_frame: Option<std::time::Instant>,
     /// The GPU time of the world pass, from the newest timestamps that came back.
@@ -1138,6 +1155,7 @@ impl Renderer {
             scaled: None,
             blit,
             bloom,
+            lights: Vec::new(),
             ui_flat,
             last_frame: None,
             gpu_ms: None,
@@ -1523,6 +1541,19 @@ impl Renderer {
             -snapped.z - 300.0,
             -snapped.z + 300.0,
         ) * light_view;
+        // The point lights nearest the eye.
+        let mut near_lights = self.lights.clone();
+        near_lights.sort_by(|a, b| {
+            a.at.distance_squared(eye)
+                .total_cmp(&b.at.distance_squared(eye))
+        });
+        near_lights.truncate(MAX_LIGHTS);
+        let n_lights = near_lights.len();
+        let mut lights = [[0.0f32; 4]; 2 * MAX_LIGHTS];
+        for (k, l) in near_lights.iter().enumerate() {
+            lights[2 * k] = [l.at.x, l.at.y, l.at.z, 0.0];
+            lights[2 * k + 1] = [l.color[0] as f32, l.color[1] as f32, l.color[2] as f32, 0.0];
+        }
         let g = Globals {
             view_proj: vp.to_cols_array_2d(),
             inv_view_proj: vp.inverse().to_cols_array_2d(),
@@ -1554,6 +1585,8 @@ impl Renderer {
             shadow_vp: shadow_vp.to_cols_array_2d(),
             fp_vp: (Mat4::perspective_rh(FP_FOV.to_radians(), aspect, 0.01, 10.0) * view)
                 .to_cols_array_2d(),
+            lights,
+            light_count: [n_lights as f32, 0.0, 0.0, 0.0],
             shadow: [
                 shadows_on() as u8 as f32,
                 1.0 / SHADOW_SIZE as f32,

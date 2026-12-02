@@ -38,6 +38,10 @@ struct Globals {
     shadow: vec4<f32>,
     // World to clip for first person (its own projection).
     fp_vp: mat4x4<f32>,
+    // Point lights: place, then colour in block light levels.
+    lights: array<vec4<f32>, 16>,
+    // x: how many.
+    light_count: vec4<f32>,
 };
 
 @group(3) @binding(0) var shadow_map: texture_depth_2d;
@@ -242,13 +246,28 @@ fn mask(glow: f32) -> f32 {
     return select(1.0, glow, g.sky_flags.z > 0.5);
 }
 
+// The point lights at `world`, as block light (0..1): each falls one level
+// a block, as block light spreads, but through anything (ours).
+fn moving_light(world: vec3<f32>) -> vec3<f32> {
+    var l = vec3<f32>(0.0);
+    let n = i32(g.light_count.x);
+    for (var k = 0; k < n; k = k + 1) {
+        let p = g.lights[2 * k];
+        let c = g.lights[2 * k + 1].rgb;
+        let d = distance(world, p.xyz);
+        l = max(l, (c - vec3<f32>(d)) / 15.0);
+    }
+    return l;
+}
+
 // The lit colour in gamma space, before fog; `shadow` is the sun's reach.
 fn lit(i: VOut, t: vec4<f32>, shadow: f32) -> vec3<f32> {
     let albedo = to_gamma(t.rgb) * i.color;
     let sky = i.light.a;
     let unshaded = 1.0 - g.shadow.z * (1.0 - shadow);
     let sun = g.sunlight.rgb * g.sunlight.a * sky * unshaded;
-    let light = clamp(max(sun, i.light.rgb * 2.0), vec3<f32>(0.0), vec3<f32>(1.0));
+    let block = max(i.light.rgb, moving_light(i.rel + g.cam.xyz));
+    let light = clamp(max(sun, block * 2.0), vec3<f32>(0.0), vec3<f32>(1.0));
     let amb = mix(g.amb_back.rgb, g.amb_front.rgb, 0.5) * g.amb_front.w * sky;
     return albedo * (light + amb);
 }

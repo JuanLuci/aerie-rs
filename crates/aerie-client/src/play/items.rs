@@ -37,6 +37,9 @@ pub struct ItemType {
     pub scale: f32,
     /// The animations the player plays holding it (`PlayerAnimationsId`).
     pub animations: Option<String>,
+    /// The light it gives held or dropped (block light levels, 0..=15),
+    /// when it places no block (a block's own light counts then).
+    pub light: Option<[u8; 3]>,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -106,6 +109,11 @@ impl Items {
                 ItemType {
                     icon: it.icon.clone(),
                     block: (it.block_id > 0).then_some(it.block_id),
+                    light: it
+                        .light
+                        .as_ref()
+                        .map(|l| [l.red, l.green, l.blue].map(|c| c.clamp(0, 15) as u8))
+                        .filter(|l| l.iter().any(|c| *c > 0)),
                     max_stack: it.max_stack.max(1),
                     resources: it
                         .resource_types

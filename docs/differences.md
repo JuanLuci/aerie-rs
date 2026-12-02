@@ -429,8 +429,15 @@ front of the probe after 0.9–1.2 s on both.
   the resolution and added (official intensity 0.3) where brighter than
   the bloom; the official glow-mask picture, sample spacing and its depth
   test were not traced.
-- **missing — point lights, mood fog and the reflective shininess** of
-  the official renderer.
+- **approximate — moving lights**: what the player holds, if it gives
+  light (a torch: its block's light), and entities the server gives a
+  dynamic light (glowing dropped items) light the world around them as
+  block light does, one level less a block, the 8 nearest the eye, but
+  through walls; the official clustered point lights (their shape, the
+  held item's place, lights of particles and model effects) were not
+  traced. Other players' held lights are not shown.
+- **missing — mood fog and the reflective shininess** of the official
+  renderer.
 - **approximate — the wind**: foliage uses the official attached-wind
   motion, but the per-corner strength is ours (height in the cell, or a
   small constant for attached parts); the official mesher's values were

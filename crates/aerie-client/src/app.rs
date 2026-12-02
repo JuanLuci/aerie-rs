@@ -933,6 +933,7 @@ impl Session {
         self.particles.build(self.controls.eye());
         r.fx.upload(&g.queue, &mut self.particles);
         r.underwater = self.underwater();
+        r.lights = self.point_lights();
         // The time of day: the sun's light and the sky.
         let y = self.play.clock.sun_y();
         r.sun = crate::play::time::sunlight(y);
@@ -951,6 +952,44 @@ impl Session {
             Some(self.play.weathers.frame_now(hour, r.fog.1, paused))
         };
         self.sky_pictures(g, r, hour);
+    }
+}
+
+impl Session {
+    /// This frame's moving lights: what the player holds, if it gives
+    /// light (a held torch lights around the hand), and the entities the
+    /// server gave a light (`DynamicLightUpdate`: glowing dropped items).
+    fn point_lights(&self) -> Vec<crate::gfx::PointLight> {
+        let mut out = Vec::new();
+        let held = self
+            .play
+            .items
+            .held()
+            .and_then(|s| self.play.items.types.get(&s.id));
+        let light = held.and_then(|t| match t.block {
+            Some(b) => self
+                .blocks
+                .info
+                .get(&(b as u16))
+                .map(|i| i.light)
+                .filter(|l| l.iter().any(|c| *c > 0)),
+            None => t.light,
+        });
+        if let Some(color) = light {
+            out.push(crate::gfx::PointLight {
+                at: self.controls.eye() - glam::Vec3::Y * 0.4,
+                color,
+            });
+        }
+        for e in self.entities.list.values() {
+            if let Some(color) = e.light {
+                out.push(crate::gfx::PointLight {
+                    at: e.at + glam::Vec3::Y * 0.5,
+                    color,
+                });
+            }
+        }
+        out
     }
 }
 
