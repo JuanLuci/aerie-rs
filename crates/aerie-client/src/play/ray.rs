@@ -52,38 +52,46 @@ pub fn cast_boxes(
         let list = boxes(cell[0], cell[1], cell[2])?;
         let mut best: Option<(f64, [i32; 3])> = None;
         for b in list {
-            // Slabs: where the ray is inside the box on every axis.
-            let (mut t0, mut t1, mut axis) = (0.0f64, f64::INFINITY, 0usize);
-            let mut miss = false;
-            for k in 0..3 {
-                let (lo, hi) = (b[k] as f64, b[k + 3] as f64);
-                if d[k].abs() < 1e-12 {
-                    if from[k] < lo || from[k] > hi {
-                        miss = true;
-                    }
-                    continue;
-                }
-                let (mut a, mut z) = ((lo - from[k]) / d[k], (hi - from[k]) / d[k]);
-                if a > z {
-                    std::mem::swap(&mut a, &mut z);
-                }
-                if a > t0 {
-                    t0 = a;
-                    axis = k;
-                }
-                t1 = t1.min(z);
-            }
-            if miss || t0 > t1 || t0 > reach {
-                continue;
-            }
-            if best.is_none_or(|(t, _)| t0 < t) {
-                let mut normal = [0; 3];
-                normal[axis] = if d[axis] > 0.0 { -1 } else { 1 };
+            if let Some((t0, normal)) = ray_box(from, d, b, reach)
+                && best.is_none_or(|(t, _)| t0 < t)
+            {
                 best = Some((t0, normal));
             }
         }
         best
     })
+}
+
+/// Where a ray from `from` along the unit `d` enters the box `b` (min x,
+/// y, z, max x, y, z) within `reach`: how far, and the side it came in
+/// through (a ray starting inside enters at 0).
+pub fn ray_box(from: [f64; 3], d: [f64; 3], b: [f32; 6], reach: f64) -> Option<(f64, [i32; 3])> {
+    // Slabs: where the ray is inside the box on every axis.
+    let (mut t0, mut t1, mut axis) = (0.0f64, f64::INFINITY, 0usize);
+    for k in 0..3 {
+        let (lo, hi) = (b[k] as f64, b[k + 3] as f64);
+        if d[k].abs() < 1e-12 {
+            if from[k] < lo || from[k] > hi {
+                return None;
+            }
+            continue;
+        }
+        let (mut a, mut z) = ((lo - from[k]) / d[k], (hi - from[k]) / d[k]);
+        if a > z {
+            std::mem::swap(&mut a, &mut z);
+        }
+        if a > t0 {
+            t0 = a;
+            axis = k;
+        }
+        t1 = t1.min(z);
+    }
+    if t0 > t1 || t0 > reach {
+        return None;
+    }
+    let mut normal = [0; 3];
+    normal[axis] = if d[axis] > 0.0 { -1 } else { 1 };
+    Some((t0, normal))
 }
 
 /// The cells a ray crosses, in order, up to `reach`; `hit` gets each cell,

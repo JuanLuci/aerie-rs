@@ -40,6 +40,8 @@ pub struct Start {
     pub normal: Option<[i32; 3]>,
     /// The hotbar slot a swap goes to.
     pub slot: Option<i32>,
+    /// The entity aimed at (its network id) and where the ray met it.
+    pub entity: Option<(i32, [f32; 3], [f32; 3])>,
 }
 
 /// The player entity's own interactions (its `InteractionsUpdate`
@@ -180,17 +182,23 @@ impl Actor {
             target_block: target,
             target_raw: target,
             target_slot: start.slot,
+            target_entity: start.entity.map(|e| e.0),
+            hit_location: start.entity.map(|e| e.1.map(|v| v as f64)),
             ..Default::default()
         };
         let data = proto::InteractionChainData {
-            entity_id: -1,
+            entity_id: start.entity.map_or(-1, |e| e.0),
+            hit_location: start.entity.map(|e| e.1),
             target_slot: start.slot.unwrap_or(NONE),
             block_position: start.target.map(|t| proto::BlockPosition {
                 x: t[0],
                 y: t[1],
                 z: t[2],
             }),
-            hit_normal: start.normal.map(|n| n.map(|v| v as f32)),
+            hit_normal: start
+                .entity
+                .map(|e| e.2)
+                .or(start.normal.map(|n| n.map(|v| v as f32))),
             ..Default::default()
         };
         self.manager = Manager::default();

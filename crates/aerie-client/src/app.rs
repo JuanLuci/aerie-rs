@@ -557,6 +557,7 @@ impl Session {
     /// One frame of play: the controls move the body, aim and act.
     pub fn step(&mut self, dt: f32, size: (f32, f32)) {
         if self.playing {
+            self.play.entity_boxes = self.entities.boxes();
             self.play.update(dt, &mut self.controls, &self.world, size);
             // Breaks and placements shown before the server answers (or
             // put back when it refused them).
