@@ -572,6 +572,10 @@ impl Entities {
                 e.states = o.states.clone();
                 e.placed = true;
                 e.hands = [None, None];
+                e.action = o
+                    .action
+                    .as_ref()
+                    .map(|(p, speed, t)| (p.clone(), *speed, e.clock - t));
             }
             if !e.placed || e.at.distance(eye) > DRAW_DISTANCE {
                 continue;
@@ -897,6 +901,8 @@ pub struct OwnPose {
     pub speed: f32,
     pub states: proto::MovementStates,
     pub held: Vec<Held>,
+    /// An action playing (a swing): file, speed, seconds into it.
+    pub action: Option<(String, f32, f32)>,
 }
 
 /// What a player holds, in which hand.

@@ -285,6 +285,9 @@ impl<'a> Runner<'a> {
                 let f = words.get(1).context("shot: a file name")?;
                 self.shot(std::path::Path::new(f))?;
             }
+            // The left mouse button held down / let go (a swing, breaking).
+            "mousedown" => self.s.controls.mouse_button(true, true),
+            "mouseup" => self.s.controls.mouse_button(true, false),
             "snap" => {
                 let f = words.get(1).context("snap: a file name")?;
                 self.snap(std::path::Path::new(f))?;

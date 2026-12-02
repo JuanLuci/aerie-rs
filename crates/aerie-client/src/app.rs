@@ -975,6 +975,7 @@ impl Session {
                 speed: (b.vel[0].hypot(b.vel[2])) as f32,
                 states: self.play.states(&self.controls.intent),
                 held: self.own_held(),
+                action: self.fp.third.clone(),
             }
         });
         let (ents, new) = self.entities.quads(
@@ -1140,6 +1141,8 @@ struct FpAction {
     from_chain: Option<(Option<String>, String, bool)>,
     place_held: bool,
     use_held: bool,
+    /// The action's third-person file, speed and seconds into it.
+    third: Option<(String, f32, f32)>,
 }
 
 /// The first of `names` that the set has.
@@ -1240,9 +1243,7 @@ impl Session {
     fn first_person_quads(&mut self) -> (Vec<crate::mesh::Vertex>, bool) {
         // `AERIE_FIRST_PERSON=0` leaves the arms out.
         static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-        if !*ON.get_or_init(|| std::env::var("AERIE_FIRST_PERSON").as_deref() != Ok("0"))
-            || self.controls.third_person
-        {
+        if !*ON.get_or_init(|| std::env::var("AERIE_FIRST_PERSON").as_deref() != Ok("0")) {
             return (Vec::new(), false);
         }
         let c = &self.controls;
@@ -1336,6 +1337,19 @@ impl Session {
             .now
             .as_ref()
             .and_then(|(n, start, _)| Some((anims?.get(n)?, *start)));
+        // The same action in third person: its set's third-person file
+        // (the whole body swinging), and how far into it.
+        self.fp.third = self.fp.now.as_ref().and_then(|(n, start, _)| {
+            let (p, speed, _) = self
+                .play
+                .item_anims_third
+                .get(anims_id.as_deref()?)?
+                .get(n)?;
+            Some((p.clone(), *speed, clock - start))
+        });
+        if self.controls.third_person {
+            return (Vec::new(), false);
+        }
         let (anim, clock) = match action {
             Some((a, start)) => (Some(a), clock - start),
             None => (
