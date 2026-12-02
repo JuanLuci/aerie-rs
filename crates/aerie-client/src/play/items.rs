@@ -11,6 +11,8 @@ use aerie_protocol::proto;
 pub const HOTBAR: i32 = -1;
 pub const STORAGE: i32 = -2;
 pub const UTILITY: i32 = -5;
+/// The armour section (one slot per piece).
+pub const ARMOR: i32 = -3;
 
 /// What the client needs of an item type.
 #[derive(Clone, Debug, Default)]

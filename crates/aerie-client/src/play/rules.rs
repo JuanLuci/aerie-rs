@@ -929,3 +929,64 @@ fn an_entity_in_front_of_the_block_is_the_target() {
     assert!(p.target_entity.is_none());
     assert_eq!(p.target.map(|t| t.cell), Some(cell));
 }
+
+/// The chains sent over `ticks` ticks of standing still, by type.
+fn chain_types(
+    p: &mut Play,
+    c: &mut Controls,
+    w: &World,
+    rx: &mut tokio::sync::mpsc::UnboundedReceiver<Vec<u8>>,
+    ticks: usize,
+) -> Vec<i32> {
+    let mut out = Vec::new();
+    for _ in 0..ticks {
+        p.update(1.0 / 60.0, c, w, (1280.0, 720.0));
+        for s in sent_chains(rx) {
+            out.extend(
+                s.updates
+                    .iter()
+                    .filter(|u| u.initial)
+                    .map(|u| u.interaction_type.0),
+            );
+        }
+    }
+    out
+}
+
+// client-09: Q starts the held weapon's first ability (Ability1, type 2).
+#[test]
+fn the_ability_key_starts_the_weapons_first_ability() {
+    let Some(g) = game() else { return };
+    let (mut p, mut rx) = g.play();
+    ready(&mut p);
+    let stone = g.named(|n| n == "Rock_Stone");
+    let w = floor(stone, &[]);
+    let mut c = Controls::new();
+    p.placed = true;
+    p.teleport([0.5, 1.0, 0.5], None, &mut c);
+    hold(&mut p, Some("Weapon_Staff_Crystal_Flame"));
+    chain_types(&mut p, &mut c, &w, &mut rx, 2);
+    c.intent.ability1 = true;
+    let sent = chain_types(&mut p, &mut c, &w, &mut rx, 3);
+    assert!(sent.contains(&2), "{sent:?}");
+}
+
+// client-09: the passive types need no button. A held item with a Held
+// root starts it on its own (type 21); a plain one starts nothing.
+#[test]
+fn a_held_item_with_a_held_root_starts_it_without_a_button() {
+    let Some(g) = game() else { return };
+    let (mut p, mut rx) = g.play();
+    ready(&mut p);
+    let stone = g.named(|n| n == "Rock_Stone");
+    let w = floor(stone, &[]);
+    let mut c = Controls::new();
+    p.placed = true;
+    p.teleport([0.5, 1.0, 0.5], None, &mut c);
+    hold(&mut p, Some("Weapon_Staff_Crystal_Flame"));
+    let plain = chain_types(&mut p, &mut c, &w, &mut rx, 5);
+    assert!(plain.is_empty(), "{plain:?}");
+    hold(&mut p, Some("Weapon_Bomb_Continuous"));
+    let sent = chain_types(&mut p, &mut c, &w, &mut rx, 5);
+    assert!(sent.contains(&21), "{sent:?}");
+}

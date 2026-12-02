@@ -53,6 +53,12 @@ pub struct Intent {
     /// last frame (a click quicker than a frame still counts).
     pub break_pressed: bool,
     pub pick: bool,
+    /// Q: the held weapon's first ability (its signature move); left Alt:
+    /// dodge. Pressed since the last frame, and down now.
+    pub ability1: bool,
+    pub ability1_held: bool,
+    pub dodge: bool,
+    pub dodge_held: bool,
     /// F3: the debug screen; F4: the frame graph (toggled).
     pub debug_screen: bool,
     pub debug_graph: bool,
@@ -200,6 +206,8 @@ impl Controls {
             // F uses what is aimed at (doors, benches, chests), as in the
             // game; flying is a double jump.
             KeyCode::KeyF => self.intent.use_block = true,
+            KeyCode::KeyQ => self.intent.ability1 = true,
+            KeyCode::AltLeft => self.intent.dodge = true,
             KeyCode::F3 => self.intent.debug_screen = true,
             KeyCode::F4 => self.intent.debug_graph = true,
             KeyCode::Space => {
@@ -431,6 +439,8 @@ impl Controls {
             i.use_block |= t.use_block;
             i.place_held = self.mouse_place;
             i.use_held = held(KeyCode::KeyF);
+            i.ability1_held = held(KeyCode::KeyQ);
+            i.dodge_held = held(KeyCode::AltLeft);
             i.pick_held = self.mouse_pick;
             return;
         }
