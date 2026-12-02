@@ -99,13 +99,21 @@ const QUADS: [Face; FACES] = [
     },
 ];
 
-/// Brightness of a corner by how many of its three neighbours are solid.
-const AO: [f32; 4] = [0.5, 0.68, 0.84, 1.0];
+/// Brightness of a corner by how many of its three neighbours are solid:
+/// a cheap stand-in for the official client's screen-space ambient
+/// occlusion (spec client-07), which darkens the same creases.
+const AO: [f32; 4] = [0.62, 0.76, 0.89, 1.0];
 
 /// Half a texel inside a tile, so neighbouring tiles do not bleed in.
 const INSET: f32 = 0.5 / TILE as f32;
 /// How far inside its texels a model face's corners sample (texels).
 const MODEL_INSET: f32 = 0.03;
+
+/// Whether corners are darkened (`AERIE_NO_AO` unset).
+fn ao_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("AERIE_NO_AO").is_none())
+}
 
 /// The light a face gets by the way it faces (spec client-07): 0.6 +
 /// max(0.4 up, 0.2 |z|): tops 1, north and south 0.8, east, west and
@@ -502,10 +510,9 @@ impl Snapshot {
                     3 - s1 as u8 - s2 as u8 - cn as u8
                 };
                 ao[k] = level;
-                // No corner darkening: the game's look has none (spec
-                // client-07).
-                let _ = AO[level as usize];
-                light[k] = shade;
+                // Corner darkening in place of the official SSAO
+                // (`AERIE_NO_AO` turns it off).
+                light[k] = shade * if ao_on() { AO[level as usize] } else { 1.0 };
             }
             let colors = light.map(|l| {
                 [
@@ -870,9 +877,9 @@ mod tests {
     }
 
     #[test]
-    fn corners_next_to_walls_are_not_darkened() {
+    fn corners_next_to_walls_are_darkened() {
         // A floor block with a wall block on it, to its +X side: the floor's
-        // top keeps one light (no corner darkening, spec client-07).
+        // top is darker along the wall (the stand-in for the official SSAO).
         let (w, b) = world_with(&[(5, 4, 5), (6, 5, 5)]);
         let m = build(&w, &b, (0, 0, 0)).unwrap();
         let top = m
@@ -885,7 +892,7 @@ mod tests {
             .unwrap();
         let dark = top.iter().filter(|v| v.pos[0] == 6.0).map(|v| v.color[0]);
         let light = top.iter().filter(|v| v.pos[0] == 5.0).map(|v| v.color[0]);
-        assert_eq!(dark.max().unwrap(), light.min().unwrap());
+        assert!(dark.max().unwrap() < light.min().unwrap());
     }
 
     #[test]

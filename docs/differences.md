@@ -397,3 +397,23 @@ front of the probe after 0.9–1.2 s on both.
   one (spec client-17 says it is sent from the 32-bit value).
 - **uncompared — entity interpolation** still eases toward the last
   position each frame, not on spec client-16's snapshots and tick clock.
+
+### World look (specs client-07, client-21)
+
+- **stand-in — ambient occlusion**: the official client darkens creases
+  with screen-space ambient occlusion in its deferred lighting step; the
+  client darkens cube corners by how many of their three neighbours are
+  solid instead (cheap on phones). `AERIE_NO_AO` turns it off.
+- **stand-in — cell light reach**: the client works light out over a
+  section and 8 cells around it, so light that would come from farther
+  than 8 cells across a section border is missing there.
+- **missing — sun shadows, point lights, bloom, mood fog, the reflective
+  shininess and the water surface effects** of the official renderer.
+- **approximate — the wind**: foliage uses the official attached-wind
+  motion, but the per-corner strength is ours (height in the cell, or a
+  small constant for attached parts); the official mesher's values were
+  not traced. The fractal wind and the bending around players are not
+  done.
+- **approximate — clouds and stars**: placed with our own sphere
+  coordinates; the official sky mesh's texture coordinates were not
+  traced.
