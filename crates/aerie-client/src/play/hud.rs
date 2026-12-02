@@ -291,6 +291,27 @@ fn inventory_doc(ui: &mut Ui<Hit>, p: &mut Play, size: (f32, f32), touch: bool) 
         .find(|(_, id)| id == "Preview")
         .map(|(b, _)| [b.x, b.y, b.w, b.h])
         .filter(|r| r[2] > 1.0 && r[3] > 1.0);
+    // Each stat's icon in its swatch (the stat's box comes first, then
+    // the swatch inside it).
+    let mut stat = None;
+    for (b, id) in &drawn.boxes {
+        match id.as_str() {
+            "Health" | "Stamina" | "Mana" | "Defense" => stat = Some(id.clone()),
+            "Swatch" => {
+                let r = px_rect(ui, *b);
+                let c = (r.x + r.w / 2.0, r.y + r.h / 2.0);
+                let s = r.w.min(r.h) * 0.85;
+                match stat.take().as_deref() {
+                    Some("Health") => heart(ui, c, s),
+                    Some("Stamina") => bolt(ui, c, s),
+                    Some("Mana") => drop_icon(ui, c, s, rgba_hud(0x4a90d9)),
+                    Some("Defense") => shield(ui, c, s, rgba_hud(0x8a9bb0)),
+                    _ => {}
+                }
+            }
+            _ => {}
+        }
+    }
     // The panels first: what is on them is found before them.
     for (b, id) in &drawn.boxes {
         if matches!(id.as_str(), "Character" | "Crafting" | "Storage") {
@@ -306,6 +327,10 @@ fn inventory_doc(ui: &mut Ui<Hit>, p: &mut Play, size: (f32, f32), touch: bool) 
         };
         let slot = n.is_some_and(|n| n.kind == "ItemSlot");
         let sec = num("Section");
+        // An empty armour slot shows what goes in it.
+        if slot && sec == crate::play::items::ARMOR && p.items.stack(sec, num("Index")).is_none() {
+            armour_outline(ui, px_rect(ui, *b), num("Index"));
+        }
         if slot && sec > inventory::RECIPES {
             ui.hit(px_rect(ui, *b), Hit::Slot(sec, num("Index")));
         } else if slot && sec == inventory::RECIPES {
@@ -759,6 +784,70 @@ fn heart(ui: &mut Ui<Hit>, c: (f32, f32), s: f32) {
     ui.tri(
         (c.0 - s * 0.5, c.1 - r * 0.2),
         (c.0 + s * 0.5, c.1 - r * 0.2),
+        (c.0, c.1 + s * 0.5),
+        col,
+    );
+}
+
+/// The faint shape of what an empty armour slot takes (the game's
+/// order: head, chest, hands, legs), in the middle of `r`. Aerie's own
+/// shapes: the game's pictures for them are not in the assets.
+fn armour_outline(ui: &mut Ui<Hit>, r: Rect, slot: i32) {
+    let col = white(0.13);
+    let s = r.w.min(r.h) * 0.5;
+    let (cx, cy) = (r.x + r.w / 2.0, r.y + r.h / 2.0);
+    let at = |x: f32, y: f32, w: f32, h: f32| Rect::new(cx + x * s, cy + y * s, w * s, h * s);
+    match slot {
+        // A helmet: the dome and the cheek guards.
+        0 => {
+            ui.rounded(at(-0.5, -0.5, 1.0, 0.62), 0.3 * s, col);
+            ui.fill(at(-0.5, 0.05, 0.22, 0.42), col);
+            ui.fill(at(0.28, 0.05, 0.22, 0.42), col);
+        }
+        // A chest piece: the body and the shoulders.
+        1 => {
+            ui.rounded(at(-0.32, -0.42, 0.64, 0.92), 0.08 * s, col);
+            ui.rounded(at(-0.56, -0.48, 0.3, 0.34), 0.08 * s, col);
+            ui.rounded(at(0.26, -0.48, 0.3, 0.34), 0.08 * s, col);
+        }
+        // A glove: the palm, four fingers and the thumb.
+        2 => {
+            ui.rounded(at(-0.3, -0.05, 0.6, 0.55), 0.1 * s, col);
+            for k in 0..4 {
+                ui.rounded(at(-0.3 + k as f32 * 0.155, -0.5, 0.13, 0.5), 0.06 * s, col);
+            }
+            ui.rounded(at(0.3, -0.02, 0.2, 0.3), 0.08 * s, col);
+        }
+        // Leggings: the waist and two legs.
+        _ => {
+            ui.fill(at(-0.38, -0.5, 0.76, 0.22), col);
+            ui.fill(at(-0.38, -0.28, 0.34, 0.78), col);
+            ui.fill(at(0.04, -0.28, 0.34, 0.78), col);
+        }
+    }
+}
+
+/// A drop (mana) centred on `c`, `s` dp tall.
+fn drop_icon(ui: &mut Ui<Hit>, c: (f32, f32), s: f32, col: Color) {
+    let r = s * 0.3;
+    let cy = c.1 + s * 0.18;
+    ui.disc((c.0, cy), r, col);
+    ui.tri(
+        (c.0 - r * 0.97, cy - r * 0.25),
+        (c.0 + r * 0.97, cy - r * 0.25),
+        (c.0, c.1 - s * 0.5),
+        col,
+    );
+}
+
+/// A shield (defense) centred on `c`, `s` dp tall.
+fn shield(ui: &mut Ui<Hit>, c: (f32, f32), s: f32, col: Color) {
+    let w = s * 0.76;
+    let top = c.1 - s * 0.45;
+    ui.rounded(Rect::new(c.0 - w / 2.0, top, w, s * 0.5), s * 0.08, col);
+    ui.tri(
+        (c.0 - w / 2.0, top + s * 0.45),
+        (c.0 + w / 2.0, top + s * 0.45),
         (c.0, c.1 + s * 0.5),
         col,
     );
