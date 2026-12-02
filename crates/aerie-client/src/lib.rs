@@ -30,6 +30,7 @@ mod play;
 mod rig;
 mod setup;
 mod skin;
+mod sky;
 mod touch;
 mod ui;
 mod uidoc;

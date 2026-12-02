@@ -926,6 +926,67 @@ impl Session {
         } else {
             Some(self.play.weathers.frame_now(hour, r.fog.1, paused))
         };
+        self.sky_pictures(g, r, hour);
+    }
+}
+
+impl Session {
+    /// The sky's pictures for this frame: the sun, the moon of the phase,
+    /// the stars and the clouds of the weather shown, loaded when they
+    /// change; and their colours and places (spec client-21).
+    fn sky_pictures(&mut self, g: &Gfx, r: &mut Renderer, hour: f32) {
+        use crate::sky::{CLOUDS, MOON, STARS, SUN, SUN_TEXTURE};
+        let w = &self.play.weathers;
+        let def = w.run.shown().and_then(|i| w.defs.get(i));
+        let phases = w.day_night.moon_phases;
+        let day = self.play.clock.day.rem_euclid(365) as u32;
+        let phase = aerie_game::weather::moon_phase(day, hour, phases) as i32;
+        let mut want: [Option<String>; crate::sky::SLOTS] = Default::default();
+        want[SUN] = def.map(|_| SUN_TEXTURE.to_string());
+        if let Some(d) = def {
+            want[MOON] = d
+                .moons
+                .iter()
+                .find(|(p, _)| *p == phase)
+                .or(d.moons.first())
+                .map(|(_, t)| t.clone());
+            want[STARS] = d.stars.clone();
+            for (i, c) in d.clouds.iter().enumerate() {
+                want[CLOUDS + i] = c.texture.clone();
+            }
+        }
+        for (i, name) in want.iter().enumerate() {
+            if r.sky_tex.name(i) == name.as_deref() {
+                continue;
+            }
+            let px = name.as_ref().and_then(|n| {
+                let bytes = self.blocks.read(n)?;
+                let img = image::load_from_memory(&bytes).ok()?.to_rgba8();
+                Some((img.width(), img.height(), img.into_raw()))
+            });
+            if name.is_some() && px.is_none() {
+                log::warn!("sky picture {name:?} not found");
+            }
+            r.sky_tex.set(&g.device, &g.queue, i, name.clone(), px);
+        }
+        let s = &w.run.blended;
+        let mut look = crate::gfx::SkyLook {
+            cloud_offsets: w.run.cloud_offsets,
+            moon_color: s.moon_color,
+            stars: want[STARS].is_some(),
+            ..Default::default()
+        };
+        // Layers in use: up to the last with a picture.
+        look.cloud_count = (0..4)
+            .rev()
+            .find(|i| want[CLOUDS + i].is_some())
+            .map_or(0, |i| i as u32 + 1);
+        for i in 0..4 {
+            let mut c = s.cloud_colors[i];
+            c[3] *= w.run.cloud_opacity;
+            look.cloud_colors[i] = c;
+        }
+        r.sky_look = look;
     }
 }
 

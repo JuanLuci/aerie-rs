@@ -21,6 +21,8 @@ pub struct Clock {
     pub paused: bool,
     /// The server has said what time it is.
     pub known: bool,
+    /// Whole game days since the game's epoch.
+    pub day: i64,
 }
 
 impl Default for Clock {
@@ -31,6 +33,7 @@ impl Default for Clock {
             night_len: 1152.0,
             paused: false,
             known: false,
+            day: 0,
         }
     }
 }
@@ -49,6 +52,7 @@ impl Clock {
     pub fn time(&mut self, m: &proto::UpdateTime) {
         if let Some(t) = &m.game_time {
             self.secs = (t.seconds as f64 + t.nanos as f64 * 1e-9).rem_euclid(DAY);
+            self.day = t.seconds.div_euclid(DAY as i64);
             self.known = true;
         }
     }

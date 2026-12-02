@@ -313,6 +313,23 @@ struct Globals {
     sun_glow: [f32; 4],
     moon_glow: [f32; 4],
     sky_misc: [f32; 4],
+    cloud_colors: [[f32; 4]; 4],
+    cloud_offsets: [f32; 4],
+    moon_color: [f32; 4],
+    sun_color: [f32; 4],
+    // Cloud layers in use, stars shown (0/1).
+    sky_flags: [f32; 4],
+}
+
+/// The sky's pictures' colours and places this frame (spec client-21).
+#[derive(Clone, Copy, Debug, Default)]
+pub struct SkyLook {
+    /// Each layer's colour (sRGB), alpha times the layer's fade.
+    pub cloud_colors: [[f32; 4]; 4],
+    pub cloud_offsets: [f32; 4],
+    pub cloud_count: u32,
+    pub moon_color: [f32; 4],
+    pub stars: bool,
 }
 
 fn v4(v: [f32; 3], w: f32) -> [f32; 4] {
@@ -418,6 +435,9 @@ pub struct Renderer {
     pub light: Option<aerie_game::weather::SceneLight>,
     /// The sky, drawn first over the whole frame.
     sky_pipeline: wgpu::RenderPipeline,
+    /// The sky's pictures, and their colours and places.
+    pub sky_tex: crate::sky::SkyTextures,
+    pub sky_look: SkyLook,
     /// When the renderer was made: the fluids' textures drift with time.
     born: std::time::Instant,
     /// Sections drawn in the last frame.
@@ -752,9 +772,15 @@ impl Renderer {
         );
         // The sky: one triangle over the frame, behind everything (depth 1,
         // no test, no write).
+        let sky_tex = crate::sky::SkyTextures::new(device);
+        let sky_pl = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("sky"),
+            bind_group_layouts: &[Some(&layout), None, Some(&sky_tex.layout)],
+            immediate_size: 0,
+        });
         let sky_pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
             label: Some("sky"),
-            layout: Some(&pl),
+            layout: Some(&sky_pl),
             vertex: wgpu::VertexState {
                 module: &module,
                 entry_point: Some("sky_vs"),
@@ -902,6 +928,8 @@ impl Renderer {
             sun: [1.0; 3],
             light: None,
             sky_pipeline,
+            sky_tex,
+            sky_look: SkyLook::default(),
             born: std::time::Instant::now(),
             drawn: 0,
             format,
@@ -1280,6 +1308,16 @@ impl Renderer {
             sun_glow: l.sun_glow,
             moon_glow: l.moon_glow,
             sky_misc: [l.sun_scale, l.moon_scale, l.stars_opacity, l.moon_opacity],
+            cloud_colors: self.sky_look.cloud_colors,
+            cloud_offsets: self.sky_look.cloud_offsets,
+            moon_color: self.sky_look.moon_color,
+            sun_color: v4(l.sun_color, 1.0),
+            sky_flags: [
+                self.sky_look.cloud_count as f32,
+                self.sky_look.stars as u8 as f32,
+                0.0,
+                0.0,
+            ],
         };
         let fog_color = [sky[0] as f32, sky[1] as f32, sky[2] as f32, 1.0];
         queue.write_buffer(&self.globals, 0, bytemuck::bytes_of(&g));
@@ -1400,6 +1438,7 @@ impl Renderer {
             if let Some(bind) = &self.bind {
                 pass.set_bind_group(0, bind, &[]);
                 pass.set_pipeline(&self.sky_pipeline);
+                pass.set_bind_group(2, &self.sky_tex.bind, &[]);
                 pass.draw(0..3, 0..1);
             }
             if atlas_ready {

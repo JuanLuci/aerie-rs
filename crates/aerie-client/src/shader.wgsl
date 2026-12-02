@@ -26,6 +26,12 @@ struct Globals {
     moon_glow: vec4<f32>,
     // Sun scale, moon scale, stars opacity, moon opacity.
     sky_misc: vec4<f32>,
+    cloud_colors: array<vec4<f32>, 4>,
+    cloud_offsets: vec4<f32>,
+    moon_color: vec4<f32>,
+    sun_color: vec4<f32>,
+    // Cloud layers in use, stars shown.
+    sky_flags: vec4<f32>,
 };
 
 @group(0) @binding(0) var<uniform> g: Globals;
@@ -201,6 +207,47 @@ fn sky_vs(@builtin(vertex_index) i: u32) -> SOut {
     return o;
 }
 
+// The sky's pictures (`sky.rs`).
+@group(2) @binding(0) var sky_samp: sampler;
+@group(2) @binding(1) var sun_tex: texture_2d<f32>;
+@group(2) @binding(2) var moon_tex: texture_2d<f32>;
+@group(2) @binding(3) var stars_tex: texture_2d<f32>;
+@group(2) @binding(4) var cloud0: texture_2d<f32>;
+@group(2) @binding(5) var cloud1: texture_2d<f32>;
+@group(2) @binding(6) var cloud2: texture_2d<f32>;
+@group(2) @binding(7) var cloud3: texture_2d<f32>;
+
+const PI: f32 = 3.14159265;
+
+// Where a direction meets a sphere, as texture coordinates.
+fn sphere_uv(p: vec3<f32>) -> vec2<f32> {
+    return vec2<f32>(atan2(p.z, p.x) / (2.0 * PI) + 0.5, acos(clamp(p.y, -1.0, 1.0)) / PI);
+}
+
+// A body's picture (sun, moon) seen along `dir`: a square facing the eye
+// around `at`, `half` wide each way (in units of distance).
+fn body_uv(dir: vec3<f32>, at: vec3<f32>, half: f32) -> vec3<f32> {
+    let side = select(vec3<f32>(0.0, 1.0, 0.0), vec3<f32>(1.0, 0.0, 0.0), abs(at.y) > 0.99);
+    let right = normalize(cross(side, at));
+    let up = cross(at, right);
+    let d = dot(dir, at);
+    let p = vec2<f32>(dot(dir, right), dot(dir, up)) / max(d, 1e-4);
+    let uv = p / (2.0 * half) + 0.5;
+    let inside = d > 0.0 && all(uv >= vec2<f32>(0.0)) && all(uv <= vec2<f32>(1.0));
+    return vec3<f32>(uv, select(0.0, 1.0, inside));
+}
+
+fn over(c: vec4<f32>, base: vec4<f32>) -> vec4<f32> {
+    let a = base.a + c.a * (1.0 - base.a);
+    let rgb = (base.rgb * base.a + c.rgb * c.a * (1.0 - base.a)) / max(a, 1e-4);
+    return vec4<f32>(rgb, a);
+}
+
+fn layer(t: vec4<f32>, k: i32) -> vec4<f32> {
+    let col = g.cloud_colors[k];
+    return vec4<f32>(to_gamma(t.rgb) * col.rgb, t.a * col.a);
+}
+
 @fragment
 fn sky_fs(i: SOut) -> @location(0) vec4<f32> {
     let far = g.inv_view_proj * vec4<f32>(i.ndc, 1.0, 1.0);
@@ -217,6 +264,14 @@ fn sky_fs(i: SOut) -> @location(0) vec4<f32> {
     c = mix(c, g.sky_sunset.rgb, clamp(sunset * g.sky_sunset.a, 0.0, 1.0));
     let night = clamp(-sun.y * 1.5, 0.0, 1.0);
     let half_pi = 1.5707964;
+    // Stars at night, more of them higher up.
+    let suv = sphere_uv(dir);
+    let st = textureSample(stars_tex, sky_samp, vec2<f32>(suv.x * 2.0 - sun.x * 0.1, suv.y * 2.0));
+    if (g.sky_flags.y > 0.5) {
+        let high = clamp(dir.y * 5.0, 0.0, 1.0);
+        let vis = min(night * high * g.sky_misc.z * st.a * abs(dir.y * 1.5), 1.0);
+        c = mix(c, to_gamma(st.rgb), vis);
+    }
     // Glows around the sun and, opposite, the moon.
     let ds = min(distance(dir, sun) / (g.sky_misc.x * 0.4), 0.99);
     let gs = 1.0 - clamp(sin(ds * half_pi), 0.0, 1.0);
@@ -224,6 +279,32 @@ fn sky_fs(i: SOut) -> @location(0) vec4<f32> {
     let dm = min(distance(dir, -sun) / (g.sky_misc.y * 0.4), 0.99);
     let gm = 1.0 - clamp(sin(dm * half_pi), 0.0, 1.0);
     c = mix(c, g.moon_glow.rgb, clamp(g.moon_glow.a * gm * g.sky_misc.w, 0.0, 1.0));
+    // The sun and the moon (opposite it): pictures 0.102 x scale across
+    // each way at unit distance.
+    let su = body_uv(dir, sun, 0.102 * g.sky_misc.x);
+    let sp = textureSample(sun_tex, sky_samp, su.xy);
+    c = mix(c, to_gamma(sp.rgb) * g.sun_color.rgb, sp.a * su.z * (1.0 - night));
+    let mu = body_uv(dir, -sun, 0.102 * g.sky_misc.y);
+    let mp = textureSample(moon_tex, sky_samp, mu.xy);
+    c = mix(c, to_gamma(mp.rgb) * g.moon_color.rgb, mp.a * mu.z * g.sky_misc.w);
+    // Clouds: up to four layers on a sphere lowered by half its radius, so
+    // they start at the horizon and thin out towards it.
+    let t = (-dir.y + sqrt(dir.y * dir.y + 3.0)) * 0.5;
+    let p = t * dir + vec3<f32>(0.0, 0.5, 0.0);
+    let fade = clamp((p.y - 0.5) * 2.0, 0.0, 1.0);
+    let cuv = sphere_uv(p) * vec2<f32>(8.0, 4.0);
+    let o = g.cloud_offsets;
+    let t0 = textureSample(cloud0, sky_samp, cuv + vec2<f32>(o.x));
+    let t1 = textureSample(cloud1, sky_samp, cuv + vec2<f32>(o.y));
+    let t2 = textureSample(cloud2, sky_samp, cuv + vec2<f32>(o.z));
+    let t3 = textureSample(cloud3, sky_samp, cuv + vec2<f32>(o.w));
+    let n = i32(g.sky_flags.x);
+    var cl = vec4<f32>(0.0);
+    if (n > 0) { cl = layer(t0, 0); }
+    if (n > 1) { cl = over(layer(t1, 1), cl); }
+    if (n > 2) { cl = over(layer(t2, 2), cl); }
+    if (n > 3) { cl = over(layer(t3, 3), cl); }
+    c = mix(c, cl.rgb, cl.a * fade);
     return vec4<f32>(out(c), 1.0);
 }
 
