@@ -1041,6 +1041,16 @@ impl Play {
         self.clock.tick(dt as f64);
         self.cracks.tick(dt);
         self.feel_health(dt);
+        // The ability button shows while the held item has one.
+        let held = self.items.held().map(|s| s.id.clone());
+        c.touch.has_ability = self
+            .actor
+            .root_for(
+                proto::InteractionType::ABILITY1,
+                held.as_deref(),
+                self.own_interactions.as_ref(),
+            )
+            .is_some();
         if std::mem::take(&mut self.camera_toggle) {
             c.third_person = !c.third_person;
         }

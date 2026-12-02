@@ -56,12 +56,16 @@ pub enum Control {
     Fly,
     /// Uses the block aimed at (doors, chests, benches).
     Use,
+    /// Drops one of the held item.
+    Drop,
+    /// The held weapon's first ability (shown only when it has one).
+    Ability,
 }
 
 pub const CONTROLS: usize = Control::ALL.len();
 
 impl Control {
-    pub const ALL: [Self; 10] = [
+    pub const ALL: [Self; 12] = [
         Self::Move,
         Self::Sprint,
         Self::Up,
@@ -72,6 +76,8 @@ impl Control {
         Self::Inventory,
         Self::Fly,
         Self::Use,
+        Self::Drop,
+        Self::Ability,
     ];
 }
 
@@ -232,6 +238,8 @@ fn default_row() -> [Placement; CONTROLS] {
         Placement::new(0.25, 0.93, 0.10), // Inventory
         Placement::new(0.78, 0.25, 0.11), // Fly
         Placement::new(0.66, 0.36, 0.14), // Use
+        Placement::new(0.27, 0.79, 0.10), // Drop
+        Placement::new(0.66, 0.58, 0.13), // Ability
     ]
 }
 
