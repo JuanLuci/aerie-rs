@@ -37,12 +37,32 @@ states, its windows close and everything it held drops at the middle of
 its base (x + 0.5, y, z + 0.5). A container block set over another
 container takes its items instead.
 
+## Loot
+
+A container block with a drop list (its `ItemContainerBlock` component's
+`Droplist`, as a world generator's block spawner entry gives it) is
+filled when it comes into the world: the list is drawn once (the same
+draw as a block's drops, spec 10), and each stack drawn goes into a slot
+of its own. The slots are taken in a shuffled order: the slot numbers
+0 to capacity - 1, shuffled from the last down (each swapped with one
+drawn at or before it, `Random.nextInt(i + 1)`) by a `java.util.Random`
+seeded with the three-value hash of the cell's x, y and z (the hash of
+spec 36's weather draws). With the gameplay config's default the drop
+list is then cleared, so it is drawn only once.
+
 ## In Aerie
 
 Containers live in the world state per position, written with the block
 state file of spec 20 (`@ x y z container <slots>`, a `slot` line per
 filled slot); empty ones are not written. Block data comes from the
 asset side: capacity, stay-open flag and the two state sounds.
+
+Loot: the world generator keeps, with each column, the cells its block
+spawners made into a container with a drop list. The draw is made the
+first time the container is used (opened, or replaced: breaking a
+never-opened one drops its draw), while its cell is still as generated;
+nobody can see a container's slots before that, so this stands for the
+official draw on load.
 
 ## Benches reading containers
 
@@ -67,8 +87,7 @@ does not join chests, and the probe places blocks only by command.
 
 ## Not done yet
 
-Loot lists (a container's drop list rolled when the world generator
-places it, a prefab's chests); a container replaced by another one keeping
+Loot of a prefab's own containers (one asset has one); a container replaced by another one keeping
 its items; a container carried as an item; windows of a player who
 leaves; the slots over a block's new, smaller capacity dropping.
 
