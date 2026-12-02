@@ -443,9 +443,12 @@ impl Entities {
         blocks: &mut Blocks,
         eye: Vec3,
         items: &dyn Fn(&str) -> Option<ItemLook>,
+        light: &dyn Fn(Vec3) -> [u8; 4],
     ) -> (Vec<Vertex>, bool) {
         let mut out = Vec::new();
         let mut changed = false;
+        // Where each entity's quads start, and the light it stands in.
+        let mut lit: Vec<(usize, [u8; 4])> = Vec::new();
         let ids: Vec<i32> = self.list.keys().copied().collect();
         for id in ids {
             if id == self.own {
@@ -455,6 +458,7 @@ impl Entities {
             if !e.placed || e.at.distance(eye) > DRAW_DISTANCE {
                 continue;
             }
+            lit.push((out.len(), light(e.at + Vec3::Y * 0.5)));
             if let Some(look) = &e.look {
                 let mut look = look.clone();
                 if look.path.ends_with("Player.blockymodel") {
@@ -502,6 +506,12 @@ impl Entities {
                     Mat4::from_translation(e.at + Vec3::Y * 0.5),
                     &mut out,
                 );
+            }
+        }
+        for (k, &(start, l)) in lit.iter().enumerate() {
+            let end = lit.get(k + 1).map_or(out.len(), |n| n.0);
+            for v in &mut out[start..end] {
+                v.light = l;
             }
         }
         (out, changed)

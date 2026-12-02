@@ -57,6 +57,9 @@ pub struct Session {
     pose: Arc<Mutex<Pose>>,
     /// Meshes built and not yet given to the renderer (`None`: remove).
     pub ready: Vec<((i32, i32, i32), Option<Mesh>)>,
+    /// Each meshed section's light at half resolution (entities take the
+    /// light they stand in from it).
+    light: HashMap<(i32, i32, i32), Arc<crate::mesh::Coarse>>,
     pub atlas_changed: bool,
     /// The size of the picture last drawn, in pixels.
     view_px: (f32, f32),
@@ -157,6 +160,7 @@ impl Session {
             rx,
             pose,
             ready: Vec::new(),
+            light: HashMap::new(),
             atlas_changed: false,
             joined: false,
             closed: None,
@@ -852,18 +856,31 @@ impl Session {
                 let col =
                     |k: usize| glam::Vec3::new(r[0][k] as f32, r[1][k] as f32, r[2][k] as f32);
                 let turn = glam::Mat3::from_cols(col(0), col(1), col(2));
+                let start = out.len();
                 crate::entities::cube(
                     &self.blocks,
                     id,
                     m * glam::Mat4::from_translation(centre) * glam::Mat4::from_mat3(turn),
                     out,
                 );
+                let l = light_at(&self.light, centre);
+                for v in &mut out[start..] {
+                    v.light = l;
+                }
             }
         }
     }
 
     /// Gives the renderer the atlas and the meshes that are ready.
     pub fn upload(&mut self, g: &Gfx, r: &mut Renderer) {
+        // The meshes first: the entities take their light from them.
+        for (k, m) in self.ready.drain(..) {
+            match m.as_ref().and_then(|m| m.light.clone()) {
+                Some(l) => self.light.insert(k, l),
+                None => self.light.remove(&k),
+            };
+            r.set_mesh(&g.device, k, m.as_ref());
+        }
         // Creatures, players, dropped items.
         let types = &self.play.items.types;
         let item_look = |id: &str| {
@@ -875,9 +892,11 @@ impl Session {
                 block: t.block.map(|b| b as u16),
             })
         };
-        let (ents, new) = self
-            .entities
-            .quads(&mut self.blocks, self.controls.eye(), &item_look);
+        let (ents, new) =
+            self.entities
+                .quads(&mut self.blocks, self.controls.eye(), &item_look, &|p| {
+                    light_at(&self.light, p)
+                });
         self.atlas_changed |= new;
         let mut ents = ents;
         self.wobbling_blocks(&mut ents);
@@ -893,9 +912,6 @@ impl Session {
                 self.blocks.atlas_size,
             );
             self.atlas_changed = false;
-        }
-        for (k, m) in self.ready.drain(..) {
-            r.set_mesh(&g.device, k, m.as_ref());
         }
         // The cracks on the blocks being broken.
         let cracks = self.crack_quads();
@@ -2147,5 +2163,21 @@ impl ApplicationHandler for App {
         if let Some(w) = &self.window {
             w.request_redraw();
         }
+    }
+}
+
+/// The light at `p` as vertex light: its section's, or full sky where no
+/// section was meshed (open air).
+fn light_at(light: &HashMap<(i32, i32, i32), Arc<crate::mesh::Coarse>>, p: glam::Vec3) -> [u8; 4] {
+    let c = p.floor().as_ivec3();
+    let k = (c.x.div_euclid(32), c.y.div_euclid(32), c.z.div_euclid(32));
+    match light.get(&k) {
+        Some(l) => crate::mesh::coarse_vertex(
+            l,
+            c.x.rem_euclid(32),
+            c.y.rem_euclid(32),
+            c.z.rem_euclid(32),
+        ),
+        None => crate::mesh::FULL_SKY,
     }
 }
