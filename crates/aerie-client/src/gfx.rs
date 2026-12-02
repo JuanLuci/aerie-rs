@@ -329,6 +329,8 @@ struct Globals {
     lights: [[f32; 4]; 2 * MAX_LIGHTS],
     // How many lights.
     light_count: [f32; 4],
+    // The weather's colour filter (rgb).
+    color_filter: [f32; 4],
 }
 
 /// The most point lights drawn (the nearest to the eye).
@@ -1587,6 +1589,14 @@ impl Renderer {
                 .to_cols_array_2d(),
             lights,
             light_count: [n_lights as f32, 0.0, 0.0, 0.0],
+            color_filter: v4(
+                if self.light.is_some() {
+                    l.color_filter
+                } else {
+                    [1.0; 3]
+                },
+                1.0,
+            ),
             shadow: [
                 shadows_on() as u8 as f32,
                 1.0 / SHADOW_SIZE as f32,

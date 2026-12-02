@@ -405,6 +405,8 @@ pub struct SceneLight {
     pub moon_scale: f32,
     pub stars_opacity: f32,
     pub moon_opacity: f32,
+    /// What the finished picture is multiplied by (sRGB 0..1).
+    pub color_filter: [f32; 3],
 }
 
 /// Ambient intensity at night and towards the horizon.
@@ -457,6 +459,7 @@ impl SceneLight {
             moon_scale: s.moon_scale,
             stars_opacity: 1.0,
             moon_opacity: 1.0,
+            color_filter: s.color_filter,
         }
     }
 }

@@ -70,6 +70,8 @@ pub struct Session {
     /// The action first person shows (a swing, a placement), and the
     /// bindings as last seen, to catch presses.
     fp: FpAction,
+    /// The weather's particles running now, and where they were last put.
+    weather_fx: Option<(String, glam::Vec3)>,
     follow_spawn: bool,
     /// The player in the world: body, items, actions, HUD.
     pub play: Play,
@@ -170,6 +172,7 @@ impl Session {
             chunks: 0,
             last_chunk: Instant::now(),
             fp: FpAction::default(),
+            weather_fx: None,
             play,
             playing: cfg.shot.is_none() || !cfg.steps.is_empty(),
             particles: crate::particles::Particles::new(fx_pack),
@@ -594,6 +597,7 @@ impl Session {
         self.audio.low_health(self.play.feedback.audio_cut_db);
         self.audio
             .update(dt, self.controls.eye(), self.controls.yaw);
+        self.weather_particles();
         let (world, play) = (&self.world, &self.play);
         let solid = |x, y, z| play.is_solid(world, x, y, z);
         self.particles.update(dt, self.controls.eye(), &solid);
@@ -956,6 +960,42 @@ impl Session {
 }
 
 impl Session {
+    /// The weather's particles (rain, snow, fireflies; spec client-21): its
+    /// effect runs around the camera and follows it, while the camera is
+    /// under the open sky for weathers that ask for it; a new weather's
+    /// replaces the old one's.
+    fn weather_particles(&mut self) {
+        let eye = self.controls.eye();
+        let want = self.play.weathers.particles().cloned().filter(|w| {
+            !w.overground_only || {
+                // Under the open sky: nothing solid above, as far as looked.
+                let (x, z) = (eye.x.floor() as i32, eye.z.floor() as i32);
+                let y0 = eye.y.floor() as i32 + 1;
+                !(y0..y0 + 64).any(|y| self.play.is_solid(&self.world, x, y, z))
+            }
+        });
+        if let (Some((name, at)), Some(w)) = (&self.weather_fx, &want)
+            && *name == w.system
+            && self.particles.running(name)
+        {
+            let by = eye - *at;
+            self.particles.shift_effect(&w.system, by);
+            self.weather_fx = Some((w.system.clone(), eye));
+            return;
+        }
+        if let Some((name, _)) = self.weather_fx.take() {
+            self.particles.stop_effect(&name);
+        }
+        if let Some(w) = want {
+            let mut place = crate::particles::Place::at(eye);
+            place.tint = w.color;
+            place.scale = w.scale;
+            if self.particles.spawn(&w.system, place) {
+                self.weather_fx = Some((w.system, eye));
+            }
+        }
+    }
+
     /// This frame's moving lights: what the player holds, if it gives
     /// light (a held torch lights around the hand), and the entities the
     /// server gave a light (`DynamicLightUpdate`: glowing dropped items).

@@ -541,6 +541,38 @@ impl Particles {
         started
     }
 
+    /// Moves the running effects named `name` by `by` (an effect that
+    /// follows the camera, as the weather's): what they start from now on
+    /// starts there, what flies keeps flying.
+    pub fn shift_effect(&mut self, name: &str, by: Vec3) {
+        let h = name_hash(name);
+        for e in self.emitters.iter_mut().flatten() {
+            if e.name == h && !e.done {
+                e.origin += by;
+            }
+        }
+    }
+
+    /// Whether an effect named `name` still starts particles.
+    pub fn running(&self, name: &str) -> bool {
+        let h = name_hash(name);
+        self.emitters
+            .iter()
+            .flatten()
+            .any(|e| e.name == h && !e.done)
+    }
+
+    /// Stops the running effects named `name`: they start no more, and
+    /// what flies lives out its life.
+    pub fn stop_effect(&mut self, name: &str) {
+        let h = name_hash(name);
+        for e in self.emitters.iter_mut().flatten() {
+            if e.name == h {
+                e.done = true;
+            }
+        }
+    }
+
     fn cancel(&mut self, m: &proto::CancelParticleSystems) {
         let names: Vec<u64> = m
             .particle_system_ids

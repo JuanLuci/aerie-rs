@@ -70,13 +70,41 @@ fn forced(defs: &[WeatherDef]) -> Option<usize> {
     let name = NAME
         .get_or_init(|| std::env::var("AERIE_WEATHER").ok())
         .as_deref()?;
-    defs.iter().position(|d| d.id.contains(name))
+    defs.iter()
+        .position(|d| d.id == name)
+        .or_else(|| defs.iter().position(|d| d.id.contains(name)))
+}
+
+/// A weather's particles (rain, snow, fireflies): an effect that follows
+/// the camera.
+#[derive(Clone, Debug, PartialEq)]
+pub struct WeatherFx {
+    pub system: String,
+    /// Tint, sRGB 0..1.
+    pub color: [f32; 3],
+    pub scale: f32,
+    /// Only shown while the camera is under the open sky.
+    pub overground_only: bool,
+}
+
+fn weather_fx(w: &proto::Weather) -> Option<WeatherFx> {
+    let p = w.particle.as_ref()?;
+    Some(WeatherFx {
+        system: p.system_id.clone().filter(|s| !s.is_empty())?,
+        color: p.color.as_ref().map_or([1.0; 3], |c| {
+            [c.red, c.green, c.blue].map(|v| v as u8 as f32 / 255.0)
+        }),
+        scale: if p.scale > 0.0 { p.scale } else { 1.0 },
+        overground_only: p.is_overground_only,
+    })
 }
 
 /// The weathers by index and the running weather.
 #[derive(Default)]
 pub struct Weathers {
     pub defs: Vec<WeatherDef>,
+    /// Each weather's particles, by index.
+    pub fx: Vec<Option<WeatherFx>>,
     pub run: Weather,
     pub day_night: DayNight,
     /// Asked for before the definitions came.
@@ -89,17 +117,21 @@ impl Weathers {
     pub fn update_types(&mut self, u: &proto::UpdateWeathers) {
         if u.r#type == proto::UpdateType::INIT {
             self.defs.clear();
+            self.fx.clear();
         }
         for (i, w) in u.weathers.iter().flatten() {
             let Ok(i) = usize::try_from(*i) else { continue };
             if self.defs.len() <= i {
                 self.defs.resize_with(i + 1, WeatherDef::default);
+                self.fx.resize(i + 1, None);
             }
-            self.defs[i] = if u.r#type == proto::UpdateType::REMOVE {
+            let remove = u.r#type == proto::UpdateType::REMOVE;
+            self.defs[i] = if remove {
                 WeatherDef::default()
             } else {
                 def(w)
             };
+            self.fx[i] = if remove { None } else { weather_fx(w) };
         }
         if let Some((i, s)) = self.pending.take() {
             self.set(i, s);
@@ -142,6 +174,11 @@ impl Weathers {
             .or(if self.defs.is_empty() { None } else { Some(0) })
     }
 
+    /// The particles of the weather shown now.
+    pub fn particles(&self) -> Option<&WeatherFx> {
+        self.fx.get(self.run.current?)?.as_ref()
+    }
+
     /// `frame` with the time since the last call.
     pub fn frame_now(&mut self, hour: f32, view: f32, paused: bool) -> SceneLight {
         let now = std::time::Instant::now();
@@ -154,11 +191,13 @@ impl Weathers {
                 self.run.set(&self.defs, i, 0.0);
             }
         }
-        // `AERIE_WEATHER`: the first weather whose id has this in it, held
+        // `AERIE_WEATHER`: the weather of this id, or else the first whose id
+        // has this in it, held
         // whatever the server says (for looking at the sky).
         if let Some(i) = forced(&self.defs)
             && self.run.current != Some(i)
         {
+            log::info!("weather held at {}", self.defs[i].id);
             self.run.set(&self.defs, i, 0.0);
         }
         self.frame(hour, view, dt, paused, None)

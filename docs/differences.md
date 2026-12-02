@@ -446,6 +446,11 @@ front of the probe after 0.9–1.2 s on both.
   small constant for attached parts); the official mesher's values were
   not traced. The fractal wind and the bending around players are not
   done.
+- **approximate — weather particles** (rain, snow, fireflies): the
+  weather's effect runs around the camera and follows it, tinted and
+  scaled as the weather says; "over ground only" is taken as nothing
+  solid in the 64 cells above the eye, and the position offset
+  multiplier is not used.
 - **approximate — clouds and stars**: placed with our own sphere
   coordinates; the official sky mesh's texture coordinates were not
   traced.

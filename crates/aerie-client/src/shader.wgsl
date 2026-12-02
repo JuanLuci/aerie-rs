@@ -42,6 +42,8 @@ struct Globals {
     lights: array<vec4<f32>, 16>,
     // x: how many.
     light_count: vec4<f32>,
+    // The weather's colour filter: the finished picture is multiplied by it.
+    color_filter: vec4<f32>,
 };
 
 @group(3) @binding(0) var shadow_map: texture_depth_2d;
@@ -82,7 +84,7 @@ fn to_gamma(c: vec3<f32>) -> vec3<f32> {
 }
 
 fn out(c: vec3<f32>) -> vec3<f32> {
-    return pow(max(c, vec3<f32>(0.0)), vec3<f32>(2.2));
+    return pow(max(c * g.color_filter.rgb, vec3<f32>(0.0)), vec3<f32>(2.2));
 }
 
 // Fog colour seen along `dir`: away from / towards the sun at the bottom,
