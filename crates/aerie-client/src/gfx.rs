@@ -1887,6 +1887,10 @@ impl Renderer {
                 self.outline.draw(&mut pass, &self.outline_pipeline);
                 // Particles last: they test the terrain's depth and write none.
                 self.fx.draw(&mut pass);
+                // The particles bind their own group 0: the scene's again.
+                if let Some(bind) = &self.bind {
+                    pass.set_bind_group(0, bind, &[]);
+                }
                 self.first_person.draw(&mut pass, &self.fp_pipeline);
             }
             // The controls and the menus, with or without terrain under them (at full
