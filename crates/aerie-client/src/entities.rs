@@ -670,6 +670,22 @@ impl Entities {
             }
             _ => rig::pose(&rig, &[]),
         };
+        if std::env::var_os("AERIE_FP_DEBUG").is_some()
+            && let Some(&h) = rig.by_name.get("R-Hand")
+        {
+            let rest = rig::pose(&rig, &[]);
+            let lh = rig.by_name.get("L-Hand").copied().unwrap_or(h);
+            let head = rig.by_name.get("Head").copied().unwrap_or(h);
+            eprintln!(
+                "fp: anim {} scale {} R-Hand posed {:?} rest {:?} L-Hand posed {:?} head {:?}",
+                a.is_some(),
+                look.rig_scale(),
+                pose.world[h].w_axis.truncate(),
+                rest.world[h].w_axis.truncate(),
+                pose.world[lh].w_axis.truncate(),
+                rest.world[head].w_axis.truncate(),
+            );
+        }
         let keep = arm_nodes(&rig);
         for (v, k) in pose.visible.iter_mut().zip(&keep) {
             *v &= *k;

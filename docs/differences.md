@@ -431,5 +431,7 @@ front of the probe after 0.9–1.2 s on both.
   hand's `Default` set), only the arms and the held item shown, the eye
   placed at the model's 1.6-block eye height and turned with the look,
   through its own projection (90° vertical, a guess: the official
-  first-person projection's values were not traced). Use, swing and place
-  animations, the items' camera pullback and the wiggle are not done.
+  first-person projection's values were not traced). The pose comes out
+  wrong (the first-person animations expect a placement we have not
+  traced), so it is off unless `AERIE_FIRST_PERSON` is set. The items'
+  camera pullback and the wiggle are not done.

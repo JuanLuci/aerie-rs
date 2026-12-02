@@ -1643,6 +1643,8 @@ impl Renderer {
                 pass.set_index_buffer(m.ib.slice(..), wgpu::IndexFormat::Uint32);
                 pass.draw_indexed(m.opaque..m.cutout, 0, 0..1);
             }
+            // Creatures, players and dropped items cast shadows too.
+            self.entities.draw(&mut pass, &self.shadow_cutout_pipeline);
         }
         if let Some(t) = self.timer.as_mut() {
             t.begin();
