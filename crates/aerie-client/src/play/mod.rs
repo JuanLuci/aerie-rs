@@ -235,6 +235,10 @@ pub struct Play {
     /// The other entities' hitboxes in the world (network id, min x, y, z,
     /// max x, y, z), given by the app each frame.
     pub entity_boxes: Vec<(i32, [f32; 6])>,
+    /// Where the inventory's character preview is, in pixels (x, y, w, h),
+    /// while the inventory shows it: the renderer draws the player's own
+    /// model there.
+    pub preview: Option<[f32; 4]>,
     /// The inventory screen is open; a slot picked on it (section, slot).
     pub inventory_open: bool,
     pub picked: Option<(i32, i32)>,
@@ -346,6 +350,7 @@ impl Play {
             target: None,
             target_entity: None,
             entity_boxes: Vec::new(),
+            preview: None,
             inventory_open: false,
             picked: None,
             hud_hits: Vec::new(),
