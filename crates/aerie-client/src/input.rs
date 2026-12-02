@@ -72,6 +72,8 @@ pub struct Controls {
     pub pitch: f32,
     /// Blocks per second.
     pub speed: f32,
+    /// The camera behind the player (V) instead of at its eyes.
+    pub third_person: bool,
     held: Vec<KeyCode>,
     pub touch: TouchControls,
     /// The frame pacings the screen offers (the app fills it in).
@@ -125,6 +127,7 @@ impl Controls {
             mouse_place: false,
             mouse_pick: false,
             last_jump: None,
+            third_person: false,
         }
     }
 
@@ -207,6 +210,7 @@ impl Controls {
             // game; flying is a double jump.
             KeyCode::KeyF => self.intent.use_block = true,
             KeyCode::KeyQ => self.intent.ability1 = true,
+            KeyCode::KeyV => self.third_person = !self.third_person,
             KeyCode::AltLeft => self.intent.dodge = true,
             KeyCode::F3 => self.intent.debug_screen = true,
             KeyCode::F4 => self.intent.debug_graph = true,

@@ -503,6 +503,7 @@ impl Entities {
         eye: Vec3,
         items: &dyn Fn(&str) -> Option<ItemLook>,
         light: &dyn Fn(Vec3) -> [u8; 4],
+        own: Option<&OwnPose>,
     ) -> (Vec<Vertex>, bool) {
         let mut out = Vec::new();
         let mut changed = false;
@@ -510,10 +511,22 @@ impl Entities {
         let mut lit: Vec<(usize, [u8; 4])> = Vec::new();
         let ids: Vec<i32> = self.list.keys().copied().collect();
         for id in ids {
-            if id == self.own {
+            if id == self.own && own.is_none() {
                 continue;
             }
-            let e = self.list[&id].clone();
+            let mut e = self.list[&id].clone();
+            // The own player (third person): where the game has it now,
+            // not where the server last echoed it.
+            if id == self.own
+                && let Some(o) = own
+            {
+                e.at = o.at;
+                e.yaw = o.yaw;
+                e.speed = o.speed;
+                e.states = o.states.clone();
+                e.placed = true;
+                e.hands = [None, None];
+            }
             if !e.placed || e.at.distance(eye) > DRAW_DISTANCE {
                 continue;
             }
@@ -533,7 +546,7 @@ impl Entities {
                     look.attachments.extend(d.parts.iter().cloned());
                 }
                 // What it holds: right hand, then left.
-                let held: Vec<Held> = e
+                let mut held: Vec<Held> = e
                     .hands
                     .iter()
                     .enumerate()
@@ -548,6 +561,11 @@ impl Entities {
                         })
                     })
                     .collect();
+                if id == self.own
+                    && let Some(o) = own
+                {
+                    held = o.held.clone();
+                }
                 changed |= self.draw_model(blocks, &e, &look, &held, &mut out);
             } else if let Some(item) = &e.item {
                 let Some(il) = items(item) else { continue };
@@ -762,6 +780,16 @@ impl Entities {
         emit(&rig, &pose, place, (spot, scale), out);
         new
     }
+}
+
+/// The own player as the game has it this frame (third person).
+pub struct OwnPose {
+    pub at: Vec3,
+    pub yaw: f32,
+    /// Horizontal speed, blocks a second.
+    pub speed: f32,
+    pub states: proto::MovementStates,
+    pub held: Vec<Held>,
 }
 
 /// What a player holds, in which hand.

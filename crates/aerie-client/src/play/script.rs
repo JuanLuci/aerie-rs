@@ -77,8 +77,8 @@ impl<'a> Runner<'a> {
         self.s.upload(self.g, self.r);
         let size = self.fsize();
         let ui = self.s.ui(size);
-        let c = &self.s.controls;
-        let px = render_to_pixels(self.g, self.r, self.size, c.eye(), c.yaw, c.pitch, &ui)?;
+        let (eye, yaw, pitch) = self.s.camera();
+        let px = render_to_pixels(self.g, self.r, self.size, eye, yaw, pitch, &ui)?;
         image::save_buffer(file, &px, self.size.0, self.size.1, image::ColorType::Rgba8)?;
         log::info!("saved {}", file.display());
         Ok(())
@@ -265,6 +265,7 @@ impl<'a> Runner<'a> {
                 self.s.controls.key(KeyCode::KeyE, false);
             }
             // The frame rate's tap: the graph, then the debug screen too.
+            "third" => self.s.controls.third_person = !self.s.controls.third_person,
             "perf" => {
                 self.s.play.perf.cycle();
                 self.frame();

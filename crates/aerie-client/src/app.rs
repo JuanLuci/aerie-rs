@@ -538,6 +538,41 @@ impl Session {
     }
 
     /// Tells the connection where the player is.
+    /// Where the camera is and where it looks: the eyes, or in third
+    /// person behind them, drawn in short of the first solid block.
+    pub fn camera(&self) -> (glam::Vec3, f32, f32) {
+        let c = &self.controls;
+        let eye = c.eye();
+        if !c.third_person || !self.playing {
+            return (eye, c.yaw, c.pitch);
+        }
+        let dir = crate::gfx::look_dir(c.yaw, c.pitch);
+        // Over the right shoulder, then back.
+        let right = dir.cross(glam::Vec3::Y).normalize_or_zero();
+        // How far along `way` from `from` before a solid block (less a
+        // margin, so the near plane does not cut into it).
+        let reach = |from: glam::Vec3, way: glam::Vec3, far: f32| {
+            const STEP: f32 = 0.05;
+            const MARGIN: f32 = 0.25;
+            let mut d = 0.0;
+            while d < far {
+                let p = from + way * (d + STEP);
+                let solid = self
+                    .world
+                    .block(p.x.floor() as i32, p.y.floor() as i32, p.z.floor() as i32)
+                    .and_then(|b| self.blocks.info.get(&b))
+                    .is_some_and(|i| i.kind == crate::blocks::Kind::Solid);
+                if solid {
+                    return (d - MARGIN).max(0.0);
+                }
+                d += STEP;
+            }
+            far
+        };
+        let shoulder = eye + right * reach(eye, right, 0.7);
+        (shoulder - dir * reach(shoulder, -dir, 4.0), c.yaw, c.pitch)
+    }
+
     pub fn publish_pose(&self) {
         let (pos, states) = if self.playing {
             (self.play.body.feet, self.play.states(&self.controls.intent))
@@ -922,11 +957,24 @@ impl Session {
                 block: t.block.map(|b| b as u16),
             })
         };
-        let (ents, new) =
-            self.entities
-                .quads(&mut self.blocks, self.controls.eye(), &item_look, &|p| {
-                    light_at(&self.light, p)
-                });
+        // In third person the own player too, as the game has it now.
+        let own = (self.controls.third_person && self.playing).then(|| {
+            let b = &self.play.body;
+            crate::entities::OwnPose {
+                at: glam::Vec3::new(b.feet[0] as f32, b.feet[1] as f32, b.feet[2] as f32),
+                yaw: self.controls.yaw,
+                speed: (b.vel[0].hypot(b.vel[2])) as f32,
+                states: self.play.states(&self.controls.intent),
+                held: self.own_held(),
+            }
+        });
+        let (ents, new) = self.entities.quads(
+            &mut self.blocks,
+            self.controls.eye(),
+            &item_look,
+            &|p| light_at(&self.light, p),
+            own.as_ref(),
+        );
         self.atlas_changed |= new;
         let mut ents = ents;
         self.wobbling_blocks(&mut ents);
@@ -1118,20 +1166,7 @@ impl Session {
         if w < 8.0 || h < 8.0 {
             return none;
         }
-        let held: Vec<crate::entities::Held> = self
-            .play
-            .items
-            .held()
-            .and_then(|s| self.play.items.types.get(&s.id))
-            .map(|t| crate::entities::Held {
-                model: t.model.clone(),
-                texture: t.texture.clone(),
-                scale: t.scale,
-                block: t.block.map(|b| b as u16),
-                left: t.utility,
-            })
-            .into_iter()
-            .collect();
+        let held = self.own_held();
         // The player stands at the origin, turned a little from the camera
         // (a yaw of 0 looks toward -Z, where the camera is).
         let mut out = Vec::new();
@@ -1166,10 +1201,29 @@ impl Session {
         (out, new, Some((rect, vp)))
     }
 
+    /// What the own player holds, as the models draw it.
+    fn own_held(&self) -> Vec<crate::entities::Held> {
+        self.play
+            .items
+            .held()
+            .and_then(|s| self.play.items.types.get(&s.id))
+            .map(|t| crate::entities::Held {
+                model: t.model.clone(),
+                texture: t.texture.clone(),
+                scale: t.scale,
+                block: t.block.map(|b| b as u16),
+                left: t.utility,
+            })
+            .into_iter()
+            .collect()
+    }
+
     fn first_person_quads(&mut self) -> (Vec<crate::mesh::Vertex>, bool) {
         // `AERIE_FIRST_PERSON=0` leaves the arms out.
         static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-        if !*ON.get_or_init(|| std::env::var("AERIE_FIRST_PERSON").as_deref() != Ok("0")) {
+        if !*ON.get_or_init(|| std::env::var("AERIE_FIRST_PERSON").as_deref() != Ok("0"))
+            || self.controls.third_person
+        {
             return (Vec::new(), false);
         }
         let c = &self.controls;
@@ -2219,7 +2273,8 @@ impl App {
                 s.publish_pose();
                 s.mesh_for(Duration::from_millis(6));
                 let ui = s.ui(fsize);
-                (s.controls.eye(), s.controls.yaw, s.controls.pitch, ui)
+                let (eye, yaw, pitch) = s.camera();
+                (eye, yaw, pitch, ui)
             }
             None => (
                 glam::Vec3::new(0.0, 100.0, 0.0),
