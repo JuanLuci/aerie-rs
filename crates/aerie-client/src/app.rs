@@ -1193,14 +1193,11 @@ impl Session {
         if out.is_empty() {
             return (out, new, None);
         }
-        // Framed whole: its height (and width, in a narrow panel) in a
-        // narrow field of view.
-        let (lo, hi) = out.iter().fold(
-            (glam::Vec3::splat(f32::MAX), glam::Vec3::splat(f32::MIN)),
-            |(lo, hi), v| {
-                let p = glam::Vec3::from(v.pos);
-                (lo.min(p), hi.max(p))
-            },
+        // Framed by the body (a player's height and reach), not by what
+        // it holds: a spear does not shrink the player.
+        let (lo, hi) = (
+            glam::Vec3::new(-0.6, 0.0, -0.6),
+            glam::Vec3::new(0.6, 1.95, 0.6),
         );
         let centre = (lo + hi) * 0.5;
         let aspect = w / h;
