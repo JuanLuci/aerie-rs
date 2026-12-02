@@ -1318,6 +1318,13 @@ impl Play {
                     Some(from) => self.move_stack(from, (sec, i)),
                 }
             }
+            // Out of the panels with an item picked up: it is dropped.
+            None if self.picked.is_some() => {
+                if let Some((sec, i)) = self.picked.take() {
+                    let n = self.items.stack(sec, i).map_or(0, |s| s.quantity);
+                    self.drop_stack(sec, i, n);
+                }
+            }
             Some(Hit::Close) | None => {
                 self.inventory_open = false;
                 self.picked = None;
