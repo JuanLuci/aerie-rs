@@ -27,17 +27,55 @@ pub fn list(zip: &Path) -> Result<Vec<AssetRef>> {
         .filter(|n| !n.ends_with('/'))
         .map(str::to_owned)
         .collect();
-    let mut out = Vec::with_capacity(names.len());
-    for n in &names {
-        let mut h = Sha256::new();
-        pack.read_chunks(n, |b| h.update(b))?;
-        let hash: String = h.finalize().iter().map(|b| format!("{b:02x}")).collect();
-        out.push(AssetRef {
-            hash,
+    // Hashed on every core: on a phone this is most of a cold start. Each
+    // thread takes the next unclaimed entry; the list keeps the zip order.
+    let next = std::sync::atomic::AtomicUsize::new(0);
+    let threads = std::thread::available_parallelism().map_or(4, |n| n.get());
+    let mut hashes: Vec<Option<String>> = vec![None; names.len()];
+    std::thread::scope(|s| -> Result<()> {
+        let workers: Vec<_> = (0..threads)
+            .map(|_| {
+                s.spawn(|| -> Result<Vec<(usize, String)>> {
+                    let mut done = Vec::new();
+                    loop {
+                        let i = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                        let Some(n) = names.get(i) else {
+                            return Ok(done);
+                        };
+                        let mut h = Sha256::new();
+                        pack.read_chunks(n, |b| h.update(b))?;
+                        done.push((i, h.finalize().iter().map(|b| format!("{b:02x}")).collect()));
+                    }
+                })
+            })
+            .collect();
+        for w in workers {
+            for (i, hash) in w.join().expect("hashing thread panicked")? {
+                hashes[i] = Some(hash);
+            }
+        }
+        Ok(())
+    })?;
+    let out: Vec<AssetRef> = names
+        .iter()
+        .zip(hashes)
+        .map(|(n, hash)| AssetRef {
+            hash: hash.expect("every entry hashed"),
             name: n[PREFIX.len()..].to_owned(),
-        });
-    }
+        })
+        .collect();
     info!("hashed {} common assets in {:.1?}", out.len(), t.elapsed());
+    if tracing::enabled!(tracing::Level::DEBUG) {
+        let mut all = Sha256::new();
+        for a in &out {
+            all.update(a.name.as_bytes());
+            all.update(b" ");
+            all.update(a.hash.as_bytes());
+            all.update(b"\n");
+        }
+        let d: String = all.finalize().iter().map(|b| format!("{b:02x}")).collect();
+        tracing::debug!("common asset list digest {d}");
+    }
     Ok(out)
 }
 

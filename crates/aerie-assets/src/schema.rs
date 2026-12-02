@@ -222,6 +222,30 @@ impl Schema {
 
     /// An asset of type `class` resolved down its parent chain (`chain`: the
     /// assets as written, oldest ancestor first).
+    /// One step of `inherit_chain`: `own` merged over `prev`, the merged
+    /// value of its parent (none for the top of the chain).
+    /// `inherit_chain(c, [a, b])` equals
+    /// `inherit_next(c, b, Some(&inherit_next(c, a, None)))`.
+    pub fn inherit_next(&self, class: &str, own: &Value, prev: Option<&Value>) -> Value {
+        let Some((file, root)) = self.root(class) else {
+            return own.clone();
+        };
+        let type_field = self
+            .deref(file, root)
+            .1
+            .pointer("/hytaleSchemaTypeField/property")
+            .and_then(Value::as_str);
+        let mut own = own.clone();
+        if let (Some(tf), Some(prev), Value::Object(m)) = (type_field, prev, &mut own) {
+            if !m.contains_key(tf) {
+                if let Some(t) = prev.get(tf) {
+                    m.insert(tf.to_owned(), t.clone());
+                }
+            }
+        }
+        self.inherit_step(file, root, &own, prev)
+    }
+
     pub fn inherit_chain(&self, class: &str, chain: &[&Value]) -> Value {
         let Some((file, root)) = self.root(class) else {
             return chain.last().map(|v| (*v).clone()).unwrap_or(Value::Null);
