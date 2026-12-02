@@ -197,6 +197,10 @@ pub struct Play {
     pub clock: time::Clock,
     /// The weathers and the one in use (spec client-21).
     pub weathers: weather::Weathers,
+    /// The animations the player plays holding an item, by their id
+    /// (`UpdateItemPlayerAnimations`): animation name to its first-person
+    /// file, speed and looping.
+    pub item_anims: HashMap<String, HashMap<String, (String, f32, bool)>>,
     pub predict: predict::Predict,
     /// The boxes of the block aimed at, in world coordinates (the outline).
     pub target_boxes: Option<([i32; 3], Vec<[f32; 6]>)>,
@@ -308,6 +312,7 @@ impl Play {
             container: None,
             clock: time::Clock::default(),
             weathers: weather::Weathers::default(),
+            item_anims: HashMap::new(),
             predict: predict::Predict::default(),
             target_boxes: None,
             hint: None,
@@ -588,6 +593,27 @@ impl Play {
                     let m = proto::UpdateTimeSettings::decode(p, 0)?.0;
                     self.clock.settings(&m);
                     self.weathers.settings(&m);
+                }
+                52 => {
+                    let m = proto::UpdateItemPlayerAnimations::decode(p, 0)?.0;
+                    if m.r#type == proto::UpdateType::INIT {
+                        self.item_anims.clear();
+                    }
+                    for (id, a) in m.item_player_animations.into_iter().flatten() {
+                        if m.r#type == proto::UpdateType::REMOVE {
+                            self.item_anims.remove(&id);
+                            continue;
+                        }
+                        let set = a
+                            .animations
+                            .into_iter()
+                            .filter_map(|(name, x)| {
+                                let speed = if x.speed > 0.0 { x.speed } else { 1.0 };
+                                Some((name, (x.first_person?, speed, x.looping)))
+                            })
+                            .collect();
+                        self.item_anims.insert(id, set);
+                    }
                 }
                 47 => self
                     .weathers

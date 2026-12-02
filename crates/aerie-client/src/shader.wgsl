@@ -36,6 +36,8 @@ struct Globals {
     shadow_vp: mat4x4<f32>,
     // On, one texel in uv, strength.
     shadow: vec4<f32>,
+    // World to clip for first person (its own projection).
+    fp_vp: mat4x4<f32>,
 };
 
 @group(3) @binding(0) var shadow_map: texture_depth_2d;
@@ -130,6 +132,22 @@ fn vs_main(
     @location(3) light: vec4<f32>,
 ) -> VOut {
     return terrain_vertex(pos, uv, color, light);
+}
+
+// First person (the own arms and held item): drawn last, their depth
+// squeezed into the front 2 % of the range so the world never covers them
+// while they still hide each other.
+@vertex
+fn vs_fp(
+    @location(0) pos: vec3<f32>,
+    @location(1) uv: vec2<f32>,
+    @location(2) color: vec4<f32>,
+    @location(3) light: vec4<f32>,
+) -> VOut {
+    var o = terrain_vertex(pos, uv, color, light);
+    o.clip = g.fp_vp * vec4<f32>(pos, 1.0);
+    o.clip.z = o.clip.z * 0.02;
+    return o;
 }
 
 // The sun's shadow map: terrain seen from the sun (wind and all).

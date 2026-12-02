@@ -593,6 +593,126 @@ impl Entities {
     }
 }
 
+/// What the player holds, as first person shows it.
+pub struct Held {
+    pub model: Option<String>,
+    pub texture: Option<String>,
+    pub scale: f32,
+    pub block: Option<u16>,
+}
+
+/// The nodes of the arms: under `R-Shoulder` or `L-Shoulder`.
+fn arm_nodes(rig: &Rig) -> Vec<bool> {
+    let mut keep = vec![false; rig.nodes.len()];
+    for (i, n) in rig.nodes.iter().enumerate() {
+        keep[i] =
+            n.name == "R-Shoulder" || n.name == "L-Shoulder" || n.parent.is_some_and(|p| keep[p]);
+    }
+    keep
+}
+
+impl Entities {
+    /// The own player's arms and what it holds, for first person: the
+    /// player's model posed by a first-person animation (`anim`: file,
+    /// speed, looping) at `clock` seconds, only its arms shown, placed by
+    /// `place` (the model's feet frame). Returns whether the atlas gained
+    /// a texture.
+    pub fn first_person(
+        &mut self,
+        blocks: &mut Blocks,
+        place: Mat4,
+        anim: Option<(&str, f32, bool)>,
+        clock: f32,
+        held: Option<&Held>,
+        out: &mut Vec<Vertex>,
+    ) -> bool {
+        let own = self.own;
+        let Some(e) = self.list.get(&own).cloned() else {
+            return false;
+        };
+        let Some(look) = &e.look else { return false };
+        let mut look = look.clone();
+        if look.path.ends_with("Player.blockymodel") {
+            if !self.dressed.contains_key(&own) {
+                let d = self.cosmetics.dress(blocks, e.skin.as_ref());
+                self.dressed.insert(own, d);
+            }
+            let d = &self.dressed[&own];
+            if let Some(b) = &d.body {
+                look.gradient = Some(b.clone());
+            }
+            look.attachments.extend(d.parts.iter().cloned());
+        }
+        let Some(rig) = self.rig(blocks, &look.path) else {
+            return false;
+        };
+        let a = anim.and_then(|(p, _, _)| self.anim(blocks, p));
+        let mut pose = match (&a, anim) {
+            (Some(a), Some((_, speed, looping))) => {
+                let t = a.frame(clock * speed, looping);
+                rig::pose(&rig, &[(a, t, 1.0)])
+            }
+            _ => rig::pose(&rig, &[]),
+        };
+        let keep = arm_nodes(&rig);
+        for (v, k) in pose.visible.iter_mut().zip(&keep) {
+            *v &= *k;
+        }
+        let place = place * Mat4::from_scale(Vec3::splat(look.rig_scale()));
+        let mut changed = false;
+        let tex = look.texture.as_deref().and_then(|t| {
+            let (spot, scale, new) = texture(blocks, t, look.gradient.as_ref())?;
+            changed |= new;
+            Some((spot, scale))
+        });
+        if let Some(tex) = tex {
+            emit(&rig, &pose, place, tex, out);
+        }
+        // Cosmetics on the arms (sleeves, gloves): a part's node shows when
+        // the main model's node it hangs from does.
+        for part in &look.attachments {
+            let Some(att) = self.rig(blocks, &part.model) else {
+                continue;
+            };
+            let t = part.texture.as_deref().or(look.texture.as_deref());
+            let g = part.gradient.as_ref().or(look.gradient.as_ref());
+            let Some((spot, scale, new)) = t.and_then(|t| texture(blocks, t, g)) else {
+                continue;
+            };
+            changed |= new;
+            let mut ap = attach_pose(&att, &rig, &pose);
+            let mut shown = vec![false; att.nodes.len()];
+            for (i, n) in att.nodes.iter().enumerate() {
+                shown[i] = match rig.by_name.get(&n.name) {
+                    Some(&mi) => keep[mi],
+                    None => n.parent.is_some_and(|p| shown[p]),
+                };
+                ap.visible[i] &= shown[i];
+            }
+            emit(&att, &ap, place, (spot, scale), out);
+        }
+        // What is held, in the right hand.
+        if let (Some(h), Some(&hand)) = (held, rig.by_name.get("R-Attachment")) {
+            let at = place * pose.world[hand];
+            match (&h.model, h.block) {
+                (Some(model), _) => {
+                    let s = if h.scale > 0.0 { h.scale } else { 1.0 };
+                    changed |= self.draw_static(
+                        blocks,
+                        model,
+                        h.texture.as_deref(),
+                        at * Mat4::from_scale(Vec3::splat(s)),
+                        out,
+                    );
+                }
+                (None, Some(b)) => cube(blocks, b, at * Mat4::from_scale(Vec3::splat(0.35)), out),
+                _ => {}
+            }
+        }
+        changed
+    }
+}
+
 /// A texture in the atlas, coloured by a gradient when it has one.
 fn texture(
     blocks: &mut Blocks,

@@ -35,6 +35,8 @@ pub struct ItemType {
     pub model: Option<String>,
     pub texture: Option<String>,
     pub scale: f32,
+    /// The animations the player plays holding it (`PlayerAnimationsId`).
+    pub animations: Option<String>,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -130,6 +132,7 @@ impl Items {
                     model: it.model.clone(),
                     texture: it.texture.clone(),
                     scale: it.scale,
+                    animations: it.player_animations_id.clone(),
                 },
             );
         }

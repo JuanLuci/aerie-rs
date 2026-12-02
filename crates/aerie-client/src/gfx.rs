@@ -323,7 +323,13 @@ struct Globals {
     shadow_vp: [[f32; 4]; 4],
     // On (0/1), one texel in uv, strength, unused.
     shadow: [f32; 4],
+    // World to clip for first person: the view with its own projection.
+    fp_vp: [[f32; 4]; 4],
 }
+
+/// First person's vertical field of view, in degrees (its own projection,
+/// independent of the world's).
+const FP_FOV: f32 = 90.0;
 
 /// The sun's shadow map: one square covering this far around the eye
 /// (each way), in blocks, and its size in texels.
@@ -423,6 +429,9 @@ pub struct Renderer {
     outline: QuadStream,
     /// Creatures, players, dropped items: drawn like cutout terrain.
     entities: QuadStream,
+    /// The own arms and held item in first person, over everything.
+    first_person: QuadStream,
+    fp_pipeline: wgpu::RenderPipeline,
     ui_pipeline: wgpu::RenderPipeline,
     /// The UI atlas: its texture, the group it is bound in and the version
     /// of the pixels that went up.
@@ -940,6 +949,17 @@ impl Renderer {
             multiview_mask: None,
             cache: None,
         });
+        // First person: cutout faces from both sides, their depth squeezed
+        // to the front so walls never cover them (`vs_fp`).
+        let fp_pipeline = terrain(
+            "first person",
+            "vs_fp",
+            "fs_cutout",
+            None,
+            wgpu::DepthBiasState::default(),
+            None,
+            wgpu::CompareFunction::Less,
+        );
         let ui_attrs = wgpu::vertex_attr_array![0 => Float32x2, 1 => Float32x2, 2 => Float32x4];
         let ui_pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
             label: Some("controls"),
@@ -1036,6 +1056,8 @@ impl Renderer {
             outline_pipeline,
             outline: QuadStream::default(),
             entities: QuadStream::default(),
+            first_person: QuadStream::default(),
+            fp_pipeline,
             ui_pipeline,
             ui_tex,
             ui_bind,
@@ -1171,6 +1193,16 @@ impl Renderer {
     }
 
     /// The entities' faces (four corners each).
+    /// The own arms and held item (first person), or none.
+    pub fn set_first_person(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        quads: &[Vertex],
+    ) {
+        self.first_person.set(device, queue, quads);
+    }
+
     pub fn set_entities(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, quads: &[Vertex]) {
         self.entities.set(device, queue, quads);
     }
@@ -1476,6 +1508,8 @@ impl Renderer {
             moon_color: self.sky_look.moon_color,
             sun_color: v4(l.sun_color, 1.0),
             shadow_vp: shadow_vp.to_cols_array_2d(),
+            fp_vp: (Mat4::perspective_rh(FP_FOV.to_radians(), aspect, 0.01, 10.0) * view)
+                .to_cols_array_2d(),
             shadow: [
                 shadows_on() as u8 as f32,
                 1.0 / SHADOW_SIZE as f32,
@@ -1707,6 +1741,7 @@ impl Renderer {
                 self.outline.draw(&mut pass, &self.outline_pipeline);
                 // Particles last: they test the terrain's depth and write none.
                 self.fx.draw(&mut pass);
+                self.first_person.draw(&mut pass, &self.fp_pipeline);
             }
             // The controls and the menus, with or without terrain under them (at full
             // resolution: over the stretched world, below).

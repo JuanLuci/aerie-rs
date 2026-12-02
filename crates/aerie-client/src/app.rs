@@ -882,6 +882,9 @@ impl Session {
         let mut ents = ents;
         self.wobbling_blocks(&mut ents);
         r.set_entities(&g.device, &g.queue, &ents);
+        let (fp, new) = self.first_person_quads();
+        self.atlas_changed |= new;
+        r.set_first_person(&g.device, &g.queue, &fp);
         if self.atlas_changed {
             self.blocks.build_atlas();
         }
@@ -930,7 +933,76 @@ impl Session {
     }
 }
 
+/// Where the eye is above the feet in the player model (`EyeHeight`).
+const MODEL_EYE: f32 = 1.6;
+
 impl Session {
+    /// The own arms and what they hold, in first person: the player model
+    /// posed by the held item's first-person animation for how the player
+    /// moves (or the empty hand's, `Default`), placed so the model's eye is
+    /// the camera and turned with the look.
+    fn first_person_quads(&mut self) -> (Vec<crate::mesh::Vertex>, bool) {
+        let c = &self.controls;
+        let moving = c.intent.forward.abs() + c.intent.right.abs() > 0.1;
+        let set = match (moving, c.intent.sprint) {
+            (false, _) => "Idle",
+            (true, true) => "Sprint",
+            (true, false) => "Run",
+        };
+        let held = self
+            .play
+            .items
+            .held()
+            .and_then(|s| self.play.items.types.get(&s.id));
+        let anims_id = held.and_then(|t| t.animations.clone());
+        let anims = anims_id
+            .as_deref()
+            .and_then(|id| self.play.item_anims.get(id))
+            .or_else(|| self.play.item_anims.get("Default"));
+        let anim = anims.and_then(|a| a.get(set).or_else(|| a.get("Idle")));
+        let look = crate::entities::Held {
+            model: held.and_then(|t| t.model.clone()),
+            texture: held.and_then(|t| t.texture.clone()),
+            scale: held.map_or(1.0, |t| t.scale),
+            block: held.and_then(|t| t.block).map(|b| b as u16),
+        };
+        let eye = c.eye();
+        let place = glam::Mat4::from_translation(eye)
+            * glam::Mat4::from_rotation_y(c.yaw + std::f32::consts::PI)
+            * glam::Mat4::from_rotation_x(-c.pitch)
+            * glam::Mat4::from_translation(glam::Vec3::new(0.0, -MODEL_EYE, 0.0));
+        // Seconds since the process started: the animations run on it.
+        static START: std::sync::OnceLock<Instant> = std::sync::OnceLock::new();
+        let clock = START.get_or_init(Instant::now).elapsed().as_secs_f32();
+        let mut out = Vec::new();
+        let new = self.entities.first_person(
+            &mut self.blocks,
+            place,
+            anim.map(|(p, s, l)| (p.as_str(), *s, *l)),
+            clock,
+            held.map(|_| &look),
+            &mut out,
+        );
+        if std::env::var_os("AERIE_FP_DEBUG").is_some() {
+            let own = self
+                .entities
+                .list
+                .get(&self.entities.own)
+                .map(|e| e.look.is_some());
+            let near = out
+                .iter()
+                .map(|v| glam::Vec3::from(v.pos).distance(eye))
+                .fold(f32::MAX, f32::min);
+            eprintln!(
+                "fp: own {own:?} anims {} {:?} quads {} nearest {near:.2}",
+                self.play.item_anims.len(),
+                anim.map(|a| &a.0),
+                out.len() / 4
+            );
+        }
+        (out, new)
+    }
+
     /// The sky's pictures for this frame: the sun, the moon of the phase,
     /// the stars and the clouds of the weather shown, loaded when they
     /// change; and their colours and places (spec client-21).

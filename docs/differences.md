@@ -426,3 +426,10 @@ front of the probe after 0.9–1.2 s on both.
 - **approximate — clouds and stars**: placed with our own sphere
   coordinates; the official sky mesh's texture coordinates were not
   traced.
+- **approximate — first person**: the own player model is drawn posed by
+  the held item's first-person animation for the movement (or the empty
+  hand's `Default` set), only the arms and the held item shown, the eye
+  placed at the model's 1.6-block eye height and turned with the look,
+  through its own projection (90° vertical, a guess: the official
+  first-person projection's values were not traced). Use, swing and place
+  animations, the items' camera pullback and the wiggle are not done.
