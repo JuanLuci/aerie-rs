@@ -598,6 +598,11 @@ pub async fn run(args: Vec<String>, stop: impl std::future::Future<Output = ()>)
                         .unwrap_or_default(),
                 )
                 .with_eye_height(eye_height)
+                .with_prefab_assets(
+                    arg(&args, "--assets")
+                        .map(PathBuf::from)
+                        .or_else(aerie_assets::pack::Pack::default_path),
+                )
                 .with_weather(
                     &extras
                         .iter()

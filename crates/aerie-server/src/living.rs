@@ -60,8 +60,26 @@ pub struct Stage {
 pub enum Show {
     State(String),
     Block(i32),
-    /// A stage kind Aerie does not run (prefabs, spreading).
+    /// A prefab grown around the crop (a sapling's tree, spec 50).
+    Prefab(Box<PrefabStage>),
+    /// A stage kind Aerie does not run (spreading).
     Other,
+}
+
+/// A `Prefab` farming stage.
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct PrefabStage {
+    /// Prefab paths (under the prefab folder, without `.prefab.json`) and
+    /// weights, in file order.
+    pub prefabs: Vec<(String, f64)>,
+    /// Tags of the blocks it may replace besides empty ones.
+    pub replace_tags: Vec<String>,
+    /// Prefab rows at or below this y (`TolerateObstructionsBelowY`) are
+    /// not checked for obstructions.
+    pub below: i32,
+    /// Prefab rows at or above this y (`TolerateObstructionsAboveY`)
+    /// neither.
+    pub above: i32,
 }
 
 /// A block's farming settings.
@@ -103,6 +121,36 @@ pub struct Book {
     /// Blocks with a crop state.
     pub crops: HashSet<i32>,
     pub modifiers: HashMap<String, Modifier>,
+    /// Blocks carrying each tag a prefab stage may replace (`MT` lines).
+    pub mask_tags: HashMap<String, HashSet<i32>>,
+}
+
+/// A `Prefab` stage's settings.
+fn prefab_stage(st: &Value) -> PrefabStage {
+    let int = |k: &str| st.get(k).and_then(Value::as_i64).map(|v| v as i32);
+    PrefabStage {
+        prefabs: st
+            .get("Prefabs")
+            .and_then(Value::as_array)
+            .into_iter()
+            .flatten()
+            .filter_map(|p| {
+                let path = p.get("Path")?.as_str()?;
+                let path = path.strip_suffix(".prefab.json").unwrap_or(path).to_owned();
+                Some((path, p.get("Weight").and_then(Value::as_f64).unwrap_or(1.0)))
+            })
+            .collect(),
+        replace_tags: st
+            .get("ReplaceMaskTags")
+            .and_then(Value::as_array)
+            .into_iter()
+            .flatten()
+            .filter_map(Value::as_str)
+            .map(str::to_owned)
+            .collect(),
+        below: int("TolerateObstructionsBelowY").unwrap_or(i32::MIN),
+        above: int("TolerateObstructionsAboveY").unwrap_or(i32::MAX),
+    }
 }
 
 fn range(v: Option<&Value>) -> Option<(f64, f64)> {
@@ -137,6 +185,10 @@ impl Book {
                 }
                 "RT" => {
                     targets.insert(key.to_owned(), rest.split(' ').filter_map(&block).collect());
+                }
+                "MT" => {
+                    b.mask_tags
+                        .insert(key.to_owned(), rest.split(' ').filter_map(&block).collect());
                 }
                 "F" => {
                     if let (Some(id), Some(v)) = (block(key), json()) {
@@ -309,6 +361,7 @@ impl Book {
                                     None => Show::Other,
                                 }
                             }
+                            Some("Prefab") => Show::Prefab(Box::new(prefab_stage(st))),
                             _ => Show::Other,
                         },
                     })
@@ -414,6 +467,9 @@ pub fn stable_cell(tick: u64, sec: (i32, i32, i32)) -> usize {
 /// A crop's state (its growth).
 #[derive(Debug, Clone, PartialEq)]
 pub struct Crop {
+    /// The block whose farming settings it follows when its own cell no
+    /// longer shows it (a sapling grown into a tree: the trunk replaced it).
+    pub farm_block: Option<i32>,
     pub set: String,
     /// Stage index plus the part of the stage done.
     pub progress: f32,
@@ -426,16 +482,24 @@ pub struct Crop {
 
 impl Crop {
     pub fn to_text(&self) -> String {
-        format!(
+        let mut t = format!(
             "crop {} {} {} {} {}",
             self.set, self.progress, self.last, self.generation, self.next
-        )
+        );
+        if let Some(b) = self.farm_block {
+            t += &format!(" {b}");
+        }
+        t
     }
 
     pub fn from_text(l: &str) -> Option<Self> {
         let w: Vec<&str> = l.split_whitespace().collect();
         match w[..] {
-            ["crop", set, p, last, g, next] => Some(Self {
+            ["crop", set, p, last, g, next, ref farm @ ..] => Some(Self {
+                farm_block: match farm {
+                    [b] => Some(b.parse().ok()?),
+                    _ => None,
+                },
                 set: set.to_owned(),
                 progress: p.parse().ok()?,
                 last: last.parse().ok()?,
@@ -548,6 +612,29 @@ mod tests {
     }
 
     #[test]
+    fn a_prefab_stage_reads_its_prefabs_and_tolerances() {
+        let t = "F Sapling {\"Stages\":{\"Default\":[{\"Type\":\"Prefab\",\"Prefabs\":[{\"Path\":\"Trees/Ash/Stage_0/Ash_001.prefab.json\",\"Weight\":2}],\"ReplaceMaskTags\":[\"Soil\"],\"TolerateObstructionsBelowY\":-1,\"Duration\":{\"Min\":5,\"Max\":6}}]}}\nMT Soil Soil_Dirt Soil_Grass\n";
+        let ids = |k: &str| match k {
+            "Sapling" => Some(30),
+            "Soil_Dirt" => Some(2),
+            "Soil_Grass" => Some(3),
+            _ => None,
+        };
+        let b = Book::new(t, ids, |_| None);
+        let st = &b.farming[&30].sets["Default"][0];
+        assert_eq!(
+            st.show,
+            Show::Prefab(Box::new(PrefabStage {
+                prefabs: vec![("Trees/Ash/Stage_0/Ash_001".into(), 2.0)],
+                replace_tags: vec!["Soil".into()],
+                below: -1,
+                above: i32::MAX,
+            }))
+        );
+        assert_eq!(b.mask_tags["Soil"], HashSet::from([2, 3]));
+    }
+
+    #[test]
     fn crops_and_soil_read_their_stages() {
         let t = "F Crop {\"Stages\":{\"Default\":[{\"Duration\":{\"Min\":10,\"Max\":20},\"Type\":\"BlockState\",\"State\":\"default\"},{\"Type\":\"BlockState\",\"State\":\"StageFinal\",\"SoundEventId\":\"S\"}]},\"StartingStageSet\":\"Default\",\"StageSetAfterHarvest\":\"Harvested\",\"ActiveGrowthModifiers\":[\"Water\"]}\nF Soil_Dirt {\"SoilConfig\":{\"Lifetime\":{\"Min\":5,\"Max\":6},\"TargetBlock\":\"Soil_Mud_Dry\"}}\nE Soil_Dirt TilledSoil\nE Crop FarmingBlock\nM Water {\"Type\":\"Water\",\"Modifier\":2.5,\"Fluids\":[\"Water_Source\"],\"Weathers\":[\"Zone1_Rain\"]}\n";
         let b = Book::new(t, ids, |f| (f == "Water_Source").then_some(7));
@@ -581,13 +668,20 @@ mod tests {
     #[test]
     fn states_round_trip_as_text() {
         let c = Crop {
+            farm_block: None,
             set: "Default".into(),
             progress: 1.5,
             last: 1234,
             generation: 2,
             next: 99.5,
         };
-        assert_eq!(Crop::from_text(&c.to_text()), Some(c));
+        assert_eq!(Crop::from_text(&c.to_text()), Some(c.clone()));
+        // A tree grown from a sapling keeps the sapling's block.
+        let t = Crop {
+            farm_block: Some(77),
+            ..c
+        };
+        assert_eq!(Crop::from_text(&t.to_text()), Some(t));
         let s = Soil {
             planted: true,
             fertilized: true,
