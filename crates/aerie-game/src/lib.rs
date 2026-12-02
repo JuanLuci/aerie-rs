@@ -22,6 +22,7 @@ pub mod noise;
 pub mod profiling;
 pub mod render;
 pub mod session;
+pub mod weather;
 
 pub use movement::{MovementPacket, MovementSender, MovementSnapshot};
 pub use render::{RenderHooks, RenderPass};

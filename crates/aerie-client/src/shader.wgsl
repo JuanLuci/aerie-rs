@@ -1,23 +1,85 @@
 struct Globals {
     view_proj: mat4x4<f32>,
-    // Atlas columns and rows, fog start and end (blocks).
+    // Clip space to world, for the sky's view rays.
+    inv_view_proj: mat4x4<f32>,
+    // Atlas columns and rows.
     atlas: vec4<f32>,
     // The eye, and seconds (for the fluids' drift).
     cam: vec4<f32>,
-    fog_color: vec4<f32>,
-    // The sun's light (time of day).
-    sun: vec4<f32>,
+    // Spec client-07 and client-21, all colours sRGB (the official client
+    // lights in gamma space; see `to_gamma` and `out`).
+    // Towards the sun (xyz).
+    sun_dir: vec4<f32>,
+    // Sunlight colour and strength.
+    sunlight: vec4<f32>,
+    // Sky ambient towards and away from the sun; w: intensity.
+    amb_front: vec4<f32>,
+    amb_back: vec4<f32>,
+    fog_top: vec4<f32>,
+    fog_front: vec4<f32>,
+    fog_back: vec4<f32>,
+    // Distance fog start and end (horizontal), depth fog start and falloff.
+    fog: vec4<f32>,
+    sky_top: vec4<f32>,
+    sky_sunset: vec4<f32>,
+    sun_glow: vec4<f32>,
+    moon_glow: vec4<f32>,
+    // Sun scale, moon scale, stars opacity, moon opacity.
+    sky_misc: vec4<f32>,
 };
 
 @group(0) @binding(0) var<uniform> g: Globals;
 @group(0) @binding(1) var atlas_tex: texture_2d<f32>;
 @group(0) @binding(2) var atlas_samp: sampler;
 
+// The atlas and the target are sRGB: samples come in linear and writes are
+// encoded. The official client's light math is on sRGB values, so colours
+// go to gamma for it and back out at the end.
+fn to_gamma(c: vec3<f32>) -> vec3<f32> {
+    return pow(max(c, vec3<f32>(0.0)), vec3<f32>(1.0 / 2.2));
+}
+
+fn out(c: vec3<f32>) -> vec3<f32> {
+    return pow(max(c, vec3<f32>(0.0)), vec3<f32>(2.2));
+}
+
+// Fog colour seen along `dir`: away from / towards the sun at the bottom,
+// the top colour looking up (client-07).
+fn fog_color(top: vec3<f32>, front: vec3<f32>, back: vec3<f32>, dir: vec3<f32>) -> vec3<f32> {
+    let towards_sun = dot(dir, g.sun_dir.xyz) * 0.5 + 0.5;
+    let bottom = mix(back, front, towards_sun);
+    return mix(bottom, top, clamp(dir.y * 1.25, 0.0, 1.0));
+}
+
+// How much fog at `rel` from the eye: the stronger of the distance fog
+// (horizontal, a steep curve from start to end) and the depth fog.
+fn fog_amount(rel: vec3<f32>) -> f32 {
+    var f = 0.0;
+    if (g.fog.y > 0.0) {
+        let d = length(rel.xz);
+        let k = clamp((g.fog.y - d) / max(g.fog.y - g.fog.x, 0.001), 0.0, 1.0);
+        f = clamp(exp(-(4.0 * k) * (4.0 * k)) * 1.02, 0.0, 1.0);
+        if (g.fog.z > 0.0) {
+            let depth = clamp(length(rel) / g.fog.z, 0.0, 1.0);
+            f = max(f, pow(depth, g.fog.w));
+        }
+    }
+    return f;
+}
+
+fn apply_fog(c: vec3<f32>, rel: vec3<f32>) -> vec3<f32> {
+    let dir = normalize(rel);
+    let col = fog_color(g.fog_top.rgb, g.fog_front.rgb, g.fog_back.rgb, dir);
+    return mix(c, col, fog_amount(rel));
+}
+
 struct VOut {
     @builtin(position) clip: vec4<f32>,
     @location(0) uv: vec2<f32>,
+    // Tint times face exposure, sRGB.
     @location(1) color: vec3<f32>,
-    @location(2) dist: f32,
+    // Eye to vertex.
+    @location(2) rel: vec3<f32>,
     @location(3) alpha: f32,
 };
 
@@ -35,8 +97,8 @@ fn terrain_vertex(pos: vec3<f32>, uv: vec2<f32>, color: vec4<f32>) -> VOut {
     var o: VOut;
     o.clip = g.view_proj * vec4<f32>(pos, 1.0);
     o.uv = uv / vec2<f32>(g.atlas.x, g.atlas.y);
-    o.color = pow(color.rgb, vec3<f32>(2.2));
-    o.dist = distance(pos, g.cam.xyz);
+    o.color = color.rgb;
+    o.rel = pos - g.cam.xyz;
     o.alpha = color.a;
     return o;
 }
@@ -56,10 +118,16 @@ fn vs_fluid(
     return o;
 }
 
+// Light on a surface (client-07): the sunlight (the cells' sky light is
+// full until the client lights cells) times the face exposure already in
+// the vertex colour, clamped, then the sky ambient.
 fn shade(i: VOut, t: vec4<f32>) -> vec4<f32> {
-    let lit = t.rgb * i.color * g.sun.rgb;
-    let f = clamp((i.dist - g.atlas.z) / (g.atlas.w - g.atlas.z), 0.0, 1.0);
-    return vec4<f32>(mix(lit, g.fog_color.rgb, f * f), 1.0);
+    let albedo = to_gamma(t.rgb) * i.color;
+    let sun = g.sunlight.rgb * g.sunlight.a;
+    let light = clamp(sun, vec3<f32>(0.0), vec3<f32>(1.0));
+    let amb = mix(g.amb_back.rgb, g.amb_front.rgb, 0.5) * g.amb_front.w;
+    let lit = albedo * (light + amb);
+    return vec4<f32>(out(apply_fog(lit, i.rel)), 1.0);
 }
 
 // Solid cubes: no alpha test, so the GPU can drop hidden pixels early.
@@ -88,11 +156,10 @@ fn fs_cutout(i: VOut) -> @location(0) vec4<f32> {
 @fragment
 fn fs_decal(i: VOut) -> @location(0) vec4<f32> {
     if (i.uv.x < 0.0) {
-        return vec4<f32>(i.color, i.alpha);
+        return vec4<f32>(out(i.color), i.alpha);
     }
     let t = textureSample(atlas_tex, atlas_samp, i.uv);
-    let f = clamp((i.dist - g.atlas.z) / (g.atlas.w - g.atlas.z), 0.0, 1.0);
-    let a = t.a * (1.0 - f * f);
+    let a = t.a * (1.0 - fog_amount(i.rel));
     return vec4<f32>(min(2.0 * t.rgb * a, vec3<f32>(1.0)), a);
 }
 
@@ -110,6 +177,48 @@ fn fs_fluid(i: VOut) -> @location(0) vec4<f32> {
     let t = textureSampleGrad(atlas_tex, atlas_samp, (tile + f) / size, dpdx(local) / size, dpdy(local) / size);
     let c = shade(i, t);
     return vec4<f32>(c.rgb, t.a * i.alpha);
+}
+
+// The sky (client-07, client-21): drawn first over the whole frame, from
+// the view ray of each pixel.
+struct SOut {
+    @builtin(position) clip: vec4<f32>,
+    @location(0) ndc: vec2<f32>,
+};
+
+@vertex
+fn sky_vs(@builtin(vertex_index) i: u32) -> SOut {
+    let p = vec2<f32>(f32((i << 1u) & 2u), f32(i & 2u)) * 2.0 - 1.0;
+    var o: SOut;
+    o.clip = vec4<f32>(p, 1.0, 1.0);
+    o.ndc = p;
+    return o;
+}
+
+@fragment
+fn sky_fs(i: SOut) -> @location(0) vec4<f32> {
+    let far = g.inv_view_proj * vec4<f32>(i.ndc, 1.0, 1.0);
+    let near = g.inv_view_proj * vec4<f32>(i.ndc, 0.0, 1.0);
+    let dir = normalize(far.xyz / far.w - near.xyz / near.w);
+    let sun = g.sun_dir.xyz;
+    // The gradient: the fog colours at the bottom, the sky's top colour up.
+    var c = fog_color(g.sky_top.rgb, g.fog_front.rgb, g.fog_back.rgb, dir);
+    // The sunset: a wide flat band around the sun.
+    var off = dir - sun;
+    off.y = off.y * 6.0;
+    off.x = off.x * 2.0;
+    let sunset = 1.0 - length(off) * 0.5;
+    c = mix(c, g.sky_sunset.rgb, clamp(sunset * g.sky_sunset.a, 0.0, 1.0));
+    let night = clamp(-sun.y * 1.5, 0.0, 1.0);
+    let half_pi = 1.5707964;
+    // Glows around the sun and, opposite, the moon.
+    let ds = min(distance(dir, sun) / (g.sky_misc.x * 0.4), 0.99);
+    let gs = 1.0 - clamp(sin(ds * half_pi), 0.0, 1.0);
+    c = mix(c, g.sun_glow.rgb, clamp(g.sun_glow.a * gs * (1.0 - night * 2.0), 0.0, 1.0));
+    let dm = min(distance(dir, -sun) / (g.sky_misc.y * 0.4), 0.99);
+    let gm = 1.0 - clamp(sin(dm * half_pi), 0.0, 1.0);
+    c = mix(c, g.moon_glow.rgb, clamp(g.moon_glow.a * gm * g.sky_misc.w, 0.0, 1.0));
+    return vec4<f32>(out(c), 1.0);
 }
 
 // The touch controls and the menus: coloured shapes in clip space, each

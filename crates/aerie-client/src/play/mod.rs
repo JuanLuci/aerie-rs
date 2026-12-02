@@ -21,6 +21,7 @@ pub mod script;
 pub mod shapes;
 pub mod stats;
 pub mod time;
+pub mod weather;
 
 use std::collections::HashMap;
 
@@ -194,6 +195,8 @@ pub struct Play {
     pub debug_lines: Vec<String>,
     /// The time of day.
     pub clock: time::Clock,
+    /// The weathers and the one in use (spec client-21).
+    pub weathers: weather::Weathers,
     pub predict: predict::Predict,
     /// The boxes of the block aimed at, in world coordinates (the outline).
     pub target_boxes: Option<([i32; 3], Vec<[f32; 6]>)>,
@@ -304,6 +307,7 @@ impl Play {
             debug_lines: Vec::new(),
             container: None,
             clock: time::Clock::default(),
+            weathers: weather::Weathers::default(),
             predict: predict::Predict::default(),
             target_boxes: None,
             hint: None,
@@ -580,9 +584,17 @@ impl Play {
                 228 => self
                     .crafting
                     .update_known(&proto::UpdateKnownRecipes::decode(p, 0)?.0),
-                145 => self
-                    .clock
-                    .settings(&proto::UpdateTimeSettings::decode(p, 0)?.0),
+                145 => {
+                    let m = proto::UpdateTimeSettings::decode(p, 0)?.0;
+                    self.clock.settings(&m);
+                    self.weathers.settings(&m);
+                }
+                47 => self
+                    .weathers
+                    .update_types(&proto::UpdateWeathers::decode(p, 0)?.0),
+                149 => self
+                    .weathers
+                    .on_packet(&proto::UpdateWeather::decode(p, 0)?.0),
                 146 => self.clock.time(&proto::UpdateTime::decode(p, 0)?.0),
                 45 => self
                     .cracks

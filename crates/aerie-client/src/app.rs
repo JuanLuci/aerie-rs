@@ -912,6 +912,15 @@ impl Session {
         let y = self.play.clock.sun_y();
         r.sun = crate::play::time::sunlight(y);
         r.sky = crate::play::time::sky(y);
+        // The weather's light, once the server has sent the weathers.
+        let clock = &self.play.clock;
+        let hour = (clock.secs / 3600.0) as f32;
+        let paused = clock.paused;
+        r.light = if self.play.weathers.defs.is_empty() {
+            None
+        } else {
+            Some(self.play.weathers.frame_now(hour, r.fog.1, paused))
+        };
     }
 }
 

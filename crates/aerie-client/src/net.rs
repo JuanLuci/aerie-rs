@@ -105,6 +105,8 @@ const GAME_PACKETS: &[u32] = &[
     170, // UpdatePlayerInventory
     145, // UpdateTimeSettings
     146, // UpdateTime
+    47,  // UpdateWeathers
+    149, // UpdateWeather
     161, // EntityUpdates (the player's own stats)
     177, // SetActiveSlot
     65,  // UpdateSoundEvents

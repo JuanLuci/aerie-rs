@@ -296,11 +296,27 @@ impl Gfx {
 #[derive(Clone, Copy, Pod, Zeroable)]
 struct Globals {
     view_proj: [[f32; 4]; 4],
+    inv_view_proj: [[f32; 4]; 4],
     atlas: [f32; 4],
     cam: [f32; 4],
-    fog_color: [f32; 4],
-    /// The sun's light on the world (linear rgb, intensity in it).
-    sun: [f32; 4],
+    // The scene lighting (`shader.wgsl`), colours sRGB.
+    sun_dir: [f32; 4],
+    sunlight: [f32; 4],
+    amb_front: [f32; 4],
+    amb_back: [f32; 4],
+    fog_top: [f32; 4],
+    fog_front: [f32; 4],
+    fog_back: [f32; 4],
+    fog: [f32; 4],
+    sky_top: [f32; 4],
+    sky_sunset: [f32; 4],
+    sun_glow: [f32; 4],
+    moon_glow: [f32; 4],
+    sky_misc: [f32; 4],
+}
+
+fn v4(v: [f32; 3], w: f32) -> [f32; 4] {
+    [v[0], v[1], v[2], w]
 }
 
 #[repr(C)]
@@ -395,9 +411,13 @@ pub struct Renderer {
     /// and takes it.
     pub underwater: Option<[u8; 3]>,
     /// The sky's colour (sRGB) and the sun's light (linear), from the time
-    /// of day.
+    /// of day: used while the server has sent no weathers.
     pub sky: [f32; 3],
     pub sun: [f32; 3],
+    /// The scene lighting from the weather and time of day (spec client-21).
+    pub light: Option<aerie_game::weather::SceneLight>,
+    /// The sky, drawn first over the whole frame.
+    sky_pipeline: wgpu::RenderPipeline,
     /// When the renderer was made: the fluids' textures drift with time.
     born: std::time::Instant,
     /// Sections drawn in the last frame.
@@ -730,6 +750,39 @@ impl Renderer {
             Some(wgpu::BlendState::ALPHA_BLENDING),
             wgpu::CompareFunction::LessEqual,
         );
+        // The sky: one triangle over the frame, behind everything (depth 1,
+        // no test, no write).
+        let sky_pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            label: Some("sky"),
+            layout: Some(&pl),
+            vertex: wgpu::VertexState {
+                module: &module,
+                entry_point: Some("sky_vs"),
+                compilation_options: Default::default(),
+                buffers: &[],
+            },
+            primitive: Default::default(),
+            depth_stencil: Some(wgpu::DepthStencilState {
+                format: DEPTH_FORMAT,
+                depth_write_enabled: Some(false),
+                depth_compare: Some(wgpu::CompareFunction::Always),
+                stencil: Default::default(),
+                bias: Default::default(),
+            }),
+            multisample: Default::default(),
+            fragment: Some(wgpu::FragmentState {
+                module: &module,
+                entry_point: Some("sky_fs"),
+                compilation_options: Default::default(),
+                targets: &[Some(wgpu::ColorTargetState {
+                    format,
+                    blend: None,
+                    write_mask: wgpu::ColorWrites::ALL,
+                })],
+            }),
+            multiview_mask: None,
+            cache: None,
+        });
         let ui_attrs = wgpu::vertex_attr_array![0 => Float32x2, 1 => Float32x2, 2 => Float32x4];
         let ui_pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
             label: Some("controls"),
@@ -847,6 +900,8 @@ impl Renderer {
             underwater: None,
             sky: [SKY[0] as f32, SKY[1] as f32, SKY[2] as f32],
             sun: [1.0; 3],
+            light: None,
+            sky_pipeline,
             born: std::time::Instant::now(),
             drawn: 0,
             format,
@@ -1169,19 +1224,42 @@ impl Renderer {
         let aspect = size.0 as f32 / size.1 as f32;
         let proj = Mat4::perspective_rh(crate::play::fov_y().to_radians(), aspect, 0.1, 2000.0);
         let vp = proj * view;
+        // The scene lighting: the weather's, or (before the server sent
+        // any weathers) one made from the time-of-day colours.
+        let l = self.light.unwrap_or_else(|| {
+            let sky = self.sky;
+            let sun = self.sun.map(|c| c.powf(1.0 / 2.2));
+            aerie_game::weather::SceneLight {
+                sun_dir: [0.0, 1.0, 0.0],
+                sunlight: [sun[0], sun[1], sun[2], 1.0],
+                fog_top: sky,
+                fog_front: sky,
+                fog_back: sky,
+                fog: [self.fog.0, self.fog.1, 0.0, 0.0],
+                sky_top: [sky[0], sky[1], sky[2], 1.0],
+                sun_scale: 1.0,
+                moon_scale: 1.0,
+                ..Default::default()
+            }
+        });
         // Inside a fluid the fog is its colour and close.
-        let (fog, sky) = match self.underwater {
-            Some(c) => (UNDERWATER_FOG, c.map(|v| (v as f64 / 255.0).powf(2.2))),
-            None => (self.fog, self.sky.map(|v| (v as f64).powf(2.2))),
+        let (fog, l) = match self.underwater {
+            Some(c) => {
+                let c = c.map(|v| v as f32 / 255.0);
+                let mut l = l;
+                l.fog_top = c;
+                l.fog_front = c;
+                l.fog_back = c;
+                l.fog = [UNDERWATER_FOG.0, UNDERWATER_FOG.1, 0.0, 0.0];
+                (UNDERWATER_FOG, l)
+            }
+            None => ((l.fog[0], l.fog[1]), l),
         };
+        let sky = l.fog_back.map(|v| (v as f64).powf(2.2));
         let g = Globals {
             view_proj: vp.to_cols_array_2d(),
-            atlas: [
-                self.atlas_dims.0 as f32,
-                self.atlas_dims.1 as f32,
-                fog.0,
-                fog.1,
-            ],
+            inv_view_proj: vp.inverse().to_cols_array_2d(),
+            atlas: [self.atlas_dims.0 as f32, self.atlas_dims.1 as f32, 0.0, 0.0],
             // The seconds wrap now and then, so the drift keeps its precision.
             cam: [
                 eye.x,
@@ -1189,11 +1267,23 @@ impl Renderer {
                 eye.z,
                 self.born.elapsed().as_secs_f32() % 1000.0,
             ],
-            fog_color: [sky[0] as f32, sky[1] as f32, sky[2] as f32, 1.0],
-            sun: [self.sun[0], self.sun[1], self.sun[2], 1.0],
+            sun_dir: v4(l.sun_dir, 0.0),
+            sunlight: l.sunlight,
+            amb_front: v4(l.ambient_front, l.ambient_intensity),
+            amb_back: v4(l.ambient_back, 0.0),
+            fog_top: v4(l.fog_top, 0.0),
+            fog_front: v4(l.fog_front, 0.0),
+            fog_back: v4(l.fog_back, 0.0),
+            fog: l.fog,
+            sky_top: l.sky_top,
+            sky_sunset: l.sky_sunset,
+            sun_glow: l.sun_glow,
+            moon_glow: l.moon_glow,
+            sky_misc: [l.sun_scale, l.moon_scale, l.stars_opacity, l.moon_opacity],
         };
+        let fog_color = [sky[0] as f32, sky[1] as f32, sky[2] as f32, 1.0];
         queue.write_buffer(&self.globals, 0, bytemuck::bytes_of(&g));
-        self.fx.set_camera(queue, vp, eye, dir, fog, g.fog_color);
+        self.fx.set_camera(queue, vp, eye, dir, fog, fog_color);
         let ui = &ui[..ui.len().min(UI_MAX as usize)];
         // New glyphs and corners since the last frame go up first.
         crate::ui::with_atlas(|version, px| {
@@ -1309,6 +1399,8 @@ impl Renderer {
             self.drawn = 0;
             if let Some(bind) = &self.bind {
                 pass.set_bind_group(0, bind, &[]);
+                pass.set_pipeline(&self.sky_pipeline);
+                pass.draw(0..3, 0..1);
             }
             if atlas_ready {
                 // A section's bounding sphere: 16 * sqrt(3), and a little for
