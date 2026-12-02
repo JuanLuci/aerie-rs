@@ -362,7 +362,7 @@ const SHADOW_SIZE: u32 = if cfg!(target_os = "android") {
 const SHADOW_STRENGTH: f32 = 0.6;
 
 /// Sun shadows on unless `AERIE_NO_SHADOWS` is set.
-fn shadows_on() -> bool {
+pub fn shadows_on() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     full_effects() && *ON.get_or_init(|| std::env::var_os("AERIE_NO_SHADOWS").is_none())
 }
@@ -481,6 +481,8 @@ pub struct Renderer {
     /// its own camera and depth.
     preview: QuadStream,
     preview_pipeline: wgpu::RenderPipeline,
+    /// The own player in first person: only its shadow is cast.
+    own_shadow: QuadStream,
     preview_at: Option<([u32; 4], Mat4)>,
     preview_depth: Option<(wgpu::TextureView, (u32, u32))>,
     ui_pipeline: wgpu::RenderPipeline,
@@ -1144,6 +1146,7 @@ impl Renderer {
             fp_pipeline,
             preview: QuadStream::default(),
             preview_pipeline,
+            own_shadow: QuadStream::default(),
             preview_at: None,
             preview_depth: None,
             ui_pipeline,
@@ -1291,6 +1294,11 @@ impl Renderer {
         quads: &[Vertex],
     ) {
         self.first_person.set(device, queue, quads);
+    }
+
+    /// The own player's model for its shadow only (first person), or none.
+    pub fn set_own_shadow(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, quads: &[Vertex]) {
+        self.own_shadow.set(device, queue, quads);
     }
 
     /// The character preview: its quads (world places), the rectangle it
@@ -1800,6 +1808,8 @@ impl Renderer {
             }
             // Creatures, players and dropped items cast shadows too.
             self.entities.draw(&mut pass, &self.shadow_cutout_pipeline);
+            self.own_shadow
+                .draw(&mut pass, &self.shadow_cutout_pipeline);
         }
         if let Some(t) = self.timer.as_mut() {
             t.begin();

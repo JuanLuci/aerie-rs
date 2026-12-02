@@ -801,6 +801,38 @@ impl Entities {
         }
     }
 
+    /// The own player as the game has it (`o`), for its shadow in first
+    /// person: the model is not drawn, only its shadow is cast.
+    pub fn own_model(&mut self, blocks: &mut Blocks, o: &OwnPose, out: &mut Vec<Vertex>) -> bool {
+        let own = self.own;
+        let Some(mut e) = self.list.get(&own).cloned() else {
+            return false;
+        };
+        let Some(look) = &e.look else { return false };
+        let mut look = look.clone();
+        if look.path.ends_with("Player.blockymodel") {
+            if !self.dressed.contains_key(&own) {
+                let d = self.dress_of(blocks, own, &e);
+                self.dressed.insert(own, d);
+            }
+            let d = &self.dressed[&own];
+            if let Some(b) = &d.body {
+                look.gradient = Some(b.clone());
+            }
+            look.attachments.extend(d.parts.iter().cloned());
+        }
+        e.at = o.at;
+        e.yaw = o.yaw;
+        e.speed = o.speed;
+        e.states = o.states.clone();
+        e.head = (0.0, o.pitch);
+        e.action = o
+            .action
+            .as_ref()
+            .map(|(p, speed, t)| (p.clone(), *speed, e.clock - t));
+        self.draw_model(blocks, &e, &look, &o.held, out)
+    }
+
     /// The own player whole, standing at `at` and turned by `yaw`, as the
     /// inventory's character panel shows it (dressed, idle, with what it
     /// holds).

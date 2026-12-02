@@ -967,7 +967,7 @@ impl Session {
             self.entities.item_third = self.play.item_anims_third.clone();
         }
         // In third person the own player too, as the game has it now.
-        let own = (self.controls.third_person && self.playing).then(|| {
+        let pose = self.playing.then(|| {
             let b = &self.play.body;
             crate::entities::OwnPose {
                 at: glam::Vec3::new(b.feet[0] as f32, b.feet[1] as f32, b.feet[2] as f32),
@@ -979,12 +979,23 @@ impl Session {
                 action: self.fp.third.clone(),
             }
         });
+        let third = self.controls.third_person;
+        let own = pose.as_ref().filter(|_| third);
+        // In first person the player is not drawn, but casts its shadow.
+        let mut shadow = Vec::new();
+        if !third
+            && crate::gfx::shadows_on()
+            && let Some(o) = &pose
+        {
+            self.atlas_changed |= self.entities.own_model(&mut self.blocks, o, &mut shadow);
+        }
+        r.set_own_shadow(&g.device, &g.queue, &shadow);
         let (ents, new) = self.entities.quads(
             &mut self.blocks,
             self.controls.eye(),
             &item_look,
             &|p| light_at(&self.light, p),
-            own.as_ref(),
+            own,
         );
         self.atlas_changed |= new;
         let mut ents = ents;
