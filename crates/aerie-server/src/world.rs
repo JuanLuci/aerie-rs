@@ -5799,7 +5799,8 @@ impl Hub {
             } else if let Some(f) = g.falling.get(n) {
                 falling.push(falling_entity(*n, f));
             } else if let Some(d) = g.items.get(n) {
-                items.push(item_entity(*n, &d.stack(), d.pos));
+                let light = self.dropped_light(&d.stack().item);
+                items.push(item_entity(*n, &d.stack(), d.pos, light));
             } else {
                 continue;
             }
@@ -7084,16 +7085,32 @@ pub fn server_message(text: &str) -> Result<Packet> {
 /// A dropped item's entity: where it lies and what it is.
 /// How clients first see an item entity: its stack (entity scale 0),
 /// intangible, its position.
-fn item_entity(nid: i32, st: &Stack, pos: [f64; 3]) -> proto::EntityUpdate {
+fn item_entity(
+    nid: i32,
+    st: &Stack,
+    pos: [f64; 3],
+    light: Option<proto::ColorLight>,
+) -> proto::EntityUpdate {
+    let mut updates = vec![
+        item_update(st),
+        proto::ComponentUpdate::IntangibleUpdate(Box::default()),
+        transform_update(pos),
+    ];
+    updates.extend(light_update(light));
     proto::EntityUpdate {
         network_id: nid,
         removed: None,
-        updates: Some(vec![
-            item_update(st),
-            proto::ComponentUpdate::IntangibleUpdate(Box::default()),
-            transform_update(pos),
-        ]),
+        updates: Some(updates),
     }
+}
+
+/// A dropped item's dynamic light (spec 11), if it gives one.
+fn light_update(light: Option<proto::ColorLight>) -> Option<proto::ComponentUpdate> {
+    light.map(|l| {
+        proto::ComponentUpdate::DynamicLightUpdate(Box::new(proto::DynamicLightUpdate {
+            dynamic_light: l,
+        }))
+    })
 }
 
 /// A falling block as clients first hear of it (spec 24).
@@ -7206,16 +7223,12 @@ fn sort_for_viewers(view: &mut proto::EntityUpdate) {
 }
 
 /// An item on its way to a player as clients first hear of it.
-fn flight_entity(nid: i32, f: &crate::items::Flight) -> proto::EntityUpdate {
-    proto::EntityUpdate {
-        network_id: nid,
-        removed: None,
-        updates: Some(vec![
-            item_update(&f.stack),
-            proto::ComponentUpdate::IntangibleUpdate(Box::default()),
-            transform_update(f.pos),
-        ]),
-    }
+fn flight_entity(
+    nid: i32,
+    f: &crate::items::Flight,
+    light: Option<proto::ColorLight>,
+) -> proto::EntityUpdate {
+    item_entity(nid, &f.stack, f.pos, light)
 }
 
 /// What viewers first learn of a player's movement: what its entity update
@@ -7285,6 +7298,26 @@ pub fn teleport_packet(teleport_id: i8, to: proto::Position) -> Result<Packet> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_glowing_item_comes_with_its_light() {
+        let st = Stack::new("Torch", 1, 0.0);
+        let light = proto::ColorLight {
+            radius: 0,
+            red: 11,
+            green: 10,
+            blue: 9,
+        };
+        let u = item_entity(5, &st, [1.0, 2.0, 3.0], Some(light.clone()));
+        let parts = u.updates.unwrap();
+        assert_eq!(parts.len(), 4);
+        assert!(matches!(
+            &parts[3],
+            proto::ComponentUpdate::DynamicLightUpdate(d) if d.dynamic_light == light
+        ));
+        let plain = item_entity(5, &st, [1.0, 2.0, 3.0], None);
+        assert_eq!(plain.updates.unwrap().len(), 3);
+    }
 
     fn chat(text: &str) -> Vec<u8> {
         packet(
@@ -10004,15 +10037,8 @@ impl Hub {
                 });
             } else {
                 f.announced = true;
-                updates.push(proto::EntityUpdate {
-                    network_id: fid,
-                    removed: None,
-                    updates: Some(vec![
-                        item_update(&f.stack),
-                        proto::ComponentUpdate::IntangibleUpdate(Box::default()),
-                        transform_update(f.pos),
-                    ]),
-                });
+                let light = self.dropped_light(&f.stack.item);
+                updates.push(flight_entity(fid, &f, light));
             }
             g.flights.insert(fid, f);
         }
@@ -10046,7 +10072,8 @@ impl Hub {
             if !it.announced {
                 it.announced = true;
                 it.stack_changed = false;
-                updates.push(item_entity(*nid, &it.stack(), it.pos));
+                let light = self.dropped_light(&it.stack().item);
+                updates.push(item_entity(*nid, &it.stack(), it.pos, light));
                 continue;
             }
             let mut parts = Vec::new();
@@ -10302,7 +10329,12 @@ impl Hub {
             return Some(falling_entity(id, f));
         }
         if let Some(d) = g.items.get(&id) {
-            return Some(item_entity(id, &d.stack(), d.pos));
+            return Some(item_entity(
+                id,
+                &d.stack(),
+                d.pos,
+                self.dropped_light(&d.stack().item),
+            ));
         }
         if let Some(full) = self.npc_full(g, id) {
             return Some(full);
@@ -10310,7 +10342,9 @@ impl Hub {
         if g.shots.contains_key(&id) {
             return self.shot_full(g, id);
         }
-        g.flights.get(&id).map(|f| flight_entity(id, f))
+        g.flights
+            .get(&id)
+            .map(|f| flight_entity(id, f, self.dropped_light(&f.stack.item)))
     }
 
     /// What each player's viewers must be told of its movement this tick:
@@ -10441,5 +10475,26 @@ impl crate::light::Source for Hub {
 
     fn emission(&self, block: i32) -> [u8; 3] {
         self.rules.block(block).map_or([0; 3], |b| b.light)
+    }
+}
+
+impl Hub {
+    /// A dropped item's dynamic light (spec 11): the light of the block it
+    /// places, else its own.
+    fn dropped_light(&self, item: &str) -> Option<proto::ColorLight> {
+        let block = self.book.block_of(item);
+        if block > 0 {
+            let [r, g, b] = crate::light::Source::emission(self, block);
+            return (r | g | b > 0).then_some(proto::ColorLight {
+                radius: 0,
+                red: r as i8,
+                green: g as i8,
+                blue: b as i8,
+            });
+        }
+        self.book
+            .item_light(item)
+            .filter(|l| l.red > 0 || l.green > 0 || l.blue > 0)
+            .cloned()
     }
 }
