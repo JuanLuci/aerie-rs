@@ -483,6 +483,9 @@ pub struct Renderer {
     preview_pipeline: wgpu::RenderPipeline,
     /// The own player in first person: only its shadow is cast.
     own_shadow: QuadStream,
+    /// Frames drawn, and where the last shadow map was drawn from.
+    shadow_tick: u32,
+    last_shadow_vp: Option<Mat4>,
     preview_at: Option<([u32; 4], Mat4)>,
     preview_depth: Option<(wgpu::TextureView, (u32, u32))>,
     ui_pipeline: wgpu::RenderPipeline,
@@ -1147,6 +1150,8 @@ impl Renderer {
             preview: QuadStream::default(),
             preview_pipeline,
             own_shadow: QuadStream::default(),
+            shadow_tick: 0,
+            last_shadow_vp: None,
             preview_at: None,
             preview_depth: None,
             ui_pipeline,
@@ -1600,6 +1605,17 @@ impl Renderer {
             -snapped.z - 300.0,
             -snapped.z + 300.0,
         ) * light_view;
+        // The shadow map is drawn every other frame; between, the last one
+        // is read with the place it was drawn from (a frame behind: the
+        // sun and the creatures move little in one).
+        self.shadow_tick = self.shadow_tick.wrapping_add(1);
+        let draw_shadow = self.shadow_tick % 2 == 0 || self.last_shadow_vp.is_none();
+        let shadow_vp = if draw_shadow {
+            self.last_shadow_vp = Some(shadow_vp);
+            shadow_vp
+        } else {
+            self.last_shadow_vp.unwrap_or(shadow_vp)
+        };
         // The point lights nearest the eye.
         let mut near_lights = self.lights.clone();
         near_lights.sort_by(|a, b| {
@@ -1769,6 +1785,7 @@ impl Renderer {
         let mut enc = device.create_command_encoder(&Default::default());
         // The sun's shadow map, from the sections near the eye.
         if shadows_on()
+            && draw_shadow
             && atlas_ready
             && let Some(bind) = &self.bind
         {
