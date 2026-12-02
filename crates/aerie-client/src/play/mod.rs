@@ -1371,7 +1371,7 @@ impl Play {
         // A cell stops the ray where it meets the block's turned hitbox (a
         // filler cell: its block's, from the block's own cell).
         ray::cast_boxes(
-            c.pos,
+            c.aim_from.unwrap_or(c.pos),
             [dir.x as f64, dir.y as f64, dir.z as f64],
             self.reach(),
             |x, y, z| {
@@ -1414,7 +1414,7 @@ impl Play {
         let limit = self.target.map_or(self.reach(), |t| t.distance);
         let mut best: Option<(f64, i32, [i32; 3])> = None;
         for (id, b) in &self.entity_boxes {
-            if let Some((t, n)) = ray::ray_box(c.pos, d, *b, limit)
+            if let Some((t, n)) = ray::ray_box(c.aim_from.unwrap_or(c.pos), d, *b, limit)
                 && t > 0.0
                 && best.is_none_or(|(bt, _, _)| t < bt)
             {
@@ -1422,7 +1422,7 @@ impl Play {
             }
         }
         best.map(|(t, id, n)| {
-            let p = std::array::from_fn(|k| (c.pos[k] + d[k] * t) as f32);
+            let p = std::array::from_fn(|k| (c.aim_from.unwrap_or(c.pos)[k] + d[k] * t) as f32);
             (id, p, n.map(|v| v as f32))
         })
     }

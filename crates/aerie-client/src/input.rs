@@ -74,6 +74,9 @@ pub struct Controls {
     pub speed: f32,
     /// The camera behind the player (V) instead of at its eyes.
     pub third_person: bool,
+    /// Where the aim's ray starts when not at the eyes (third person:
+    /// over the shoulder, on the camera's line).
+    pub aim_from: Option<[f64; 3]>,
     held: Vec<KeyCode>,
     pub touch: TouchControls,
     /// The frame pacings the screen offers (the app fills it in).
@@ -128,6 +131,7 @@ impl Controls {
             mouse_pick: false,
             last_jump: None,
             third_person: false,
+            aim_from: None,
         }
     }
 

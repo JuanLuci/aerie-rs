@@ -546,42 +546,52 @@ impl Session {
         self.dirty.is_empty() && self.jobs.pending() == 0
     }
 
-    /// Tells the connection where the player is.
+    /// How far along `way` from `from` before a solid block, up to `far`
+    /// (less a margin, so the camera's near plane does not cut into it).
+    fn clear_reach(&self, from: glam::Vec3, way: glam::Vec3, far: f32) -> f32 {
+        const STEP: f32 = 0.05;
+        const MARGIN: f32 = 0.25;
+        let mut d = 0.0;
+        while d < far {
+            let p = from + way * (d + STEP);
+            let solid = self
+                .world
+                .block(p.x.floor() as i32, p.y.floor() as i32, p.z.floor() as i32)
+                .and_then(|b| self.blocks.info.get(&b))
+                .is_some_and(|i| i.kind == crate::blocks::Kind::Solid);
+            if solid {
+                return (d - MARGIN).max(0.0);
+            }
+            d += STEP;
+        }
+        far
+    }
+
+    /// In third person, the point over the right shoulder the camera looks
+    /// past (the aim's ray starts there, so it meets what the crosshair
+    /// shows); none in first person.
+    pub fn shoulder(&self) -> Option<glam::Vec3> {
+        let c = &self.controls;
+        if !c.third_person || !self.playing {
+            return None;
+        }
+        let eye = c.eye();
+        let dir = crate::gfx::look_dir(c.yaw, c.pitch);
+        let right = dir.cross(glam::Vec3::Y).normalize_or_zero();
+        Some(eye + right * self.clear_reach(eye, right, 0.7))
+    }
+
     /// Where the camera is and where it looks: the eyes, or in third
     /// person behind them, drawn in short of the first solid block.
     pub fn camera(&self) -> (glam::Vec3, f32, f32) {
         let c = &self.controls;
-        let eye = c.eye();
-        if !c.third_person || !self.playing {
-            return (eye, c.yaw, c.pitch);
-        }
-        let dir = crate::gfx::look_dir(c.yaw, c.pitch);
-        // Over the right shoulder, then back.
-        let right = dir.cross(glam::Vec3::Y).normalize_or_zero();
-        // How far along `way` from `from` before a solid block (less a
-        // margin, so the near plane does not cut into it).
-        let reach = |from: glam::Vec3, way: glam::Vec3, far: f32| {
-            const STEP: f32 = 0.05;
-            const MARGIN: f32 = 0.25;
-            let mut d = 0.0;
-            while d < far {
-                let p = from + way * (d + STEP);
-                let solid = self
-                    .world
-                    .block(p.x.floor() as i32, p.y.floor() as i32, p.z.floor() as i32)
-                    .and_then(|b| self.blocks.info.get(&b))
-                    .is_some_and(|i| i.kind == crate::blocks::Kind::Solid);
-                if solid {
-                    return (d - MARGIN).max(0.0);
-                }
-                d += STEP;
-            }
-            far
+        let Some(shoulder) = self.shoulder() else {
+            return (c.eye(), c.yaw, c.pitch);
         };
-        let shoulder = eye + right * reach(eye, right, 0.7);
+        let dir = crate::gfx::look_dir(c.yaw, c.pitch);
         // In at once when something comes between (never through a wall),
         // back out smoothly when it is gone.
-        let want = reach(shoulder, -dir, 4.0);
+        let want = self.clear_reach(shoulder, -dir, 4.0);
         let (last, at) = self.cam_back.get();
         let now = Instant::now();
         let dt = at.map_or(1.0, |t| (now - t).as_secs_f32().min(0.25));
@@ -594,6 +604,7 @@ impl Session {
         (shoulder - dir * back, c.yaw, c.pitch)
     }
 
+    /// Tells the connection where the player is.
     pub fn publish_pose(&self) {
         let (pos, states) = if self.playing {
             (self.play.body.feet, self.play.states(&self.controls.intent))
@@ -614,6 +625,9 @@ impl Session {
     pub fn step(&mut self, dt: f32, size: (f32, f32)) {
         if self.playing {
             self.play.entity_boxes = self.entities.boxes();
+            self.controls.aim_from = self
+                .shoulder()
+                .map(|p| [p.x as f64, p.y as f64, p.z as f64]);
             self.play.update(dt, &mut self.controls, &self.world, size);
             // Breaks and placements shown before the server answers (or
             // put back when it refused them).
