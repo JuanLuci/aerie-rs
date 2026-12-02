@@ -86,10 +86,10 @@ server).
   a dry one: `Stage1` 292 s, `Stage2` 597 s); on Aerie it does from the
   crop's next check (`Stage2` at 292 s, grown at 576 s). The dry crop
   matches within 0.2 s.
-- **missing — spreading plants** (`Spread` farming stages), coops and
-  capture crates, `ChangeFarmingStage`, areas that stop random ticks.
-  Saplings grow into trees (`Prefab` stages, spec 50), without the
-  particles the official stage shows.
+- **missing — coops and capture crates, `ChangeFarmingStage`, areas
+  that stop random ticks.** Saplings grow into trees (`Prefab` stages,
+  spec 50), without the particles the official stage shows; mushrooms
+  spread (`Spread` stages), checked against the support rules only.
 
 ## Terrain by view radius (#18)
 
