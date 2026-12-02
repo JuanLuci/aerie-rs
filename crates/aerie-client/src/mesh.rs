@@ -369,9 +369,25 @@ impl Snapshot {
                 }
             }
         }
-        (-SIZE..2 * SIZE)
-            .rev()
-            .find(|&ly| self.block(x, ly, z).is_some_and(stops))
+        // The three sections of the column around, top down, read directly.
+        let (sx, sz) = (x.div_euclid(SIZE) + 1, z.div_euclid(SIZE) + 1);
+        for dy in [1, 0, -1] {
+            let s = (sx + 3 * (dy + 1) + 9 * sz) as usize;
+            let ids: &[u16] = if s == 13 {
+                &self.ids
+            } else {
+                match &self.around[s] {
+                    Side::Blocks(b) => b,
+                    Side::Missing | Side::Air => continue,
+                }
+            };
+            for ly in (0..SIZE).rev() {
+                if stops(ids[index(lx, ly, lz)]) {
+                    return Some(dy * SIZE + ly);
+                }
+            }
+        }
+        None
     }
 
     /// The light of the section's cells and a margin around them; fluids
@@ -386,20 +402,87 @@ impl Snapshot {
         let tops: Vec<Option<i32>> = (0..n * n)
             .map(|i| self.column_top(&table, i % n - m, i / n - m))
             .collect();
-        let fluid_light = |x: i32, y: i32, z: i32| -> u16 {
-            self.fluid_at(x, y, z)
-                .and_then(|(id, _)| fluids.kinds.get(&id))
-                .map_or(0, |f| {
-                    let [r, g, b] = f.light.map(u16::from);
-                    r | g << 4 | b << 8
-                })
-        };
-        light::Light::work_out(
+        let (ids, given) = self.light_box(fluids);
+        light::Light::work_out_boxed(
             &table,
-            &|x, y, z| self.block(x, y, z),
+            &ids,
             &|x, z| tops[((z + m) * n + (x + m)) as usize],
-            &fluid_light,
+            &given,
         )
+    }
+
+    /// The light box's ids (`light::MISSING` where not loaded) and the light
+    /// fluids give its cells, laid out as `light::at` orders them, copied a
+    /// run of each section's row at a time.
+    fn light_box(&self, fluids: &FluidTable) -> (Vec<u32>, Vec<u16>) {
+        let m = light::MARGIN;
+        let n = (SIZE + 2 * m) as usize;
+        let mut ids = vec![0u32; n * n * n];
+        let mut given = vec![0u16; n * n * n];
+        // Each fluid's light by id, packed like a cell's.
+        let len = fluids
+            .kinds
+            .keys()
+            .copied()
+            .max()
+            .map_or(1, |k| k as usize + 1);
+        let mut fl = vec![0u16; len];
+        for (id, f) in &fluids.kinds {
+            let [r, g, b] = f.light.map(u16::from);
+            fl[*id as usize] = r | g << 4 | b << 8;
+        }
+        let any_fluid_light = fl.iter().any(|v| *v != 0);
+        for y in -m..SIZE + m {
+            let sy = y.div_euclid(SIZE);
+            let ly = y.rem_euclid(SIZE);
+            for z in -m..SIZE + m {
+                let sz = z.div_euclid(SIZE);
+                let lz = z.rem_euclid(SIZE);
+                let row = light::at(-m, y, z);
+                let mut x = -m;
+                while x < SIZE + m {
+                    let sx = x.div_euclid(SIZE);
+                    let end = ((sx + 1) * SIZE).min(SIZE + m);
+                    let (lx0, lx1) = (x.rem_euclid(SIZE), x.rem_euclid(SIZE) + (end - x));
+                    let o = row + (x + m) as usize;
+                    let count = (end - x) as usize;
+                    let base = index(0, ly, lz);
+                    let s = (sx + 1) + 3 * (sy + 1) + 9 * (sz + 1);
+                    let out = &mut ids[o..o + count];
+                    if s == 13 {
+                        for (d, v) in out
+                            .iter_mut()
+                            .zip(&self.ids[base + lx0 as usize..base + lx1 as usize])
+                        {
+                            *d = u32::from(*v);
+                        }
+                    } else {
+                        match &self.around[s as usize] {
+                            Side::Missing => out.fill(light::MISSING),
+                            Side::Air => {}
+                            Side::Blocks(b) => {
+                                for (d, v) in out
+                                    .iter_mut()
+                                    .zip(&b[base + lx0 as usize..base + lx1 as usize])
+                                {
+                                    *d = u32::from(*v);
+                                }
+                            }
+                        }
+                    }
+                    if any_fluid_light && let Some(f) = &self.fluids[s as usize] {
+                        for k in 0..count {
+                            let (id, _) = f.at(base + lx0 as usize + k);
+                            if let Some(v) = fl.get(id as usize) {
+                                given[o + k] = *v;
+                            }
+                        }
+                    }
+                    x = end;
+                }
+            }
+        }
+        (ids, given)
     }
 
     /// Meshes the section.
@@ -407,10 +490,15 @@ impl Snapshot {
         debug_assert_eq!(self.ids.len(), VOLUME);
         let mut b = Builder::default();
         let light = self.light(info, fluids);
+        // Each id's kind by index: looked up for every neighbour, so not
+        // through the map.
+        let kinds = kind_table(info);
+        let infos = info_table(info);
+        let info_of = |id: u16| infos.get(id as usize).copied().flatten();
         let kind = |id: Option<u16>| match id {
             None => None,
             Some(0) => Some(Kind::Air),
-            Some(id) => Some(info.get(&id).map_or(Kind::Air, |i| i.kind)),
+            Some(id) => Some(kinds.get(id as usize).copied().unwrap_or(Kind::Air)),
         };
         let solid = |x: i32, y: i32, z: i32| kind(self.block(x, y, z)) == Some(Kind::Solid);
         let (ox, oy, oz) = (self.key.0 * SIZE, self.key.1 * SIZE, self.key.2 * SIZE);
@@ -422,7 +510,7 @@ impl Snapshot {
                     if id == 0 {
                         continue;
                     }
-                    let Some(bi) = info.get(&id) else { continue };
+                    let Some(bi) = info_of(id) else { continue };
                     if bi.kind == Kind::Air {
                         continue;
                     }
@@ -468,7 +556,7 @@ impl Snapshot {
                                 let Some(nid) = self.block(nx, ny, nz) else {
                                     return false;
                                 };
-                                let Some(ni) = info.get(&nid) else {
+                                let Some(ni) = info_of(nid) else {
                                     return false;
                                 };
                                 if ni.kind == Kind::Solid {
@@ -603,6 +691,26 @@ impl Snapshot {
             b.quad(pos, uv, colors, lv, cutout, flip);
         }
     }
+}
+
+/// Every block id's kind, by index (`Air` for ids without one).
+fn kind_table(info: &HashMap<u16, BlockInfo>) -> Vec<Kind> {
+    let len = info.keys().copied().max().map_or(1, |m| m as usize + 1);
+    let mut kinds = vec![Kind::Air; len];
+    for (id, bi) in info {
+        kinds[*id as usize] = bi.kind;
+    }
+    kinds
+}
+
+/// Every block id's settings, by index.
+fn info_table(info: &HashMap<u16, BlockInfo>) -> Vec<Option<&BlockInfo>> {
+    let len = info.keys().copied().max().map_or(1, |m| m as usize + 1);
+    let mut infos = vec![None; len];
+    for (id, bi) in info {
+        infos[*id as usize] = Some(bi);
+    }
+    infos
 }
 
 /// A side of a cell by its outward direction: +x, -x, +y, -y, +z, -z.
@@ -1068,6 +1176,47 @@ mod tests {
             bytemuck::cast_slice::<_, u8>(&c.vertices)
         );
         assert!(a.indices.len() > 36 * 8);
+    }
+
+    #[test]
+    fn the_light_box_lights_as_the_cells_one_by_one_do() {
+        // Blocks in the section and in a loaded neighbour, an air section,
+        // the rest not loaded, and a lamp.
+        let mut cells = Vec::new();
+        for i in 0..SIZE {
+            cells.push((i, 10, 4));
+            cells.push((3, i, 20));
+        }
+        let (mut w, mut b) = world_with(&cells);
+        let mut next = vec![0u16; VOLUME];
+        for i in 0..SIZE {
+            next[index(5, i, 7)] = 1;
+            next[index(i, 30, 2)] = 2;
+        }
+        let mut lamp = BlockInfo::air();
+        lamp.kind = Kind::Model;
+        lamp.light = [14, 9, 3];
+        b.info.insert(2, lamp);
+        w.sections
+            .insert((1, 0, 0), Section::of(Some(Arc::new(next))));
+        w.sections.insert((0, -1, 0), Section::of(None));
+        let s = Snapshot::take(&w, (0, 0, 0)).unwrap();
+        let table = light::Table::new(&b.info);
+        let one_by_one = light::Light::work_out(
+            &table,
+            &|x, y, z| s.block(x, y, z),
+            &|x, z| s.column_top(&table, x, z),
+            &|_, _, _| 0,
+        );
+        let boxed = s.light(&b.info, &FluidTable::default());
+        let m = light::MARGIN;
+        for y in -m..SIZE + m {
+            for z in -m..SIZE + m {
+                for x in -m..SIZE + m {
+                    assert_eq!(one_by_one.get(x, y, z), boxed.get(x, y, z), "{x} {y} {z}");
+                }
+            }
+        }
     }
 
     #[test]

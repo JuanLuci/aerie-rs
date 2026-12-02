@@ -60,7 +60,12 @@ pub struct Light {
     cells: Vec<u16>,
 }
 
-fn at(x: i32, y: i32, z: i32) -> usize {
+/// A cell of the box that is not loaded.
+pub const MISSING: u32 = u32::MAX;
+
+/// Where cell (x, y, z) of the box is in its arrays: x fastest, then z,
+/// then y.
+pub fn at(x: i32, y: i32, z: i32) -> usize {
     ((y + MARGIN) * N * N + (z + MARGIN) * N + (x + MARGIN)) as usize
 }
 
@@ -115,6 +120,29 @@ impl Light {
         given: &dyn Fn(i32, i32, i32) -> u16,
     ) -> Self {
         let n = (N * N * N) as usize;
+        let mut ids = vec![MISSING; n];
+        let mut lit = vec![0u16; n];
+        for y in -MARGIN..SIZE + MARGIN {
+            for z in -MARGIN..SIZE + MARGIN {
+                for x in -MARGIN..SIZE + MARGIN {
+                    let i = at(x, y, z);
+                    ids[i] = block(x, y, z).map_or(MISSING, u32::from);
+                    lit[i] = given(x, y, z);
+                }
+            }
+        }
+        Self::work_out_boxed(t, &ids, top, &lit)
+    }
+
+    /// `work_out` with the box's ids (`MISSING` where not loaded) and the
+    /// light others give each cell already laid out as [`at`] orders them.
+    pub fn work_out_boxed(
+        t: &Table,
+        ids: &[u32],
+        top: &dyn Fn(i32, i32) -> Option<i32>,
+        given: &[u16],
+    ) -> Self {
+        let n = (N * N * N) as usize;
         let mut cells = vec![0u16; n];
         let mut opacity = vec![TRANSPARENT; n];
         let mut queue = VecDeque::new();
@@ -142,9 +170,14 @@ impl Light {
                 for y in -MARGIN..SIZE + MARGIN {
                     let i = at(x, y, z);
                     // Not loaded: counts as solid, like the mesher's view.
-                    let (o, mut v) = match block(x, y, z) {
-                        None => (SOLID, 0),
-                        Some(id) => (t.opacity(id), brighter(t.light(id), given(x, y, z))),
+                    let (o, mut v) = match ids[i] {
+                        MISSING => (SOLID, 0),
+                        id => {
+                            let id = id as u16;
+                            let g = given[i];
+                            let own = t.light(id);
+                            (t.opacity(id), if g == 0 { own } else { brighter(own, g) })
+                        }
                     };
                     opacity[i] = o;
                     let sky = y >= h;
