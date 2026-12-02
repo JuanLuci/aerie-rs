@@ -251,9 +251,66 @@ at the player's feet:
   position moves ahead of the camera by the camera's movement since the last
   frame, times the particle's `positionOffsetMultiplier`.
 
+## Scene lighting
+
+Each frame the client turns the blended sample, the sun direction and the
+fluid state into the values the world and sky shaders read (client-07). Let
+**h** be the horizon factor `(1 − |sun.y|)^2.5`, where `sun` is the sun
+direction: h is 1 when the sun is on the horizon and 0 straight up or down.
+
+Sun and fog:
+
+| Value | Out of fluid | Inside a fluid |
+|---|---|---|
+| Sunlight colour | `sunlightColors` sample | same |
+| Sunlight strength | the sunlight strength above | same |
+| Sun colour (sun picture tint) | `sunColors` sample | same |
+| Fog top | `skyTopColors` sample | the fluid fog colour |
+| Fog back (away from the sun) | the fog colour (`fogColors` sample) | the fluid fog colour |
+| Fog front (towards the sun) | mix(fog colour, `skySunsetColors`, h) | the fluid fog colour |
+| Fog distances | the sample's fog near and far, no depth fog | the fluid's (client-06) |
+
+Sky ambient:
+
+| Value | Formula |
+|---|---|
+| Ambient front | mix(sky top, fog front, h) |
+| Ambient back | mix(sky top, fog back, h) |
+| Ambient intensity | 0.12 × h while the sun is up; 0.12 at night |
+
+So the sky ambient fades out towards noon, and the shaders' sunlight does
+the lighting then.
+
+Under the fog state "off", the fog far distance is 0.
+
+## The sky's uniforms
+
+The sky pass reads:
+
+- the sky top colour as the gradient's top;
+- fog front and back as the gradient's bottom, so the horizon meets the
+  fog;
+- the sunset colour;
+- the sun and moon glow colours;
+- the sun and moon scales;
+- the star opacity: the transition fade (the stars draw only at night,
+  client-07);
+- the moon opacity: the moon colour's alpha (0 by day in the shipped
+  weathers) times its transition fade.
+
+The sun and moon pictures are squares facing the eye along the sun
+direction and its opposite, **102 × scale** units across each way at the sky
+sphere's size. The sun picture is `Sky/Sun.png`. The moon picture is the
+weather's `moons` entry for the phase.
+
+Clouds are up to 4 layers. Each layer is sampled at the sphere's texture
+coordinates × (8, 4), plus the layer's scroll offset, and tinted by the
+layer's colour. The layers are composited over one another by alpha. The
+cloud sphere is lowered by half its radius, and the clouds fade in from
+where its normalised height is 0.5, which is the horizon.
+
 ## Not covered here
 
-- The sky, sun, moon, star and cloud shaders, and how the blended colours feed
-  them.
-- The weather forecast logic on the server.
+- The sky mesh's texture coordinates.
+- The weather forecast logic on the server (spec 36).
 - Screen effects beyond their texture and colour.
