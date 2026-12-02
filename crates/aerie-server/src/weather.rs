@@ -98,6 +98,23 @@ impl JavaRandom {
         (self.seed >> (48 - bits)) as i32
     }
 
+    /// An int in [0, bound), as `Random.nextInt(bound)` draws it.
+    pub fn next_int(&mut self, bound: i32) -> i32 {
+        let m = bound - 1;
+        let mut r = self.next(31);
+        if bound & m == 0 {
+            return ((i64::from(bound) * i64::from(r)) >> 31) as i32;
+        }
+        let mut u = r;
+        loop {
+            r = u % bound;
+            if u.wrapping_sub(r).wrapping_add(m) >= 0 {
+                return r;
+            }
+            u = self.next(31);
+        }
+    }
+
     /// A double in [0, 1): 26 bits then 27 bits, over 2^53.
     pub fn next_double(&mut self) -> f64 {
         let hi = i64::from(self.next(26)) << 27;

@@ -37,6 +37,8 @@ pub struct Entry {
     pub block: String,
     pub turning: Turning,
     pub weight: f64,
+    /// The drop list its container is filled from (spec 21), if any.
+    pub droplist: Option<String>,
 }
 
 /// The tables by id.
@@ -99,6 +101,9 @@ fn parse_entries(v: &Value) -> Vec<Entry> {
                 block: e["Name"].as_str()?.to_string(),
                 turning: parse_turning(&e["RotationMode"]),
                 weight: e["Weight"].as_f64().unwrap_or(0.0),
+                droplist: e["Components"]["Components"]["ItemContainerBlock"]["Droplist"]
+                    .as_str()
+                    .map(str::to_string),
             })
         })
         .collect()
@@ -234,6 +239,18 @@ mod tests {
             t.resolve("u", [0, 0, 0], 5, 3, |_| Variants::None)
                 .is_none()
         );
+    }
+
+    #[test]
+    fn a_chest_entry_keeps_its_drop_list() {
+        let t = tables(
+            r#"{"Entries":[{"Name":"Chest","Weight":100,"Components":{"Components":{"ItemContainerBlock":{"Droplist":"Loot_A","StayOpenWhenEmpty":true}}}}]}"#,
+        );
+        let (e, _) = t.resolve("t", [0, 0, 0], 5, 0, |_| Variants::None).unwrap();
+        assert_eq!(e.droplist.as_deref(), Some("Loot_A"));
+        let t = tables(r#"{"Entries":[{"Name":"Rock","Weight":1}]}"#);
+        let (e, _) = t.resolve("t", [0, 0, 0], 5, 0, |_| Variants::None).unwrap();
+        assert_eq!(e.droplist, None);
     }
 
     #[test]

@@ -4004,6 +4004,10 @@ impl Hub {
             if g.players.get(&id).is_none_or(|e| e.window.is_some()) {
                 return;
             }
+            if !g.containers.contains_key(&at) {
+                let first = hub.loot_slots(g, ground, at, c.capacity);
+                g.containers.insert(at, first);
+            }
             let slots = g.containers.entry(at).or_default();
             slots.resize(c.capacity, None);
             let slots = slots.clone();
@@ -4080,6 +4084,52 @@ impl Hub {
         if close_sound > 0 {
             self.sound_near(g, close_sound, self.block_center(block, rot, at), out);
         }
+    }
+
+    /// The drop list a world generator's block spawner gave the container
+    /// at `at`, while that cell is still as generated.
+    fn generated_loot(&self, g: &Inner, ground: &Ground, at: Pos) -> Option<String> {
+        if g.placed.contains_key(&at) {
+            return None;
+        }
+        let Some((_, Some(gen_))) = ground else {
+            return None;
+        };
+        let ex = crate::terrain::extras(gen_.seed, at.0.div_euclid(32), at.2.div_euclid(32))?;
+        ex.loot
+            .iter()
+            .find(|(p, _)| *p == [at.0, at.1, at.2])
+            .map(|(_, d)| d.clone())
+    }
+
+    /// A container's slots the first time it is used (spec 21): a world
+    /// generator's container with a drop list gets a draw of the list, each
+    /// stack in its own slot, the slots shuffled by a generator seeded with
+    /// the cell's hash; any other starts empty.
+    fn loot_slots(
+        &self,
+        g: &Inner,
+        ground: &Ground,
+        at: Pos,
+        capacity: usize,
+    ) -> Vec<inventory::Slot> {
+        let mut slots = vec![None; capacity];
+        let Some(list) = self.generated_loot(g, ground, at) else {
+            return slots;
+        };
+        let stacks = self.rules.roll(&crate::support::Drop {
+            item: None,
+            list: Some(list.clone()),
+            quantity: 1,
+        });
+        tracing::info!(
+            "container at {at:?}: {} stacks drawn from {list}",
+            stacks.len()
+        );
+        for ((item, n), slot) in stacks.into_iter().zip(loot_order(at, capacity)) {
+            slots[slot] = Some(self.book.stack(&item, n));
+        }
+        slots
     }
 
     /// A container block is gone: what it held drops, its windows close.
@@ -7258,6 +7308,20 @@ fn sent_of(view: &proto::EntityUpdate, e: &Entry) -> crate::movement::Sent {
     )
 }
 
+/// The order a container's drawn loot takes its slots (spec 21): the slots
+/// shuffled (from the last down, each swapped with one drawn at or before
+/// it) by a `java.util.Random` seeded with the cell's hash.
+fn loot_order(at: Pos, capacity: usize) -> Vec<usize> {
+    let mut order: Vec<usize> = (0..capacity).collect();
+    let seed = crate::weather::mix3(i64::from(at.0), i64::from(at.1), i64::from(at.2));
+    let mut rng = crate::weather::JavaRandom::new(seed);
+    for i in (0..order.len()).rev() {
+        let p = rng.next_int(i as i32 + 1) as usize;
+        order.swap(i, p);
+    }
+    order
+}
+
 fn item_update(st: &Stack) -> proto::ComponentUpdate {
     proto::ComponentUpdate::ItemUpdate(Box::new(proto::ItemUpdate {
         item: st.packet(),
@@ -7299,6 +7363,24 @@ pub fn teleport_packet(teleport_id: i8, to: proto::Position) -> Result<Packet> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn loot_takes_the_slots_java_shuffles() {
+        // Worked out with java.util.Random and fastutil's shuffle.
+        assert_eq!(
+            loot_order((10, 70, -5), 18),
+            [8, 11, 15, 10, 9, 13, 7, 2, 1, 3, 6, 12, 14, 17, 0, 16, 5, 4]
+        );
+        assert_eq!(
+            loot_order((8100, 64, 8500), 18),
+            [17, 5, 10, 12, 3, 8, 7, 1, 16, 14, 2, 9, 6, 15, 13, 11, 0, 4]
+        );
+        let mut r = crate::weather::JavaRandom::new(42);
+        assert_eq!(
+            (r.next_int(10), r.next_int(7), r.next_int(1_000_000)),
+            (0, 5, 211248)
+        );
+    }
 
     #[test]
     fn a_glowing_item_comes_with_its_light() {
@@ -8941,7 +9023,28 @@ impl Hub {
     ) -> Option<(i32, i32)> {
         self.ensure_column(g, (x.div_euclid(32), z.div_euclid(32)));
         let old_filler = g.filler_at((x, y, z));
+        // A generated container never opened still holds its drop list's
+        // draw: it is drawn now, so breaking it drops that.
+        let unopened = if g.containers.contains_key(&(x, y, z)) {
+            None
+        } else {
+            self.generated_loot(g, ground, (x, y, z))
+        };
         let (old, old_rot) = self.set_cell(g, ground, (x, y, z), id, rot, 0, how, out)?;
+        if unopened.is_some()
+            && let Some((c, _)) = self.rules.container(old)
+        {
+            let slots = {
+                // As generated, for the draw (the cell was changed above).
+                let new = g.placed.remove(&(x, y, z));
+                let s = self.loot_slots(g, ground, (x, y, z), c.capacity);
+                if let Some(b) = new {
+                    g.placed.insert((x, y, z), b);
+                }
+                s
+            };
+            g.containers.insert((x, y, z), slots);
+        }
         // A processing bench replaced by anything but one of its own
         // states drops what it held (spec 16).
         if g.processing.contains_key(&(x, y, z)) {
