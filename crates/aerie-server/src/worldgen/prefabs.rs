@@ -677,7 +677,11 @@ impl Store {
         let mut files = HashMap::new();
         let mut migrations = HashMap::new();
         for i in 0..zip.len() {
-            let name = zip.by_index(i)?.name().to_string();
+            // From the central directory: opening each entry would read its
+            // header too (68 000 of them).
+            let Some(name) = zip.name_for_index(i).map(str::to_string) else {
+                continue;
+            };
             if let Some(rest) = name.strip_prefix("Server/Item/Block/Migrations/") {
                 if let Some(v) = rest
                     .strip_suffix(".json")

@@ -115,6 +115,10 @@ impl Tables {
         let mut zip = zip::ZipArchive::new(std::io::BufReader::new(std::fs::File::open(assets)?))?;
         let mut raw: HashMap<String, Value> = HashMap::new();
         for i in 0..zip.len() {
+            // Names from the central directory; only the tables are opened.
+            if !zip.name_for_index(i).is_some_and(|n| n.starts_with(DIR)) {
+                continue;
+            }
             let mut f = zip.by_index(i)?;
             let Some(id) = f
                 .name()
