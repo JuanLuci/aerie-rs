@@ -1210,6 +1210,15 @@ impl Session {
         (out, new, Some((rect, vp)))
     }
 
+    /// Whether an item of animation set `anims` is held in the left hand:
+    /// its set's animations are the off-handed ones (a shield, a torch).
+    fn off_handed(&self, anims: Option<&str>) -> bool {
+        anims
+            .and_then(|id| self.play.item_anims.get(id))
+            .and_then(|s| s.get("Idle"))
+            .is_some_and(|(p, _, _)| p.contains("/Off_Handed/"))
+    }
+
     /// What the own player holds, as the models draw it.
     fn own_held(&self) -> Vec<crate::entities::Held> {
         self.play
@@ -1221,7 +1230,7 @@ impl Session {
                 texture: t.texture.clone(),
                 scale: t.scale,
                 block: t.block.map(|b| b as u16),
-                left: t.utility,
+                left: self.off_handed(t.animations.as_deref()),
                 anims: t.animations.clone(),
             })
             .into_iter()
@@ -1339,7 +1348,7 @@ impl Session {
             texture: held.and_then(|t| t.texture.clone()),
             scale: held.map_or(1.0, |t| t.scale),
             block: held.and_then(|t| t.block).map(|b| b as u16),
-            left: held.is_some_and(|t| t.utility),
+            left: self.off_handed(held.and_then(|t| t.animations.as_deref())),
             anims: None,
         };
         let eye = c.eye();

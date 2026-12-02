@@ -853,10 +853,12 @@ impl Entities {
                 )
             }
             (None, Some(b)) => {
-                // A model (a torch) at its own size; a cube at half a
-                // block. `at` carries the rig's scale: undone here.
+                // Half its size in the world (a torch, a loaf), times the
+                // item's scale; a cube at half a block. `at` carries the rig's scale: undone here.
+                // The item's own scale too (food is held bigger).
+                let item = if h.scale > 0.0 { h.scale } else { 1.0 };
                 let size = match blocks.info.get(&b) {
-                    Some(i) if i.cube.is_empty() => 1.0,
+                    Some(i) if i.cube.is_empty() => 0.5 * item,
                     _ => 0.5,
                 };
                 let s = size / rig_scale;
@@ -1119,6 +1121,17 @@ pub fn block_item(blocks: &Blocks, b: u16, place: Mat4, out: &mut Vec<Vertex>) {
         return;
     };
     let tile = crate::blocks::TILE as f32;
+    // Centred on what the model fills (a loaf lies low in its cell, a
+    // torch stands up through it).
+    let (lo, hi) = m.shape.quads.iter().flat_map(|q| q.pos).fold(
+        (Vec3::splat(f32::MAX), Vec3::splat(f32::MIN)),
+        |(lo, hi), p| (lo.min(p * m.scale), hi.max(p * m.scale)),
+    );
+    let centre = if lo.x <= hi.x {
+        (lo + hi) * 0.5
+    } else {
+        Vec3::new(0.0, 0.5, 0.0)
+    };
     for q in &m.shape.quads {
         let n = place.transform_vector3(q.normal).normalize_or_zero();
         let l = if q.shaded {
@@ -1134,8 +1147,7 @@ pub fn block_item(blocks: &Blocks, b: u16, place: Mat4, out: &mut Vec<Vertex>) {
             255,
         ];
         for k in 0..4 {
-            // Models stand on their cell's bottom: centred here.
-            let p = q.pos[k] * m.scale - Vec3::new(0.0, 0.5, 0.0);
+            let p = q.pos[k] * m.scale - centre;
             out.push(Vertex {
                 pos: place.transform_point3(p).to_array(),
                 uv: [
