@@ -39,6 +39,8 @@ pub struct Voice {
     pub cursor: f64,
     pub pitch: f32,
     pub volume: f32,
+    /// Its category's ducking (spec client-22), set each update.
+    pub duck: f32,
     pub looping: bool,
     /// Output frames left before the voice starts.
     pub delay: usize,
@@ -55,7 +57,8 @@ pub struct Voice {
 impl Voice {
     fn gains(&self, ear: &Ear) -> (f32, f32) {
         let Some(s) = self.spatial else {
-            return (self.volume, self.volume);
+            let v = self.volume * self.duck;
+            return (v, v);
         };
         let d = [
             s.position[0] - ear.position[0],
@@ -76,7 +79,8 @@ impl Voice {
         let b = s.blend.clamp(0.0, 1.0);
         let l = (1.0 - b) + b * g * pl * k;
         let r = (1.0 - b) + b * g * pr * k;
-        (self.volume * l, self.volume * r)
+        let v = self.volume * self.duck;
+        (v * l, v * r)
     }
 }
 
@@ -147,6 +151,7 @@ mod tests {
             cursor: 0.0,
             pitch: 1.0,
             volume: 1.0,
+            duck: 1.0,
             looping: false,
             delay: 0,
             fade_in: 0,
