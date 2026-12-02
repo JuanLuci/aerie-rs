@@ -9,7 +9,8 @@ $C = "Common.ui";
   @Color = #ffffff;
   LayoutMode: Left;
   Anchor: (Height: 40, Width: 170, Right: 10, Bottom: 6);
-  Group #Swatch { Anchor: (Width: 26, Height: 26, Right: 10); Background: @Color; }
+  // The stat's icon is drawn here (the HUD's own shapes, in @Color).
+  Group #Swatch { Anchor: (Width: 26, Height: 26, Right: 10); }
   Group {
     LayoutMode: Top;
     FlexWeight: 1;

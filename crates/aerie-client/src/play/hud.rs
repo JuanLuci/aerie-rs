@@ -291,6 +291,27 @@ fn inventory_doc(ui: &mut Ui<Hit>, p: &mut Play, size: (f32, f32), touch: bool) 
         .find(|(_, id)| id == "Preview")
         .map(|(b, _)| [b.x, b.y, b.w, b.h])
         .filter(|r| r[2] > 1.0 && r[3] > 1.0);
+    // Each stat's icon in its swatch (the stat's box comes first, then
+    // the swatch inside it).
+    let mut stat = None;
+    for (b, id) in &drawn.boxes {
+        match id.as_str() {
+            "Health" | "Stamina" | "Mana" | "Defense" => stat = Some(id.clone()),
+            "Swatch" => {
+                let r = px_rect(ui, *b);
+                let c = (r.x + r.w / 2.0, r.y + r.h / 2.0);
+                let s = r.w.min(r.h) * 0.85;
+                match stat.take().as_deref() {
+                    Some("Health") => heart(ui, c, s),
+                    Some("Stamina") => bolt(ui, c, s),
+                    Some("Mana") => drop_icon(ui, c, s, rgba_hud(0x4a90d9)),
+                    Some("Defense") => shield(ui, c, s, rgba_hud(0x8a9bb0)),
+                    _ => {}
+                }
+            }
+            _ => {}
+        }
+    }
     // The panels first: what is on them is found before them.
     for (b, id) in &drawn.boxes {
         if matches!(id.as_str(), "Character" | "Crafting" | "Storage") {
@@ -759,6 +780,32 @@ fn heart(ui: &mut Ui<Hit>, c: (f32, f32), s: f32) {
     ui.tri(
         (c.0 - s * 0.5, c.1 - r * 0.2),
         (c.0 + s * 0.5, c.1 - r * 0.2),
+        (c.0, c.1 + s * 0.5),
+        col,
+    );
+}
+
+/// A drop (mana) centred on `c`, `s` dp tall.
+fn drop_icon(ui: &mut Ui<Hit>, c: (f32, f32), s: f32, col: Color) {
+    let r = s * 0.3;
+    let cy = c.1 + s * 0.18;
+    ui.disc((c.0, cy), r, col);
+    ui.tri(
+        (c.0 - r * 0.97, cy - r * 0.25),
+        (c.0 + r * 0.97, cy - r * 0.25),
+        (c.0, c.1 - s * 0.5),
+        col,
+    );
+}
+
+/// A shield (defense) centred on `c`, `s` dp tall.
+fn shield(ui: &mut Ui<Hit>, c: (f32, f32), s: f32, col: Color) {
+    let w = s * 0.76;
+    let top = c.1 - s * 0.45;
+    ui.rounded(Rect::new(c.0 - w / 2.0, top, w, s * 0.5), s * 0.08, col);
+    ui.tri(
+        (c.0 - w / 2.0, top + s * 0.45),
+        (c.0 + w / 2.0, top + s * 0.45),
         (c.0, c.1 + s * 0.5),
         col,
     );
