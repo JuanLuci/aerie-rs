@@ -48,6 +48,43 @@ pub struct Mesh {
     pub opaque: u32,
     pub cutout: u32,
     pub fluid: u32,
+    /// The section's light at half resolution (see [`Coarse`]), for what
+    /// is drawn in it that is not terrain (entities).
+    pub light: Option<Arc<Coarse>>,
+}
+
+/// A section's cell light at half resolution: each value is the brightest
+/// of a 2 x 2 x 2 group of cells (an entity stands in the air cell of a
+/// group, never in its solid one), [`COARSE`] a side, x fastest.
+pub type Coarse = Vec<u16>;
+pub const COARSE: i32 = SIZE / 2;
+
+/// The light of a cell of `c`, at section-local `(x, y, z)`, as vertex
+/// light.
+pub fn coarse_vertex(c: &Coarse, x: i32, y: i32, z: i32) -> [u8; 4] {
+    let i = |v: i32| (v / 2).clamp(0, COARSE - 1);
+    let v = c[((i(y) * COARSE + i(z)) * COARSE + i(x)) as usize];
+    std::array::from_fn(|k| (((v >> (k * 4)) & 15) * 17) as u8)
+}
+
+/// `light` at half resolution, channel by channel the brightest.
+fn coarse(light: &light::Light) -> Coarse {
+    let mut out = Vec::with_capacity((COARSE * COARSE * COARSE) as usize);
+    for y in 0..COARSE {
+        for z in 0..COARSE {
+            for x in 0..COARSE {
+                let mut best = [0u16; 4];
+                for (dx, dy, dz) in (0..8).map(|k| (k & 1, (k >> 1) & 1, k >> 2)) {
+                    let v = light.get(2 * x + dx, 2 * y + dy, 2 * z + dz);
+                    for (c, b) in best.iter_mut().enumerate() {
+                        *b = (*b).max((v >> (c * 4)) & 15);
+                    }
+                }
+                out.push(best[0] | best[1] << 4 | best[2] << 8 | best[3] << 12);
+            }
+        }
+    }
+    out
 }
 
 /// A face: where the neighbour is, the corner the quad starts at and the two
@@ -445,7 +482,11 @@ impl Snapshot {
             }
         }
         self.fluids(&mut b, fluids, &kind, &light);
-        b.finish()
+        let coarse = Arc::new(coarse(&light));
+        b.finish().map(|mut m| {
+            m.light = Some(coarse);
+            m
+        })
     }
 
     /// The faces of a cube that can be seen.
@@ -802,6 +843,7 @@ impl Builder {
             opaque,
             cutout,
             fluid,
+            light: None,
         })
     }
 }
@@ -809,6 +851,23 @@ impl Builder {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_coarse_light_keeps_the_brightest_of_each_group() {
+        // Lighting off: full sky everywhere.
+        let c = coarse(&light::Light::full());
+        assert_eq!(c.len(), (COARSE * COARSE * COARSE) as usize);
+        assert_eq!(coarse_vertex(&c, 0, 0, 0), FULL_SKY);
+        assert_eq!(coarse_vertex(&c, 31, 31, 31), FULL_SKY);
+        // One group lit by a block, the rest dark: any cell of the group
+        // reads it, a cell of the next group does not.
+        let mut d = vec![0u16; c.len()];
+        let i = |x: i32, y: i32, z: i32| ((y * COARSE + z) * COARSE + x) as usize;
+        d[i(3, 4, 5)] = 9 | 8 << 4 | 7 << 8;
+        assert_eq!(coarse_vertex(&d, 6, 8, 10), [153, 136, 119, 0]);
+        assert_eq!(coarse_vertex(&d, 7, 9, 11), [153, 136, 119, 0]);
+        assert_eq!(coarse_vertex(&d, 8, 9, 11), [0, 0, 0, 0]);
+    }
     use crate::blocks::{CubeLook, Kind};
     use crate::world::Section;
 
