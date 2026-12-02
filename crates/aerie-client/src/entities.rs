@@ -159,6 +159,10 @@ pub struct Ent {
     pub light: Option<[u8; 3]>,
     /// What it holds in its right and left hands (`EquipmentUpdate`).
     pub hands: [Option<String>; 2],
+    /// An action the server played on it (`PlayAnimation`: an attack, a
+    /// swing): file, speed and when it started (its clock). It plays once
+    /// over the movement's.
+    pub action: Option<(String, f32, f32)>,
     placed: bool,
     /// The server's last states (spec client-16), and the state of the
     /// last fixed tick and the one before (frames draw between them).
@@ -188,6 +192,7 @@ impl Default for Ent {
             skin: None,
             light: None,
             hands: [None, None],
+            action: None,
             placed: false,
             snaps: Default::default(),
             last_state: None,
@@ -280,6 +285,29 @@ fn v3(p: &proto::Position) -> Vec3 {
 }
 
 impl Entities {
+    /// An animation the server plays on an entity (`PlayAnimation`): from
+    /// an item's set (its third-person file) or the model's own sets; none
+    /// stops the one playing.
+    pub fn play_animation(&mut self, m: &proto::PlayAnimation) {
+        let third = self.item_third.clone();
+        let Some(e) = self.list.get_mut(&m.entity_id) else {
+            return;
+        };
+        let Some(name) = m.animation_id.as_deref() else {
+            e.action = None;
+            return;
+        };
+        let from_item = m
+            .item_animations_id
+            .as_deref()
+            .and_then(|id| third.get(id)?.get(name))
+            .map(|(p, speed, _)| (p.clone(), *speed));
+        let from_model = || e.look.as_ref()?.sets.get(name)?.first().cloned();
+        if let Some((path, speed)) = from_item.or_else(from_model) {
+            e.action = Some((path, speed, e.clock));
+        }
+    }
+
     pub fn update(&mut self, m: &proto::EntityUpdates) {
         for id in m.removed.iter().flatten() {
             self.list.remove(id);
@@ -658,6 +686,17 @@ impl Entities {
         {
             chosen = Some((p.clone(), *speed));
         }
+        // An action the server played, while it lasts.
+        if let Some((p, speed, start)) = &e.action
+            && let Some(a) = self.anim(blocks, p)
+        {
+            let secs = (e.clock - start) * speed;
+            if secs < a.duration / rig::FPS {
+                let t = a.frame(secs, false);
+                let pose = rig::pose(&rig, &[(&a, t, 1.0)]);
+                return self.draw_posed(blocks, e, look, held, &rig, &pose, out);
+            }
+        }
         let anim = chosen.as_ref().and_then(|(p, _)| self.anim(blocks, p));
         let pose = match (&anim, &chosen) {
             (Some(a), Some((_, speed))) => {
@@ -671,6 +710,21 @@ impl Entities {
             }
             _ => rig::pose(&rig, &[]),
         };
+        self.draw_posed(blocks, e, look, held, &rig, &pose, out)
+    }
+
+    /// A model in a pose, with its attachments and what it holds.
+    #[allow(clippy::too_many_arguments)]
+    fn draw_posed(
+        &mut self,
+        blocks: &mut Blocks,
+        e: &Ent,
+        look: &Look,
+        held: &[Held],
+        rig: &Rig,
+        pose: &rig::Pose,
+        out: &mut Vec<Vertex>,
+    ) -> bool {
         // Models face +Z; a yaw of 0 looks toward -Z.
         let place = Mat4::from_translation(e.at)
             * Mat4::from_quat(Quat::from_rotation_y(e.yaw + std::f32::consts::PI))

@@ -400,6 +400,11 @@ impl Session {
                             Err(e) => log::warn!("entity updates ({} bytes): {e}", p.len()),
                         }
                     }
+                    if id == 162
+                        && let Ok((m, _)) = <aerie_protocol::proto::PlayAnimation as aerie_protocol::wire::Wire>::decode(&p, 0)
+                    {
+                        self.entities.play_animation(&m);
+                    }
                     self.play.packet(id, &p);
                     self.entities.own = self.play.network_id();
                 }
