@@ -1565,6 +1565,21 @@ impl Renderer {
             ],
         };
         let fog_color = [sky[0] as f32, sky[1] as f32, sky[2] as f32, 1.0];
+        if bloom {
+            // The sun on screen, for its shafts: only while it is up, in
+            // front, near enough the frame, and not under water.
+            let sd = Vec3::from(l.sun_dir);
+            let c = vp * (eye + sd * 1000.0).extend(1.0);
+            let at = [c.x / c.w * 0.5 + 0.5, 0.5 - c.y / c.w * 0.5];
+            let up = ((sd.y + 0.05) / 0.15).clamp(0.0, 1.0);
+            let near = at.iter().all(|v| (-0.3..1.3).contains(v));
+            let strength = if c.w > 0.0 && near && self.underwater.is_none() {
+                up
+            } else {
+                0.0
+            };
+            self.bloom.set_sun(queue, at, strength, aspect);
+        }
         queue.write_buffer(&self.globals, 0, bytemuck::bytes_of(&g));
         self.fx.set_camera(queue, vp, eye, dir, fog, fog_color);
         let ui = &ui[..ui.len().min(UI_MAX as usize)];

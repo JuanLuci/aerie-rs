@@ -10,12 +10,20 @@
 @group(0) @binding(0) var src: texture_2d<f32>;
 @group(0) @binding(1) var samp: sampler;
 @group(0) @binding(2) var bloom: texture_2d<f32>;
+@group(0) @binding(3) var shaft: texture_2d<f32>;
 
 struct P {
     // x, y: one texel of `src`; z: intensity; w: power.
     k: vec4<f32>,
 };
 @group(1) @binding(0) var<uniform> p: P;
+
+struct S {
+    // x, y: the sun on screen (0..1, y down); z: the shafts' strength
+    // times their intensity (0: none); w: width over height.
+    sun: vec4<f32>,
+};
+@group(2) @binding(0) var<uniform> s: S;
 
 struct B {
     @builtin(position) clip: vec4<f32>,
@@ -77,12 +85,44 @@ fn up_fs(i: B) -> @location(0) vec4<f32> {
     return vec4<f32>(s / 12.0, 1.0);
 }
 
-// The scene plus its glow, added in gamma space as the official post
-// effect does, onto the frame.
+// The sunshafts' source: the scene's light weighted by its own
+// brightness (so the bright sky counts and the dark ground hardly does),
+// fading out away from the sun on screen.
+@fragment
+fn shaft_mask_fs(i: B) -> @location(0) vec4<f32> {
+    let c = to_gamma(textureSample(src, samp, i.uv).rgb);
+    let lum = dot(c, vec3<f32>(1.0 / 3.0));
+    var d = i.uv - s.sun.xy;
+    d.x = d.x * s.sun.w;
+    let f = clamp(1.0 - length(d) / 0.7, 0.0, 1.0);
+    return vec4<f32>(c * lum * f * f, 1.0);
+}
+
+// The shafts: the mask smeared towards the sun, each step nearer to it
+// weighing less, so what blocks the light leaves a shadow streak.
+const SHAFT_STEPS: i32 = 16;
+@fragment
+fn shaft_blur_fs(i: B) -> @location(0) vec4<f32> {
+    var col = vec3<f32>(0.0);
+    var w = 1.0;
+    let step = (s.sun.xy - i.uv) * (0.6 / f32(SHAFT_STEPS));
+    var uv = i.uv;
+    for (var k = 0; k < SHAFT_STEPS; k = k + 1) {
+        col += textureSample(src, samp, uv).rgb * w;
+        w = w * 0.94;
+        uv = uv + step;
+    }
+    return vec4<f32>(col * (1.0 / 8.0), 1.0);
+}
+
+// The scene plus its glow and its sunshafts (where brighter than the
+// glow), added in gamma space as the official post effect does, onto the
+// frame.
 @fragment
 fn composite_fs(i: B) -> @location(0) vec4<f32> {
     let c = to_gamma(textureSample(src, samp, i.uv).rgb);
     let b = textureSample(bloom, samp, i.uv).rgb * p.k.z;
-    let g = clamp(c + b, vec3<f32>(0.0), vec3<f32>(1.0));
+    let sh = textureSample(shaft, samp, i.uv).rgb * s.sun.z;
+    let g = clamp(c + b + max(sh - b, vec3<f32>(0.0)), vec3<f32>(0.0), vec3<f32>(1.0));
     return vec4<f32>(pow(g, vec3<f32>(2.2)), 1.0);
 }

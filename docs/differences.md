@@ -420,8 +420,13 @@ front of the probe after 0.9–1.2 s on both.
   the sun and the moon glow, picked out by a mask in the scene's alpha
   with the official power (8) and intensity (0.3), blurred down a chain
   of halved textures (a dual filter, ours); the official chain's blur,
-  its sunshafts, the emissive texture and the power-of-colour select
-  were not reproduced. `AERIE_NO_BLOOM` turns it off.
+  the emissive texture and the power-of-colour select were not
+  reproduced. `AERIE_NO_BLOOM` turns it off, with the sunshafts.
+- **approximate — sunshafts**: the scene's light near the sun on screen,
+  weighted by its brightness, smeared towards the sun at a quarter of
+  the resolution and added (official intensity 0.3) where brighter than
+  the bloom; the official glow-mask picture, sample spacing and its depth
+  test were not traced.
 - **missing — point lights, mood fog and the reflective shininess** of
   the official renderer.
 - **approximate — the wind**: foliage uses the official attached-wind
