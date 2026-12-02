@@ -2,12 +2,13 @@
 //! per-layer histories and retries, enforces `maxInstance`, and fills the
 //! output buffer.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
-use aerie_protocol::proto::SoundEvent;
+use aerie_protocol::proto::{AudioCategory, SoundEvent};
 
 use crate::decode::{self, Clip};
+use crate::ducking::{self, Ducking};
 use crate::mixer::{self, Ear, Spatial, Voice};
 use crate::plan::{self, History, Outcome};
 use crate::rng::Rng;
@@ -46,6 +47,9 @@ pub struct Engine {
     serial: u64,
     rng: Rng,
     pub listener: Listener,
+    pub ducking: Ducking,
+    /// Sources ducking others while their sounds play.
+    ducks: HashSet<ducking::Source>,
 }
 
 impl Engine {
@@ -63,12 +67,29 @@ impl Engine {
             serial: 0,
             rng: Rng::default(),
             listener: Listener::default(),
+            ducking: Ducking::default(),
+            ducks: HashSet::new(),
         }
     }
 
     /// Replaces the sound event table (index = the server's event index).
     pub fn set_events(&mut self, events: Vec<SoundEvent>) {
         self.events = events;
+    }
+
+    /// The audio categories (`UpdateAudioCategories`): their volumes,
+    /// parents and ducking.
+    pub fn set_categories(&mut self, list: &[(usize, AudioCategory)]) {
+        for (i, c) in list {
+            self.set_category_volume(*i, c.volume);
+        }
+        self.ducking.set_categories(list);
+    }
+
+    fn category_of(&self, event: usize) -> usize {
+        self.events
+            .get(event)
+            .map_or(0, |e| e.audio_category.max(0) as usize)
     }
 
     /// Sets an audio category's volume (1 by default).
@@ -138,6 +159,19 @@ impl Engine {
         for l in 0..layers.len() {
             self.try_layer(index, l, source);
         }
+        // Its ducking rules, and its category's, while it plays.
+        if let Some(rules) = event.ducking_rules.as_deref().filter(|r| !r.is_empty()) {
+            let s = ducking::Source::SoundEvent(index as u32);
+            self.ducking.start(s, rules);
+            self.ducks.insert(s);
+        }
+        let cat = self.category_of(index);
+        let rules = self.ducking.category_rules(cat).to_vec();
+        if !rules.is_empty() {
+            let s = ducking::Source::Category(cat as u32);
+            self.ducking.start(s, &rules);
+            self.ducks.insert(s);
+        }
         true
     }
 
@@ -177,6 +211,7 @@ impl Engine {
                     clip,
                     pitch: p.pitch,
                     volume: p.volume,
+                    duck: self.ducking.gain(event.audio_category.max(0) as usize),
                     looping: p.looping,
                     delay: (p.start_delay * self.rate as f32) as usize,
                     fade_in: (p.fade_in * self.rate as f32) as usize,
@@ -212,6 +247,33 @@ impl Engine {
         });
         for (e, l, s) in due {
             self.try_layer(e, l, s);
+        }
+        // A source whose sounds all ended lets its ducks go.
+        let ended: Vec<_> = self
+            .ducks
+            .iter()
+            .copied()
+            .filter(|s| {
+                !self.voices.iter().any(|v| {
+                    !v.done
+                        && match s {
+                            ducking::Source::SoundEvent(e) => v.event == *e as usize,
+                            ducking::Source::Category(c) => {
+                                self.category_of(v.event) == *c as usize
+                            }
+                            _ => true,
+                        }
+                })
+            })
+            .collect();
+        for s in ended {
+            self.ducks.remove(&s);
+            self.ducking.stop(s);
+        }
+        self.ducking.update(dt);
+        for i in 0..self.voices.len() {
+            let g = self.ducking.gain(self.category_of(self.voices[i].event));
+            self.voices[i].duck = g;
         }
     }
 
@@ -307,6 +369,42 @@ mod tests {
         assert_eq!(e.retries.len(), 1);
         e.update(0.6);
         assert_eq!(e.retries.len(), 1, "still failing, queued again");
+    }
+
+    #[test]
+    fn an_event_with_a_rule_ducks_another_category_while_it_plays() {
+        use aerie_protocol::proto::{AudioCategoryDuckingRule, FadeCurve};
+        let mut music = event(10, false, 100, true);
+        music.audio_category = 1;
+        let mut shout = event(10, false, 100, false);
+        shout.ducking_rules = Some(vec![AudioCategoryDuckingRule {
+            target_audio_category_index: 1,
+            ducking_volume_db: -100.0,
+            attack_ms: 0.0,
+            hold_ms: 0.0,
+            release_ms: 0.0,
+            curve: FadeCurve::LINEAR,
+            release_curve: FadeCurve::LINEAR,
+            priority: 0,
+        }]);
+        let mut e = engine(vec![music, shout]);
+        let cat = |parent| AudioCategory {
+            volume: 1.0,
+            parent_audio_category_index: parent,
+            max_ducking_db: -100.0,
+            ..Default::default()
+        };
+        e.set_categories(&[(0, cat(-1)), (1, cat(0))]);
+        e.play(0, SoundSource::Flat);
+        e.play(1, SoundSource::Flat);
+        e.update(0.01);
+        let music_duck = |e: &Engine| e.voices.iter().find(|v| v.event == 0).unwrap().duck;
+        assert_eq!(music_duck(&e), 0.0, "ducked while the shout plays");
+        // The shout ends (2 s clip): the music comes back.
+        let mut out = vec![0.0; 48_000 * 2 * 3];
+        e.render(&mut out);
+        e.update(0.01);
+        assert_eq!(music_duck(&e), 1.0);
     }
 
     #[test]

@@ -110,6 +110,7 @@ const GAME_PACKETS: &[u32] = &[
     161, // EntityUpdates (the player's own stats)
     177, // SetActiveSlot
     65,  // UpdateSoundEvents
+    80,  // UpdateAudioCategories
     154, // PlaySoundEvent2D
     155, // PlaySoundEvent3D
     156, // PlaySoundEventEntity

@@ -10,7 +10,7 @@ use aerie_protocol::wire::Wire;
 use glam::Vec3;
 
 /// The packets this listens to.
-pub const IDS: [u32; 5] = [65, 154, 155, 156, 362];
+pub const IDS: [u32; 6] = [65, 80, 154, 155, 156, 362];
 
 pub struct Audio {
     #[cfg(feature = "audio")]
@@ -68,6 +68,24 @@ impl Audio {
                 if let Some(mut e) = self.engine() {
                     e.set_events(self.events.clone());
                 }
+            }
+            80 => {
+                // Volumes, parents and ducking (spec client-22).
+                let Ok((m, _)) = proto::UpdateAudioCategories::decode(p, 0) else {
+                    return;
+                };
+                let list: Vec<(usize, proto::AudioCategory)> = m
+                    .categories
+                    .into_iter()
+                    .flatten()
+                    .map(|(i, c)| (i.max(0) as usize, c))
+                    .collect();
+                #[cfg(feature = "audio")]
+                if let Some(mut e) = self.engine() {
+                    e.set_categories(&list);
+                }
+                #[cfg(not(feature = "audio"))]
+                let _ = list;
             }
             154 => {
                 if let Ok((m, _)) = proto::PlaySoundEvent2D::decode(p, 0) {
