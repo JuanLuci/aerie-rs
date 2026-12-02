@@ -66,9 +66,11 @@ impl Source for Queue {
         let (key, seq) = (job.key, job.seq);
         // A panic in the mesher loses this mesh, not the worker (the pool
         // catches it); the request still has to end.
+        let began = std::time::Instant::now();
         let built = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             job.snap.build(&job.info, &job.fluids)
         }));
+        let took = began.elapsed();
         let failed = built.is_err();
         let mesh = built.unwrap_or(None);
         if stats_wanted() {
@@ -81,7 +83,10 @@ impl Source for Queue {
                     f,
                 )
             });
-            eprintln!("mesh {key:?}: {q} quads ({o} opaque, {f} fluid), {v} vertices");
+            eprintln!(
+                "mesh {key:?}: {q} quads ({o} opaque, {f} fluid), {v} vertices, {:.2} ms",
+                took.as_secs_f64() * 1000.0
+            );
         }
         self.done
             .lock()
@@ -179,6 +184,8 @@ mod tests {
                 biome: [0; crate::blocks::FACES],
                 model: None,
                 hides_own: false,
+                opacity: 0,
+                light: [0; 3],
             },
         );
         // A 3x1x3 patch of sections with a pseudo-random fill.

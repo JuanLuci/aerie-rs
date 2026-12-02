@@ -72,6 +72,7 @@ pub fn strips(b: [f32; 6]) -> Vec<Vertex> {
                         pos: p,
                         uv: [FLAT_U, 0.0],
                         color: COLOR,
+                        light: crate::mesh::FULL_SKY,
                     });
                 }
             }

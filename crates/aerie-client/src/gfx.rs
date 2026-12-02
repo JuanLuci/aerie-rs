@@ -646,7 +646,7 @@ impl Renderer {
             ],
         });
         let attrs = wgpu::vertex_attr_array![
-            0 => Float32x3, 1 => Float32x2, 2 => Unorm8x4
+            0 => Float32x3, 1 => Float32x2, 2 => Unorm8x4, 3 => Unorm8x4
         ];
         // Cutouts are drawn from both sides (plants, leaves, model faces).
         // and pulled a little toward the eye, so a flat plant lying on the

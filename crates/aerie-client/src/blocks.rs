@@ -73,6 +73,11 @@ pub struct BlockInfo {
     pub model: Option<ModelLook>,
     /// A model that more of the same block hides (leaves inside a canopy).
     pub hides_own: bool,
+    /// How light passes (spec 38): 0 solid, 1 semitransparent, 2 cutout,
+    /// 3 transparent.
+    pub opacity: u8,
+    /// The light the block gives, red, green and blue, 0..=15.
+    pub light: [u8; 3],
 }
 
 impl BlockInfo {
@@ -84,6 +89,8 @@ impl BlockInfo {
             biome: [0; FACES],
             model: None,
             hides_own: false,
+            opacity: 3,
+            light: [0; 3],
         }
     }
 }
@@ -706,6 +713,10 @@ fn describe(id: i32, t: &proto::BlockType) -> (BlockInfo, Option<Wanted>) {
             biome,
             model,
             hides_own,
+            opacity: t.opacity.0.clamp(0, 3) as u8,
+            light: t.light.as_ref().map_or([0; 3], |l| {
+                [l.red, l.green, l.blue].map(|c| c.clamp(0, 15) as u8)
+            }),
         },
         Some(wanted),
     )

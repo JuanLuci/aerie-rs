@@ -53,6 +53,7 @@ impl Snapshot {
         b: &mut Builder,
         t: &FluidTable,
         kind: &impl Fn(Option<u16>) -> Option<Kind>,
+        light: &super::light::Light,
     ) {
         if self.fluids[13].is_none() {
             return;
@@ -80,17 +81,21 @@ impl Snapshot {
                     let above = self.drawn_fluid(t, x, y + 1, z).is_some();
                     let h = t.height(id, level, above);
                     let w = [o[0] + x, o[1] + y, o[2] + z];
+                    // The fluid cell's own light, for all its faces.
+                    let cell = light.get(x, y, z);
+                    let lv = light.vertex(x, y, z);
                     if !above {
                         let eighths = (h * 8.0).round() as u64;
                         let rgb = (tint[0] as u64) << 16 | (tint[1] as u64) << 8 | tint[2] as u64;
-                        tops[(z * SIZE + x) as usize] = id as u64 | eighths << 16 | rgb << 24;
+                        tops[(z * SIZE + x) as usize] =
+                            id as u64 | eighths << 16 | rgb << 24 | (cell as u64) << 48;
                         any = true;
                     }
                     if self.drawn_fluid(t, x, y - 1, z).is_none() && !walled(x, y - 1, z) {
                         let q = &QUADS[3];
                         let pos = corners(q, w, 0.0, 1.0);
                         let uv = [[0.0, 0.0], [1.0, 0.0], [1.0, 1.0], [0.0, 1.0]];
-                        b.fluid_quad(pos, uv, f.tiles[3], tint, 0.5);
+                        b.fluid_quad(pos, uv, f.tiles[3], tint, 0.5, lv);
                     }
                     for face in [0, 1, 4, 5] {
                         let q = &QUADS[face];
@@ -111,7 +116,7 @@ impl Snapshot {
                             [0.0, 1.0 - h],
                         ];
                         let n = Vec3::new(q.n[0] as f32, 0.0, q.n[2] as f32);
-                        b.fluid_quad(pos, uv, f.tiles[face], tint, shade_of(n));
+                        b.fluid_quad(pos, uv, f.tiles[face], tint, shade_of(n), lv);
                     }
                 }
             }
@@ -171,6 +176,8 @@ fn merge_tops(b: &mut Builder, t: &FluidTable, tops: &mut [u64], at: [i32; 3]) {
             let id = (k & 0xffff) as u16;
             let h = ((k >> 16) & 0xff) as f32 / 8.0;
             let tint = [(k >> 40) as u8, (k >> 32) as u8, (k >> 24) as u8];
+            let cell = (k >> 48) as u16;
+            let lv: [u8; 4] = std::array::from_fn(|c| (((cell >> (c * 4)) & 15) * 17) as u8);
             let (x0, x1) = (x as f32, (x + wide) as f32);
             let (z0, z1) = (z as f32, (z + deep) as f32);
             let y = at[1] as f32 + h;
@@ -184,7 +191,7 @@ fn merge_tops(b: &mut Builder, t: &FluidTable, tops: &mut [u64], at: [i32; 3]) {
             ];
             let uv = [[x0, z1], [x1, z1], [x1, z0], [x0, z0]];
             if let Some(f) = t.kinds.get(&id) {
-                b.fluid_quad(pos, uv, f.tiles[2], tint, 1.0);
+                b.fluid_quad(pos, uv, f.tiles[2], tint, 1.0, lv);
             }
             x += wide;
         }
@@ -200,6 +207,7 @@ impl Builder {
         tile: Spot,
         tint: [u8; 3],
         shade: f32,
+        light: [u8; 4],
     ) {
         let base = self.vertices.len() as u32;
         let c = [
@@ -216,6 +224,7 @@ impl Builder {
                     tile[1] as f32 * FLUID_TILE + uv[k][1],
                 ],
                 color: c,
+                light,
             });
         }
         self.fluid.extend([0, 1, 2, 0, 2, 3].map(|i| base + i));
@@ -259,6 +268,8 @@ mod tests {
                 biome: [0; FACES],
                 model: None,
                 hides_own: false,
+                opacity: 0,
+                light: [0; 3],
             },
         );
         info

@@ -813,6 +813,7 @@ impl Session {
                         pos,
                         uv,
                         color: [255; 4],
+                        light: crate::mesh::FULL_SKY,
                     });
                 }
             }

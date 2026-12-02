@@ -20,6 +20,7 @@ use crate::fluids::{Envs, FluidTable, Fluids};
 use crate::world::{SIZE, VOLUME, World, index};
 
 mod fluid;
+pub mod light;
 
 #[repr(C)]
 #[derive(Clone, Copy, Pod, Zeroable)]
@@ -29,7 +30,13 @@ pub struct Vertex {
     pub uv: [f32; 2],
     /// Face shading times tint, in sRGB; alpha is 255.
     pub color: [u8; 4],
+    /// The light where the face is: block light red, green, blue and sky
+    /// light, each 0..=15 times 17 ([`light`]).
+    pub light: [u8; 4],
 }
+
+/// Vertex light for what is not lit by cells: full sky, no block light.
+pub const FULL_SKY: [u8; 4] = [0, 0, 0, 255];
 
 #[derive(Default)]
 pub struct Mesh {
@@ -204,6 +211,10 @@ pub struct Snapshot {
     envs: Option<Arc<Envs>>,
     /// The column's biome colours.
     tints: Option<Arc<Vec<u32>>>,
+    /// The sections above the 3x3 around, by column
+    /// (`(dx + 1) + 3 (dz + 1)`), lowest first: where the sky reaches down
+    /// to.
+    above: Vec<Vec<Side>>,
 }
 
 /// A tint with `share` percent of it the biome's colour.
@@ -216,6 +227,9 @@ fn biome_mix(tint: [u8; 3], biome: Option<[u8; 3]>, share: u8) -> [u8; 3] {
         _ => tint,
     }
 }
+
+/// How many sections above a section's neighbours the sky is looked for in.
+const ABOVE: i32 = 16;
 
 /// The ids of a section of air that holds fluids.
 fn air() -> Arc<Vec<u16>> {
@@ -255,6 +269,17 @@ impl Snapshot {
             fluids,
             envs: s.envs.clone(),
             tints: world.tints.get(&(key.0, key.2)).cloned(),
+            above: (0..9)
+                .map(|c| {
+                    let (dx, dz) = (c % 3 - 1, c / 3 - 1);
+                    (key.1 + 2..key.1 + 2 + ABOVE)
+                        .map(|y| match world.sections.get(&(key.0 + dx, y, key.2 + dz)) {
+                            None => Side::Missing,
+                            Some(s) => s.blocks.clone().map_or(Side::Air, Side::Blocks),
+                        })
+                        .collect()
+                })
+                .collect(),
         })
     }
 
@@ -279,10 +304,48 @@ impl Snapshot {
         &self.ids
     }
 
+    /// The highest block of column `(x, z)` (section-local, within the
+    /// neighbours) that stops sky light, in section-local y; `None` when
+    /// the sky reaches below the neighbours.
+    fn column_top(&self, t: &light::Table, x: i32, z: i32) -> Option<i32> {
+        let stops = |id: u16| id != 0 && t.opacity(id) != light::TRANSPARENT;
+        let col = ((x.div_euclid(SIZE) + 1) + 3 * (z.div_euclid(SIZE) + 1)) as usize;
+        let (lx, lz) = (x.rem_euclid(SIZE), z.rem_euclid(SIZE));
+        for (k, side) in self.above[col].iter().enumerate().rev() {
+            if let Side::Blocks(b) = side {
+                for ly in (0..SIZE).rev() {
+                    if stops(b[index(lx, ly, lz)]) {
+                        return Some((2 + k as i32) * SIZE + ly);
+                    }
+                }
+            }
+        }
+        (-SIZE..2 * SIZE)
+            .rev()
+            .find(|&ly| self.block(x, ly, z).is_some_and(stops))
+    }
+
+    /// The light of the section's cells and a margin around them.
+    pub fn light(&self, info: &HashMap<u16, BlockInfo>) -> light::Light {
+        if std::env::var_os("AERIE_NO_LIGHT").is_some() {
+            return light::Light::full();
+        }
+        let table = light::Table::new(info);
+        let m = light::MARGIN;
+        let n = SIZE + 2 * m;
+        let tops: Vec<Option<i32>> = (0..n * n)
+            .map(|i| self.column_top(&table, i % n - m, i / n - m))
+            .collect();
+        light::Light::work_out(&table, &|x, y, z| self.block(x, y, z), &|x, z| {
+            tops[((z + m) * n + (x + m)) as usize]
+        })
+    }
+
     /// Meshes the section.
     pub fn build(&self, info: &HashMap<u16, BlockInfo>, fluids: &FluidTable) -> Option<Mesh> {
         debug_assert_eq!(self.ids.len(), VOLUME);
         let mut b = Builder::default();
+        let light = self.light(info);
         let kind = |id: Option<u16>| match id {
             None => None,
             Some(0) => Some(Kind::Air),
@@ -326,6 +389,7 @@ impl Snapshot {
                             biome,
                             &kind,
                             &solid,
+                            &light,
                         );
                     }
                     if let Some(m) = &bi.model {
@@ -363,13 +427,14 @@ impl Snapshot {
                             // near; leaves, which hide their own kind, are not.
                             b.detail_ok = !bi.hides_own;
                             let tint = biome_mix(m.tint, biome, bi.biome[2]);
-                            model(&mut b, m, tint, [wx, wy, wz], rot, h, &covers);
+                            let lv = light.vertex(x, y, z);
+                            model(&mut b, m, tint, lv, [wx, wy, wz], rot, h, &covers);
                         }
                     }
                 }
             }
         }
-        self.fluids(&mut b, fluids, &kind);
+        self.fluids(&mut b, fluids, &kind, &light);
         b.finish()
     }
 
@@ -387,6 +452,7 @@ impl Snapshot {
         biome: Option<[u8; 3]>,
         kind: &impl Fn(Option<u16>) -> Option<Kind>,
         solid: &impl Fn(i32, i32, i32) -> bool,
+        cells: &light::Light,
     ) {
         let look = &bi.cube[pick(bi.cube.iter().map(|c| c.weight), h)];
         let m = rotation(rot);
@@ -450,7 +516,10 @@ impl Snapshot {
             // Split along the lighter diagonal, so the shading does not show
             // a crease across the face.
             let flip = ao[0] + ao[2] < ao[1] + ao[3];
-            b.quad(pos, uv, colors, cutout, flip);
+            // The light of the cell the face looks into (official: one
+            // value per face).
+            let lv = cells.vertex(x + n[0], y + n[1], z + n[2]);
+            b.quad(pos, uv, colors, lv, cutout, flip);
         }
     }
 }
@@ -549,6 +618,7 @@ fn model(
     b: &mut Builder,
     m: &ModelLook,
     tint: [u8; 3],
+    lv: [u8; 4],
     w: [i32; 3],
     rot: u16,
     h: u32,
@@ -610,7 +680,7 @@ fn model(
         // Opaque faces of closed boxes in the opaque pass (one side, no
         // alpha test: much cheaper); the rest are cutouts.
         let cutout = !m.opaque.get(qi).copied().unwrap_or(false);
-        b.quad(pos, uv, [c; 4], cutout, false);
+        b.quad(pos, uv, [c; 4], lv, cutout, false);
     }
     b.in_detail = false;
 }
@@ -650,6 +720,7 @@ impl Builder {
         pos: [[f32; 3]; 4],
         uv: [[f32; 2]; 4],
         color: [[u8; 4]; 4],
+        light: [u8; 4],
         cutout: bool,
         flip: bool,
     ) {
@@ -659,6 +730,7 @@ impl Builder {
                 pos: pos[k],
                 uv: uv[k],
                 color: color[k],
+                light,
             });
         }
         let idx = if flip {
@@ -729,6 +801,8 @@ mod tests {
             biome: [0; FACES],
             model: None,
             hides_own: false,
+            opacity: 0,
+            light: [0; 3],
         }
     }
 

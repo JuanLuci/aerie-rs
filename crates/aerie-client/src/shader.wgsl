@@ -81,6 +81,8 @@ struct VOut {
     // Eye to vertex.
     @location(2) rel: vec3<f32>,
     @location(3) alpha: f32,
+    // Block light (rgb) and sky light (a), 0..1.
+    @location(4) light: vec4<f32>,
 };
 
 @vertex
@@ -89,17 +91,19 @@ fn vs_main(
     // In atlas tiles.
     @location(1) uv: vec2<f32>,
     @location(2) color: vec4<f32>,
+    @location(3) light: vec4<f32>,
 ) -> VOut {
-    return terrain_vertex(pos, uv, color);
+    return terrain_vertex(pos, uv, color, light);
 }
 
-fn terrain_vertex(pos: vec3<f32>, uv: vec2<f32>, color: vec4<f32>) -> VOut {
+fn terrain_vertex(pos: vec3<f32>, uv: vec2<f32>, color: vec4<f32>, light: vec4<f32>) -> VOut {
     var o: VOut;
     o.clip = g.view_proj * vec4<f32>(pos, 1.0);
     o.uv = uv / vec2<f32>(g.atlas.x, g.atlas.y);
     o.color = color.rgb;
     o.rel = pos - g.cam.xyz;
     o.alpha = color.a;
+    o.light = light;
     return o;
 }
 
@@ -112,20 +116,22 @@ fn vs_fluid(
     @location(0) pos: vec3<f32>,
     @location(1) uv: vec2<f32>,
     @location(2) color: vec4<f32>,
+    @location(3) light: vec4<f32>,
 ) -> VOut {
-    var o = terrain_vertex(pos, vec2<f32>(0.0), color);
+    var o = terrain_vertex(pos, vec2<f32>(0.0), color, light);
     o.uv = uv;
     return o;
 }
 
-// Light on a surface (client-07): the sunlight (the cells' sky light is
-// full until the client lights cells) times the face exposure already in
-// the vertex colour, clamped, then the sky ambient.
+// Light on a surface (client-07): the brighter of the sunlight times the
+// cell's sky light and twice its block light (the face exposure is in the
+// vertex colour), clamped, then the sky ambient where the sky reaches.
 fn shade(i: VOut, t: vec4<f32>) -> vec4<f32> {
     let albedo = to_gamma(t.rgb) * i.color;
-    let sun = g.sunlight.rgb * g.sunlight.a;
-    let light = clamp(sun, vec3<f32>(0.0), vec3<f32>(1.0));
-    let amb = mix(g.amb_back.rgb, g.amb_front.rgb, 0.5) * g.amb_front.w;
+    let sky = i.light.a;
+    let sun = g.sunlight.rgb * g.sunlight.a * sky;
+    let light = clamp(max(sun, i.light.rgb * 2.0), vec3<f32>(0.0), vec3<f32>(1.0));
+    let amb = mix(g.amb_back.rgb, g.amb_front.rgb, 0.5) * g.amb_front.w * sky;
     let lit = albedo * (light + amb);
     return vec4<f32>(out(apply_fog(lit, i.rel)), 1.0);
 }

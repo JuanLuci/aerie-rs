@@ -653,6 +653,7 @@ fn emit(
                     spot[1] as f32 + toward(t[1], mid[1]) * scale / TILE as f32,
                 ],
                 color: [c, c, c, 255],
+                light: crate::mesh::FULL_SKY,
             });
         }
     }
@@ -693,6 +694,7 @@ pub fn cube(blocks: &Blocks, b: u16, place: Mat4, out: &mut Vec<Vertex>) {
                 pos: p.to_array(),
                 uv: [tile[0] as f32 + a + 0.5, tile[1] as f32 + 0.5 - b2],
                 color: col,
+                light: crate::mesh::FULL_SKY,
             });
         }
     }
