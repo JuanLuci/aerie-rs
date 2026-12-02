@@ -1496,9 +1496,12 @@ impl Renderer {
         // (pulled 35 % towards straight up, as the official server's light
         // direction is, so low suns do not stretch shadows endlessly),
         // moved in whole texels so its edges do not crawl.
-        let to_sun = Vec3::from(l.sun_dir)
-            .lerp(Vec3::Y, 0.35)
-            .normalize_or(Vec3::Y);
+        // At night the moon, opposite the sun, casts them; around sunrise
+        // and sunset, when the light swaps sides, they fade out.
+        let sun_dir = Vec3::from(l.sun_dir);
+        let lit_from = if sun_dir.y >= 0.0 { sun_dir } else { -sun_dir };
+        let shadow_fade = (sun_dir.y.abs() / 0.15).clamp(0.0, 1.0);
+        let to_sun = lit_from.lerp(Vec3::Y, 0.35).normalize_or(Vec3::Y);
         let up = if to_sun.y.abs() > 0.99 {
             Vec3::Z
         } else {
@@ -1554,7 +1557,7 @@ impl Renderer {
             shadow: [
                 shadows_on() as u8 as f32,
                 1.0 / SHADOW_SIZE as f32,
-                SHADOW_STRENGTH,
+                SHADOW_STRENGTH * shadow_fade,
                 0.0,
             ],
             sky_flags: [

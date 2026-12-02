@@ -410,8 +410,10 @@ front of the probe after 0.9–1.2 s on both.
 - **approximate — sun shadows**: one shadow map (2048 texels, 1024 on
   phones) covering 80 blocks around the eye, four-tap filtered, taking up
   to 60 % of the sunlight; the official renderer uses cascades and a
-  deferred, blurred shadow with its own intensity. `AERIE_NO_SHADOWS`
-  turns them off.
+  deferred, blurred shadow with its own intensity. At night the moon,
+  opposite the sun, casts them, and they fade out around sunrise and
+  sunset while the light swaps sides (ours: the official night shadow
+  was not traced). `AERIE_NO_SHADOWS` turns them off.
 - **stand-in — the water surface**: water mirrors the sky's gradient by a
   Fresnel term, with small procedural ripples on top and the sun's glint;
   the official water uses normal maps, screen-space reflections,
