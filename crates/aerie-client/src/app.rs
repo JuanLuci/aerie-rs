@@ -998,25 +998,25 @@ impl Session {
     }
 
     /// This frame's moving lights: what the player holds, if it gives
-    /// light (a held torch lights around the hand), and the entities the
-    /// server gave a light (`DynamicLightUpdate`: glowing dropped items).
+    /// light (a held torch lights around the hand), what other players and
+    /// creatures hold, and the entities the server gave a light
+    /// (`DynamicLightUpdate`: glowing dropped items).
     fn point_lights(&self) -> Vec<crate::gfx::PointLight> {
         let mut out = Vec::new();
-        let held = self
-            .play
-            .items
-            .held()
-            .and_then(|s| self.play.items.types.get(&s.id));
-        let light = held.and_then(|t| match t.block {
-            Some(b) => self
-                .blocks
-                .info
-                .get(&(b as u16))
-                .map(|i| i.light)
-                .filter(|l| l.iter().any(|c| *c > 0)),
-            None => t.light,
-        });
-        if let Some(color) = light {
+        // The light an item gives held: its block's, else its own.
+        let item_light = |id: &str| {
+            let t = self.play.items.types.get(id)?;
+            match t.block {
+                Some(b) => self
+                    .blocks
+                    .info
+                    .get(&(b as u16))
+                    .map(|i| i.light)
+                    .filter(|l| l.iter().any(|c| *c > 0)),
+                None => t.light,
+            }
+        };
+        if let Some(color) = self.play.items.held().and_then(|s| item_light(&s.id)) {
             out.push(crate::gfx::PointLight {
                 at: self.controls.eye() - glam::Vec3::Y * 0.4,
                 color,
@@ -1026,6 +1026,13 @@ impl Session {
             if let Some(color) = e.light {
                 out.push(crate::gfx::PointLight {
                     at: e.at + glam::Vec3::Y * 0.5,
+                    color,
+                });
+            }
+            // Others' held torches, at about hand height.
+            for color in e.hands.iter().flatten().filter_map(|h| item_light(h)) {
+                out.push(crate::gfx::PointLight {
+                    at: e.at + glam::Vec3::Y * 1.2,
                     color,
                 });
             }

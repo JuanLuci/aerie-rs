@@ -441,7 +441,8 @@ front of the probe after 0.9–1.2 s on both.
   block light does, one level less a block, the 8 nearest the eye, but
   through walls; the official clustered point lights (their shape, the
   held item's place, lights of particles and model effects) were not
-  traced. Other players' held lights are not shown.
+  traced. Others' held lights come from what their equipment shows in
+  either hand.
 - **missing — mood fog and the reflective shininess** of the official
   renderer.
 - **approximate — the wind**: foliage uses the official attached-wind

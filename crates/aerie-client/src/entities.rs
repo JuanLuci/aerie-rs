@@ -157,6 +157,8 @@ pub struct Ent {
     pub skin: Option<proto::PlayerSkin>,
     /// The light it gives (`DynamicLightUpdate`, block light levels).
     pub light: Option<[u8; 3]>,
+    /// What it holds in its right and left hands (`EquipmentUpdate`).
+    pub hands: [Option<String>; 2],
     placed: bool,
     /// The server's last states (spec client-16), and the state of the
     /// last fixed tick and the one before (frames draw between them).
@@ -185,6 +187,7 @@ impl Default for Ent {
             hurt: 0.0,
             skin: None,
             light: None,
+            hands: [None, None],
             placed: false,
             snaps: Default::default(),
             last_state: None,
@@ -315,6 +318,12 @@ impl Entities {
                     }
                     C::MovementStatesUpdate(s) => e.states = s.movement_states.clone(),
                     C::CombatTextUpdate(_) => e.hurt = HURT,
+                    C::EquipmentUpdate(q) => {
+                        let item = |s: &Option<String>| {
+                            s.clone().filter(|s| !s.is_empty() && s != "Empty")
+                        };
+                        e.hands = [item(&q.right_hand_item_id), item(&q.left_hand_item_id)];
+                    }
                     C::DynamicLightUpdate(l) => {
                         let c = &l.dynamic_light;
                         let rgb = [c.red, c.green, c.blue].map(|v| v.clamp(0, 15) as u8);
