@@ -40,7 +40,7 @@ use aerie_game::interaction::{
     StartOutcome, SyncQueue,
 };
 use body::{Body, CellBox, Wish};
-use items::{HOTBAR, Items};
+use items::{HOTBAR, Items, UTILITY};
 use ray::Hit;
 
 /// Seconds the view takes to ease most of a step's rise in (it falls
@@ -81,21 +81,30 @@ pub fn hud_hidden() -> bool {
 pub fn hide_hud(hidden: bool) {
     NO_HUD.store(hidden, std::sync::atomic::Ordering::Relaxed);
 }
-/// The bindings the tick polls, in its order (spec client-09): break
-/// (primary), place (secondary), use, pick.
-const BINDINGS: [InteractionType; 4] = [
+/// The bindings the tick polls (spec client-09): break (primary), place
+/// (secondary), use, pick, the first ability, dodge. One type at most a
+/// tick each, so their order hardly matters. Abilities 2 to 4 have no
+/// key: no item uses them.
+const BINDINGS: [InteractionType; 6] = [
     InteractionType::Primary,
     InteractionType::Secondary,
     InteractionType::Use,
     InteractionType::Pick,
+    InteractionType::Ability1,
+    InteractionType::Dodge,
 ];
+
+/// The passive types, polled every tick without a button (spec
+/// client-09): the main-hand item, the off-hand (utility) item, and each
+/// armour piece.
+const PASSIVES: [InteractionType; 2] = [InteractionType::Held, InteractionType::HeldOffhand];
 
 /// The bindings' state between ticks: pressed since the last tick (kept
 /// until a tick takes it), and down now.
 #[derive(Clone, Copy, Debug, Default)]
 struct Buttons {
-    fresh: [bool; 4],
-    down: [bool; 4],
+    fresh: [bool; BINDINGS.len()],
+    down: [bool; BINDINGS.len()],
 }
 
 /// The protocol's interaction type for one of the input's.
@@ -1004,12 +1013,21 @@ impl Play {
         self.sync_pocket();
         // The bindings: presses wait for the next tick.
         let use_tapped = std::mem::take(&mut self.use_tapped);
-        let down = [i.breaking, i.place_held, i.use_held, i.pick_held];
+        let down = [
+            i.breaking,
+            i.place_held,
+            i.use_held,
+            i.pick_held,
+            i.ability1_held,
+            i.dodge_held,
+        ];
         let pressed = [
             i.break_pressed || (i.breaking && !self.buttons.down[0]),
             i.place > 0,
             i.use_block || use_tapped,
             i.pick || (i.pick_held && !self.buttons.down[3]),
+            i.ability1 || (i.ability1_held && !self.buttons.down[4]),
+            i.dodge || (i.dodge_held && !self.buttons.down[5]),
         ];
         for k in 0..BINDINGS.len() {
             self.buttons.fresh[k] |= pressed[k];
@@ -1483,6 +1501,48 @@ impl Play {
                 self.try_start(ty, press, target, None, &block);
             }
         }
+        // The passive types, as if held down (never queued): the held
+        // item's, the off-hand item's, each armour piece's, only while no
+        // chain runs (the runner runs one at a time, and the buttons came
+        // first).
+        if !self.wants_pointer() && !self.actor.busy() {
+            let base = self.origin();
+            let utility = self
+                .items
+                .stack(UTILITY, self.items.active_of(UTILITY))
+                .map(|s| s.id.clone());
+            for ty in PASSIVES {
+                let item_id = match ty {
+                    InteractionType::Held => base.item_id.clone(),
+                    _ => utility.clone(),
+                };
+                if item_id.is_none() || self.actor.busy() {
+                    continue;
+                }
+                let origin = ChainOrigin {
+                    item_id,
+                    ..base.clone()
+                };
+                self.try_start_from(origin, ty, Press::Held, None, None, &block);
+            }
+            let armour: Vec<(i32, String)> = self
+                .items
+                .sections
+                .get(&items::ARMOR)
+                .map(|s| s.slots.iter().map(|(i, st)| (*i, st.id.clone())).collect())
+                .unwrap_or_default();
+            for (slot, id) in armour {
+                if self.actor.busy() {
+                    break;
+                }
+                let origin = ChainOrigin {
+                    item_id: Some(id),
+                    ..base.clone()
+                };
+                let ty = InteractionType::Equipped;
+                self.try_start_from(origin, ty, Press::Held, None, Some(slot), &block);
+            }
+        }
         // A hotbar key: a swap chain for the slot left (only through one
         // may the hotbar change), as soon as no chain runs.
         if let Some(s) = self.pending_slot {
@@ -1538,6 +1598,20 @@ impl Play {
         block: &dyn Fn((i32, i32, i32)) -> Option<i32>,
     ) -> Option<bool> {
         let origin = self.origin();
+        self.try_start_from(origin, ty, press, target, slot, block)
+    }
+
+    /// [`Self::try_start`] for the item `origin` names (the off-hand item,
+    /// an armour piece: the passive types).
+    fn try_start_from(
+        &mut self,
+        origin: ChainOrigin,
+        ty: InteractionType,
+        press: Press,
+        target: Option<Hit>,
+        slot: Option<i32>,
+        block: &dyn Fn((i32, i32, i32)) -> Option<i32>,
+    ) -> Option<bool> {
         let now = self.ticks as f64 * aerie_game::TICK_LENGTH;
         let mut env = Env {
             actor: &self.actor,
@@ -1893,7 +1967,7 @@ mod tests {
     #[test]
     fn bindings_are_primary_secondary_use_and_pick() {
         let wire: Vec<i32> = BINDINGS.iter().map(|t| wire_type(*t).0).collect();
-        assert_eq!(wire, [0, 1, 6, 7]);
+        assert_eq!(wire, [0, 1, 6, 7, 2, 24]);
     }
 
     #[test]
