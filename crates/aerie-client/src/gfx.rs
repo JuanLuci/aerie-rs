@@ -994,7 +994,8 @@ impl Renderer {
             depth_stencil: Some(wgpu::DepthStencilState {
                 format: DEPTH_FORMAT,
                 depth_write_enabled: Some(false),
-                depth_compare: Some(wgpu::CompareFunction::Always),
+                // Drawn after the solid world: only where nothing is.
+                depth_compare: Some(wgpu::CompareFunction::LessEqual),
                 stencil: Default::default(),
                 bias: Default::default(),
             }),
@@ -1807,9 +1808,17 @@ impl Renderer {
             if let Some(bind) = &self.bind {
                 pass.set_bind_group(0, bind, &[]);
                 pass.set_bind_group(3, &self.shadow_bind, &[]);
-                pass.set_pipeline(&self.sky_pipeline);
-                pass.set_bind_group(2, &self.sky_tex.bind, &[]);
-                pass.draw(0..3, 0..1);
+            }
+            // The sky, after the solid world (see below), only where it shows.
+            let sky = |pass: &mut wgpu::RenderPass<'_>| {
+                if self.bind.is_some() {
+                    pass.set_pipeline(&self.sky_pipeline);
+                    pass.set_bind_group(2, &self.sky_tex.bind, &[]);
+                    pass.draw(0..3, 0..1);
+                }
+            };
+            if !atlas_ready {
+                sky(&mut pass);
             }
             if atlas_ready {
                 // A section's bounding sphere: 16 * sqrt(3), and a little for
@@ -1846,6 +1855,10 @@ impl Renderer {
                     pass.draw_indexed(m.opaque..end, 0, 0..1);
                 }
                 self.entities.draw(&mut pass, &self.cutout_pipeline);
+                // The sky now: the solid world has its depth, so the sky's
+                // costly pixels are only worked out where it shows; what
+                // blends (fluids, particles) comes after it.
+                sky(&mut pass);
                 self.decals.draw(&mut pass, &self.decal_pipeline);
                 // Fluids last, the farthest sections first, so nearer water
                 // blends over farther water.
