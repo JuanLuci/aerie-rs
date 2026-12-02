@@ -117,6 +117,13 @@ impl Actor {
         self.book.is_some()
     }
 
+    /// The effects of the step the running chain is at (its animation,
+    /// sounds, particles), if any.
+    pub fn running_effects(&self) -> Option<&proto::InteractionEffects> {
+        let b = self.book.as_ref()?;
+        b.inter_at(self.manager.running(b)?)?.effects.as_ref()
+    }
+
     /// Whether a chain is still running.
     pub fn busy(&self) -> bool {
         self.manager.has_chains()

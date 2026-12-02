@@ -964,6 +964,9 @@ const MODEL_EYE: f32 = 0.55;
 struct FpAction {
     /// Animation name, when it started (seconds), whether it loops.
     now: Option<(String, f32, bool)>,
+    /// The animation the running interaction asked for (its set and
+    /// name), and whether it clears when the chain ends.
+    from_chain: Option<(Option<String>, String, bool)>,
     place_held: bool,
     use_held: bool,
 }
@@ -1003,6 +1006,17 @@ impl Session {
             .held()
             .and_then(|s| self.play.items.types.get(&s.id));
         let anims_id = held.and_then(|t| t.animations.clone());
+        // The running interaction's animation (the official pick): its
+        // own set when it names one.
+        let chain = self.play.running_effects().and_then(|fx| {
+            let name = fx.item_animation_id.clone()?;
+            Some((
+                fx.item_player_animations_id.clone(),
+                name,
+                fx.clear_animation_on_finish,
+            ))
+        });
+        let anims_id = chain.as_ref().and_then(|c| c.0.clone()).or(anims_id);
         let anims = anims_id
             .as_deref()
             .and_then(|id| self.play.item_anims.get(id))
@@ -1020,20 +1034,38 @@ impl Session {
             let pick = |names: &[&str], looping: bool| {
                 first_of(a, names).map(|(n, _)| (n.to_string(), clock, looping))
             };
-            if c.intent.breaking {
-                let keep = self.fp.now.as_ref().is_some_and(|n| n.2);
-                if !keep {
-                    self.fp.now = pick(&["Mine", "SwingDown", "SwingRight", "SwingLeft"], true);
+            match (&chain, &self.fp.from_chain) {
+                // A step that names an animation (the official pick): a new
+                // one starts it; it plays out as a one-shot.
+                (Some(c), last) => {
+                    if last.as_ref() != Some(c) && a.contains_key(&c.1) {
+                        self.fp.now = Some((c.1.clone(), clock, false));
+                    }
                 }
-            } else if self.fp.now.as_ref().is_some_and(|n| n.2) {
-                self.fp.now = None;
-            }
-            if placed {
-                self.fp.now = pick(&["Build", "Interact", "SwingRight"], false);
-            } else if used {
-                self.fp.now = pick(&["Interact", "SwingRight"], false);
+                // No step names one: guessed from the bindings. A chain
+                // that ended clears its animation when it asked to.
+                (None, last) => {
+                    if last.as_ref().is_some_and(|l| l.2) {
+                        self.fp.now = None;
+                    }
+                    if c.intent.breaking {
+                        let keep = self.fp.now.as_ref().is_some_and(|n| n.2);
+                        if !keep {
+                            self.fp.now =
+                                pick(&["Mine", "SwingDown", "SwingRight", "SwingLeft"], true);
+                        }
+                    } else if self.fp.now.as_ref().is_some_and(|n| n.2) {
+                        self.fp.now = None;
+                    }
+                    if placed {
+                        self.fp.now = pick(&["Build", "Interact", "SwingRight"], false);
+                    } else if used {
+                        self.fp.now = pick(&["Interact", "SwingRight"], false);
+                    }
+                }
             }
         }
+        self.fp.from_chain = chain.clone();
         // A one-shot action ends with its animation.
         if let Some((name, start, false)) = &self.fp.now {
             let done = anims
