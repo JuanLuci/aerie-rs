@@ -215,6 +215,9 @@ pub struct Play {
     /// (`UpdateItemPlayerAnimations`): animation name to its first-person
     /// file, speed and looping.
     pub item_anims: HashMap<String, HashMap<String, (String, f32, bool)>>,
+    /// The same sets' third-person files (the whole body, by movement
+    /// state: Idle, Walk, Run...), shared with the models.
+    pub item_anims_third: std::sync::Arc<crate::entities::ItemAnims>,
     pub predict: predict::Predict,
     /// The boxes of the block aimed at, in world coordinates (the outline).
     pub target_boxes: Option<([i32; 3], Vec<[f32; 6]>)>,
@@ -339,6 +342,7 @@ impl Play {
             clock: time::Clock::default(),
             weathers: weather::Weathers::default(),
             item_anims: HashMap::new(),
+            item_anims_third: Default::default(),
             predict: predict::Predict::default(),
             target_boxes: None,
             hint: None,
@@ -625,14 +629,26 @@ impl Play {
                 }
                 52 => {
                     let m = proto::UpdateItemPlayerAnimations::decode(p, 0)?.0;
+                    let third = std::sync::Arc::make_mut(&mut self.item_anims_third);
                     if m.r#type == proto::UpdateType::INIT {
                         self.item_anims.clear();
+                        third.clear();
                     }
                     for (id, a) in m.item_player_animations.into_iter().flatten() {
                         if m.r#type == proto::UpdateType::REMOVE {
                             self.item_anims.remove(&id);
+                            third.remove(&id);
                             continue;
                         }
+                        let set3 = a
+                            .animations
+                            .iter()
+                            .filter_map(|(name, x)| {
+                                let speed = if x.speed > 0.0 { x.speed } else { 1.0 };
+                                Some((name.clone(), (x.third_person.clone()?, speed, x.looping)))
+                            })
+                            .collect();
+                        third.insert(id.clone(), set3);
                         let set = a
                             .animations
                             .into_iter()

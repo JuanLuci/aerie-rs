@@ -955,8 +955,12 @@ impl Session {
                 texture: t.texture.clone(),
                 scale: t.scale,
                 block: t.block.map(|b| b as u16),
+                anims: t.animations.clone(),
             })
         };
+        if !Arc::ptr_eq(&self.entities.item_third, &self.play.item_anims_third) {
+            self.entities.item_third = self.play.item_anims_third.clone();
+        }
         // In third person the own player too, as the game has it now.
         let own = (self.controls.third_person && self.playing).then(|| {
             let b = &self.play.body;
@@ -1213,6 +1217,7 @@ impl Session {
                 scale: t.scale,
                 block: t.block.map(|b| b as u16),
                 left: t.utility,
+                anims: t.animations.clone(),
             })
             .into_iter()
             .collect()
@@ -1330,6 +1335,7 @@ impl Session {
             scale: held.map_or(1.0, |t| t.scale),
             block: held.and_then(|t| t.block).map(|b| b as u16),
             left: held.is_some_and(|t| t.utility),
+            anims: None,
         };
         let eye = c.eye();
         let place = glam::Mat4::from_translation(eye)

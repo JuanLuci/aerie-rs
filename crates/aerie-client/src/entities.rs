@@ -240,6 +240,8 @@ pub struct ItemLook {
     pub texture: Option<String>,
     pub scale: f32,
     pub block: Option<u16>,
+    /// Its animation set's id.
+    pub anims: Option<String>,
 }
 
 #[derive(Default)]
@@ -256,7 +258,13 @@ pub struct Entities {
     /// move on (spec client-16, client-08).
     clock: Clock,
     ticker: aerie_game::FixedTicker,
+    /// The item animation sets' third-person files (from the play state).
+    pub item_third: Arc<ItemAnims>,
 }
+
+/// Item animation sets by id: animation name (Idle, Walk, SwingLeft...)
+/// to its file, speed and looping.
+pub type ItemAnims = HashMap<String, HashMap<String, (String, f32, bool)>>;
 
 /// The server tick clock, 30 a second until told otherwise.
 struct Clock(aerie_game::interp::TickClock);
@@ -558,6 +566,7 @@ impl Entities {
                             scale: il.scale,
                             block: il.block,
                             left: k == 1,
+                            anims: il.anims,
                         })
                     })
                     .collect();
@@ -633,7 +642,22 @@ impl Entities {
                 set = "Idle";
             }
         }
-        let chosen = look.sets.get(set).and_then(|l| l.first()).cloned();
+        let mut chosen = look.sets.get(set).and_then(|l| l.first()).cloned();
+        // Holding an item: its set's third-person animation for the state
+        // (the whole body: a sword held up while walking), the right hand's
+        // first.
+        let item_set = held
+            .iter()
+            .find(|h| !h.left)
+            .into_iter()
+            .chain(held.iter().filter(|h| h.left))
+            .find_map(|h| self.item_third.get(h.anims.as_deref()?));
+        if set != "Hurt"
+            && let Some(s) = item_set
+            && let Some((p, speed, _)) = s.get(e.set_name()).or_else(|| s.get(set))
+        {
+            chosen = Some((p.clone(), *speed));
+        }
         let anim = chosen.as_ref().and_then(|(p, _)| self.anim(blocks, p));
         let pose = match (&anim, &chosen) {
             (Some(a), Some((_, speed))) => {
@@ -801,6 +825,8 @@ pub struct Held {
     pub block: Option<u16>,
     /// Held in the left hand (a utility: the off-hand animations hold it).
     pub left: bool,
+    /// Its animation set's id (`PlayerAnimationsId`).
+    pub anims: Option<String>,
 }
 
 /// The nodes of the arms: under `R-Shoulder` or `L-Shoulder`.
