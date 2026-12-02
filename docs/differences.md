@@ -406,6 +406,32 @@ front of the probe after 0.9–1.2 s on both.
 - **uncompared — entity interpolation** still eases toward the last
   position each frame, not on spec client-16's snapshots and tick clock.
 
+### Players' look
+
+- **ours — a made-up look without a skin**: the server relays no
+  `PlayerSkin`, so a player without one gets a look made from its name
+  (a natural skin tone and hair colour, a haircut, shirt, trousers and
+  shoes, sometimes a jacket; nothing that needs an entitlement). The same
+  name looks the same on every Aerie client; the official clients show
+  the plain default model.
+- **approximate — the hand an item is held in**: an item whose animation
+  set is an off-handed one (a shield, a torch) is held in the left hand,
+  the rest in the right; the official choice (with the utility slot) was
+  not traced.
+- **approximate — held block models** (food, torches) are held at half
+  their world size times the item's scale, centred on what the model
+  fills; cubes at half a block. The official sizes were not traced.
+- **approximate — first-person sway**: the arms lag behind a turn (a
+  damped follow, at most 0.12 rad); the official wiggle weights and
+  pullback were not traced.
+- **approximate — heads** turn by the look orientation within 1.2 rad of
+  yaw and 0.9 of pitch from the body; the official limits were not
+  traced.
+- **ours — the character preview** in the inventory is lit evenly (no
+  sun shadow, fog or weather filter) and framed on the body.
+- **ours — hit flush**: a model is tinted red while its hurt animation
+  plays.
+
 ### World look (specs client-07, client-21)
 
 - **stand-in — ambient occlusion**: the official client darkens creases
