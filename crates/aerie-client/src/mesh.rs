@@ -393,6 +393,12 @@ impl Snapshot {
     /// The light of the section's cells and a margin around them; fluids
     /// that give light (lava) light their cells too.
     pub fn light(&self, info: &HashMap<u16, BlockInfo>, fluids: &FluidTable) -> light::Light {
+        let (ids, given) = self.light_box(fluids);
+        self.light_of(info, &ids, &given)
+    }
+
+    /// [`Snapshot::light`] from the box [`Snapshot::light_box`] made.
+    fn light_of(&self, info: &HashMap<u16, BlockInfo>, ids: &[u32], given: &[u16]) -> light::Light {
         if std::env::var_os("AERIE_NO_LIGHT").is_some() {
             return light::Light::full();
         }
@@ -402,12 +408,11 @@ impl Snapshot {
         let tops: Vec<Option<i32>> = (0..n * n)
             .map(|i| self.column_top(&table, i % n - m, i / n - m))
             .collect();
-        let (ids, given) = self.light_box(fluids);
         light::Light::work_out_boxed(
             &table,
-            &ids,
+            ids,
             &|x, z| tops[((z + m) * n + (x + m)) as usize],
-            &given,
+            given,
         )
     }
 
@@ -489,7 +494,22 @@ impl Snapshot {
     pub fn build(&self, info: &HashMap<u16, BlockInfo>, fluids: &FluidTable) -> Option<Mesh> {
         debug_assert_eq!(self.ids.len(), VOLUME);
         let mut b = Builder::default();
-        let light = self.light(info, fluids);
+        // The section and a margin around it, once: the light and every
+        // neighbour looked at read it.
+        let (box_ids, given) = self.light_box(fluids);
+        let light = self.light_of(info, &box_ids, &given);
+        let m = light::MARGIN;
+        let cell = |x: i32, y: i32, z: i32| -> Option<u16> {
+            let inside = |v: i32| (-m..SIZE + m).contains(&v);
+            if inside(x) && inside(y) && inside(z) {
+                match box_ids[light::at(x, y, z)] {
+                    light::MISSING => None,
+                    v => Some(v as u16),
+                }
+            } else {
+                self.block(x, y, z)
+            }
+        };
         // Each id's kind by index: looked up for every neighbour, so not
         // through the map.
         let kinds = kind_table(info);
@@ -500,7 +520,7 @@ impl Snapshot {
             Some(0) => Some(Kind::Air),
             Some(id) => Some(kinds.get(id as usize).copied().unwrap_or(Kind::Air)),
         };
-        let solid = |x: i32, y: i32, z: i32| kind(self.block(x, y, z)) == Some(Kind::Solid);
+        let solid = |x: i32, y: i32, z: i32| kind(cell(x, y, z)) == Some(Kind::Solid);
         let (ox, oy, oz) = (self.key.0 * SIZE, self.key.1 * SIZE, self.key.2 * SIZE);
         for y in 0..SIZE {
             for z in 0..SIZE {
@@ -538,6 +558,7 @@ impl Snapshot {
                             biome,
                             &kind,
                             &solid,
+                            &cell,
                             &light,
                         );
                     }
@@ -545,7 +566,7 @@ impl Snapshot {
                         // Out of sight when walled in by solid cubes (or, for leaves,
                         // by more of the same).
                         let hidden = QUADS.iter().all(|q| {
-                            let n = self.block(x + q.n[0], y + q.n[1], z + q.n[2]);
+                            let n = cell(x + q.n[0], y + q.n[1], z + q.n[2]);
                             kind(n) == Some(Kind::Solid) || (bi.hides_own && n == Some(id))
                         });
                         if !hidden {
@@ -553,7 +574,7 @@ impl Snapshot {
                             // or a model with a face filling that side.
                             let covers = |d: [i32; 3], r: &Rect2| {
                                 let (nx, ny, nz) = (x + d[0], y + d[1], z + d[2]);
-                                let Some(nid) = self.block(nx, ny, nz) else {
+                                let Some(nid) = cell(nx, ny, nz) else {
                                     return false;
                                 };
                                 let Some(ni) = info_of(nid) else {
@@ -607,6 +628,7 @@ impl Snapshot {
         biome: Option<[u8; 3]>,
         kind: &impl Fn(Option<u16>) -> Option<Kind>,
         solid: &impl Fn(i32, i32, i32) -> bool,
+        block: &impl Fn(i32, i32, i32) -> Option<u16>,
         cells: &light::Light,
     ) {
         let look = &bi.cube[pick(bi.cube.iter().map(|c| c.weight), h)];
@@ -616,7 +638,7 @@ impl Snapshot {
             // The face as turned with the block (around its middle).
             let (n, u, v) = (times(&m, q.n), times(&m, q.u), times(&m, q.v));
             let o2 = times(&m, q.origin.map(|c| 2 * c - 1)).map(|c| (c + 1) / 2);
-            let nid = self.block(x + n[0], y + n[1], z + n[2]);
+            let nid = block(x + n[0], y + n[1], z + n[2]);
             // What is not loaded counts as solid, so no faces face it.
             let hidden = match kind(nid) {
                 None | Some(Kind::Solid) => true,
