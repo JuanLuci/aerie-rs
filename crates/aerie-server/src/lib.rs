@@ -63,6 +63,7 @@ mod tls;
 mod trig;
 mod visibility;
 mod walk;
+mod weather;
 mod windows;
 mod world;
 mod worldgen;
@@ -484,6 +485,10 @@ pub async fn run(args: Vec<String>, stop: impl std::future::Future<Output = ()>)
             PathBuf::from(arg(&args, "--permissions").unwrap_or_else(|| "permissions.json".into()));
         permissions::Access::load(&path, commands::virtual_groups()).map_err(anyhow::Error::msg)?
     };
+    // The world seed (`--seed`): the terrain's, and the weather draws'.
+    let seed: u64 = arg(&args, "--seed")
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(0xae1e);
     let settings = Arc::new(login::Settings {
         name: conf.name.clone(),
         motd: conf.motd.clone(),
@@ -574,7 +579,15 @@ pub async fn run(args: Vec<String>, stop: impl std::future::Future<Output = ()>)
                         .map(|(_, b)| String::from_utf8_lossy(b).into_owned())
                         .unwrap_or_default(),
                 )
-                .with_eye_height(eye_height);
+                .with_eye_height(eye_height)
+                .with_weather(
+                    &extras
+                        .iter()
+                        .find(|(n, _)| n == weather::TABLE)
+                        .map(|(_, b)| String::from_utf8_lossy(b).into_owned())
+                        .unwrap_or_default(),
+                    seed as i64,
+                );
             // Changed blocks are kept on disk (`--world DIR`, default `aerie-world`).
             let dir = PathBuf::from(arg(&args, "--world").unwrap_or_else(|| "aerie-world".into()));
             if checking { hub } else { hub.with_world(dir)? }
@@ -585,9 +598,7 @@ pub async fn run(args: Vec<String>, stop: impl std::future::Future<Output = ()>)
         captured_player: arg(&args, "--captured-player"),
         record: arg(&args, "--record").map(PathBuf::from),
         flat: args.iter().any(|a| a == "--flat"),
-        seed: arg(&args, "--seed")
-            .and_then(|s| s.parse().ok())
-            .unwrap_or(0xae1e),
+        seed,
     });
     let endpoint = quinn::Endpoint::server(server_config, bind)?;
     // The world ticks 30 times a second (spec 10).
@@ -890,6 +901,17 @@ fn build_registries(assets: Option<String>, capture: Option<&[(u32, Vec<u8>)]>) 
             extras.push((spawning::TABLE.to_string(), t.into_bytes()));
         }
         Err(e) => warn!("world spawns not built: {e}"),
+    }
+    // Each environment's weather forecasts (spec 36).
+    match registries::weather_forecasts::table(&ctx) {
+        Ok(t) => {
+            info!(
+                "weather: {} environments",
+                t.lines().filter(|l| l.starts_with("E ")).count()
+            );
+            extras.push((weather::TABLE.to_string(), t.into_bytes()));
+        }
+        Err(e) => warn!("weather forecasts not built: {e}"),
     }
     // The editor tools players start with.
     match registries::builder_tools::table(&ctx) {

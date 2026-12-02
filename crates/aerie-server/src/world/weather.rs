@@ -1,0 +1,72 @@
+//! Weather in the hub (spec 36, "Weather"): each tick the hour's weathers
+//! are drawn when the hour changed, and once a second every player in the
+//! world is told the weather of the environment it stands in, when that is
+//! not what it was last told. The draw and the trackers are `weather`.
+
+use aerie_protocol::proto;
+
+use super::{Ground, Hub, Inner, Outgoing, packet, pos_of};
+use crate::weather::{Book, Tracker};
+
+/// `UpdateWeather`.
+const UPDATE_WEATHER: u32 = 149;
+
+impl Hub {
+    /// The weather forecasts (aerie-assets `weather_forecasts`) and the
+    /// world seed the draws are seeded with.
+    pub fn with_weather(mut self, table: &str, world_seed: i64) -> Self {
+        self.weather_book = Book::parse(table);
+        self.world_seed = world_seed;
+        self
+    }
+
+    /// One tick of the weather: the draw when the hour changed, then, once
+    /// a second, a look at every player in the world.
+    pub(super) fn weather_step(&self, g: &mut Inner, ground: &Ground, dt: f32, out: &mut Outgoing) {
+        let at = self.time.lock().unwrap().date();
+        if !g.weather.tick(&self.weather_book, self.world_seed, &at, dt) {
+            return;
+        }
+        let terrain_seed = match ground {
+            Some((_, Some(gen_))) => Some(gen_.seed),
+            _ => None,
+        };
+        // The environment of a cell, from its column's generated data.
+        let env_at = |x: i32, y: i32, z: i32| -> Option<i32> {
+            let seed = terrain_seed?;
+            if !(0..crate::terrain::SECTIONS * 32).contains(&y) {
+                return None;
+            }
+            let ex = crate::terrain::extras(seed, x.div_euclid(32), z.div_euclid(32))?;
+            let data = ex.envs.get((y / 32) as usize)?;
+            crate::weather::env_in_section(
+                data,
+                x.rem_euclid(32) as usize,
+                (y % 32) as usize,
+                z.rem_euclid(32) as usize,
+            )
+        };
+        let Inner {
+            players, weather, ..
+        } = g;
+        weather.trackers.retain(|id, _| players.contains_key(id));
+        for (id, e) in players.iter() {
+            if !e.in_world {
+                continue;
+            }
+            let t = weather.trackers.entry(*id).or_insert_with(Tracker::default);
+            let Some((index, transition)) = t.look(&weather.weather, pos_of(e), env_at) else {
+                continue;
+            };
+            if let Ok(p) = packet(
+                UPDATE_WEATHER,
+                &proto::UpdateWeather {
+                    weather_index: index,
+                    transition_seconds: transition,
+                },
+            ) {
+                out.to.push((*id, p));
+            }
+        }
+    }
+}
