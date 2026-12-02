@@ -83,7 +83,13 @@ impl Snapshot {
                     let w = [o[0] + x, o[1] + y, o[2] + z];
                     // The fluid cell's own light, for all its faces.
                     let cell = light.get(x, y, z);
-                    let lv = light.vertex(x, y, z);
+                    // A fluid that gives light is full bright (lava's
+                    // shading mode), which also marks it for the bloom.
+                    let lv = if f.glows {
+                        crate::mesh::FULL_BRIGHT
+                    } else {
+                        light.vertex(x, y, z)
+                    };
                     if !above {
                         let eighths = (h * 8.0).round() as u64;
                         let rgb = (tint[0] as u64) << 16 | (tint[1] as u64) << 8 | tint[2] as u64;
@@ -191,6 +197,11 @@ fn merge_tops(b: &mut Builder, t: &FluidTable, tops: &mut [u64], at: [i32; 3]) {
             ];
             let uv = [[x0, z1], [x1, z1], [x1, z0], [x0, z0]];
             if let Some(f) = t.kinds.get(&id) {
+                let lv = if f.glows {
+                    crate::mesh::FULL_BRIGHT
+                } else {
+                    lv
+                };
                 b.fluid_quad(pos, uv, f.tiles[2], tint, 1.0, lv);
             }
             x += wide;
@@ -249,6 +260,7 @@ mod tests {
                 env_tint: true,
                 fx: 0,
                 paths: Default::default(),
+                glows: false,
             },
         );
         t

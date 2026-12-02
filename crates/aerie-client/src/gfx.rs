@@ -412,6 +412,17 @@ const OVERLAY_BLEND: wgpu::BlendState = wgpu::BlendState {
     },
 };
 
+/// Alpha blending that leaves the target's alpha alone: the scene's alpha
+/// is the bloom's mask (see `bloom.wgsl`).
+pub const KEEP_ALPHA: wgpu::BlendState = wgpu::BlendState {
+    color: wgpu::BlendState::ALPHA_BLENDING.color,
+    alpha: wgpu::BlendComponent {
+        src_factor: wgpu::BlendFactor::Zero,
+        dst_factor: wgpu::BlendFactor::One,
+        operation: wgpu::BlendOperation::Add,
+    },
+};
+
 /// How far (to a section's middle) the small details are drawn, in blocks.
 const DETAIL_DISTANCE: f32 = 56.0;
 
@@ -422,6 +433,8 @@ pub struct Renderer {
     cutout_pipeline: wgpu::RenderPipeline,
     /// Fluid faces: blended over what is drawn, without writing depth.
     fluid_pipeline: wgpu::RenderPipeline,
+    /// Marks the glowing fluids in the bloom's mask (alpha only).
+    fluid_glow_pipeline: wgpu::RenderPipeline,
     /// Cracks over blocks being broken, and this frame's quads of them.
     decal_pipeline: wgpu::RenderPipeline,
     decals: QuadStream,
@@ -495,6 +508,8 @@ pub struct Renderer {
     scale: u32,
     scaled: Option<Scaled>,
     blit: Blit,
+    /// The glow around bright things (when on, the world is drawn into it).
+    bloom: crate::bloom::Bloom,
     ui_flat: wgpu::RenderPipeline,
     last_frame: Option<std::time::Instant>,
     /// The GPU time of the world pass, from the newest timestamps that came back.
@@ -880,8 +895,25 @@ impl Renderer {
             "fs_fluid",
             None,
             wgpu::DepthBiasState::default(),
-            Some(wgpu::BlendState::ALPHA_BLENDING),
+            Some(KEEP_ALPHA),
             wgpu::CompareFunction::Less,
+        );
+        // Writes the alpha alone: the colour is kept as drawn.
+        let fluid_glow_pipeline = terrain(
+            "fluid glow",
+            "vs_fluid",
+            "fs_fluid_glow",
+            None,
+            wgpu::DepthBiasState::default(),
+            Some(wgpu::BlendState {
+                color: wgpu::BlendComponent {
+                    src_factor: wgpu::BlendFactor::Zero,
+                    dst_factor: wgpu::BlendFactor::One,
+                    operation: wgpu::BlendOperation::Add,
+                },
+                alpha: wgpu::BlendComponent::REPLACE,
+            }),
+            wgpu::CompareFunction::LessEqual,
         );
         // Cracks over a block being broken: laid over the surface (the
         // overlay mode, `fs_decal`), drawn a little toward the eye so they
@@ -907,7 +939,7 @@ impl Renderer {
             "fs_decal",
             None,
             wgpu::DepthBiasState::default(),
-            Some(wgpu::BlendState::ALPHA_BLENDING),
+            Some(KEEP_ALPHA),
             wgpu::CompareFunction::LessEqual,
         );
         // The sky: one triangle over the frame, behind everything (depth 1,
@@ -1027,6 +1059,7 @@ impl Renderer {
             cache: None,
         });
         let blit = Blit::new(device, format);
+        let bloom = crate::bloom::Bloom::new(device, format);
         let globals = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("globals"),
             size: std::mem::size_of::<Globals>() as u64,
@@ -1051,6 +1084,7 @@ impl Renderer {
             pipeline,
             cutout_pipeline,
             fluid_pipeline,
+            fluid_glow_pipeline,
             decal_pipeline,
             decals: QuadStream::default(),
             outline_pipeline,
@@ -1103,6 +1137,7 @@ impl Renderer {
             scale: 100,
             scaled: None,
             blit,
+            bloom,
             ui_flat,
             last_frame: None,
             gpu_ms: None,
@@ -1358,7 +1393,13 @@ impl Renderer {
         } else {
             size
         };
-        if self.scale < 100 && self.scaled.as_ref().is_none_or(|s| s.size != wsize) {
+        // With bloom the world is drawn into the bloom's scene, which also
+        // stretches it; else, at a lower resolution, into `scaled`.
+        let bloom = crate::bloom::on();
+        if bloom {
+            self.bloom.prepare(device, wsize);
+            self.scaled = None;
+        } else if self.scale < 100 && self.scaled.as_ref().is_none_or(|s| s.size != wsize) {
             let t = device.create_texture(&wgpu::TextureDescriptor {
                 label: Some("scaled world"),
                 size: wgpu::Extent3d {
@@ -1519,7 +1560,7 @@ impl Renderer {
             sky_flags: [
                 self.sky_look.cloud_count as f32,
                 self.sky_look.stars as u8 as f32,
-                0.0,
+                crate::bloom::on() as u8 as f32,
                 0.0,
             ],
         };
@@ -1650,12 +1691,20 @@ impl Renderer {
             t.begin();
         }
         let scaled = self.scaled.as_ref().filter(|_| self.scale < 100);
+        let world_target = match (bloom, scaled) {
+            (true, _) => self.bloom.scene().unwrap_or(target),
+            (false, Some(s)) => &s.color,
+            (false, None) => target,
+        };
+        // The UI goes over the finished frame where the world is drawn
+        // elsewhere.
+        let ui_later = bloom || scaled.is_some();
         {
             let depth = &self.depth.as_ref().unwrap().0;
             let mut pass = enc.begin_render_pass(&wgpu::RenderPassDescriptor {
                 label: Some("world"),
                 color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                    view: scaled.map_or(target, |s| &s.color),
+                    view: world_target,
                     depth_slice: None,
                     resolve_target: None,
                     ops: wgpu::Operations {
@@ -1663,7 +1712,8 @@ impl Renderer {
                             r: sky[0],
                             g: sky[1],
                             b: sky[2],
-                            a: 1.0,
+                            // Nothing glows (the bloom's mask); else opaque.
+                            a: if crate::bloom::on() { 0.0 } else { 1.0 },
                         }),
                         store: wgpu::StoreOp::Store,
                     },
@@ -1734,10 +1784,18 @@ impl Renderer {
                             .total_cmp(&a.center.distance_squared(eye))
                     });
                     pass.set_pipeline(&self.fluid_pipeline);
-                    for m in fluid {
+                    for m in &fluid {
                         pass.set_vertex_buffer(0, m.vb.slice(..));
                         pass.set_index_buffer(m.ib.slice(..), wgpu::IndexFormat::Uint32);
                         pass.draw_indexed(m.fluid..m.count, 0, 0..1);
+                    }
+                    if bloom {
+                        pass.set_pipeline(&self.fluid_glow_pipeline);
+                        for m in &fluid {
+                            pass.set_vertex_buffer(0, m.vb.slice(..));
+                            pass.set_index_buffer(m.ib.slice(..), wgpu::IndexFormat::Uint32);
+                            pass.draw_indexed(m.fluid..m.count, 0, 0..1);
+                        }
                     }
                 }
                 self.outline.draw(&mut pass, &self.outline_pipeline);
@@ -1747,7 +1805,7 @@ impl Renderer {
             }
             // The controls and the menus, with or without terrain under them (at full
             // resolution: over the stretched world, below).
-            if !ui.is_empty() && scaled.is_none() {
+            if !ui.is_empty() && !ui_later {
                 pass.set_pipeline(&self.ui_pipeline);
                 pass.set_bind_group(1, &self.ui_bind, &[]);
                 pass.set_vertex_buffer(0, self.ui_buf.slice(..));
@@ -1757,7 +1815,10 @@ impl Renderer {
         if let Some(t) = self.timer.as_mut() {
             t.resolve(&mut enc);
         }
-        if let Some(s) = scaled {
+        if bloom {
+            self.bloom.chain(&mut enc);
+        }
+        if ui_later {
             let mut pass = enc.begin_render_pass(&wgpu::RenderPassDescriptor {
                 label: Some("stretch"),
                 color_attachments: &[Some(wgpu::RenderPassColorAttachment {
@@ -1774,9 +1835,14 @@ impl Renderer {
                 occlusion_query_set: None,
                 multiview_mask: None,
             });
-            pass.set_pipeline(&self.blit.pipeline);
-            pass.set_bind_group(0, &s.bind, &[]);
-            pass.draw(0..3, 0..1);
+            match scaled {
+                Some(s) if !bloom => {
+                    pass.set_pipeline(&self.blit.pipeline);
+                    pass.set_bind_group(0, &s.bind, &[]);
+                    pass.draw(0..3, 0..1);
+                }
+                _ => self.bloom.composite(&mut pass),
+            }
             if !ui.is_empty() {
                 pass.set_pipeline(&self.ui_flat);
                 if let Some(bind) = &self.bind {

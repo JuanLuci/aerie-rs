@@ -129,7 +129,7 @@ impl FxGpu {
                     format,
                     blend: Some(wgpu::BlendState {
                         color: premultiplied,
-                        alpha: premultiplied,
+                        alpha: crate::gfx::KEEP_ALPHA.alpha,
                     }),
                     write_mask: wgpu::ColorWrites::ALL,
                 })],

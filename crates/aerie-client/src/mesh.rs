@@ -37,6 +37,10 @@ pub struct Vertex {
 
 /// Vertex light for what is not lit by cells: full sky, no block light.
 pub const FULL_SKY: [u8; 4] = [0, 0, 0, 255];
+/// The light of a full-bright face: full block light and a sky value no
+/// cell has (theirs are steps of 17), which marks it as glowing for the
+/// bloom (`shader.wgsl`).
+pub const FULL_BRIGHT: [u8; 4] = [255, 255, 255, 254];
 
 #[derive(Default)]
 pub struct Mesh {
@@ -580,7 +584,7 @@ impl Snapshot {
             // value per face).
             // Full bright: lit as by full block light, whatever is around.
             let lv = if bi.shading == 2 {
-                [255; 4]
+                FULL_BRIGHT
             } else {
                 cells.vertex(x + n[0], y + n[1], z + n[2])
             };

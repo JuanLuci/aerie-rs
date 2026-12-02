@@ -416,8 +416,14 @@ front of the probe after 0.9–1.2 s on both.
   Fresnel term, with small procedural ripples on top and the sun's glint;
   the official water uses normal maps, screen-space reflections,
   refraction and caustics.
-- **missing — point lights, bloom, mood fog and the reflective
-  shininess** of the official renderer.
+- **approximate — bloom**: full-bright blocks and glowing fluids (lava),
+  the sun and the moon glow, picked out by a mask in the scene's alpha
+  with the official power (8) and intensity (0.3), blurred down a chain
+  of halved textures (a dual filter, ours); the official chain's blur,
+  its sunshafts, the emissive texture and the power-of-colour select
+  were not reproduced. `AERIE_NO_BLOOM` turns it off.
+- **missing — point lights, mood fog and the reflective shininess** of
+  the official renderer.
 - **approximate — the wind**: foliage uses the official attached-wind
   motion, but the per-corner strength is ours (height in the cell, or a
   small constant for attached parts); the official mesher's values were

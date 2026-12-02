@@ -228,8 +228,18 @@ fn vs_fluid(
 // Light on a surface (client-07): the brighter of the sunlight times the
 // cell's sky light and twice its block light (the face exposure is in the
 // vertex colour), clamped, then the sky ambient where the sky reaches.
+// The alpha is the bloom's mask: full-bright faces glow (their light is
+// marked by a sky value of 254, never a cell's: those are steps of 17).
 fn shade(i: VOut, t: vec4<f32>) -> vec4<f32> {
-    return vec4<f32>(out(apply_fog(lit(i, t, sun_shadow(i.rel + g.cam.xyz)), i.rel)), 1.0);
+    let c = out(apply_fog(lit(i, t, sun_shadow(i.rel + g.cam.xyz)), i.rel));
+    let bright = abs(i.light.a * 255.0 - 254.0) < 0.5;
+    return vec4<f32>(c, mask(select(0.0, 1.0, bright)));
+}
+
+// The scene's alpha: the bloom's mask when it is on (`sky_flags.z`), else
+// opaque, as the frame wants.
+fn mask(glow: f32) -> f32 {
+    return select(1.0, glow, g.sky_flags.z > 0.5);
 }
 
 // The lit colour in gamma space, before fog; `shadow` is the sun's reach.
@@ -320,6 +330,17 @@ fn fs_fluid(i: VOut) -> @location(0) vec4<f32> {
         a = mix(a, 1.0, fres * 0.6);
     }
     return vec4<f32>(out(apply_fog(c, i.rel)), a);
+}
+
+// After the fluids, where bloom is on: marks the glowing ones (full bright,
+// as `shade` tells) in the scene's alpha, the bloom's mask; nothing else
+// is written.
+@fragment
+fn fs_fluid_glow(i: VOut) -> @location(0) vec4<f32> {
+    if (abs(i.light.a * 255.0 - 254.0) >= 0.5) {
+        discard;
+    }
+    return vec4<f32>(0.0, 0.0, 0.0, 1.0);
 }
 
 // The sky (client-07, client-21): drawn first over the whole frame, from
@@ -418,6 +439,9 @@ fn sky_fs(i: SOut) -> @location(0) vec4<f32> {
     let mu = body_uv(dir, -sun, 0.102 * g.sky_misc.y);
     let mp = textureSample(moon_tex, sky_samp, mu.xy);
     c = mix(c, to_gamma(mp.rgb) * g.moon_color.rgb, mp.a * mu.z * g.sky_misc.w);
+    // The sun and the moon glow (the bloom's mask, as the official bloom
+    // takes them), less where clouds pass over.
+    var glow = max(sp.a * su.z * (1.0 - night), mp.a * mu.z * g.sky_misc.w);
     // Clouds: up to four layers on a sphere lowered by half its radius, so
     // they start at the horizon and thin out towards it.
     let t = (-dir.y + sqrt(dir.y * dir.y + 3.0)) * 0.5;
@@ -436,7 +460,8 @@ fn sky_fs(i: SOut) -> @location(0) vec4<f32> {
     if (n > 2) { cl = over(layer(t2, 2), cl); }
     if (n > 3) { cl = over(layer(t3, 3), cl); }
     c = mix(c, cl.rgb, cl.a * fade);
-    return vec4<f32>(out(c), 1.0);
+    glow = glow * (1.0 - cl.a * fade);
+    return vec4<f32>(out(c), mask(glow));
 }
 
 // The touch controls and the menus: coloured shapes in clip space, each

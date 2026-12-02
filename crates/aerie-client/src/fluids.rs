@@ -154,6 +154,8 @@ pub struct FluidInfo {
     pub fx: i32,
     /// The textures' paths, `FACES` order.
     pub paths: [Option<String>; FACES],
+    /// Gives light (lava): drawn full bright, and it glows.
+    pub glows: bool,
 }
 
 /// The fog of a fluid's effects.
@@ -213,6 +215,10 @@ impl FluidTable {
                     env_tint: shaders.contains(&proto::ShaderType::WATER),
                     fx: f.fluid_fx_index,
                     paths,
+                    glows: f
+                        .light
+                        .as_ref()
+                        .is_some_and(|l| l.red > 0 || l.green > 0 || l.blue > 0),
                 },
             );
         }
@@ -381,6 +387,7 @@ mod tests {
                     env_tint: true,
                     fx: 0,
                     paths: Default::default(),
+                    glows: false,
                 },
             );
         }

@@ -6,6 +6,7 @@ mod android;
 mod app;
 mod audio;
 mod blocks;
+mod bloom;
 mod config;
 mod device;
 mod diag;

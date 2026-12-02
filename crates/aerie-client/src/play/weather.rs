@@ -65,6 +65,14 @@ pub fn def(w: &proto::Weather) -> WeatherDef {
     })
 }
 
+fn forced(defs: &[WeatherDef]) -> Option<usize> {
+    static NAME: std::sync::OnceLock<Option<String>> = std::sync::OnceLock::new();
+    let name = NAME
+        .get_or_init(|| std::env::var("AERIE_WEATHER").ok())
+        .as_deref()?;
+    defs.iter().position(|d| d.id.contains(name))
+}
+
 /// The weathers by index and the running weather.
 #[derive(Default)]
 pub struct Weathers {
@@ -145,6 +153,13 @@ impl Weathers {
             if let Some(i) = self.fallback() {
                 self.run.set(&self.defs, i, 0.0);
             }
+        }
+        // `AERIE_WEATHER`: the first weather whose id has this in it, held
+        // whatever the server says (for looking at the sky).
+        if let Some(i) = forced(&self.defs)
+            && self.run.current != Some(i)
+        {
+            self.run.set(&self.defs, i, 0.0);
         }
         self.frame(hour, view, dt, paused, None)
     }
