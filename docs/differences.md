@@ -70,9 +70,10 @@ server).
   full above a column's highest opaque block and none below, and the
   block light as none: grass under an overhang or a lamp, and crops lit
   by lamps, differ.
-- **missing — rain.** No weather yet, so the water growth modifier never
-  sees rain; weather itself (per environment, changing by the hour) is
-  not sent beyond the join's packet.
+- **missing — rain.** The weather is drawn and sent (spec 36), but the
+  water growth modifier does not read it yet, so it never sees rain.
+- **missing — forced weather.** A world's forced weather, `/weather` and
+  per-player weather overrides are not there (spec 36).
 - **value — water for crops.** Water placed beside the soil of a
   growing wheat did not speed it up on the official server (it grew like
   a dry one: `Stage1` 292 s, `Stage2` 597 s); on Aerie it does from the

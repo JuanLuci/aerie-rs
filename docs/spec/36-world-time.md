@@ -138,3 +138,60 @@ The usage and wrong-word replies of `/time` (`set` with nothing,
 Not compared: `/time --help` (Aerie has no `--help` for any command),
 `/help time` page. The command list entry for `time` is compared in
 spec 28.
+
+## Weather
+
+The clock also drives the weather. What the official server does:
+
+- Each environment asset has, per hour of the day (0 to 23), a weighted
+  list of weathers (`WeatherForecasts`: `{"0": [{WeatherId, Weight}, …],
+  …}`, the weight 0 when absent) and a seed key (`WeatherForecastSeed`).
+  An environment without forecasts takes its parent's whole; an hour
+  without one, or a built-in environment, has the `Unknown` weather. The
+  seed key, when the file does not name one, is the parent's seed key, so
+  the key of the top of the parent chain when nobody names one: an
+  environment and its children share their draws unless a child names its
+  own key.
+- Every tick, when the hour is not the one last drawn for (the first tick
+  of a world draws at once), every environment draws its weather for the
+  hour. Each draw has a generator of its own: the 48-bit congruential
+  generator of `java.util.Random`, seeded with the official three-value
+  hash mix of the world seed, the Java `String.hashCode` of the seed key
+  and the Java `LocalDateTime.hashCode` of the game date and time at that
+  tick (the time of day to the nanosecond). One double from it (26 then 27
+  bits over 2^53), capped at 0.99999 and scaled by the sum of the weights,
+  has the weights taken off in list order; the first entry that brings it
+  to 1e-5 or below is the weather. A list of one entry is taken without a
+  draw.
+- Once a second (a world-wide counter that starts at 0, so the first tick
+  counts) every player is looked at. Its block is the floor of its
+  position; when that block differs from the one it was last looked at in
+  and its section is loaded, the player's environment is read from the
+  section's environments (otherwise the environment found before holds, 0
+  at first, and the block is looked at again next time). The weather of
+  that environment (none drawn: 0) is sent in `UpdateWeather` (149:
+  `weather_index`, `transition_seconds`) when it differs from the last one
+  sent to this player (0 before any). The first look at a player in a
+  world uses a transition of 0.5 s, every later one 10 s; the first look
+  is used up even when nothing is sent.
+- A teleport (the join's included) forgets what was sent: the next look
+  sends the weather again, with 0.5 s.
+- A world can force a weather (`ForcedWeather` in its configuration, set
+  by `/weather set`), which every player gets instead, and an entity can
+  override one player's weather.
+
+In Aerie, `weather.rs` holds the hashes, the generator, the weighted
+pick, the section reader and the per-player trackers; `world/weather.rs`
+runs them in the world tick right after the clock. The forecasts come
+from the start-up cache table `weather_forecasts` (aerie-assets
+`registries/weather_forecasts.rs`); the world seed is `--seed`, the one
+the terrain uses; a cell's environment is read from the generated
+column's environment data (the bytes `SetChunkEnvironments` sends).
+
+Not done yet: the forced weather, `/weather` and the per-player override
+(Aerie has no per-world configuration). With the stand-in terrain there
+are no environment data, so players stay in environment 0 and get no
+weather. The draws equal the official ones only for the same world seed
+at the same game instant to the nanosecond, which two servers running side
+by side do not share; the hashes, the generator and the pick are tested
+against values worked out by hand and against the Java runtime.

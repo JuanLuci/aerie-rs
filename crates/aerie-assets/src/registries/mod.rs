@@ -50,6 +50,7 @@ pub mod translations;
 pub mod view_bobbing;
 pub mod visual;
 pub mod weapon_damage;
+pub mod weather_forecasts;
 pub mod weathers;
 pub mod world_config;
 pub mod world_spawns;
