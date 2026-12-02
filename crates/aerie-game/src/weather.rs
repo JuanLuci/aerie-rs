@@ -51,6 +51,11 @@ pub struct WeatherDef {
     pub water_tints: Keys<Rgba8>,
     /// Fog near and far distance.
     pub fog: (f32, f32),
+    /// The mood fog's camera height: added to the camera's (`FogOptions`
+    /// `FogHeightCameraOffset`), or its density at the viewer given
+    /// outright (`FogHeightCameraFixed`).
+    pub fog_camera_offset: f32,
+    pub fog_camera_fixed: Option<f32>,
 }
 
 const WHITE: Rgba8 = [255; 4];
@@ -89,6 +94,8 @@ pub struct WeatherLists {
     /// None: the sky-top keys are used.
     pub water_tints: Option<Keys<Rgba8>>,
     pub fog: Option<(f32, f32)>,
+    pub fog_camera_offset: f32,
+    pub fog_camera_fixed: Option<f32>,
 }
 
 fn keys<T: Copy>(mut k: Keys<T>, default: T) -> Keys<T> {
@@ -137,6 +144,8 @@ impl WeatherDef {
             screen_effect_colors: keys(l.screen_effect_colors, WHITE),
             color_filters: keys(l.color_filters, WHITE),
             fog: l.fog.unwrap_or((0.0, 0.0)),
+            fog_camera_offset: l.fog_camera_offset,
+            fog_camera_fixed: l.fog_camera_fixed,
         }
     }
 }
@@ -212,6 +221,10 @@ pub struct Sample {
     pub moon_scale: f32,
     pub fog_height_falloff: f32,
     pub fog_density: f32,
+    /// The weather's mood fog camera height offset, or fixed density at
+    /// the viewer (taken from the weather blended towards, not mixed).
+    pub fog_camera_offset: f32,
+    pub fog_camera_fixed: Option<f32>,
     pub fog_near: f32,
     pub fog_far: f32,
     pub sunlight_color: [f32; 3],
@@ -251,6 +264,8 @@ impl Sample {
             sky_sunset: sample_color(&w.sky_sunset, h),
             fog_height_falloff: sample_f32(&w.fog_height_falloffs, h),
             fog_density: sample_f32(&w.fog_densities, h),
+            fog_camera_offset: w.fog_camera_offset,
+            fog_camera_fixed: w.fog_camera_fixed,
             water_tint: rgb(sample_color(&w.water_tints, h)),
             fog_color: rgb(sample_color(&w.fog_colors, h)),
             ..Default::default()
@@ -292,6 +307,8 @@ impl Sample {
             moon_scale: f(self.moon_scale, b.moon_scale),
             fog_height_falloff: f(self.fog_height_falloff, b.fog_height_falloff),
             fog_density: f(self.fog_density, b.fog_density),
+            fog_camera_offset: b.fog_camera_offset,
+            fog_camera_fixed: b.fog_camera_fixed,
             fog_near: f(self.fog_near, b.fog_near),
             fog_far: f(self.fog_far, b.fog_far),
             sunlight_color: v3(self.sunlight_color, b.sunlight_color),
@@ -416,6 +433,36 @@ pub struct SceneLight {
     pub moon_opacity: f32,
     /// What the finished picture is multiplied by (sRGB 0..1).
     pub color_filter: [f32; 3],
+    /// The mood fog (client-07): height falloff (per block) and global
+    /// density, both 0 for none; and how its density at the viewer is
+    /// found (`mood_fog_at_viewer`).
+    pub mood_fog: [f32; 2],
+    pub fog_camera_offset: f32,
+    pub fog_camera_fixed: Option<f32>,
+}
+
+/// The mood fog of a weather sample: the height falloff the shaders use
+/// (the weather's × 0.01) and the global density
+/// e^((falloff − 1.5) × density) − 1 (none under water). As the official
+/// client works them out.
+pub fn mood_fog(falloff: f32, density: f32, underwater: bool) -> [f32; 2] {
+    let f = falloff * 0.01;
+    let d = if underwater || density <= 0.0 {
+        0.0
+    } else {
+        ((falloff - 1.5) * density).exp() - 1.0
+    };
+    [f, d.max(0.0)]
+}
+
+/// The mood fog's density where the camera is (at height `camera_y`):
+/// the weather's fixed value, or e^(−f × max(y + offset + ln 5 / f, 0)).
+pub fn mood_fog_at_viewer(f: f32, camera_y: f32, offset: f32, fixed: Option<f32>) -> f32 {
+    if let Some(v) = fixed {
+        return v;
+    }
+    let h = offset + -(0.2f32.ln()) / f.max(1e-4) + camera_y;
+    (-f * h.max(0.0)).exp()
 }
 
 /// Ambient intensity at night and towards the horizon.
@@ -468,6 +515,9 @@ impl SceneLight {
             moon_scale: s.moon_scale,
             stars_opacity: 1.0,
             moon_opacity: 1.0,
+            mood_fog: mood_fog(s.fog_height_falloff, s.fog_density, underwater.is_some()),
+            fog_camera_offset: s.fog_camera_offset,
+            fog_camera_fixed: s.fog_camera_fixed,
             color_filter: s.color_filter,
         }
     }

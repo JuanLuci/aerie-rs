@@ -62,6 +62,15 @@ pub fn def(w: &proto::Weather) -> WeatherDef {
         color_filters: colors(&w.color_filters),
         water_tints: w.water_tints.as_ref().map(|_| colors(&w.water_tints)),
         fog: w.fog.as_ref().map(|f| (f.near, f.far)),
+        fog_camera_offset: w
+            .fog_options
+            .as_ref()
+            .map_or(0.0, |o| o.fog_height_camera_offset),
+        fog_camera_fixed: w
+            .fog_options
+            .as_ref()
+            .filter(|o| o.fog_height_camera_overriden)
+            .map(|o| o.fog_height_camera_fixed),
     })
 }
 
@@ -139,6 +148,10 @@ impl Weathers {
     }
 
     pub fn set(&mut self, index: usize, seconds: f32) {
+        // `AERIE_WEATHER` holds its weather whatever the server says.
+        if forced(&self.defs).is_some() {
+            return;
+        }
         if index >= self.defs.len() {
             self.pending = Some((index, seconds));
             return;
@@ -194,11 +207,17 @@ impl Weathers {
         // `AERIE_WEATHER`: the weather of this id, or else the first whose id
         // has this in it, held
         // whatever the server says (for looking at the sky).
+        if forced(&self.defs).is_some() {
+            // Held: what the server asks for does not come in.
+            self.pending = None;
+        }
         if let Some(i) = forced(&self.defs)
             && self.run.current != Some(i)
         {
             log::info!("weather held at {}", self.defs[i].id);
-            self.run.set(&self.defs, i, 0.0);
+            // At once, no transition (a screenshot draws one frame).
+            self.run.current = Some(i);
+            self.run.next = None;
         }
         self.frame(hour, view, dt, paused, None)
     }

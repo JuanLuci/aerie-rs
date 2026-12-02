@@ -66,6 +66,23 @@ mix(bottom, top, clamp(view direction y × 1.25, 0, 1)).
 density: an exponential height fog (density × noise variation, height
 falloff), at least 1 % thick, scaled by scene brightness.
 
+Its parameters, from the weather sample (falloff F, default 1.5, and
+density D, default 0) and the camera:
+
+- height falloff f = F × 0.01;
+- global density = e^((F − 1.5) × D) − 1, and 0 under water or with the
+  mood fog off;
+- density at the viewer: the weather's `fogHeightCameraFixed` when it
+  sets one, else e^(−f × max(H, 0)) with
+  H = `fogHeightCameraOffset` + (−ln 0.2) / max(f, 0.0001) + camera y.
+
+Along the ray from the camera to a point at offset p (CryTek's falloff
+fog): amount = |p| × density at the viewer, times (1 − e^(−t)) / t with
+t = f × p.y when |p.y| > 0.01; thickness = clamp(1 − e^(−global density
+× amount), 0.01, 1). Its colour is the fog colour with the back colour
+as top (back below, front towards the sun). The fog's colour is mixed
+towards it by the thickness, and the fog amount is the larger of the two.
+
 The fog parameters come from the current environment and weather.
 
 ## Sky

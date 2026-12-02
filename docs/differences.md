@@ -484,7 +484,10 @@ front of the probe after 0.9–1.2 s on both.
   far views; with the short views of phones the official rule leaves the
   fog thick at the player's feet. With the view at the fog's end or
   beyond, the two are the same.
-- **missing — mood fog** of the official renderer.
+- **approximate — mood fog**: the official height fog (client-07) on
+  the terrain, entities and fluids, without its noise variation (the
+  fog noise picture and speed), its dithering and the scene-brightness
+  scaling, and not on the sky or the clouds.
 - **approximate — the wind**: foliage uses the official attached-wind
   motion, but the per-corner strength is ours (height in the cell, or a
   small constant for attached parts); the official mesher's values were

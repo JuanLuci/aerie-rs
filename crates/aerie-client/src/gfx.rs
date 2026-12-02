@@ -333,6 +333,9 @@ struct Globals {
     color_filter: [f32; 4],
     // World to clip for the character preview (the inventory's panel).
     preview_vp: [[f32; 4]; 4],
+    // The mood fog: height falloff, global density (0: none), its density
+    // at the viewer, unused.
+    mood_fog: [f32; 4],
 }
 
 /// The most point lights drawn (the nearest to the eye).
@@ -1670,6 +1673,16 @@ impl Renderer {
                 },
                 1.0,
             ),
+            mood_fog: {
+                let [f, d] = l.mood_fog;
+                let at = aerie_game::weather::mood_fog_at_viewer(
+                    f,
+                    eye.y,
+                    l.fog_camera_offset,
+                    l.fog_camera_fixed,
+                );
+                [f, d, at, 0.0]
+            },
             preview_vp: self
                 .preview_at
                 .map_or(Mat4::IDENTITY, |p| p.1)

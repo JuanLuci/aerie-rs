@@ -46,6 +46,9 @@ struct Globals {
     color_filter: vec4<f32>,
     // World to clip for the character preview (the inventory's panel).
     preview_vp: mat4x4<f32>,
+    // Mood fog: height falloff, global density (0: none), density at the
+    // viewer.
+    mood_fog: vec4<f32>,
 };
 
 @group(3) @binding(0) var shadow_map: texture_depth_2d;
@@ -115,8 +118,24 @@ fn fog_amount(rel: vec3<f32>) -> f32 {
 
 fn apply_fog(c: vec3<f32>, rel: vec3<f32>) -> vec3<f32> {
     let dir = normalize(rel);
-    let col = fog_color(g.fog_top.rgb, g.fog_front.rgb, g.fog_back.rgb, dir);
-    return mix(c, col, fog_amount(rel));
+    var col = fog_color(g.fog_top.rgb, g.fog_front.rgb, g.fog_back.rgb, dir);
+    var f = fog_amount(rel);
+    // Mood fog (client-07): a height fog (CryTek's falloff fog, as the
+    // official renderer has it; its noise variation is left out), in the
+    // back colour from below to the front's towards the sun, at least
+    // 1 % thick where the weather has some.
+    if (g.mood_fog.y > 0.0) {
+        var amount = length(rel) * g.mood_fog.z;
+        if (abs(rel.y) > 0.01) {
+            let t = g.mood_fog.x * rel.y;
+            amount = amount * (1.0 - exp(-t)) / t;
+        }
+        let thick = clamp(1.0 - exp(-g.mood_fog.y * amount), 0.01, 1.0);
+        let mood = fog_color(g.fog_back.rgb, g.fog_front.rgb, g.fog_back.rgb, dir);
+        col = mix(col, mood, thick);
+        f = max(f, thick);
+    }
+    return mix(c, col, f);
 }
 
 struct VOut {
