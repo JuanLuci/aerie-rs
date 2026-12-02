@@ -156,6 +156,8 @@ pub struct FluidInfo {
     pub paths: [Option<String>; FACES],
     /// Gives light (lava): drawn full bright, and it glows.
     pub glows: bool,
+    /// The light it gives its cell (block light levels, 0..=15).
+    pub light: [u8; 3],
 }
 
 /// The fog of a fluid's effects.
@@ -219,6 +221,9 @@ impl FluidTable {
                         .light
                         .as_ref()
                         .is_some_and(|l| l.red > 0 || l.green > 0 || l.blue > 0),
+                    light: f.light.as_ref().map_or([0; 3], |l| {
+                        [l.red, l.green, l.blue].map(|c| c.clamp(0, 15) as u8)
+                    }),
                 },
             );
         }
@@ -388,6 +393,7 @@ mod tests {
                     fx: 0,
                     paths: Default::default(),
                     glows: false,
+                    light: [0; 3],
                 },
             );
         }

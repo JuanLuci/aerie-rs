@@ -23,7 +23,7 @@ const FLUID_ALPHA: u8 = 255;
 impl Snapshot {
     /// The fluid at section-local coordinates, inside or just past the
     /// section, and its level.
-    fn fluid_at(&self, x: i32, y: i32, z: i32) -> Option<(u16, u8)> {
+    pub(super) fn fluid_at(&self, x: i32, y: i32, z: i32) -> Option<(u16, u8)> {
         let d = |v: i32| v.div_euclid(SIZE) + 1;
         let f = self.fluids[(d(x) + 3 * d(y) + 9 * d(z)) as usize].as_ref()?;
         Some(f.at(index(
@@ -261,6 +261,7 @@ mod tests {
                 fx: 0,
                 paths: Default::default(),
                 glows: false,
+                light: [0; 3],
             },
         );
         t

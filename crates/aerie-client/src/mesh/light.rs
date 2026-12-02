@@ -73,6 +73,13 @@ fn channel(v: u16, c: u32) -> i32 {
     ((v >> (c * 4)) & 15) as i32
 }
 
+/// Each of the red, green and blue channels at the brighter of the two.
+fn brighter(a: u16, b: u16) -> u16 {
+    (0..3).fold(0, |v, c| {
+        v | (channel(a, c).max(channel(b, c)) as u16) << (c * 4)
+    })
+}
+
 impl Light {
     /// Full sky and no block light everywhere (lighting off).
     pub fn full() -> Self {
@@ -98,11 +105,14 @@ impl Light {
     /// Works the light out. `block` gives the block at section-local
     /// coordinates (`None` where not loaded); `top` the highest opaque
     /// block of a column at section-local `(x, z)`, in section-local y
-    /// (`None`: none, the column is open all the way down).
+    /// (`None`: none, the column is open all the way down); `given` the
+    /// block light something else gives a cell (a fluid's), packed as a
+    /// cell's red, green and blue.
     pub fn work_out(
         t: &Table,
         block: &dyn Fn(i32, i32, i32) -> Option<u16>,
         top: &dyn Fn(i32, i32) -> Option<i32>,
+        given: &dyn Fn(i32, i32, i32) -> u16,
     ) -> Self {
         let n = (N * N * N) as usize;
         let mut cells = vec![0u16; n];
@@ -134,7 +144,7 @@ impl Light {
                     // Not loaded: counts as solid, like the mesher's view.
                     let (o, mut v) = match block(x, y, z) {
                         None => (SOLID, 0),
-                        Some(id) => (t.opacity(id), t.light(id)),
+                        Some(id) => (t.opacity(id), brighter(t.light(id), given(x, y, z))),
                     };
                     opacity[i] = o;
                     let sky = y >= h;
@@ -226,7 +236,12 @@ mod tests {
 
     #[test]
     fn open_sky_is_full() {
-        let l = Light::work_out(&Table::new(&info()), &|_, _, _| Some(0), &|_, _| None);
+        let l = Light::work_out(
+            &Table::new(&info()),
+            &|_, _, _| Some(0),
+            &|_, _| None,
+            &|_, _, _| 0,
+        );
         assert_eq!(l.get(5, 5, 5) >> 12, 15);
     }
 
@@ -236,12 +251,32 @@ mod tests {
         // light falls one per cell away from the open side.
         let roof = |x: i32, y: i32, _z: i32| Some(if y == 20 && x < 10 { 1 } else { 0 });
         let top = |x: i32, _z: i32| if x < 10 { Some(20) } else { None };
-        let l = Light::work_out(&Table::new(&info()), &roof, &top);
+        let l = Light::work_out(&Table::new(&info()), &roof, &top, &|_, _, _| 0);
         assert_eq!(l.get(10, 10, 5) >> 12, 15);
         assert_eq!(l.get(9, 10, 5) >> 12, 14);
         assert_eq!(l.get(5, 10, 5) >> 12, 10);
         // On the roof: full.
         assert_eq!(l.get(5, 21, 5) >> 12, 15);
+    }
+
+    #[test]
+    fn a_lava_cell_lights_around_it() {
+        // Air everywhere, a roof high up; the cell at (16, 16, 16) holds a
+        // fluid giving red 15, green 6.
+        let world = |_x: i32, y: i32, _z: i32| Some((y > 30) as u16);
+        let top = |_x: i32, _z: i32| Some(40);
+        let lava = |x: i32, y: i32, z: i32| {
+            if (x, y, z) == (16, 16, 16) {
+                15 | 6 << 4
+            } else {
+                0
+            }
+        };
+        let l = Light::work_out(&Table::new(&info()), &world, &top, &lava);
+        let v = l.get(16, 16, 16);
+        assert_eq!((v & 15, (v >> 4) & 15), (15, 6));
+        let v = l.get(19, 16, 16);
+        assert_eq!((v & 15, (v >> 4) & 15), (12, 3));
     }
 
     #[test]
@@ -254,7 +289,7 @@ mod tests {
             })
         };
         let top = |_x: i32, _z: i32| Some(40);
-        let l = Light::work_out(&Table::new(&info()), &world, &top);
+        let l = Light::work_out(&Table::new(&info()), &world, &top, &|_, _, _| 0);
         let v = l.get(16, 16, 16);
         assert_eq!((v & 15, (v >> 4) & 15, (v >> 8) & 15), (14, 10, 4));
         let v = l.get(18, 16, 16);

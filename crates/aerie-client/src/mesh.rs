@@ -374,8 +374,9 @@ impl Snapshot {
             .find(|&ly| self.block(x, ly, z).is_some_and(stops))
     }
 
-    /// The light of the section's cells and a margin around them.
-    pub fn light(&self, info: &HashMap<u16, BlockInfo>) -> light::Light {
+    /// The light of the section's cells and a margin around them; fluids
+    /// that give light (lava) light their cells too.
+    pub fn light(&self, info: &HashMap<u16, BlockInfo>, fluids: &FluidTable) -> light::Light {
         if std::env::var_os("AERIE_NO_LIGHT").is_some() {
             return light::Light::full();
         }
@@ -385,16 +386,27 @@ impl Snapshot {
         let tops: Vec<Option<i32>> = (0..n * n)
             .map(|i| self.column_top(&table, i % n - m, i / n - m))
             .collect();
-        light::Light::work_out(&table, &|x, y, z| self.block(x, y, z), &|x, z| {
-            tops[((z + m) * n + (x + m)) as usize]
-        })
+        let fluid_light = |x: i32, y: i32, z: i32| -> u16 {
+            self.fluid_at(x, y, z)
+                .and_then(|(id, _)| fluids.kinds.get(&id))
+                .map_or(0, |f| {
+                    let [r, g, b] = f.light.map(u16::from);
+                    r | g << 4 | b << 8
+                })
+        };
+        light::Light::work_out(
+            &table,
+            &|x, y, z| self.block(x, y, z),
+            &|x, z| tops[((z + m) * n + (x + m)) as usize],
+            &fluid_light,
+        )
     }
 
     /// Meshes the section.
     pub fn build(&self, info: &HashMap<u16, BlockInfo>, fluids: &FluidTable) -> Option<Mesh> {
         debug_assert_eq!(self.ids.len(), VOLUME);
         let mut b = Builder::default();
-        let light = self.light(info);
+        let light = self.light(info, fluids);
         let kind = |id: Option<u16>| match id {
             None => None,
             Some(0) => Some(Kind::Air),

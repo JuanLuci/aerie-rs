@@ -47,8 +47,11 @@ server).
   watering cans) are not run: fluids are placed with `/fluid` only.
 - **missing — `Finite` and `Fire` fluids** (`Water_Finite`, `Fire`) do not
   tick.
-- **missing — fluid light.** Lava gives no light (spec 38), and a fluid
-  change does not recalculate the section's light.
+- **missing — fluid light on the server.** Lava gives no light in the
+  light the server works out (spec 38: what it sends, what spawning
+  checks), and a fluid change does not recalculate the section's light.
+  The client works out its own light, in which a fluid that gives light
+  lights its cell and spreads from it as block light does.
 - **missing — plants and blocks that need a fluid.** Support rules that
   require a fluid (spec 10) never hold.
 - **timing — order inside a tick.** Where two fluids meet, the order of a
