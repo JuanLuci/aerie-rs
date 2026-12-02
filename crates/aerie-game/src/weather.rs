@@ -265,8 +265,17 @@ impl Sample {
                 .last()
                 .map_or(0.0, |(_, v)| v.trunc());
         }
+        // The fog ends at the view's edge at the farthest; its start moves
+        // in by as much (the weathers' ranges, often [-256, 1024], are for
+        // a far view: cutting only the end left the fog thick at the
+        // player's feet).
         s.fog_far = w.fog.1.min(view.max(48.0));
-        s.fog_near = w.fog.0.min(s.fog_far);
+        let k = if w.fog.1 > 0.0 {
+            s.fog_far / w.fog.1
+        } else {
+            1.0
+        };
+        s.fog_near = (w.fog.0 * k).min(s.fog_far);
         s
     }
 
@@ -709,8 +718,9 @@ mod tests {
             fog: Some((100.0, 1000.0)),
             ..Default::default()
         });
+        // The start moves in with the end (ours, see docs/differences.md).
         let s = Sample::of(&w, 12.0, 200.0);
-        assert_eq!((s.fog_near, s.fog_far), (100.0, 200.0));
+        assert_eq!((s.fog_near, s.fog_far), (20.0, 200.0));
         let s = Sample::of(&w, 12.0, 10.0);
         assert_eq!(s.fog_far, 48.0);
     }

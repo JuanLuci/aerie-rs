@@ -452,6 +452,12 @@ front of the probe after 0.9–1.2 s on both.
   `Reflective`): the sky mirrored at grazing angles (Fresnel) and the
   sun's highlight, ours; the official renderer's reflections were not
   traced.
+- **ours — fog start with a short view**: when the view distance cuts a
+  weather's fog end, its start moves in by the same ratio (official:
+  only the end is cut). Weathers' ranges such as [-256, 1024] are made for
+  far views; with the short views of phones the official rule leaves the
+  fog thick at the player's feet. With the view at the fog's end or
+  beyond, the two are the same.
 - **missing — mood fog** of the official renderer.
 - **approximate — the wind**: foliage uses the official attached-wind
   motion, but the per-corner strength is ours (height in the cell, or a
