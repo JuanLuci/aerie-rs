@@ -1044,11 +1044,11 @@ impl Session {
 /// Shown while the hosted world starts.
 const HOST_WAIT: &str = "Getting the world ready (the first time takes longer).";
 
-/// Where the camera sits above the player model's feet in first person.
-/// The first-person animations pose the hands about 0.2 blocks above the
-/// feet and 0.9 in front, so the camera is put low enough for them to show
-/// at the bottom of the view; the official placement was not traced.
-const MODEL_EYE: f32 = 0.55;
+/// Where the camera sits above the player model's feet in first person:
+/// the player's eye. The first-person animations swing the arms forward
+/// from shoulders lowered in front of the body, so a held item shows at
+/// the bottom of the view, and empty arms hang mostly below it.
+const MODEL_EYE: f32 = EYE_HEIGHT as f32;
 
 /// First person's current action animation.
 #[derive(Default)]
@@ -1078,10 +1078,9 @@ impl Session {
     /// moves (or the empty hand's, `Default`), placed so the model's eye is
     /// the camera and turned with the look.
     fn first_person_quads(&mut self) -> (Vec<crate::mesh::Vertex>, bool) {
-        // Off until the official placement of the first-person model is
-        // traced (the pose comes out wrong); `AERIE_FIRST_PERSON` shows it.
+        // `AERIE_FIRST_PERSON=0` leaves the arms out.
         static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-        if !*ON.get_or_init(|| std::env::var_os("AERIE_FIRST_PERSON").is_some()) {
+        if !*ON.get_or_init(|| std::env::var("AERIE_FIRST_PERSON").as_deref() != Ok("0")) {
             return (Vec::new(), false);
         }
         let c = &self.controls;
