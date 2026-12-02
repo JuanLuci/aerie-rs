@@ -550,7 +550,7 @@ impl Entities {
                             &mut out,
                         );
                     }
-                    (None, Some(b)) => cube(
+                    (None, Some(b)) => block_item(
                         blocks,
                         b,
                         place * Mat4::from_scale(Vec3::splat(0.3)),
@@ -668,6 +668,8 @@ pub struct Held {
     pub texture: Option<String>,
     pub scale: f32,
     pub block: Option<u16>,
+    /// Held in the left hand (a utility: the off-hand animations hold it).
+    pub left: bool,
 }
 
 /// The nodes of the arms: under `R-Shoulder` or `L-Shoulder`.
@@ -783,7 +785,16 @@ impl Entities {
             emit(&att, &ap, place, (spot, scale), out);
         }
         // What is held, in the right hand.
-        if let (Some(h), Some(&hand)) = (held, rig.by_name.get("R-Attachment")) {
+        let hand_node = |h: &Held| {
+            if h.left {
+                "L-Attachment"
+            } else {
+                "R-Attachment"
+            }
+        };
+        if let Some(h) = held
+            && let Some(&hand) = rig.by_name.get(hand_node(h))
+        {
             let at = place * pose.world[hand];
             match (&h.model, h.block) {
                 (Some(model), _) => {
@@ -796,7 +807,16 @@ impl Entities {
                         out,
                     );
                 }
-                (None, Some(b)) => cube(blocks, b, at * Mat4::from_scale(Vec3::splat(0.35)), out),
+                (None, Some(b)) => {
+                    // A model (a torch) at its own size; a cube at half a
+                    // block. `at` carries the rig's scale: undone here.
+                    let size = match blocks.info.get(&b) {
+                        Some(i) if i.cube.is_empty() => 1.0,
+                        _ => 0.5,
+                    };
+                    let s = size / look.rig_scale();
+                    block_item(blocks, b, at * Mat4::from_scale(Vec3::splat(s)), out)
+                }
                 _ => {}
             }
         }
@@ -871,6 +891,51 @@ fn emit(
 }
 
 /// A block of type `b` as a unit cube centred on `place`'s origin.
+/// A block as an item (held, dropped): its cube, or else its model (a
+/// torch, a lantern), centred on `place`'s origin, a block across.
+pub fn block_item(blocks: &Blocks, b: u16, place: Mat4, out: &mut Vec<Vertex>) {
+    let Some(info) = blocks.info.get(&b) else {
+        return;
+    };
+    if !info.cube.is_empty() {
+        cube(blocks, b, place, out);
+        return;
+    }
+    let Some(m) = &info.model else { return };
+    let Some(&(_, spot)) = m.textures.first() else {
+        return;
+    };
+    let tile = crate::blocks::TILE as f32;
+    for q in &m.shape.quads {
+        let n = place.transform_vector3(q.normal).normalize_or_zero();
+        let l = if q.shaded {
+            crate::mesh::shade_of(n)
+        } else {
+            0.9
+        };
+        let t = m.tint;
+        let col = [
+            (t[0] as f32 * l) as u8,
+            (t[1] as f32 * l) as u8,
+            (t[2] as f32 * l) as u8,
+            255,
+        ];
+        for k in 0..4 {
+            // Models stand on their cell's bottom: centred here.
+            let p = q.pos[k] * m.scale - Vec3::new(0.0, 0.5, 0.0);
+            out.push(Vertex {
+                pos: place.transform_point3(p).to_array(),
+                uv: [
+                    spot[0] as f32 + q.tex[k][0] / tile,
+                    spot[1] as f32 + q.tex[k][1] / tile,
+                ],
+                color: col,
+                light: crate::mesh::FULL_SKY,
+            });
+        }
+    }
+}
+
 pub fn cube(blocks: &Blocks, b: u16, place: Mat4, out: &mut Vec<Vertex>) {
     let Some(info) = blocks.info.get(&b) else {
         return;

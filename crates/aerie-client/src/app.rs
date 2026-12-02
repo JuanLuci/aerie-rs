@@ -891,8 +891,28 @@ impl Session {
             };
             r.set_mesh(&g.device, k, m.as_ref());
         }
-        // Creatures, players, dropped items.
+        // Blocks shown only as items (held, dropped): their textures and
+        // models are read when the world first shows them, and these may
+        // not be in it yet.
         let types = &self.play.items.types;
+        let block_of = |id: &str| types.get(id).and_then(|t| t.block).map(|b| b as u16);
+        let mut ids: Vec<u16> = self
+            .play
+            .items
+            .held()
+            .and_then(|s| block_of(&s.id))
+            .into_iter()
+            .collect();
+        for e in self.entities.list.values() {
+            ids.extend(e.item.as_deref().and_then(block_of));
+            ids.extend(e.hands.iter().flatten().filter_map(|h| block_of(h)));
+        }
+        ids.retain(|&b| self.blocks.unread(b));
+        if !ids.is_empty() && self.blocks.load(&ids) {
+            self.info = Arc::new(self.blocks.info.clone());
+            self.atlas_changed = true;
+        }
+        // Creatures, players, dropped items.
         let item_look = |id: &str| {
             let t = types.get(id)?;
             Some(crate::entities::ItemLook {
@@ -1186,6 +1206,7 @@ impl Session {
             texture: held.and_then(|t| t.texture.clone()),
             scale: held.map_or(1.0, |t| t.scale),
             block: held.and_then(|t| t.block).map(|b| b as u16),
+            left: held.is_some_and(|t| t.utility),
         };
         let eye = c.eye();
         let place = glam::Mat4::from_translation(eye)

@@ -495,6 +495,11 @@ impl Blocks {
         self.placed.len() != before
     }
 
+    /// Whether block `id`'s textures and model are still to be read.
+    pub fn unread(&self, id: u16) -> bool {
+        self.wanted.contains_key(&id)
+    }
+
     /// Reads what the blocks among `ids` need to be drawn (textures, models)
     /// and have not got yet; returns whether anything changed.
     pub fn load(&mut self, ids: &[u16]) -> bool {

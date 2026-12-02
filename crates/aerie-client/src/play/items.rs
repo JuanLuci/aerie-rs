@@ -42,6 +42,8 @@ pub struct ItemType {
     /// The light it gives held or dropped (block light levels, 0..=15),
     /// when it places no block (a block's own light counts then).
     pub light: Option<[u8; 3]>,
+    /// A utility (a torch): held in the left hand.
+    pub utility: bool,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -116,6 +118,7 @@ impl Items {
                         .as_ref()
                         .map(|l| [l.red, l.green, l.blue].map(|c| c.clamp(0, 15) as u8))
                         .filter(|l| l.iter().any(|c| *c > 0)),
+                    utility: it.utility.is_some(),
                     max_stack: it.max_stack.max(1),
                     resources: it
                         .resource_types
