@@ -237,9 +237,50 @@ fn vs_fluid(
 // The alpha is the bloom's mask: full-bright faces glow (their light is
 // marked by a sky value of 254, never a cell's: those are steps of 17).
 fn shade(i: VOut, t: vec4<f32>) -> vec4<f32> {
-    let c = out(apply_fog(lit(i, t, sun_shadow(i.rel + g.cam.xyz)), i.rel));
+    let shadow = sun_shadow(i.rel + g.cam.xyz);
+    var c = lit(i, t, shadow);
+    // Derivatives only in uniform control flow: the face's normal first.
+    let world = i.rel + g.cam.xyz;
+    let face = cross(dpdx(world), dpdy(world));
+    if (shiny(i.light)) {
+        c = gloss(i, c, shadow, face);
+    }
     let bright = abs(i.light.a * 255.0 - 254.0) < 0.5;
-    return vec4<f32>(c, mask(select(0.0, 1.0, bright)));
+    return vec4<f32>(out(apply_fog(c, i.rel)), mask(select(0.0, 1.0, bright)));
+}
+
+// Reflective faces (crystals) carry their red light one off a step of 17
+// (`mesh::shiny_red`).
+fn shiny(l: vec4<f32>) -> bool {
+    let r = u32(round(l.r * 255.0));
+    return r % 17u != 0u;
+}
+
+// The block light of a vertex, the reflective mark taken off.
+fn block_light(l: vec4<f32>) -> vec3<f32> {
+    let r = round(l.r * 255.0);
+    let rem = r - floor(r / 17.0) * 17.0;
+    let fixed_r = select(r, select(r + 1.0, r - 1.0, rem < 8.5), rem > 0.5);
+    return vec3<f32>(fixed_r / 255.0, l.g, l.b);
+}
+
+// A glossy surface (ours, for the official reflective shading): the sky
+// mirrored at grazing angles and the sun's highlight, where the sky
+// reaches.
+fn gloss(i: VOut, c: vec3<f32>, shadow: f32, face: vec3<f32>) -> vec3<f32> {
+    var n = normalize(face);
+    if (dot(n, i.rel) > 0.0) {
+        n = -n;
+    }
+    let v = normalize(i.rel);
+    let refl = reflect(v, n);
+    let sky_seen = fog_color(g.sky_top.rgb, g.fog_front.rgb, g.fog_back.rgb, refl);
+    let fres = 0.04 + 0.96 * pow(1.0 - max(dot(-v, n), 0.0), 5.0);
+    let open = i.light.a;
+    var out_c = mix(c, sky_seen * (0.35 + 0.65 * g.sunlight.a), fres * open * 0.5);
+    let spec = pow(max(dot(refl, g.sun_dir.xyz), 0.0), 64.0);
+    out_c += g.sunlight.rgb * g.sunlight.a * spec * open * shadow * 0.6;
+    return out_c;
 }
 
 // The scene's alpha: the bloom's mask when it is on (`sky_flags.z`), else
@@ -268,7 +309,7 @@ fn lit(i: VOut, t: vec4<f32>, shadow: f32) -> vec3<f32> {
     let sky = i.light.a;
     let unshaded = 1.0 - g.shadow.z * (1.0 - shadow);
     let sun = g.sunlight.rgb * g.sunlight.a * sky * unshaded;
-    let block = max(i.light.rgb, moving_light(i.rel + g.cam.xyz));
+    let block = max(block_light(i.light), moving_light(i.rel + g.cam.xyz));
     let light = clamp(max(sun, block * 2.0), vec3<f32>(0.0), vec3<f32>(1.0));
     let amb = mix(g.amb_back.rgb, g.amb_front.rgb, 0.5) * g.amb_front.w * sky;
     return albedo * (light + amb);

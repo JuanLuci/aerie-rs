@@ -705,14 +705,24 @@ impl Snapshot {
             // The light of the cell the face looks into (official: one
             // value per face).
             // Full bright: lit as by full block light, whatever is around.
-            let lv = if bi.shading == 2 {
+            let mut lv = if bi.shading == 2 {
                 FULL_BRIGHT
             } else {
                 cells.vertex(x + n[0], y + n[1], z + n[2])
             };
+            if bi.shading == 3 {
+                lv[0] = shiny_red(lv[0]);
+            }
             b.quad(pos, uv, colors, lv, cutout, flip);
         }
     }
+}
+
+/// A reflective face's red light, marked: a cell's light is a step of 17,
+/// so one more (or one less at the top) never is one (`shader.wgsl` reads
+/// it back).
+pub fn shiny_red(r: u8) -> u8 {
+    if r == 255 { 254 } else { r + 1 }
 }
 
 /// Every block id's kind, by index (`Air` for ids without one).

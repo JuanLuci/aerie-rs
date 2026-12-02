@@ -448,8 +448,11 @@ front of the probe after 0.9–1.2 s on both.
   held item's place, lights of particles and model effects) were not
   traced. Others' held lights come from what their equipment shows in
   either hand.
-- **missing — mood fog and the reflective shininess** of the official
-  renderer.
+- **approximate — reflective blocks** (crystals, `CubeShadingMode`
+  `Reflective`): the sky mirrored at grazing angles (Fresnel) and the
+  sun's highlight, ours; the official renderer's reflections were not
+  traced.
+- **missing — mood fog** of the official renderer.
 - **approximate — the wind**: foliage uses the official attached-wind
   motion, but the per-corner strength is ours (height in the cell, or a
   small constant for attached parts); the official mesher's values were
