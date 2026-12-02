@@ -972,6 +972,7 @@ impl Session {
             crate::entities::OwnPose {
                 at: glam::Vec3::new(b.feet[0] as f32, b.feet[1] as f32, b.feet[2] as f32),
                 yaw: self.controls.yaw,
+                pitch: self.controls.pitch,
                 speed: (b.vel[0].hypot(b.vel[2])) as f32,
                 states: self.play.states(&self.controls.intent),
                 held: self.own_held(),

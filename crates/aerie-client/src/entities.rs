@@ -159,6 +159,8 @@ pub struct Ent {
     pub light: Option<[u8; 3]>,
     /// What it holds in its right and left hands (`EquipmentUpdate`).
     pub hands: [Option<String>; 2],
+    /// Where its head looks, from its body: yaw and pitch (radians).
+    pub head: (f32, f32),
     /// An action the server played on it (`PlayAnimation`: an attack, a
     /// swing): file, speed and when it started (its clock). It plays once
     /// over the movement's.
@@ -193,6 +195,7 @@ impl Default for Ent {
             light: None,
             hands: [None, None],
             action: None,
+            head: (0.0, 0.0),
             placed: false,
             snaps: Default::default(),
             last_state: None,
@@ -461,6 +464,11 @@ impl Entities {
                 let p = s.position;
                 e.at = Vec3::new(p[0] as f32, p[1] as f32, p[2] as f32);
                 e.yaw = s.body[0];
+                let wrap = |a: f32| {
+                    (a + std::f32::consts::PI).rem_euclid(std::f32::consts::TAU)
+                        - std::f32::consts::PI
+                };
+                e.head = (wrap(s.look[0] - s.body[0]), s.look[1]);
             }
             // Standing still: the speed dies down.
             if e.clock - e.last_move > 0.25 {
@@ -569,6 +577,7 @@ impl Entities {
                 e.at = o.at;
                 e.yaw = o.yaw;
                 e.speed = o.speed;
+                e.head = (0.0, o.pitch);
                 e.states = o.states.clone();
                 e.placed = true;
                 e.hands = [None, None];
@@ -707,7 +716,8 @@ impl Entities {
             let secs = (e.clock - start) * speed;
             if secs < a.duration / rig::FPS {
                 let t = a.frame(secs, false);
-                let pose = rig::pose(&rig, &[(&a, t, 1.0)]);
+                let mut pose = rig::pose(&rig, &[(&a, t, 1.0)]);
+                turn_head(&rig, &mut pose, e.head);
                 return self.draw_posed(blocks, e, look, held, &rig, &pose, out);
             }
         }
@@ -724,6 +734,8 @@ impl Entities {
             }
             _ => rig::pose(&rig, &[]),
         };
+        let mut pose = pose;
+        turn_head(&rig, &mut pose, e.head);
         self.draw_posed(blocks, e, look, held, &rig, &pose, out)
     }
 
@@ -897,6 +909,8 @@ impl Entities {
 pub struct OwnPose {
     pub at: Vec3,
     pub yaw: f32,
+    /// Where it looks up or down (radians).
+    pub pitch: f32,
     /// Horizontal speed, blocks a second.
     pub speed: f32,
     pub states: proto::MovementStates,
@@ -1046,6 +1060,34 @@ fn texture(
     match gradient {
         Some((set, id)) => blocks.tinted_texture(path, set, id),
         None => blocks.entity_texture(path),
+    }
+}
+
+/// Turns the head (and what hangs from it) to where the entity looks:
+/// `look` is the yaw from the body and the pitch, kept within what a neck
+/// does.
+fn turn_head(rig: &Rig, pose: &mut rig::Pose, look: (f32, f32)) {
+    let (yaw, pitch) = (look.0.clamp(-1.2, 1.2), look.1.clamp(-0.9, 0.9));
+    if yaw.abs() < 1e-3 && pitch.abs() < 1e-3 {
+        return;
+    }
+    let Some(&h) = rig.by_name.get("Head") else {
+        return;
+    };
+    let at = pose.world[h];
+    // Models face +Z: a pitch up turns the face up (about -X).
+    let turned = at * Mat4::from_rotation_y(yaw) * Mat4::from_rotation_x(-pitch);
+    let change = turned * at.inverse();
+    // The head and every node under it (nodes come after their parents).
+    let mut under = vec![false; rig.nodes.len()];
+    under[h] = true;
+    for (i, n) in rig.nodes.iter().enumerate() {
+        if i != h && n.parent.is_some_and(|p| under[p]) {
+            under[i] = true;
+        }
+        if under[i] {
+            pose.world[i] = change * pose.world[i];
+        }
     }
 }
 
