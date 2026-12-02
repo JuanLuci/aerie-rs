@@ -270,9 +270,39 @@ pub fn instantiate(el: &Elem, ctx: &Rc<Ctx>, given: HashMap<String, Val>) -> Nod
 
 /// Puts `el`'s properties on `node` and adds its children, filling in a
 /// child of the template where `el` names one by id (`#Title { … }`).
+/// A picture path written in the document at `doc` (a file path), made
+/// relative to the interface root: the official documents name their
+/// pictures from their own folder (`Pages/RespawnPage.ui` names
+/// `RespawnPageSkull.png`, which is `Pages/RespawnPageSkull.png`).
+fn from_doc(doc: &str, path: &str) -> String {
+    match doc.rsplit_once('/') {
+        Some((dir, _)) if !path.starts_with('/') && !dir.is_empty() => format!("{dir}/{path}"),
+        _ => path.to_owned(),
+    }
+}
+
+/// The picture paths of a property's value (`Background` and the texture
+/// properties, or a tuple's `TexturePath`) resolved from the document.
+fn pictures_from(doc: &str, key: &str, v: Val) -> Val {
+    const PICTURES: [&str; 3] = ["Background", "TexturePath", "MaskTexturePath"];
+    match v {
+        Val::Str(p) if PICTURES.contains(&key) => Val::Str(from_doc(doc, &p)),
+        Val::Tuple(fields) if PICTURES.contains(&key) => Val::Tuple(
+            fields
+                .into_iter()
+                .map(|(f, fv)| {
+                    let fv = pictures_from(doc, &f, fv);
+                    (f, fv)
+                })
+                .collect(),
+        ),
+        v => v,
+    }
+}
+
 fn apply(node: &mut Node, el: &Elem, ctx: &Rc<Ctx>) {
     for (k, e) in &el.props {
-        let v = eval(e, ctx);
+        let v = pictures_from(&ctx.doc.path, k, eval(e, ctx));
         // A tuple property merges into the template's (an instance's
         // `Anchor: (…)` keeps what it does not say).
         node.set(k, v);
@@ -293,6 +323,31 @@ fn apply(node: &mut Node, el: &Elem, ctx: &Rc<Ctx>) {
 mod tests {
     use super::super::parse::parse;
     use super::*;
+
+    #[test]
+    fn pictures_are_named_from_their_documents_folder() {
+        assert_eq!(
+            from_doc("Pages/RespawnPage.ui", "Skull.png"),
+            "Pages/Skull.png"
+        );
+        assert_eq!(from_doc("Common.ui", "Skull.png"), "Skull.png");
+        assert_eq!(
+            from_doc("Pages/A.ui", "/Common/UI/X.png"),
+            "/Common/UI/X.png"
+        );
+        let bg = Val::Tuple(vec![
+            ("TexturePath".into(), Val::Str("Bg.png".into())),
+            ("Border".into(), Val::Num(4.0)),
+        ]);
+        let Val::Tuple(f) = pictures_from("Pages/A.ui", "Background", bg) else {
+            panic!()
+        };
+        assert!(matches!(&f[0].1, Val::Str(p) if p == "Pages/Bg.png"));
+        assert!(matches!(
+            pictures_from("Pages/A.ui", "Text", Val::Str("x.png".into())),
+            Val::Str(p) if p == "x.png"
+        ));
+    }
 
     fn ctx(src: &str, imports: &[(&str, &str)]) -> Rc<DocCtx> {
         let imp = imports

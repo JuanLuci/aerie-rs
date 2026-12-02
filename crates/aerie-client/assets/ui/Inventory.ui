@@ -55,7 +55,17 @@ Group #Inventory {
       #Title { $C.@Title #Name { @Text = "Player"; } }
       #Content {
         LayoutMode: Top;
-        Group #Preview { FlexWeight: 1; }
+        Group {
+          LayoutMode: Left;
+          FlexWeight: 1;
+          Group #Armor { LayoutMode: Top; Anchor: (Width: 73, Top: 4); }
+          Group #Preview { FlexWeight: 1; }
+        }
+        Group {
+          LayoutMode: Center;
+          Anchor: (Height: 73, Top: 8, Bottom: 12);
+          Group #Utility { LayoutMode: Left; }
+        }
         Group { Anchor: (Height: 1, Bottom: 12); Background: #3c4d63; }
         Label { Text: "Stats"; Anchor: (Bottom: 8); Style: (FontSize: 13, RenderBold: true, RenderUppercase: true, TextColor: #b4c8c9); }
         Group {

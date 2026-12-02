@@ -196,13 +196,32 @@ fn text_look(n: &Node, hovered: bool) -> TextLook {
     }
 }
 
-fn text_of(lib: &Library, n: &Node, look: &TextLook) -> String {
+/// A label's text as shown: markup tags (`<color is="#be1717">`, `<b>`)
+/// taken out, each character with the colour a tag gives it.
+fn runs_of(lib: &Library, n: &Node, look: &TextLook) -> (String, Vec<Option<u32>>) {
     let t = match n.get("Text") {
         Some(Val::Str(s)) => s.clone(),
         Some(Val::Text(k)) => lib.text(k, &[]),
         _ => String::new(),
     };
-    if look.upper { t.to_uppercase() } else { t }
+    let t = if look.upper { t.to_uppercase() } else { t };
+    if !t.contains('<') {
+        let n = t.chars().count();
+        return (t, vec![None; n]);
+    }
+    let translate = |k: &str| lib.has_text(k).then(|| lib.text(k, &[]));
+    let runs = aerie_game::markup::parse(&t, &translate, &|_| None);
+    let mut plain = String::new();
+    let mut colors = Vec::new();
+    for r in runs {
+        colors.extend(std::iter::repeat_n(r.style.color, r.text.chars().count()));
+        plain.push_str(&r.text);
+    }
+    (plain, colors)
+}
+
+fn text_of(lib: &Library, n: &Node, look: &TextLook) -> String {
+    runs_of(lib, n, look).0
 }
 
 fn face(look: &TextLook) -> Face {
@@ -660,7 +679,9 @@ impl<H> Pass<'_, H> {
                 let (cs, cl) = match size {
                     Some(sz) => match (lo, hi) {
                         (Some(l), _) => (cross_start + l, sz),
-                        (None, Some(h)) if !centred_cross => (cross_start + cross_len - h - sz, sz),
+                        // Only a bottom offset: against the bottom, centred row or not
+                        // (the respawn page's button sits 40 above its panel's foot).
+                        (None, Some(h)) => (cross_start + cross_len - h - sz, sz),
                         _ if centred_cross => (cross_start + (cross_len - sz) / 2.0, sz),
                         _ => (cross_start, sz),
                     },
@@ -727,6 +748,10 @@ impl<H> Pass<'_, H> {
         };
         let us = self.ui.scale();
         let size_dp = look.size * self.s / us;
+        // Where each line starts in the whole text, for its colours.
+        let (plain, colors) = runs_of(self.lib, n, &look);
+        let chars: Vec<char> = plain.chars().collect();
+        let mut at = 0usize;
         for (i, l) in ls.iter().enumerate() {
             let w = font::width(face(&look), look.size, l);
             let x = match look.h {
@@ -735,10 +760,33 @@ impl<H> Pass<'_, H> {
                 _ => inner.x + inner.w - w,
             };
             let y = y0 + i as f32 * lh;
-            let st = Style::new(face(&look), size_dp, look.color);
             // The toolkit's line box is 1.35 of the size; ours 1.3, centred.
             let dy = (lh - look.size * 1.35) / 2.0;
-            self.ui.text(x * self.s / us, (y + dy) * self.s / us, st, l);
+            let lc: Vec<char> = l.chars().collect();
+            let start = (at..chars.len())
+                .find(|&k| chars[k..].starts_with(&lc))
+                .unwrap_or(at);
+            at = start + lc.len();
+            // The line in pieces of one colour each.
+            let mut px = x;
+            let mut k = 0;
+            while k < lc.len() {
+                let c = colors.get(start + k).copied().flatten();
+                let mut e = k + 1;
+                while e < lc.len() && colors.get(start + e).copied().flatten() == c {
+                    e += 1;
+                }
+                let piece: String = lc[k..e].iter().collect();
+                let color = c.map_or(look.color, |v| {
+                    let ch = |sh: u32| ((v >> sh) & 255) as f32 / 255.0;
+                    [ch(16), ch(8), ch(0), look.color[3]]
+                });
+                let st = Style::new(face(&look), size_dp, color);
+                self.ui
+                    .text(px * self.s / us, (y + dy) * self.s / us, st, &piece);
+                px += font::width(face(&look), look.size, &piece);
+                k = e;
+            }
         }
     }
 

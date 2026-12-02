@@ -253,7 +253,7 @@ pub struct Play {
     /// The game's interface documents, pictures and texts (from the assets).
     pub ui: crate::uidoc::Library,
     /// The inventory screen, built for the slot counts it was made for.
-    pub inventory_screen: Option<(crate::uidoc::page::Page, (i32, i32, i32))>,
+    pub inventory_screen: Option<(crate::uidoc::page::Page, (i32, i32, i32, i32, i32))>,
     /// A page the server opened (spec 33), and its controls' paths by hit.
     pub page: Option<crate::uidoc::page::Page>,
     pub page_paths: Vec<Vec<usize>>,

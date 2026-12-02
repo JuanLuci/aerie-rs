@@ -194,17 +194,23 @@ fn inventory_doc(ui: &mut Ui<Hit>, p: &mut Play, size: (f32, f32), touch: bool) 
         .container
         .as_ref()
         .map(|(id, _)| (*id, p.items.sections.get(id).map_or(0, |s| s.capacity)));
+    let cap = |s: i32, or: i32| p.items.sections.get(&s).map_or(or, |s| s.capacity);
     let counts = (
-        p.items.sections.get(&STORAGE).map_or(36, |s| s.capacity),
+        cap(STORAGE, 36),
         p.items.hotbar_size(),
         match chest {
             Some((id, cap)) => -1 - id * 1000 - cap,
             None => p.crafting.pocket().len() as i32,
         },
+        cap(crate::play::items::ARMOR, 4).clamp(0, 8),
+        cap(crate::play::items::UTILITY, 3).clamp(0, 8),
     );
     if p.inventory_screen.as_ref().map(|s| s.1) != Some(counts) {
         let recipes = if chest.is_some() { 0 } else { counts.2 };
-        p.inventory_screen = inventory::page(&p.ui, counts.0, counts.1, recipes).map(|mut pg| {
+        p.inventory_screen = inventory::page(
+            &p.ui, counts.0, counts.1, recipes, counts.3, counts.4,
+        )
+        .map(|mut pg| {
             if let Some((id, cap)) = chest {
                 inventory::container(&mut pg, id, cap);
             }
