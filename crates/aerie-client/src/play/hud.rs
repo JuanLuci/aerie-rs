@@ -71,7 +71,7 @@ pub fn draw(p: &mut Play, size: (f32, f32), c: &Controls) -> Vec<UiVertex> {
     ui.set_insets(crate::platform::safe_insets());
     screen_effects(&mut ui, p, size);
     nameplates(&mut ui, p, size, c);
-    perf(&mut ui, p);
+    perf(&mut ui, p, c.touch_seen);
     if !p.wants_pointer() {
         crosshair(&mut ui);
         if let Some(h) = p.hint.clone() {
@@ -393,9 +393,15 @@ fn page(ui: &mut Ui<Hit>, p: &mut Play, size: (f32, f32), touch: bool) {
 
 /// The frame rate in the top left corner; under it, when asked, the last
 /// frames' times as bars, and the debug screen's lines.
-fn perf(ui: &mut Ui<Hit>, p: &Play) {
+fn perf(ui: &mut Ui<Hit>, p: &Play, touch: bool) {
     let safe = ui.safe();
-    let (x, y) = (safe.x + 6.0, safe.y + 6.0);
+    // On a touch screen the chat and pause buttons hold the corner: right
+    // of them, level with them.
+    let (x, y) = if touch {
+        (safe.x + 104.0, safe.y + 18.0)
+    } else {
+        (safe.x + 6.0, safe.y + 6.0)
+    };
     let f = &p.perf;
     let st = Style::new(Face::SemiBold, 10.0, white(0.95));
     let text = format!("{:.0} FPS", f.fps);
