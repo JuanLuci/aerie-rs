@@ -9,7 +9,9 @@
 //! - `F key <json>`: the block's farming settings, resolved;
 //! - `E key component…`: the block's block-entity components (`TilledSoil`,
 //!   `FarmingBlock`);
-//! - `M name <json>`: a growth modifier (`Farming/Modifiers`).
+//! - `M name <json>`: a growth modifier (`Farming/Modifiers`);
+//! - `MT tag block…`: for a tag a prefab farming stage may replace
+//!   (`ReplaceMaskTags`), the blocks carrying it.
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -35,6 +37,8 @@ pub fn table(ctx: &Ctx) -> Result<String> {
     // Tags spread procedures name, then the blocks that carry each.
     let mut wanted: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
     let mut procedures = Vec::new();
+    // Tags prefab farming stages may replace.
+    let mut masks: BTreeSet<String> = BTreeSet::new();
     for k in &keys {
         if k.contains(char::is_whitespace) {
             continue;
@@ -48,6 +52,25 @@ pub fn table(ctx: &Ctx) -> Result<String> {
         }
         if let Some(f) = a.obj("Farming").filter(|f| f.is_object()) {
             out += &format!("F {k} {}\n", line(f));
+            for st in f
+                .obj("Stages")
+                .and_then(Value::as_object)
+                .into_iter()
+                .flat_map(|m| m.values())
+                .filter_map(Value::as_array)
+                .flatten()
+            {
+                for t in st
+                    .get("ReplaceMaskTags")
+                    .and_then(Value::as_array)
+                    .into_iter()
+                    .flatten()
+                    .filter_map(Value::as_str)
+                {
+                    masks.insert(t.to_owned());
+                    wanted.entry(t.to_owned()).or_default();
+                }
+            }
         }
         let comps: Vec<&String> = a
             .obj("BlockEntity")
@@ -81,6 +104,14 @@ pub fn table(ctx: &Ctx) -> Result<String> {
         if let Some(set) = p.str_at("AllowedTag").and_then(|t| wanted.get(&t)) {
             let list: Vec<&str> = set.iter().map(String::as_str).collect();
             out += &format!("RT {k} {}\n", list.join(" "));
+        }
+    }
+    for t in &masks {
+        if let Some(set) = wanted.get(t)
+            && !t.contains(char::is_whitespace)
+        {
+            let list: Vec<&str> = set.iter().map(String::as_str).collect();
+            out += &format!("MT {t} {}\n", list.join(" "));
         }
     }
     if let Ok(mods) = ctx.store(MODIFIERS) {

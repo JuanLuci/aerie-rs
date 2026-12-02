@@ -112,8 +112,9 @@ A block whose block entity declares `FarmingBlock` grows by its
 A stage has a `Duration` (game seconds, a range; the last stage has
 none) and shows either a state of the crop's block (`BlockState`, `State`)
 or another block (`BlockType`, `Block`); entering it plays its
-`SoundEventId`. (`Prefab` and `Spread` stages, saplings and vines, are not
-run by Aerie.)
+`SoundEventId`. A third kind, `Prefab`, grows a prefab around the crop
+(saplings into trees; see below). (`Spread` stages, vines, are not run by
+Aerie.)
 
 A crop keeps its stage set, its progress (stage index plus the part of
 the stage done), the game time of its last check, and a generation
@@ -135,6 +136,44 @@ stage ends at that pace even if the full ×2 applied from the start.
 
 With the game's assets a wheat crop takes 10 500, then three times 25 300
 game seconds (86 400, one game day): 48 real minutes unhelped.
+
+### Prefab stages (saplings)
+
+A `Prefab` stage names weighted `Prefabs` (each a `Path` under the prefab
+folder and a `Weight`), `ReplaceMaskTags` (block tags it may build over,
+besides empty blocks) and optionally `TolerateObstructionsBelowY` /
+`TolerateObstructionsAboveY` (prefab rows at or below / at or above that
+y are never checked for obstructions). With the game's assets a sapling
+is a `BlockType` stage followed by four or five prefab stages (the tree
+growing, `Soil` replaceable, rows below 0 tolerated), each 40 000 to
+60 000 game seconds but the last.
+
+- The prefab is picked with the official hash random of the crop's x, y,
+  z and its generation (the generation after entering the stage), as a
+  weighted pick (`min(r, 0.99999) × total`, each weight taken away until
+  at most 1e-5 is left). It is turned by a quarter turn drawn from the
+  cell (`randomInt(x, y, z, 4)`), the same for every stage of the crop.
+- The first prefab stage (the stage before it is not a prefab): it plays
+  the stage sound, and if no prefab block that is not empty would land on
+  a block it may not replace (outside the tolerated rows), every prefab
+  block that is not a filler is set where the world's block may be
+  replaced. The crop's own block is usually replaced by the trunk; from
+  then on the crop keeps following the farming settings of the block it
+  was (the sapling).
+- A later prefab stage plays no sound. It goes ahead only if the earlier
+  stage's prefab (picked with the previous generation) is still whole:
+  each of its blocks that is not empty, not a filler and not in a
+  tolerated row still in the world with its rotation. Then the new prefab
+  must not be obstructed, a world block equal to the old prefab's block
+  at the same place never counting as an obstruction. Every cell of
+  either prefab is then updated: a new block goes in (not over a block
+  it may not replace, unless the old prefab had that same block there);
+  where the new prefab has nothing and the old one's block is still
+  there, it is removed.
+- Entering a prefab stage drops the time left over from the check: the
+  next stage counts from there.
+- Obstructed or broken, the stage changes nothing, but the crop still
+  goes on to the next stage.
 
 ### Growth modifiers
 
@@ -202,8 +241,11 @@ processing benches. Fertilizer and watering cans are the chain steps
 - Rain: the column is taken as open above the crop when nothing opaque
   is over it (the same stand-in as the sky light), not by the official
   heightmap.
-- `Prefab` and `Spread` farming stages (saplings growing into trees,
-  spreading plants); multi-cell crops are not checked for room.
+- `Spread` farming stages (spreading plants); multi-cell crops are not
+  checked for room; prefabs with blocks placed by chance cannot be
+  grown (none of the trees has such blocks); the prefab blocks' block
+  entities are not placed; a prefab stage's particles when blocks break
+  or appear are not shown.
 - Coops, capture crates, `ChangeFarmingStage`.
 - Areas that stop random ticks (trigger volumes).
 - Water placed next to the soil after the crop: on the official server

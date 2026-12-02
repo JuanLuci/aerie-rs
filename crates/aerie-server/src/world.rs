@@ -415,6 +415,10 @@ pub struct Hub {
     fluid_book: std::sync::Arc<crate::fluids::Book>,
     /// Random block ticks and farming (spec 50).
     living: std::sync::Arc<crate::living::Book>,
+    /// The game files, for the prefabs farming stages grow (spec 50).
+    prefab_assets: Option<std::path::PathBuf>,
+    /// Their prefabs, opened at the first prefab stage.
+    farm_prefabs: std::sync::OnceLock<Option<std::sync::Arc<crate::worldgen::prefabs::Store>>>,
     /// Eye height of the player model (picked-up items fly to a fifth of it).
     eye_height: f64,
     /// The level at which each fluid fills its cell (spec 39).

@@ -98,12 +98,40 @@ pub(super) fn load(hub: &Hub, g: &mut Inner, col: Col, data: &[u8]) {
 }
 
 /// The game time now, in seconds.
+/// The quarter turn a prefab stage at `at` grows with: the official draw
+/// from the cell's hash (`randomInt(x, y, z, 4)`).
+fn farm_turn(at: Pos) -> u8 {
+    let h = crate::living::mix(crate::weather::mix3(at.0.into(), at.1.into(), at.2.into()));
+    ((h & i64::MAX) % 4) as u8
+}
+
 fn game_now(hub: &Hub) -> f64 {
     let (s, n) = hub.time.lock().unwrap().instant();
     s as f64 + n as f64 / 1e9
 }
 
 impl Hub {
+    /// The game files prefab farming stages read their prefabs from.
+    pub fn with_prefab_assets(mut self, assets: Option<std::path::PathBuf>) -> Self {
+        self.prefab_assets = assets;
+        self
+    }
+
+    fn farm_prefabs(&self) -> Option<&std::sync::Arc<crate::worldgen::prefabs::Store>> {
+        self.farm_prefabs
+            .get_or_init(|| {
+                let path = self.prefab_assets.as_ref()?;
+                match crate::worldgen::prefabs::Store::open(path) {
+                    Ok(s) => Some(std::sync::Arc::new(s)),
+                    Err(e) => {
+                        tracing::warn!("prefabs for farming not opened: {e:#}");
+                        None
+                    }
+                }
+            })
+            .as_ref()
+    }
+
     pub fn with_living(mut self, table: &str) -> Self {
         let fluids = self.fluid_book.clone();
         let book = crate::living::Book::new(
@@ -503,6 +531,7 @@ impl Hub {
         };
         let set = f.start.clone().unwrap_or_else(|| "Default".into());
         let mut crop = Crop {
+            farm_block: None,
             set: set.clone(),
             progress: 0.0,
             last: now.floor() as i64,
@@ -517,7 +546,7 @@ impl Hub {
                 let shows = match &st.show {
                     Show::State(s) => self.state_block(base, s) == Some(id),
                     Show::Block(b) => *b == id,
-                    Show::Other => false,
+                    Show::Prefab(_) | Show::Other => false,
                 };
                 if shows {
                     crop.progress = i as f32;
@@ -530,26 +559,41 @@ impl Hub {
         }
         g.living.crops.insert(at, crop);
         if let Some(st) = apply_first {
-            self.apply_stage(g, ground, at, &st, out);
+            self.apply_stage(g, ground, at, &st, None, out);
         }
         self.tick_crop(g, ground, at, now, sun, true, out);
     }
 
     /// Shows a stage: the crop's block becomes the stage's state or block,
     /// and the stage's sound plays.
-    fn apply_stage(&self, g: &mut Inner, ground: &Ground, at: Pos, st: &Stage, out: &mut Outgoing) {
-        if let Some(sound) = &st.sound {
-            let i = self.rules.sound_index(sound);
-            if i > 0 {
-                let c = [at.0 as f64 + 0.5, at.1 as f64 + 0.5, at.2 as f64 + 0.5];
-                self.sound_near(g, i, c, out);
+    fn apply_stage(
+        &self,
+        g: &mut Inner,
+        ground: &Ground,
+        at: Pos,
+        st: &Stage,
+        prev: Option<&Stage>,
+        out: &mut Outgoing,
+    ) {
+        let prev_prefab = prev.and_then(|p| match &p.show {
+            Show::Prefab(pp) => Some(pp.as_ref()),
+            _ => None,
+        });
+        if let Show::Prefab(p) = &st.show {
+            // Prefab after prefab: no sound (the official stage only plays
+            // it when it is the first one).
+            if prev_prefab.is_none() {
+                self.stage_sound(g, at, st, out);
             }
+            self.grow_prefab(g, ground, at, p, prev_prefab, out);
+            return;
         }
+        self.stage_sound(g, at, st, out);
         let (id, rot) = self.cell_at(g, ground, at);
         let to = match &st.show {
             Show::State(s) => self.state_block(self.base_id(id), s),
             Show::Block(b) => Some(*b),
-            Show::Other => None,
+            Show::Prefab(_) | Show::Other => None,
         };
         if let Some(to) = to
             && to != id
@@ -560,6 +604,187 @@ impl Hub {
             };
             self.change(g, ground, at, to, rot, how, out);
         }
+    }
+
+    fn stage_sound(&self, g: &mut Inner, at: Pos, st: &Stage, out: &mut Outgoing) {
+        if let Some(sound) = &st.sound {
+            let i = self.rules.sound_index(sound);
+            if i > 0 {
+                let c = [at.0 as f64 + 0.5, at.1 as f64 + 0.5, at.2 as f64 + 0.5];
+                self.sound_near(g, i, c, out);
+            }
+        }
+    }
+
+    /// The prefab a stage grows at `at` for the crop's `generation`, its
+    /// cells turned and mapped to block ids: (dx, dy, dz) from the crop,
+    /// block, rotation, filler.
+    fn stage_prefab(
+        &self,
+        p: &crate::living::PrefabStage,
+        at: Pos,
+        generation: i32,
+    ) -> Option<Vec<((i32, i32, i32), i32, i32, u16)>> {
+        let store = self.farm_prefabs()?;
+        let r = crate::living::random4(at.0.into(), at.1.into(), at.2.into(), generation.into());
+        let sum: f64 = p.prefabs.iter().map(|(_, w)| w).sum();
+        let mut left = r.min(0.99999) * sum;
+        let (path, _) = p.prefabs.iter().find(|(_, w)| {
+            left -= w;
+            left <= 9.99999999995449e-6
+        })?;
+        let prefab = match store.get(path) {
+            Ok(pf) => pf,
+            Err(e) => {
+                tracing::warn!("farming prefab {path}: {e:#}");
+                return None;
+            }
+        };
+        let turn = crate::worldgen::prefabs::Turn(farm_turn(at));
+        Some(
+            prefab
+                .cells
+                .iter()
+                .filter(|(_, _, _, c)| c.block != 0)
+                .filter_map(|&(x, y, z, c)| {
+                    let name = crate::worldgen::blocks::block_name(c.block);
+                    let id = *self.blocks.get(&name.to_lowercase())?;
+                    Some((
+                        (turn.x(x, z), y, turn.z(x, z)),
+                        id,
+                        i32::from(turn.block(c.rotation)),
+                        turn.filler(c.filler),
+                    ))
+                })
+                .collect(),
+        )
+    }
+
+    /// Whether a prefab stage may put a block where `world` is: an empty
+    /// one, or one carrying a tag it may replace.
+    fn farm_replaces(&self, p: &crate::living::PrefabStage, world: i32) -> bool {
+        world == 0
+            || self.rules.block(world).is_some_and(|b| b.empty)
+            || p.replace_tags.iter().any(|t| {
+                self.living
+                    .mask_tags
+                    .get(t)
+                    .is_some_and(|set| set.contains(&world))
+            })
+    }
+
+    /// A `Prefab` farming stage (spec 50): the crop grows into the stage's
+    /// prefab, turned by the crop's cell. The first one is placed when
+    /// nothing in the way stops it; a later one only when the earlier
+    /// prefab is still whole, and then it replaces it, cell by cell.
+    fn grow_prefab(
+        &self,
+        g: &mut Inner,
+        ground: &Ground,
+        at: Pos,
+        p: &crate::living::PrefabStage,
+        prev: Option<&crate::living::PrefabStage>,
+        out: &mut Outgoing,
+    ) {
+        let Some(mut crop) = g.living.crops.get(&at).cloned() else {
+            return;
+        };
+        let Some(new) = self.stage_prefab(p, at, crop.generation) else {
+            return;
+        };
+        let tolerated = |dy: i32| dy <= p.below || dy >= p.above;
+        let world_at = |g: &Inner, d: (i32, i32, i32)| {
+            self.cell_at(g, ground, (at.0 + d.0, at.1 + d.1, at.2 + d.2))
+        };
+        let empty = |b: i32| b == 0 || self.rules.block(b).is_some_and(|x| x.empty);
+        let obstructs = |b: i32, world: i32| !empty(b) && !self.farm_replaces(p, world);
+        // The block the crop follows from now on: the one it was.
+        if crop.farm_block.is_none() {
+            crop.farm_block = Some(self.cell_at(g, ground, at).0);
+        }
+        let how = How {
+            quiet: true,
+            ..Default::default()
+        };
+        let mut sets: Vec<(Pos, i32, i32)> = Vec::new();
+        match prev {
+            None => {
+                let clear = new
+                    .iter()
+                    .all(|&(d, b, _, _)| tolerated(d.1) || !obstructs(b, world_at(g, d).0));
+                if !clear {
+                    tracing::debug!("farming: the prefab at {at:?} is in the way of something");
+                    return;
+                }
+                for &(d, b, rot, filler) in &new {
+                    if filler != 0 || !self.farm_replaces(p, world_at(g, d).0) {
+                        continue;
+                    }
+                    sets.push(((at.0 + d.0, at.1 + d.1, at.2 + d.2), b, rot));
+                }
+            }
+            Some(pp) => {
+                let Some(old) = self.stage_prefab(pp, at, crop.generation - 1) else {
+                    return;
+                };
+                let old_tolerated = |dy: i32| dy <= pp.below || dy >= pp.above;
+                let whole = old.iter().all(|&(d, b, rot, filler)| {
+                    filler != 0 || empty(b) || old_tolerated(d.1) || world_at(g, d) == (b, rot)
+                });
+                if !whole {
+                    tracing::debug!("farming: the prefab at {at:?} is no longer whole");
+                    return;
+                }
+                let old_at: HashMap<(i32, i32, i32), i32> =
+                    old.iter().map(|&(d, b, _, _)| (d, b)).collect();
+                let new_at: HashMap<(i32, i32, i32), (i32, i32, u16)> =
+                    new.iter().map(|&(d, b, r, f)| (d, (b, r, f))).collect();
+                let clear = new.iter().all(|&(d, b, _, _)| {
+                    let world = world_at(g, d).0;
+                    tolerated(d.1) || old_at.get(&d) == Some(&world) || !obstructs(b, world)
+                });
+                if !clear {
+                    return;
+                }
+                let mut cells: Vec<(i32, i32, i32)> =
+                    old_at.keys().chain(new_at.keys()).copied().collect();
+                cells.sort();
+                cells.dedup();
+                for d in cells {
+                    let world = world_at(g, d).0;
+                    let was = old_at.get(&d).copied().unwrap_or(0);
+                    let pos = (at.0 + d.0, at.1 + d.1, at.2 + d.2);
+                    match new_at.get(&d) {
+                        Some(&(b, rot, filler)) => {
+                            if filler != 0 {
+                                continue;
+                            }
+                            if was == 0 && !self.farm_replaces(p, world) {
+                                continue;
+                            }
+                            if was != 0 && was != world && !self.farm_replaces(p, world) {
+                                continue;
+                            }
+                            sets.push((pos, b, rot));
+                        }
+                        None => {
+                            if was != 0 && world == was {
+                                sets.push((pos, 0, 0));
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        tracing::debug!(
+            "farming: the crop at {at:?} grows a prefab ({} cells)",
+            sets.len()
+        );
+        for (pos, b, rot) in sets {
+            self.change(g, ground, pos, b, rot, how, out);
+        }
+        // The crop's own cell may have changed block: it grows on.
+        g.living.crops.insert(at, crop);
     }
 
     /// How much faster a crop grows now: the product of its modifiers.
@@ -664,12 +889,15 @@ impl Hub {
         first: bool,
         out: &mut Outgoing,
     ) {
-        let (id, _) = self.cell_at(g, ground, at);
-        let Some(f) = self.farming(id).cloned() else {
-            g.living.crops.remove(&at);
+        let Some(mut crop) = g.living.crops.get(&at).cloned() else {
             return;
         };
-        let Some(mut crop) = g.living.crops.get(&at).cloned() else {
+        // A sapling grown into a tree follows the sapling's settings.
+        let id = crop
+            .farm_block
+            .unwrap_or_else(|| self.cell_at(g, ground, at).0);
+        let Some(f) = self.farming(id).cloned() else {
+            g.living.crops.remove(&at);
             return;
         };
         let stages = match f.sets.get(&crop.set) {
@@ -726,11 +954,16 @@ impl Hub {
             crop.generation += 1;
             if (stage as usize) < stages.len() {
                 let st = stages[stage as usize].clone();
+                let prev = stages[stage as usize - 1].clone();
                 g.living.crops.insert(at, crop.clone());
-                self.apply_stage(g, ground, at, &st, out);
+                self.apply_stage(g, ground, at, &st, Some(&prev), out);
                 match g.living.crops.get(&at) {
                     Some(c) => crop = c.clone(),
                     None => return,
+                }
+                // A prefab stage starts afresh: time left over is dropped.
+                if matches!(st.show, Show::Prefab(_)) {
+                    elapsed = 0;
                 }
             } else {
                 done = true;
@@ -756,6 +989,7 @@ impl Hub {
         g.living.crops.insert(
             at,
             Crop {
+                farm_block: g.living.crops.get(&at).and_then(|c| c.farm_block),
                 set,
                 progress: 0.0,
                 last: now.floor() as i64,
@@ -910,6 +1144,18 @@ mod tests {
     }
 
     #[test]
+    fn prefab_stages_turn_and_pick_as_the_official_hashes_do() {
+        // Worked out with the official hash in the JVM.
+        assert_eq!(
+            [(304, 121, 300), (-7, 64, 12), (1000, 70, -2000)].map(farm_turn),
+            [0, 2, 1]
+        );
+        let r = |n: i64| crate::living::random4(304, 121, 300, n);
+        assert!((r(1) - 0.7699850180116448).abs() < 1e-12);
+        assert!((r(2) - 0.3485628546561494).abs() < 1e-12);
+    }
+
+    #[test]
     fn rain_waters_an_open_crop() {
         let blocks: HashMap<String, i32> = [("soil_dirt_tilled", 4), ("crop", 5)]
             .into_iter()
@@ -954,6 +1200,7 @@ mod tests {
         let hub = soil_and_crop_hub();
         let mut g = hub.inner.lock().unwrap();
         let crop = Crop {
+            farm_block: None,
             set: "Harvested".into(),
             progress: 2.25,
             last: 500,
