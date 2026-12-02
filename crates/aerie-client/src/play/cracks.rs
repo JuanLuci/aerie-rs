@@ -10,6 +10,11 @@ use aerie_protocol::proto;
 /// The most damaged blocks drawn at once.
 pub const MAX_SHOWN: usize = 32;
 
+/// How long a block wobbles after a hit, seconds (spec client-02).
+pub const HIT_TIME: f32 = 0.25;
+/// How much bigger a hit block grows at the middle of its wobble.
+const WOBBLE: f32 = 0.06;
+
 #[derive(Default)]
 pub struct Cracks {
     /// Decal id to its stage textures, first stage first.
@@ -21,6 +26,8 @@ pub struct Cracks {
     fluidish: std::collections::HashSet<u16>,
     /// Damaged blocks: the health left (0..1).
     pub health: HashMap<[i32; 3], f32>,
+    /// Blocks hit lately: the time their wobble has left.
+    pub hit: HashMap<[i32; 3], f32>,
 }
 
 impl Cracks {
@@ -65,6 +72,27 @@ impl Cracks {
         }
     }
 
+    /// A blow landed on `at` (the server's damage, or the player's own hit
+    /// at once): it wobbles for [`HIT_TIME`].
+    pub fn hit(&mut self, at: [i32; 3]) {
+        self.hit.insert(at, HIT_TIME);
+    }
+
+    /// Time passes for the wobbles.
+    pub fn tick(&mut self, dt: f32) {
+        self.hit.retain(|_, t| {
+            *t -= dt;
+            *t > 0.0
+        });
+    }
+
+    /// How a hit block at `at` is drawn now, about its cell's centre: none
+    /// when it is not wobbling.
+    pub fn wobble(&self, at: [i32; 3]) -> Option<glam::Mat4> {
+        let left = *self.hit.get(&at)?;
+        Some(wobble_at(at, 1.0 - left / HIT_TIME))
+    }
+
     pub fn damage(&mut self, m: &proto::UpdateBlockDamage) {
         if let Some(p) = &m.block_position {
             self.set([p.x, p.y, p.z], m.damage);
@@ -89,6 +117,18 @@ impl Cracks {
             .or_else(|| self.decals.values().next())?;
         Some(&stages[stage(stages.len(), health)?])
     }
+}
+
+/// The wobble `p` of the way through (0..1): the block swells a little
+/// and settles, about its cell's centre. Grown, never shrunk, so the copy
+/// drawn over the block in the world hides it. The spec leaves the shape
+/// open: this one is ours.
+pub fn wobble_at(at: [i32; 3], p: f32) -> glam::Mat4 {
+    let s = 1.0 + WOBBLE * (std::f32::consts::PI * p.clamp(0.0, 1.0)).sin();
+    let c = glam::Vec3::new(at[0] as f32 + 0.5, at[1] as f32 + 0.5, at[2] as f32 + 0.5);
+    glam::Mat4::from_translation(c)
+        * glam::Mat4::from_scale(glam::Vec3::splat(s))
+        * glam::Mat4::from_translation(-c)
 }
 
 /// Which of `n` stages shows for `health` left (spec client-02): none
@@ -164,6 +204,31 @@ pub fn faces(bx: [f32; 6], spot: [u16; 2]) -> Vec<([f32; 3], [f32; 2])> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_hit_block_swells_and_settles_for_a_quarter_second() {
+        let mut c = Cracks::default();
+        let at = [3, 4, 5];
+        assert!(c.wobble(at).is_none());
+        c.hit(at);
+        // At the start it is the block as it is; halfway, the biggest.
+        let corner = glam::Vec3::new(3.0, 4.0, 5.0);
+        let first = c.wobble(at).unwrap().transform_point3(corner);
+        assert!(first.distance(corner) < 1e-5);
+        c.tick(HIT_TIME / 2.0);
+        let mid = c.wobble(at).unwrap();
+        let centre = glam::Vec3::new(3.5, 4.5, 5.5);
+        assert!(mid.transform_point3(centre).distance(centre) < 1e-5);
+        let grown = mid.transform_point3(corner).distance(centre) / corner.distance(centre);
+        assert!((grown - (1.0 + WOBBLE)).abs() < 1e-4, "{grown}");
+        // Never smaller than the block.
+        for k in 0..=10 {
+            let m = wobble_at(at, k as f32 / 10.0);
+            assert!(m.transform_point3(corner).distance(centre) >= corner.distance(centre) - 1e-5);
+        }
+        c.tick(HIT_TIME);
+        assert!(c.wobble(at).is_none());
+    }
 
     #[test]
     fn stages_follow_the_health_left() {

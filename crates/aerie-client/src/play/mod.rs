@@ -596,6 +596,7 @@ impl Play {
                         self.predict.damage(at, c.damage);
                         if c.delta < 0.0 {
                             self.damage_hits.push(at);
+                            self.cracks.hit(at);
                         }
                     }
                     self.cracks.damages(&m);
@@ -606,6 +607,7 @@ impl Play {
                         self.predict.damage([b.x, b.y, b.z], m.damage);
                         if m.delta < 0.0 {
                             self.damage_hits.push([b.x, b.y, b.z]);
+                            self.cracks.hit([b.x, b.y, b.z]);
                         }
                     }
                     self.cracks.damage(&m);
@@ -902,6 +904,7 @@ impl Play {
     /// camera placed between the last two ticks.
     pub fn update(&mut self, dt: f32, c: &mut Controls, world: &World, size: (f32, f32)) {
         self.clock.tick(dt as f64);
+        self.cracks.tick(dt);
         c.playing = true;
         c.touch.flying = self.body.flying;
         let i = c.take_actions();
@@ -1007,7 +1010,10 @@ impl Play {
                         self.predict.remove(at, (id, 0, rot));
                     }
                 }
-                Blow::Hits => self.fx.push((id, crate::particles::event::HIT, centre)),
+                Blow::Hits => {
+                    self.fx.push((id, crate::particles::event::HIT, centre));
+                    self.cracks.hit(at);
+                }
                 Blow::Nothing => {}
             }
         }

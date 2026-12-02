@@ -794,6 +794,8 @@ impl Session {
             let (spot, new) = self.blocks.extra_tile(&path);
             self.atlas_changed |= new;
             let rot = self.world.rotation(x, y, z);
+            // A wobbling block's crack moves with it.
+            let wobble = self.wobble(cell, id);
             for b in self.play.shapes.boxes(id, rot) {
                 let w = [
                     b[0] + x as f32,
@@ -804,6 +806,9 @@ impl Session {
                     b[5] + z as f32,
                 ];
                 for (pos, uv) in crate::play::cracks::faces(w, spot) {
+                    let pos = wobble.map_or(pos, |m| {
+                        m.transform_point3(glam::Vec3::from(pos)).to_array()
+                    });
                     out.push(crate::mesh::Vertex {
                         pos,
                         uv,
@@ -816,6 +821,44 @@ impl Session {
             self.play.cracks.health.remove(&c);
         }
         out
+    }
+
+    /// How a block just hit is drawn now (spec client-02's wobble), for a
+    /// cube block far enough into its wobble to be seen over itself.
+    fn wobble(&self, cell: [i32; 3], id: u16) -> Option<glam::Mat4> {
+        let info = self.blocks.info.get(&id)?;
+        if info.cube.is_empty() || info.model.is_some() {
+            return None;
+        }
+        let m = self.play.cracks.wobble(cell)?;
+        let corner = glam::Vec3::new(cell[0] as f32, cell[1] as f32, cell[2] as f32);
+        let centre = corner + glam::Vec3::splat(0.5);
+        let grown = m.transform_point3(corner).distance(centre) / corner.distance(centre);
+        (grown > 1.005).then_some(m)
+    }
+
+    /// The copies drawn over the blocks that are wobbling.
+    fn wobbling_blocks(&self, out: &mut Vec<crate::mesh::Vertex>) {
+        for &cell in self.play.cracks.hit.keys() {
+            let [x, y, z] = cell;
+            let Some(id) = self.world.block(x, y, z).filter(|&b| b != 0) else {
+                continue;
+            };
+            if let Some(m) = self.wobble(cell, id) {
+                let centre = glam::Vec3::new(x as f32 + 0.5, y as f32 + 0.5, z as f32 + 0.5);
+                // Turned as the world's mesh turns it.
+                let r = crate::mesh::rotation(self.world.rotation(x, y, z));
+                let col =
+                    |k: usize| glam::Vec3::new(r[0][k] as f32, r[1][k] as f32, r[2][k] as f32);
+                let turn = glam::Mat3::from_cols(col(0), col(1), col(2));
+                crate::entities::cube(
+                    &self.blocks,
+                    id,
+                    m * glam::Mat4::from_translation(centre) * glam::Mat4::from_mat3(turn),
+                    out,
+                );
+            }
+        }
     }
 
     /// Gives the renderer the atlas and the meshes that are ready.
@@ -835,6 +878,8 @@ impl Session {
             .entities
             .quads(&mut self.blocks, self.controls.eye(), &item_look);
         self.atlas_changed |= new;
+        let mut ents = ents;
+        self.wobbling_blocks(&mut ents);
         r.set_entities(&g.device, &g.queue, &ents);
         if self.atlas_changed {
             self.blocks.build_atlas();

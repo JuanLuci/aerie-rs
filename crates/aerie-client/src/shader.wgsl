@@ -78,17 +78,22 @@ fn fs_cutout(i: VOut) -> @location(0) vec4<f32> {
     return shade(i, t);
 }
 
-// Decals over blocks (the cracks of one being broken): blended with the
-// texture's alpha, fogged like the terrain.
+// Decals over blocks. The outline of the block aimed at (a flat line) is
+// its own colour, alpha-blended. A crack (spec client-02) is laid over the
+// surface with the "overlay" mode: for a surface below half, 2 x surface x
+// crack at the crack's alpha. Its pipeline blends src x dst + dst x (1 - a),
+// so the fragment gives 2 x crack x a: dst x (1 - a + 2 x crack x a), the
+// same on the lit colour as on the surface since light multiplies. Fog
+// fades the crack out with the terrain.
 @fragment
 fn fs_decal(i: VOut) -> @location(0) vec4<f32> {
-    // A flat line (the outline of the block aimed at): its own colour.
     if (i.uv.x < 0.0) {
         return vec4<f32>(i.color, i.alpha);
     }
     let t = textureSample(atlas_tex, atlas_samp, i.uv);
-    let c = shade(i, t);
-    return vec4<f32>(c.rgb, t.a);
+    let f = clamp((i.dist - g.atlas.z) / (g.atlas.w - g.atlas.z), 0.0, 1.0);
+    let a = t.a * (1.0 - f * f);
+    return vec4<f32>(min(2.0 * t.rgb * a, vec3<f32>(1.0)), a);
 }
 
 // Fluids: the texture repeats once a block and drifts slowly; blended

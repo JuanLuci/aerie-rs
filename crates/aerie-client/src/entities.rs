@@ -659,7 +659,7 @@ fn emit(
 }
 
 /// A block of type `b` as a unit cube centred on `place`'s origin.
-fn cube(blocks: &Blocks, b: u16, place: Mat4, out: &mut Vec<Vertex>) {
+pub fn cube(blocks: &Blocks, b: u16, place: Mat4, out: &mut Vec<Vertex>) {
     let Some(info) = blocks.info.get(&b) else {
         return;
     };

@@ -337,6 +337,21 @@ struct GpuMesh {
     center: Vec3,
 }
 
+/// The cracks' blend: src x dst + dst x (1 - src alpha), the target's
+/// alpha kept (see `fs_decal`).
+const OVERLAY_BLEND: wgpu::BlendState = wgpu::BlendState {
+    color: wgpu::BlendComponent {
+        src_factor: wgpu::BlendFactor::Dst,
+        dst_factor: wgpu::BlendFactor::OneMinusSrcAlpha,
+        operation: wgpu::BlendOperation::Add,
+    },
+    alpha: wgpu::BlendComponent {
+        src_factor: wgpu::BlendFactor::Zero,
+        dst_factor: wgpu::BlendFactor::One,
+        operation: wgpu::BlendOperation::Add,
+    },
+};
+
 /// How far (to a section's middle) the small details are drawn, in blocks.
 const DETAIL_DISTANCE: f32 = 56.0;
 
@@ -688,8 +703,9 @@ impl Renderer {
             Some(wgpu::BlendState::ALPHA_BLENDING),
             wgpu::CompareFunction::Less,
         );
-        // Cracks over a block being broken: blended, drawn a little toward
-        // the eye so they win over the faces they lie on.
+        // Cracks over a block being broken: laid over the surface (the
+        // overlay mode, `fs_decal`), drawn a little toward the eye so they
+        // win over the faces they lie on.
         let decal_pipeline = terrain(
             "decals",
             "vs_main",
@@ -700,7 +716,7 @@ impl Renderer {
                 slope_scale: -1.0,
                 clamp: 0.0,
             },
-            Some(wgpu::BlendState::ALPHA_BLENDING),
+            Some(OVERLAY_BLEND),
             wgpu::CompareFunction::Less,
         );
         // The outline of the block aimed at (spec client-01): faint, over
