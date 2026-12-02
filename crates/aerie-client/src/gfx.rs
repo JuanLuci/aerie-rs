@@ -319,6 +319,27 @@ struct Globals {
     sun_color: [f32; 4],
     // Cloud layers in use, stars shown (0/1).
     sky_flags: [f32; 4],
+    // World to the sun's shadow map (clip space).
+    shadow_vp: [[f32; 4]; 4],
+    // On (0/1), one texel in uv, strength, unused.
+    shadow: [f32; 4],
+}
+
+/// The sun's shadow map: one square covering this far around the eye
+/// (each way), in blocks, and its size in texels.
+const SHADOW_REACH: f32 = 80.0;
+const SHADOW_SIZE: u32 = if cfg!(target_os = "android") {
+    1024
+} else {
+    2048
+};
+/// How much of the sunlight a full shadow takes away.
+const SHADOW_STRENGTH: f32 = 0.6;
+
+/// Sun shadows on unless `AERIE_NO_SHADOWS` is set.
+fn shadows_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("AERIE_NO_SHADOWS").is_none())
 }
 
 /// The sky's pictures' colours and places this frame (spec client-21).
@@ -435,6 +456,12 @@ pub struct Renderer {
     pub light: Option<aerie_game::weather::SceneLight>,
     /// The sky, drawn first over the whole frame.
     sky_pipeline: wgpu::RenderPipeline,
+    /// The sun's shadow map: its depth view, the group the terrain reads
+    /// it through, and the depth-only pipelines that draw it.
+    shadow_view: wgpu::TextureView,
+    shadow_bind: wgpu::BindGroup,
+    shadow_pipeline: wgpu::RenderPipeline,
+    shadow_cutout_pipeline: wgpu::RenderPipeline,
     /// The sky's pictures, and their colours and places.
     pub sky_tex: crate::sky::SkyTextures,
     pub sky_look: SkyLook,
@@ -671,10 +698,114 @@ impl Renderer {
         // Cutouts are drawn from both sides (plants, leaves, model faces).
         // and pulled a little toward the eye, so a flat plant lying on the
         // ground (moss, petals) does not flicker against it.
-        let terrain = |label, vs, fs, cull_mode, bias, blend: Option<wgpu::BlendState>, compare| {
+        // The sun's shadow map, read by the terrain through group 3.
+        let shadow_tex = device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("sun shadow"),
+            size: wgpu::Extent3d {
+                width: SHADOW_SIZE,
+                height: SHADOW_SIZE,
+                depth_or_array_layers: 1,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: DEPTH_FORMAT,
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING,
+            view_formats: &[],
+        });
+        let shadow_view = shadow_tex.create_view(&Default::default());
+        let shadow_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("sun shadow"),
+            entries: &[
+                wgpu::BindGroupLayoutEntry {
+                    binding: 0,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Texture {
+                        sample_type: wgpu::TextureSampleType::Depth,
+                        view_dimension: wgpu::TextureViewDimension::D2,
+                        multisampled: false,
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 1,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Comparison),
+                    count: None,
+                },
+            ],
+        });
+        let shadow_sampler = device.create_sampler(&wgpu::SamplerDescriptor {
+            label: Some("sun shadow"),
+            mag_filter: wgpu::FilterMode::Linear,
+            min_filter: wgpu::FilterMode::Linear,
+            compare: Some(wgpu::CompareFunction::LessEqual),
+            ..Default::default()
+        });
+        let shadow_bind = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("sun shadow"),
+            layout: &shadow_layout,
+            entries: &[
+                wgpu::BindGroupEntry {
+                    binding: 0,
+                    resource: wgpu::BindingResource::TextureView(&shadow_view),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 1,
+                    resource: wgpu::BindingResource::Sampler(&shadow_sampler),
+                },
+            ],
+        });
+        let pl_terrain = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("terrain"),
+            bind_group_layouts: &[Some(&layout), None, None, Some(&shadow_layout)],
+            immediate_size: 0,
+        });
+        // Depth only, from the sun: solid faces, and cutouts with their
+        // alpha test.
+        let shadow = |label, fs: Option<&'static str>| {
             device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
                 label: Some(label),
                 layout: Some(&pl),
+                vertex: wgpu::VertexState {
+                    module: &module,
+                    entry_point: Some("vs_shadow"),
+                    compilation_options: Default::default(),
+                    buffers: &[Some(wgpu::VertexBufferLayout {
+                        array_stride: std::mem::size_of::<Vertex>() as u64,
+                        step_mode: wgpu::VertexStepMode::Vertex,
+                        attributes: &attrs,
+                    })],
+                },
+                primitive: Default::default(),
+                depth_stencil: Some(wgpu::DepthStencilState {
+                    format: DEPTH_FORMAT,
+                    depth_write_enabled: Some(true),
+                    depth_compare: Some(wgpu::CompareFunction::Less),
+                    stencil: Default::default(),
+                    bias: wgpu::DepthBiasState {
+                        constant: 2,
+                        slope_scale: 2.0,
+                        clamp: 0.0,
+                    },
+                }),
+                multisample: Default::default(),
+                fragment: fs.map(|fs| wgpu::FragmentState {
+                    module: &module,
+                    entry_point: Some(fs),
+                    compilation_options: Default::default(),
+                    targets: &[],
+                }),
+                multiview_mask: None,
+                cache: None,
+            })
+        };
+        let shadow_pipeline = shadow("sun shadow", None);
+        let shadow_cutout_pipeline = shadow("sun shadow cutout", Some("fs_shadow"));
+        let terrain = |label, vs, fs, cull_mode, bias, blend: Option<wgpu::BlendState>, compare| {
+            device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+                label: Some(label),
+                layout: Some(&pl_terrain),
                 vertex: wgpu::VertexState {
                     module: &module,
                     entry_point: Some(vs),
@@ -930,6 +1061,10 @@ impl Renderer {
             sky_pipeline,
             sky_tex,
             sky_look: SkyLook::default(),
+            shadow_view,
+            shadow_bind,
+            shadow_pipeline,
+            shadow_cutout_pipeline,
             born: std::time::Instant::now(),
             drawn: 0,
             format,
@@ -1284,6 +1419,34 @@ impl Renderer {
             None => ((l.fog[0], l.fog[1]), l),
         };
         let sky = l.fog_back.map(|v| (v as f64).powf(2.2));
+        // The sun's shadow map: a square around the eye seen from the sun
+        // (pulled 35 % towards straight up, as the official server's light
+        // direction is, so low suns do not stretch shadows endlessly),
+        // moved in whole texels so its edges do not crawl.
+        let to_sun = Vec3::from(l.sun_dir)
+            .lerp(Vec3::Y, 0.35)
+            .normalize_or(Vec3::Y);
+        let up = if to_sun.y.abs() > 0.99 {
+            Vec3::Z
+        } else {
+            Vec3::Y
+        };
+        let light_view = Mat4::look_to_rh(Vec3::ZERO, -to_sun, up);
+        let texel = 2.0 * SHADOW_REACH / SHADOW_SIZE as f32;
+        let c = light_view.transform_point3(eye);
+        let snapped = Vec3::new(
+            (c.x / texel).round() * texel,
+            (c.y / texel).round() * texel,
+            c.z,
+        );
+        let shadow_vp = Mat4::orthographic_rh(
+            snapped.x - SHADOW_REACH,
+            snapped.x + SHADOW_REACH,
+            snapped.y - SHADOW_REACH,
+            snapped.y + SHADOW_REACH,
+            -snapped.z - 300.0,
+            -snapped.z + 300.0,
+        ) * light_view;
         let g = Globals {
             view_proj: vp.to_cols_array_2d(),
             inv_view_proj: vp.inverse().to_cols_array_2d(),
@@ -1312,6 +1475,13 @@ impl Renderer {
             cloud_offsets: self.sky_look.cloud_offsets,
             moon_color: self.sky_look.moon_color,
             sun_color: v4(l.sun_color, 1.0),
+            shadow_vp: shadow_vp.to_cols_array_2d(),
+            shadow: [
+                shadows_on() as u8 as f32,
+                1.0 / SHADOW_SIZE as f32,
+                SHADOW_STRENGTH,
+                0.0,
+            ],
             sky_flags: [
                 self.sky_look.cloud_count as f32,
                 self.sky_look.stars as u8 as f32,
@@ -1400,6 +1570,46 @@ impl Renderer {
             queue.submit([up.finish()]);
         }
         let mut enc = device.create_command_encoder(&Default::default());
+        // The sun's shadow map, from the sections near the eye.
+        if shadows_on()
+            && atlas_ready
+            && let Some(bind) = &self.bind
+        {
+            let mut pass = enc.begin_render_pass(&wgpu::RenderPassDescriptor {
+                label: Some("sun shadow"),
+                color_attachments: &[],
+                depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
+                    view: &self.shadow_view,
+                    depth_ops: Some(wgpu::Operations {
+                        load: wgpu::LoadOp::Clear(1.0),
+                        store: wgpu::StoreOp::Store,
+                    }),
+                    stencil_ops: None,
+                }),
+                timestamp_writes: None,
+                occlusion_query_set: None,
+                multiview_mask: None,
+            });
+            pass.set_bind_group(0, bind, &[]);
+            let reach = SHADOW_REACH * 1.5 + 32.0;
+            let near: Vec<&GpuMesh> = self
+                .meshes
+                .values()
+                .filter(|m| (m.center - eye).length() < reach)
+                .collect();
+            pass.set_pipeline(&self.shadow_pipeline);
+            for m in near.iter().filter(|m| m.opaque > 0) {
+                pass.set_vertex_buffer(0, m.vb.slice(..));
+                pass.set_index_buffer(m.ib.slice(..), wgpu::IndexFormat::Uint32);
+                pass.draw_indexed(0..m.opaque, 0, 0..1);
+            }
+            pass.set_pipeline(&self.shadow_cutout_pipeline);
+            for m in near.iter().filter(|m| m.cutout > m.opaque) {
+                pass.set_vertex_buffer(0, m.vb.slice(..));
+                pass.set_index_buffer(m.ib.slice(..), wgpu::IndexFormat::Uint32);
+                pass.draw_indexed(m.opaque..m.cutout, 0, 0..1);
+            }
+        }
         if let Some(t) = self.timer.as_mut() {
             t.begin();
         }
@@ -1437,6 +1647,7 @@ impl Renderer {
             self.drawn = 0;
             if let Some(bind) = &self.bind {
                 pass.set_bind_group(0, bind, &[]);
+                pass.set_bind_group(3, &self.shadow_bind, &[]);
                 pass.set_pipeline(&self.sky_pipeline);
                 pass.set_bind_group(2, &self.sky_tex.bind, &[]);
                 pass.draw(0..3, 0..1);

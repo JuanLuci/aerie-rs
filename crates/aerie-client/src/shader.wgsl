@@ -32,7 +32,37 @@ struct Globals {
     sun_color: vec4<f32>,
     // Cloud layers in use, stars shown.
     sky_flags: vec4<f32>,
+    // World to the sun's shadow map.
+    shadow_vp: mat4x4<f32>,
+    // On, one texel in uv, strength.
+    shadow: vec4<f32>,
 };
+
+@group(3) @binding(0) var shadow_map: texture_depth_2d;
+@group(3) @binding(1) var shadow_samp: sampler_comparison;
+
+// How much of the sun reaches `world` (1 lit, 0 in shadow): four taps of
+// the sun's shadow map; full light outside it.
+fn sun_shadow(world: vec3<f32>) -> f32 {
+    if (g.shadow.x < 0.5) {
+        return 1.0;
+    }
+    let c = g.shadow_vp * vec4<f32>(world, 1.0);
+    let p = c.xyz / c.w;
+    let uv = vec2<f32>(p.x * 0.5 + 0.5, 0.5 - p.y * 0.5);
+    if (any(uv < vec2<f32>(0.0)) || any(uv > vec2<f32>(1.0)) || p.z > 1.0 || p.z < 0.0) {
+        return 1.0;
+    }
+    let t = g.shadow.y;
+    var s = 0.0;
+    s += textureSampleCompareLevel(shadow_map, shadow_samp, uv + vec2<f32>(-0.5, -0.5) * t, p.z);
+    s += textureSampleCompareLevel(shadow_map, shadow_samp, uv + vec2<f32>(0.5, -0.5) * t, p.z);
+    s += textureSampleCompareLevel(shadow_map, shadow_samp, uv + vec2<f32>(-0.5, 0.5) * t, p.z);
+    s += textureSampleCompareLevel(shadow_map, shadow_samp, uv + vec2<f32>(0.5, 0.5) * t, p.z);
+    // Softened towards the map's edge.
+    let edge = clamp((0.5 - max(abs(uv.x - 0.5), abs(uv.y - 0.5))) * 20.0, 0.0, 1.0);
+    return mix(1.0, s * 0.25, edge);
+}
 
 @group(0) @binding(0) var<uniform> g: Globals;
 @group(0) @binding(1) var atlas_tex: texture_2d<f32>;
@@ -102,16 +132,31 @@ fn vs_main(
     return terrain_vertex(pos, uv, color, light);
 }
 
-// Terrain: foliage sways in the wind (the official "attached wind"
-// motion); the strength 0..15 is 255 minus the colour's alpha.
+// The sun's shadow map: terrain seen from the sun (wind and all).
 @vertex
-fn vs_terrain(
+fn vs_shadow(
     @location(0) pos: vec3<f32>,
     @location(1) uv: vec2<f32>,
     @location(2) color: vec4<f32>,
     @location(3) light: vec4<f32>,
 ) -> VOut {
-    let strength = round((1.0 - color.a) * 255.0);
+    let p = sway(pos, color.a);
+    var o = terrain_vertex(p, uv, color, light);
+    o.clip = g.shadow_vp * vec4<f32>(p, 1.0);
+    return o;
+}
+
+@fragment
+fn fs_shadow(i: VOut) {
+    if (textureSample(atlas_tex, atlas_samp, i.uv).a < 0.5) {
+        discard;
+    }
+}
+
+// Foliage sways in the wind (the official "attached wind" motion); the
+// strength 0..15 is 255 minus the colour's alpha.
+fn sway(pos: vec3<f32>, alpha: f32) -> vec3<f32> {
+    let strength = round((1.0 - alpha) * 255.0);
     var p = pos;
     if (strength > 0.0) {
         let dist = strength / 255.0 * 8.0;
@@ -120,7 +165,17 @@ fn vs_terrain(
         p.x += (cos(seed.x * PI + t * 1.2) + sin(seed.y * PI + t * 1.8) + cos(t * 0.6)) * 0.15 * dist;
         p.z += (cos(seed.x * PI + t * 1.6) + sin(seed.y * PI + t * 1.2) + sin(t * 0.6)) * 0.10 * dist;
     }
-    var o = terrain_vertex(p, uv, color, light);
+    return p;
+}
+
+@vertex
+fn vs_terrain(
+    @location(0) pos: vec3<f32>,
+    @location(1) uv: vec2<f32>,
+    @location(2) color: vec4<f32>,
+    @location(3) light: vec4<f32>,
+) -> VOut {
+    var o = terrain_vertex(sway(pos, color.a), uv, color, light);
     o.alpha = 1.0;
     return o;
 }
@@ -158,7 +213,8 @@ fn vs_fluid(
 fn shade(i: VOut, t: vec4<f32>) -> vec4<f32> {
     let albedo = to_gamma(t.rgb) * i.color;
     let sky = i.light.a;
-    let sun = g.sunlight.rgb * g.sunlight.a * sky;
+    let unshaded = 1.0 - g.shadow.z * (1.0 - sun_shadow(i.rel + g.cam.xyz));
+    let sun = g.sunlight.rgb * g.sunlight.a * sky * unshaded;
     let light = clamp(max(sun, i.light.rgb * 2.0), vec3<f32>(0.0), vec3<f32>(1.0));
     let amb = mix(g.amb_back.rgb, g.amb_front.rgb, 0.5) * g.amb_front.w * sky;
     let lit = albedo * (light + amb);

@@ -407,8 +407,13 @@ front of the probe after 0.9–1.2 s on both.
 - **stand-in — cell light reach**: the client works light out over a
   section and 8 cells around it, so light that would come from farther
   than 8 cells across a section border is missing there.
-- **missing — sun shadows, point lights, bloom, mood fog, the reflective
-  shininess and the water surface effects** of the official renderer.
+- **approximate — sun shadows**: one shadow map (2048 texels, 1024 on
+  phones) covering 80 blocks around the eye, four-tap filtered, taking up
+  to 60 % of the sunlight; the official renderer uses cascades and a
+  deferred, blurred shadow with its own intensity. `AERIE_NO_SHADOWS`
+  turns them off.
+- **missing — point lights, bloom, mood fog, the reflective shininess and
+  the water surface effects** of the official renderer.
 - **approximate — the wind**: foliage uses the official attached-wind
   motion, but the per-corner strength is ours (height in the cell, or a
   small constant for attached parts); the official mesher's values were
