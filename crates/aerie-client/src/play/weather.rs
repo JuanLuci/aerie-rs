@@ -165,7 +165,9 @@ impl Weathers {
         self.run.update(&self.defs, hour, view, dt, paused, rate);
         let mut l = SceneLight::of(&self.run.blended, d.sun_angle(hour), underwater);
         l.stars_opacity = self.run.stars_opacity;
-        l.moon_opacity = self.run.moon_opacity;
+        // The moon shows as much as its colour's alpha (none by day), times
+        // its fade in a transition.
+        l.moon_opacity = self.run.blended.moon_color[3] * self.run.moon_opacity;
         l
     }
 }

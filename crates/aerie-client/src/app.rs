@@ -914,7 +914,11 @@ impl Session {
         r.sky = crate::play::time::sky(y);
         // The weather's light, once the server has sent the weathers.
         let clock = &self.play.clock;
-        let hour = (clock.secs / 3600.0) as f32;
+        // `AERIE_HOUR`: a fixed hour of day, for looking at the sky.
+        let hour = std::env::var("AERIE_HOUR")
+            .ok()
+            .and_then(|h| h.parse().ok())
+            .unwrap_or((clock.secs / 3600.0) as f32);
         let paused = clock.paused;
         r.light = if self.play.weathers.defs.is_empty() {
             None
