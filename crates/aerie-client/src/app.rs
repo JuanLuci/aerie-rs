@@ -1143,6 +1143,10 @@ struct FpAction {
     use_held: bool,
     /// The action's third-person file, speed and seconds into it.
     third: Option<(String, f32, f32)>,
+    /// The last frame's look (yaw, pitch, seconds) and the arms' lag
+    /// behind it (yaw, pitch).
+    last_look: Option<(f32, f32, f32)>,
+    sway: (f32, f32),
 }
 
 /// The first of `names` that the set has.
@@ -1366,9 +1370,29 @@ impl Session {
             anims: None,
         };
         let eye = c.eye();
+        // The arms lag a little behind the turning camera and swing back
+        // (a damped follow of the turn's speed).
+        let now = START.get_or_init(Instant::now).elapsed().as_secs_f32();
+        let (yaw, pitch) = (c.yaw, c.pitch);
+        if let Some((ly, lp, lt)) = self.fp.last_look {
+            let dt = (now - lt).clamp(1e-4, 0.1);
+            let wrap = |a: f32| {
+                (a + std::f32::consts::PI).rem_euclid(std::f32::consts::TAU) - std::f32::consts::PI
+            };
+            const LAG: f32 = 0.04;
+            const MAX: f32 = 0.12;
+            let target = (
+                (wrap(yaw - ly) / dt * LAG).clamp(-MAX, MAX),
+                ((pitch - lp) / dt * LAG).clamp(-MAX, MAX),
+            );
+            let k = 1.0 - (-dt * 10.0).exp();
+            self.fp.sway.0 += (target.0 - self.fp.sway.0) * k;
+            self.fp.sway.1 += (target.1 - self.fp.sway.1) * k;
+        }
+        self.fp.last_look = Some((yaw, pitch, now));
         let place = glam::Mat4::from_translation(eye)
-            * glam::Mat4::from_rotation_y(c.yaw + std::f32::consts::PI)
-            * glam::Mat4::from_rotation_x(-c.pitch)
+            * glam::Mat4::from_rotation_y(yaw - self.fp.sway.0 + std::f32::consts::PI)
+            * glam::Mat4::from_rotation_x(-(pitch - self.fp.sway.1))
             * glam::Mat4::from_translation(glam::Vec3::new(0.0, -MODEL_EYE, 0.0));
         let mut out = Vec::new();
         let new = self.entities.first_person(
