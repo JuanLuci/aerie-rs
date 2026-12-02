@@ -407,10 +407,57 @@ fn pause_button(ui: &mut Ui<Hit>) {
     ui.hit(r, Hit::PauseButton);
 }
 
+/// The section a server page's slots that name an item go in.
+const PAGE_ITEMS: i32 = -900;
+
+/// Each `ItemSlot` under `n` that names an item (`ItemId`, and maybe a
+/// `Quantity`) gets a place in `named` and points at it.
+fn number_named_slots(n: &mut crate::uidoc::eval::Node, named: &mut Vec<(String, i32)>) {
+    use crate::uidoc::eval::Val;
+    if n.kind == "ItemSlot" {
+        let id = match n.get("ItemId") {
+            Some(Val::Str(s) | Val::Text(s)) if !s.is_empty() => Some(s.clone()),
+            _ => None,
+        };
+        if let Some(id) = id {
+            let quantity = match n.get("Quantity") {
+                Some(Val::Num(q)) => *q as i32,
+                Some(Val::Str(q) | Val::Text(q)) => q.trim().parse().unwrap_or(1),
+                _ => 1,
+            };
+            // Its count shown elsewhere (the page's own label).
+            let shown = !matches!(n.get("ShowQuantity"), Some(Val::Word(w)) if w == "false");
+            let quantity = if shown { quantity } else { 1 };
+            n.set("Section", Val::Num(PAGE_ITEMS as f64));
+            n.set("Index", Val::Num(named.len() as f64));
+            named.push((id, quantity));
+        }
+    }
+    for c in &mut n.children {
+        number_named_slots(c, named);
+    }
+}
+
 /// The server's page over everything, its buttons hits.
 fn page(ui: &mut Ui<Hit>, p: &mut Play, size: (f32, f32), touch: bool) {
-    let Some(page) = p.page.take() else { return };
-    let items = |sec: i32, i: i32| slot_view(p, sec, i);
+    let Some(mut page) = p.page.take() else {
+        return;
+    };
+    // Slots the server fills by item id (the respawn page's dropped
+    // items): numbered in a section of the page's own.
+    let mut named = Vec::new();
+    for r in &mut page.roots {
+        number_named_slots(r, &mut named);
+    }
+    let items = |sec: i32, i: i32| match named.get(i as usize).filter(|_| sec == PAGE_ITEMS) {
+        Some((id, quantity)) => crate::uidoc::view::SlotView {
+            icon: item_icon(p, id),
+            name: Some(p.item_name(id)),
+            quantity: *quantity,
+            ..Default::default()
+        },
+        None => slot_view(p, sec, i),
+    };
     let scale = screen_scale(&p.ui, &page.roots, size, touch);
     let drawn = crate::uidoc::view::draw_at(&p.ui, ui, &page.roots, size, None, &items, scale);
     p.page_paths.clear();
