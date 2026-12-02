@@ -612,6 +612,12 @@ fn arm_nodes(rig: &Rig) -> Vec<bool> {
 }
 
 impl Entities {
+    /// How long an animation file lasts, in seconds (`None` until read).
+    pub fn anim_seconds(&mut self, blocks: &Blocks, path: &str) -> Option<f32> {
+        let a = self.anim(blocks, path)?;
+        Some(a.duration / rig::FPS)
+    }
+
     /// The own player's arms and what it holds, for first person: the
     /// player's model posed by a first-person animation (`anim`: file,
     /// speed, looping) at `clock` seconds, only its arms shown, placed by

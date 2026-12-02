@@ -64,6 +64,9 @@ pub struct Session {
     pub closed: Option<String>,
     pub chunks: usize,
     pub last_chunk: Instant,
+    /// The action first person shows (a swing, a placement), and the
+    /// bindings as last seen, to catch presses.
+    fp: FpAction,
     follow_spawn: bool,
     /// The player in the world: body, items, actions, HUD.
     pub play: Play,
@@ -162,6 +165,7 @@ impl Session {
             closed: None,
             chunks: 0,
             last_chunk: Instant::now(),
+            fp: FpAction::default(),
             play,
             playing: cfg.shot.is_none() || !cfg.steps.is_empty(),
             particles: crate::particles::Particles::new(fx_pack),
@@ -936,6 +940,25 @@ impl Session {
 /// Where the eye is above the feet in the player model (`EyeHeight`).
 const MODEL_EYE: f32 = 1.6;
 
+/// First person's current action animation.
+#[derive(Default)]
+struct FpAction {
+    /// Animation name, when it started (seconds), whether it loops.
+    now: Option<(String, f32, bool)>,
+    place_held: bool,
+    use_held: bool,
+}
+
+/// The first of `names` that the set has.
+fn first_of<'a>(
+    set: &'a HashMap<String, (String, f32, bool)>,
+    names: &[&str],
+) -> Option<(&'a str, &'a (String, f32, bool))> {
+    names
+        .iter()
+        .find_map(|n| set.get_key_value(*n).map(|(k, v)| (k.as_str(), v)))
+}
+
 impl Session {
     /// The own arms and what they hold, in first person: the player model
     /// posed by the held item's first-person animation for how the player
@@ -959,7 +982,58 @@ impl Session {
             .as_deref()
             .and_then(|id| self.play.item_anims.get(id))
             .or_else(|| self.play.item_anims.get("Default"));
-        let anim = anims.and_then(|a| a.get(set).or_else(|| a.get("Idle")));
+        // Seconds since the process started: the animations run on it.
+        static START: std::sync::OnceLock<Instant> = std::sync::OnceLock::new();
+        let clock = START.get_or_init(Instant::now).elapsed().as_secs_f32();
+        // Actions over the movement: breaking swings (mines with a pick)
+        // for as long as it is held; a placement or a use plays once.
+        let placed = c.intent.place_held && !self.fp.place_held;
+        let used = c.intent.use_held && !self.fp.use_held;
+        self.fp.place_held = c.intent.place_held;
+        self.fp.use_held = c.intent.use_held;
+        if let Some(a) = anims {
+            let pick = |names: &[&str], looping: bool| {
+                first_of(a, names).map(|(n, _)| (n.to_string(), clock, looping))
+            };
+            if c.intent.breaking {
+                let keep = self.fp.now.as_ref().is_some_and(|n| n.2);
+                if !keep {
+                    self.fp.now = pick(&["Mine", "SwingDown", "SwingRight", "SwingLeft"], true);
+                }
+            } else if self.fp.now.as_ref().is_some_and(|n| n.2) {
+                self.fp.now = None;
+            }
+            if placed {
+                self.fp.now = pick(&["Build", "Interact", "SwingRight"], false);
+            } else if used {
+                self.fp.now = pick(&["Interact", "SwingRight"], false);
+            }
+        }
+        // A one-shot action ends with its animation.
+        if let Some((name, start, false)) = &self.fp.now {
+            let done = anims
+                .and_then(|a| a.get(name))
+                .and_then(|(p, speed, _)| {
+                    let len = self.entities.anim_seconds(&self.blocks, p)?;
+                    Some((clock - start) * speed >= len)
+                })
+                .unwrap_or(true);
+            if done {
+                self.fp.now = None;
+            }
+        }
+        let action = self
+            .fp
+            .now
+            .as_ref()
+            .and_then(|(n, start, _)| Some((anims?.get(n)?, *start)));
+        let (anim, clock) = match action {
+            Some((a, start)) => (Some(a), clock - start),
+            None => (
+                anims.and_then(|a| a.get(set).or_else(|| a.get("Idle"))),
+                clock,
+            ),
+        };
         let look = crate::entities::Held {
             model: held.and_then(|t| t.model.clone()),
             texture: held.and_then(|t| t.texture.clone()),
@@ -971,9 +1045,6 @@ impl Session {
             * glam::Mat4::from_rotation_y(c.yaw + std::f32::consts::PI)
             * glam::Mat4::from_rotation_x(-c.pitch)
             * glam::Mat4::from_translation(glam::Vec3::new(0.0, -MODEL_EYE, 0.0));
-        // Seconds since the process started: the animations run on it.
-        static START: std::sync::OnceLock<Instant> = std::sync::OnceLock::new();
-        let clock = START.get_or_init(Instant::now).elapsed().as_secs_f32();
         let mut out = Vec::new();
         let new = self.entities.first_person(
             &mut self.blocks,
