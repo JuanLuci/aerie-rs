@@ -1015,6 +1015,23 @@ impl Play {
         self.feedback.update(dt, h.unwrap_or(1.0), false, false);
     }
 
+    /// Drops `quantity` of the stack at `slot` of `section` on the ground
+    /// (`DropItemStack`); the server's inventory update follows.
+    pub fn drop_stack(&mut self, section: i32, slot: i32, quantity: i32) {
+        if quantity <= 0 || self.items.stack(section, slot).is_none() {
+            return;
+        }
+        log::info!("drop {quantity} from {section}:{slot}");
+        self.send(
+            174,
+            &proto::DropItemStack {
+                inventory_section_id: section,
+                slot_id: slot,
+                quantity,
+            },
+        );
+    }
+
     /// The effects of the step the player's running chain is at.
     pub fn running_effects(&self) -> Option<&proto::InteractionEffects> {
         self.actor.running_effects()
@@ -1030,6 +1047,13 @@ impl Play {
         c.playing = true;
         c.touch.flying = self.body.flying;
         let i = c.take_actions();
+        // G drops from the held slot (Ctrl+G the whole stack).
+        if i.drop && !self.wants_pointer() {
+            let slot = self.items.slot();
+            if let Some(n) = self.items.held().map(|s| s.quantity) {
+                self.drop_stack(HOTBAR, slot, if i.drop_all { n } else { 1 });
+            }
+        }
         if i.debug_screen {
             self.perf.screen = !self.perf.screen;
         }

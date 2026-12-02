@@ -182,6 +182,12 @@ impl<'a> Runner<'a> {
                 self.s.controls.key(KeyCode::Space, false);
                 self.frames_for(0.8);
             }
+            "drop" => {
+                self.s.controls.key(KeyCode::KeyG, true);
+                self.frame();
+                self.s.controls.key(KeyCode::KeyG, false);
+                self.frames_for(0.5);
+            }
             "fly" => {
                 self.s.controls.key(KeyCode::KeyF, true);
                 self.frame();

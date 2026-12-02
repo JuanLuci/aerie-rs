@@ -56,6 +56,9 @@ pub struct Intent {
     /// Q: the held weapon's first ability (its signature move); left Alt:
     /// dodge. Pressed since the last frame, and down now.
     pub ability1: bool,
+    /// G: drop one of the held item; with Ctrl, the whole stack.
+    pub drop: bool,
+    pub drop_all: bool,
     pub ability1_held: bool,
     pub dodge: bool,
     pub dodge_held: bool,
@@ -214,6 +217,11 @@ impl Controls {
             // game; flying is a double jump.
             KeyCode::KeyF => self.intent.use_block = true,
             KeyCode::KeyQ => self.intent.ability1 = true,
+            KeyCode::KeyG => {
+                self.intent.drop = true;
+                self.intent.drop_all = self.held.contains(&KeyCode::ControlLeft)
+                    || self.held.contains(&KeyCode::ControlRight);
+            }
             KeyCode::KeyV => self.third_person = !self.third_person,
             KeyCode::AltLeft => self.intent.dodge = true,
             KeyCode::F3 => self.intent.debug_screen = true,
@@ -291,6 +299,10 @@ impl Controls {
         self.intent.use_block = false;
         self.intent.break_pressed = false;
         self.intent.pick = false;
+        self.intent.ability1 = false;
+        self.intent.dodge = false;
+        self.intent.drop = false;
+        self.intent.drop_all = false;
         self.intent.debug_screen = false;
         self.intent.debug_graph = false;
         i
