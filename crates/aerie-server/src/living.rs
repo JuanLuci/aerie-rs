@@ -62,8 +62,54 @@ pub enum Show {
     Block(i32),
     /// A prefab grown around the crop (a sapling's tree, spec 50).
     Prefab(Box<PrefabStage>),
-    /// A stage kind Aerie does not run (spreading).
+    /// Copies of the crop (or other blocks) put around it (mushrooms).
+    Spread(Box<SpreadStage>),
+    /// A stage kind Aerie does not run.
     Other,
+}
+
+/// A `Spread` farming stage.
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct SpreadStage {
+    /// How many times it runs (an integer range, times the spread rate).
+    pub executions: (i32, i32),
+    /// How much (percent) the spread rate falls for what it puts.
+    pub decay: (i32, i32),
+    pub behaviours: Vec<Directional>,
+}
+
+/// A `Directional` growth behaviour: a block put at a drawn place around.
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct Directional {
+    /// Blocks and weights.
+    pub blocks: Vec<(i32, f64)>,
+    /// Distance across (an integer range), if it may move across.
+    pub horizontal: Option<(i32, i32)>,
+    /// Distance up or down, if it may move up or down (else it lands on
+    /// the column's top).
+    pub vertical: Option<(i32, i32)>,
+    /// 1 up, -1 down, 0 either.
+    pub direction: i32,
+    /// `NeighbourBlockTags` conditions.
+    pub conditions: Vec<Condition>,
+}
+
+/// A `NeighbourBlockTags` location condition.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Condition {
+    /// -1 below, 1 above, 0 the four sides.
+    pub at: i32,
+    /// The tag pattern the neighbour's tags match.
+    pub pattern: String,
+    /// For the sides: how many must match.
+    pub support: (i32, i32),
+}
+
+/// `IntRange.getInt`: `min` plus the floor of the range's size times
+/// `factor`, at most `max`.
+pub fn range_int((min, max): (i32, i32), factor: f64) -> i32 {
+    let size = (max - min + 1) as f64;
+    (min + (size * factor).floor() as i32).min(max)
 }
 
 /// A `Prefab` farming stage.
@@ -123,6 +169,74 @@ pub struct Book {
     pub modifiers: HashMap<String, Modifier>,
     /// Blocks carrying each tag a prefab stage may replace (`MT` lines).
     pub mask_tags: HashMap<String, HashSet<i32>>,
+    /// Blocks matching each tag pattern spread conditions name (`PT`).
+    pub patterns: HashMap<String, HashSet<i32>>,
+}
+
+fn int_range(v: Option<&Value>) -> Option<(i32, i32)> {
+    let a = v?.as_array()?;
+    let n = |i: usize| a.get(i).and_then(Value::as_i64).map(|v| v as i32);
+    let min = n(0)?;
+    Some((min, n(1).unwrap_or(min)))
+}
+
+/// A `Spread` stage's settings.
+fn spread_stage(st: &Value, block: &impl Fn(&str) -> Option<i32>) -> SpreadStage {
+    let arr = |v: &Value, k: &str| {
+        v.get(k)
+            .and_then(Value::as_array)
+            .cloned()
+            .unwrap_or_default()
+    };
+    SpreadStage {
+        executions: int_range(st.get("Executions")).unwrap_or((1, 1)),
+        decay: int_range(st.get("SpreadDecayPercent")).unwrap_or((0, 0)),
+        behaviours: arr(st, "GrowthBehaviours")
+            .iter()
+            .filter(|b| b.get("Type").and_then(Value::as_str) == Some("Directional"))
+            .map(|b| Directional {
+                blocks: arr(b, "GrowthBlockTypes")
+                    .iter()
+                    .filter_map(|e| {
+                        let id = block(e.get("BlockType")?.as_str()?)?;
+                        Some((id, e.get("Weight").and_then(Value::as_f64).unwrap_or(1.0)))
+                    })
+                    .collect(),
+                horizontal: int_range(b.get("Horizontal")),
+                vertical: int_range(b.get("Vertical")),
+                direction: match b
+                    .get("VerticalDirection")
+                    .and_then(Value::as_str)
+                    .map(str::to_ascii_lowercase)
+                    .as_deref()
+                {
+                    Some("upwards") => 1,
+                    Some("downwards") => -1,
+                    _ => 0,
+                },
+                conditions: arr(b, "LocationConditions")
+                    .iter()
+                    .filter(|c| c.get("Type").and_then(Value::as_str) == Some("NeighbourBlockTags"))
+                    .filter_map(|c| {
+                        Some(Condition {
+                            at: match c
+                                .get("NeighbourBlock")?
+                                .as_str()?
+                                .to_ascii_lowercase()
+                                .as_str()
+                            {
+                                "below" => -1,
+                                "above" => 1,
+                                _ => 0,
+                            },
+                            pattern: c.get("TagPattern")?.as_str()?.to_owned(),
+                            support: int_range(c.get("Support")).unwrap_or((1, 4)),
+                        })
+                    })
+                    .collect(),
+            })
+            .collect(),
+    }
 }
 
 /// A `Prefab` stage's settings.
@@ -185,6 +299,10 @@ impl Book {
                 }
                 "RT" => {
                     targets.insert(key.to_owned(), rest.split(' ').filter_map(&block).collect());
+                }
+                "PT" => {
+                    b.patterns
+                        .insert(key.to_owned(), rest.split(' ').filter_map(&block).collect());
                 }
                 "MT" => {
                     b.mask_tags
@@ -362,6 +480,7 @@ impl Book {
                                 }
                             }
                             Some("Prefab") => Show::Prefab(Box::new(prefab_stage(st))),
+                            Some("Spread") => Show::Spread(Box::new(spread_stage(st, &block))),
                             _ => Show::Other,
                         },
                     })
@@ -470,6 +589,10 @@ pub struct Crop {
     /// The block whose farming settings it follows when its own cell no
     /// longer shows it (a sapling grown into a tree: the trunk replaced it).
     pub farm_block: Option<i32>,
+    /// The spread rate (1 unless it was put by another's spread).
+    pub spread_rate: f32,
+    /// How many times its current spread stage has run.
+    pub executions: i32,
     pub set: String,
     /// Stage index plus the part of the stage done.
     pub progress: f32,
@@ -486,8 +609,9 @@ impl Crop {
             "crop {} {} {} {} {}",
             self.set, self.progress, self.last, self.generation, self.next
         );
-        if let Some(b) = self.farm_block {
-            t += &format!(" {b}");
+        if self.farm_block.is_some() || self.spread_rate != 1.0 || self.executions != 0 {
+            let farm = self.farm_block.map_or("-".to_owned(), |b| b.to_string());
+            t += &format!(" {farm} {} {}", self.spread_rate, self.executions);
         }
         t
     }
@@ -495,10 +619,18 @@ impl Crop {
     pub fn from_text(l: &str) -> Option<Self> {
         let w: Vec<&str> = l.split_whitespace().collect();
         match w[..] {
-            ["crop", set, p, last, g, next, ref farm @ ..] => Some(Self {
-                farm_block: match farm {
-                    [b] => Some(b.parse().ok()?),
-                    _ => None,
+            ["crop", set, p, last, g, next, ref more @ ..] => Some(Self {
+                farm_block: match more.first() {
+                    None | Some(&"-") => None,
+                    Some(b) => Some(b.parse().ok()?),
+                },
+                spread_rate: match more.get(1) {
+                    Some(r) => r.parse().ok()?,
+                    None => 1.0,
+                },
+                executions: match more.get(2) {
+                    Some(n) => n.parse().ok()?,
+                    None => 0,
                 },
                 set: set.to_owned(),
                 progress: p.parse().ok()?,
@@ -635,6 +767,34 @@ mod tests {
     }
 
     #[test]
+    fn a_spread_stage_reads_its_behaviours() {
+        let t = "F Shroom {\"Stages\":{\"Default\":[{\"Type\":\"Spread\",\"Executions\":[1,3],\"SpreadDecayPercent\":[50,50],\"GrowthBehaviours\":[{\"Type\":\"Directional\",\"GrowthBlockTypes\":[{\"BlockType\":\"Shroom\",\"Weight\":1}],\"Horizontal\":[4,4],\"Vertical\":[0,2],\"LocationConditions\":[{\"Type\":\"NeighbourBlockTags\",\"NeighbourBlock\":\"Below\",\"TagPattern\":\"Soil_Or_Grass\"}]}],\"Duration\":{\"Min\":10,\"Max\":10}}]}}\nPT Soil_Or_Grass Soil_Dirt\n";
+        let ids = |k: &str| match k {
+            "Shroom" => Some(40),
+            "Soil_Dirt" => Some(2),
+            _ => None,
+        };
+        let b = Book::new(t, ids, |_| None);
+        let Show::Spread(sp) = &b.farming[&40].sets["Default"][0].show else {
+            panic!("not a spread stage");
+        };
+        assert_eq!((sp.executions, sp.decay), ((1, 3), (50, 50)));
+        let d = &sp.behaviours[0];
+        assert_eq!(d.blocks, vec![(40, 1.0)]);
+        assert_eq!(
+            (d.horizontal, d.vertical, d.direction),
+            (Some((4, 4)), Some((0, 2)), 0)
+        );
+        assert_eq!(d.conditions[0].at, -1);
+        assert_eq!(b.patterns["Soil_Or_Grass"], HashSet::from([2]));
+        // IntRange.getInt: min + floor(size * f), at most max.
+        assert_eq!(
+            [0.0, 0.34, 0.99, 1.0].map(|f| range_int((1, 3), f)),
+            [1, 2, 3, 3]
+        );
+    }
+
+    #[test]
     fn crops_and_soil_read_their_stages() {
         let t = "F Crop {\"Stages\":{\"Default\":[{\"Duration\":{\"Min\":10,\"Max\":20},\"Type\":\"BlockState\",\"State\":\"default\"},{\"Type\":\"BlockState\",\"State\":\"StageFinal\",\"SoundEventId\":\"S\"}]},\"StartingStageSet\":\"Default\",\"StageSetAfterHarvest\":\"Harvested\",\"ActiveGrowthModifiers\":[\"Water\"]}\nF Soil_Dirt {\"SoilConfig\":{\"Lifetime\":{\"Min\":5,\"Max\":6},\"TargetBlock\":\"Soil_Mud_Dry\"}}\nE Soil_Dirt TilledSoil\nE Crop FarmingBlock\nM Water {\"Type\":\"Water\",\"Modifier\":2.5,\"Fluids\":[\"Water_Source\"],\"Weathers\":[\"Zone1_Rain\"]}\n";
         let b = Book::new(t, ids, |f| (f == "Water_Source").then_some(7));
@@ -669,6 +829,8 @@ mod tests {
     fn states_round_trip_as_text() {
         let c = Crop {
             farm_block: None,
+            spread_rate: 1.0,
+            executions: 0,
             set: "Default".into(),
             progress: 1.5,
             last: 1234,

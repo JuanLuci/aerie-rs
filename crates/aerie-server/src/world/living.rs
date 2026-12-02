@@ -23,6 +23,8 @@ pub(super) struct State {
     pub(super) soils: BTreeMap<Pos, Soil>,
     /// Cells whose new block has a crop or soil state to start.
     added: Vec<Pos>,
+    /// Spread rates for crops a spread stage put, until their state starts.
+    rates: HashMap<Pos, f32>,
     /// Generated sections: whether any of their blocks has a random tick.
     generated: HashMap<Pos, bool>,
     /// Sections where a block with a random tick was put.
@@ -103,6 +105,18 @@ pub(super) fn load(hub: &Hub, g: &mut Inner, col: Col, data: &[u8]) {
 fn farm_turn(at: Pos) -> u8 {
     let h = crate::living::mix(crate::weather::mix3(at.0.into(), at.1.into(), at.2.into()));
     ((h & i64::MAX) % 4) as u8
+}
+
+/// Whether a spread stage has run its times (or the crop spreads no more).
+fn spread_done(crop: &Crop, sp: &crate::living::SpreadStage, at: Pos) -> bool {
+    let r = crate::living::random4(
+        at.0.into(),
+        at.1.into(),
+        at.2.into(),
+        crop.generation.into(),
+    );
+    let times = crate::living::range_int(sp.executions, r) as f32 * crop.spread_rate;
+    crop.spread_rate <= 0.0 || crop.executions as f32 >= times
 }
 
 fn game_now(hub: &Hub) -> f64 {
@@ -532,6 +546,8 @@ impl Hub {
         let set = f.start.clone().unwrap_or_else(|| "Default".into());
         let mut crop = Crop {
             farm_block: None,
+            spread_rate: g.living.rates.remove(&at).unwrap_or(1.0),
+            executions: 0,
             set: set.clone(),
             progress: 0.0,
             last: now.floor() as i64,
@@ -546,7 +562,7 @@ impl Hub {
                 let shows = match &st.show {
                     Show::State(s) => self.state_block(base, s) == Some(id),
                     Show::Block(b) => *b == id,
-                    Show::Prefab(_) | Show::Other => false,
+                    Show::Prefab(_) | Show::Spread(_) | Show::Other => false,
                 };
                 if shows {
                     crop.progress = i as f32;
@@ -589,11 +605,15 @@ impl Hub {
             return;
         }
         self.stage_sound(g, at, st, out);
+        if let Show::Spread(sp) = &st.show {
+            self.spread(g, ground, at, sp, out);
+            return;
+        }
         let (id, rot) = self.cell_at(g, ground, at);
         let to = match &st.show {
             Show::State(s) => self.state_block(self.base_id(id), s),
             Show::Block(b) => Some(*b),
-            Show::Prefab(_) | Show::Other => None,
+            Show::Prefab(_) | Show::Spread(_) | Show::Other => None,
         };
         if let Some(to) = to
             && to != id
@@ -671,6 +691,154 @@ impl Hub {
                     .get(t)
                     .is_some_and(|set| set.contains(&world))
             })
+    }
+
+    /// A `Spread` farming stage runs once (spec 50): each behaviour puts
+    /// one of its blocks at a place drawn around the crop, the block's
+    /// spread rate the crop's less the decay.
+    fn spread(
+        &self,
+        g: &mut Inner,
+        ground: &Ground,
+        at: Pos,
+        sp: &crate::living::SpreadStage,
+        out: &mut Outgoing,
+    ) {
+        let Some(mut crop) = g.living.crops.get(&at).cloned() else {
+            return;
+        };
+        let generation = i64::from(crop.generation);
+        let r = crate::living::random4(at.0.into(), at.1.into(), at.2.into(), generation);
+        let times = (crate::living::range_int(sp.executions, r) as f32 * crop.spread_rate).floor();
+        if crop.spread_rate <= 0.0 || crop.executions as f32 >= times {
+            return;
+        }
+        for (i, b) in sp.behaviours.iter().enumerate() {
+            let r = crate::living::random4(
+                i as i64 | generation << 32,
+                at.0.into(),
+                at.1.into(),
+                at.2.into(),
+            );
+            let decay = crate::living::range_int(sp.decay, r) as f32 / 100.0;
+            self.spread_one(g, ground, at, b, crop.spread_rate - decay, out);
+        }
+        crop.executions += 1;
+        g.living.crops.insert(at, crop);
+    }
+
+    /// One `Directional` behaviour: up to 100 tries at a place drawn
+    /// around `at` until one is empty, meets the conditions and holds the
+    /// block there.
+    fn spread_one(
+        &self,
+        g: &mut Inner,
+        ground: &Ground,
+        at: Pos,
+        b: &crate::living::Directional,
+        rate: f32,
+        out: &mut Outgoing,
+    ) {
+        use rand::Rng;
+        let mut rng = rand::thread_rng();
+        let sum: f64 = b.blocks.iter().map(|(_, w)| w).sum();
+        let mut left = rng.r#gen::<f64>().min(0.99999) * sum;
+        let Some(&(block, _)) = b.blocks.iter().find(|(_, w)| {
+            left -= w;
+            left <= 9.99999999995449e-6
+        }) else {
+            return;
+        };
+        for _ in 0..100 {
+            let (mut dx, mut dz) = (0, 0);
+            if let Some(h) = b.horizontal {
+                let angle = std::f64::consts::TAU * rng.r#gen::<f32>() as f64;
+                let radius = crate::living::range_int(h, rng.r#gen::<f32>() as f64) as f64;
+                dx = (radius * angle.cos()).round() as i32;
+                dz = (radius * angle.sin()).round() as i32;
+            }
+            let (x, z) = (at.0 + dx, at.2 + dz);
+            let y = match b.vertical {
+                Some(v) => {
+                    let dir = match b.direction {
+                        0 => {
+                            if rng.r#gen::<bool>() {
+                                1
+                            } else {
+                                -1
+                            }
+                        }
+                        d => d,
+                    };
+                    at.1 + crate::living::range_int(v, rng.r#gen::<f32>() as f64) * dir
+                }
+                None => self.top(g, ground, x, z) + 1,
+            };
+            let p = (x, y, z);
+            if self.cell_at(g, ground, p).0 != 0 || !self.spread_conditions(g, ground, p, b) {
+                continue;
+            }
+            // Put, and kept only if it holds there.
+            let how = How {
+                quiet: true,
+                ..Default::default()
+            };
+            if self.change(g, ground, p, block, 0, how, out).is_none() {
+                continue;
+            }
+            let holds = !matches!(
+                self.rules.check(
+                    &super::View {
+                        g,
+                        ground,
+                        hub_rules: &self.rules,
+                    },
+                    x,
+                    y,
+                    z,
+                ),
+                crate::support::Found::Unsupported
+            );
+            if !holds {
+                self.change(g, ground, p, 0, 0, how, out);
+                continue;
+            }
+            tracing::debug!("farming: spread from {at:?} to {p:?} (rate {rate})");
+            g.living.rates.insert(p, rate);
+            if let Some(c) = g.living.crops.get_mut(&p) {
+                c.spread_rate = rate;
+            }
+            return;
+        }
+    }
+
+    /// Whether a place meets a behaviour's neighbour tag conditions.
+    fn spread_conditions(
+        &self,
+        g: &Inner,
+        ground: &Ground,
+        (x, y, z): Pos,
+        b: &crate::living::Directional,
+    ) -> bool {
+        if y <= 0 {
+            return b.conditions.is_empty();
+        }
+        b.conditions.iter().all(|c| {
+            let Some(set) = self.living.patterns.get(&c.pattern) else {
+                return false;
+            };
+            let has = |p: Pos| set.contains(&self.cell_at(g, ground, p).0);
+            match c.at {
+                0 => {
+                    let n = [(x - 1, y, z), (x + 1, y, z), (x, y, z - 1), (x, y, z + 1)]
+                        .into_iter()
+                        .filter(|p| has(*p))
+                        .count() as i32;
+                    (c.support.0..=c.support.1).contains(&n)
+                }
+                d => has((x, y + d, z)),
+            }
+        })
     }
 
     /// A `Prefab` farming stage (spec 50): the crop grows into the stage's
@@ -925,6 +1093,13 @@ impl Hub {
         let mut done = false;
         while (stage as usize) < stages.len() {
             let st = &stages[stage as usize];
+            // A spread stage that has run its times ends the crop.
+            if let Show::Spread(sp) = &st.show
+                && spread_done(&crop, sp, at)
+            {
+                done = true;
+                break;
+            }
             let Some((min, max)) = st.duration else {
                 // The last stage: the crop has grown.
                 done = true;
@@ -952,7 +1127,24 @@ impl Hub {
             stage += 1;
             crop.progress = stage as f32;
             crop.generation += 1;
+            // Past a last spread stage: it runs again, until it has run its
+            // times.
+            if stage as usize == stages.len()
+                && matches!(stages[stage as usize - 1].show, Show::Spread(_))
+            {
+                stage -= 1;
+                crop.progress = stage as f32;
+                let st = stages[stage as usize].clone();
+                g.living.crops.insert(at, crop.clone());
+                self.apply_stage(g, ground, at, &st, Some(&st), out);
+                match g.living.crops.get(&at) {
+                    Some(c) => crop = c.clone(),
+                    None => return,
+                }
+                continue;
+            }
             if (stage as usize) < stages.len() {
+                crop.executions = 0;
                 let st = stages[stage as usize].clone();
                 let prev = stages[stage as usize - 1].clone();
                 g.living.crops.insert(at, crop.clone());
@@ -990,6 +1182,8 @@ impl Hub {
             at,
             Crop {
                 farm_block: g.living.crops.get(&at).and_then(|c| c.farm_block),
+                spread_rate: g.living.crops.get(&at).map_or(1.0, |c| c.spread_rate),
+                executions: 0,
                 set,
                 progress: 0.0,
                 last: now.floor() as i64,
@@ -1201,6 +1395,8 @@ mod tests {
         let mut g = hub.inner.lock().unwrap();
         let crop = Crop {
             farm_block: None,
+            spread_rate: 1.0,
+            executions: 0,
             set: "Harvested".into(),
             progress: 2.25,
             last: 500,
