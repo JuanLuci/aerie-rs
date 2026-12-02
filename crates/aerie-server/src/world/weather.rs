@@ -6,6 +6,10 @@
 use aerie_protocol::proto;
 
 use super::{Ground, Hub, Inner, Outgoing, packet, pos_of};
+use crate::messages::Msg;
+
+/// The world's name in messages (Aerie has one world).
+const WORLD_NAME: &str = "default";
 use crate::weather::{Book, Tracker};
 
 /// `UpdateWeather`.
@@ -18,6 +22,63 @@ impl Hub {
         self.weather_book = Book::parse(table);
         self.world_seed = world_seed;
         self
+    }
+
+    /// `/weather set W`, `/weather get`, `/weather reset` (or `clear`): the
+    /// world's forced weather, which every player in it is sent at once
+    /// whatever its environment, until reset.
+    pub(super) fn weather_command(&self, id: i32, args: &[&str]) {
+        let args: Vec<&str> = args
+            .iter()
+            .copied()
+            .filter(|a| !a.starts_with("--"))
+            .collect();
+        match args.as_slice() {
+            ["set", name, ..] => {
+                let Some(i) = self.weather_book.index_of(name) else {
+                    let keys: Vec<String> = self
+                        .weather_book
+                        .names
+                        .iter()
+                        .map(|(_, k)| k.clone())
+                        .collect();
+                    for m in crate::commands::not_found("Weather", name, &keys) {
+                        self.tell_msg(id, m);
+                    }
+                    return;
+                };
+                let key = self.weather_book.name_of(i).unwrap_or(name).to_owned();
+                self.inner.lock().unwrap().weather.force(i);
+                self.tell_msg(
+                    id,
+                    Msg::key("server.commands.weather.set.forcedWeatherSet")
+                        .text("worldName", WORLD_NAME)
+                        .text("weather", &key),
+                );
+            }
+            ["get", ..] => {
+                let forced = self.inner.lock().unwrap().weather.forced;
+                let name = match forced {
+                    0 => "not locked".to_owned(),
+                    i => self.weather_book.name_of(i).unwrap_or("").to_owned(),
+                };
+                self.tell_msg(
+                    id,
+                    Msg::key("server.commands.weather.get.getForcedWeather")
+                        .text("worldName", WORLD_NAME)
+                        .text("weather", &name),
+                );
+            }
+            ["reset" | "clear", ..] => {
+                self.inner.lock().unwrap().weather.force(0);
+                self.tell_msg(
+                    id,
+                    Msg::key("server.commands.weather.reset.forcedWeatherReset")
+                        .text("worldName", WORLD_NAME),
+                );
+            }
+            _ => self.tell(id, "Usage: /weather set <weather> | get | reset"),
+        }
     }
 
     /// One tick of the weather: the draw when the hour changed, then, once
@@ -55,7 +116,9 @@ impl Hub {
                 continue;
             }
             let t = weather.trackers.entry(*id).or_insert_with(Tracker::default);
-            let Some((index, transition)) = t.look(&weather.weather, pos_of(e), env_at) else {
+            let Some((index, transition)) =
+                t.look(&weather.weather, weather.forced, pos_of(e), env_at)
+            else {
                 continue;
             };
             if let Ok(p) = packet(

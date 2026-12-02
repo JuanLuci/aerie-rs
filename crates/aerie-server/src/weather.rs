@@ -153,6 +153,8 @@ pub struct Book {
     pub envs: Vec<EnvForecast>,
     /// The `Unknown` weather's index.
     pub unknown: i32,
+    /// Every weather's key by index.
+    pub names: Vec<(i32, String)>,
 }
 
 impl Book {
@@ -161,6 +163,11 @@ impl Book {
         for line in table.lines() {
             if let Some(rest) = line.strip_prefix("U ") {
                 b.unknown = rest.trim().parse().unwrap_or(0);
+            } else if let Some(rest) = line.strip_prefix("W ") {
+                let (i, key) = rest.split_once(' ').unwrap_or((rest, ""));
+                if let Ok(i) = i.parse() {
+                    b.names.push((i, key.to_owned()));
+                }
             } else if let Some(rest) = line.strip_prefix("E ") {
                 let (i, key) = rest.split_once(' ').unwrap_or((rest, ""));
                 let Ok(index) = i.parse() else { continue };
@@ -186,6 +193,22 @@ impl Book {
             }
         }
         b
+    }
+
+    /// The index of the weather named `key` (any case).
+    pub fn index_of(&self, key: &str) -> Option<i32> {
+        self.names
+            .iter()
+            .find(|(_, k)| k.eq_ignore_ascii_case(key))
+            .map(|(i, _)| *i)
+    }
+
+    /// The key of weather `index`.
+    pub fn name_of(&self, index: i32) -> Option<&str> {
+        self.names
+            .iter()
+            .find(|(i, _)| *i == index)
+            .map(|(_, k)| k.as_str())
     }
 
     /// Draws every environment's weather for an hour: environment index →
@@ -286,6 +309,7 @@ impl Tracker {
     pub fn look(
         &mut self,
         weather: &HashMap<i32, i32>,
+        forced: i32,
         pos: [f64; 3],
         env_at: impl Fn(i32, i32, i32) -> Option<i32>,
     ) -> Option<(i32, f32)> {
@@ -310,7 +334,12 @@ impl Tracker {
                 None => {}
             }
         }
-        let mut w = weather.get(&self.env).copied().unwrap_or(NONE);
+        // A forced weather goes to everyone, wherever they are.
+        let mut w = if forced != 0 {
+            forced
+        } else {
+            weather.get(&self.env).copied().unwrap_or(NONE)
+        };
         if w == NONE {
             w = 0;
         }
@@ -333,6 +362,10 @@ pub struct State {
     /// Time left until players are looked at.
     delay: f32,
     pub trackers: HashMap<i32, Tracker>,
+    /// The weather `/weather set` forced on the world (0: none).
+    pub forced: i32,
+    /// The forced weather changed: players are looked at now.
+    forced_changed: bool,
 }
 
 impl Default for State {
@@ -342,6 +375,8 @@ impl Default for State {
             weather: HashMap::new(),
             delay: 0.0,
             trackers: HashMap::new(),
+            forced: 0,
+            forced_changed: false,
         }
     }
 }
@@ -350,8 +385,12 @@ impl State {
     /// One tick: draws the weathers when the hour is not the one last
     /// drawn for, then says whether the players are looked at this tick.
     pub fn tick(&mut self, book: &Book, world_seed: i64, at: &Date, dt: f32) -> bool {
+        if std::mem::take(&mut self.forced_changed) {
+            self.delay = PLAYER_PERIOD;
+            return true;
+        }
         let hour = at.hour as i32;
-        if hour != self.hour {
+        if self.forced == 0 && hour != self.hour {
             self.hour = hour;
             self.weather.extend(book.draw(world_seed, hour, at));
         }
@@ -361,6 +400,15 @@ impl State {
             return true;
         }
         false
+    }
+
+    /// Forces a weather on the world (0: back to the forecasts); players
+    /// are looked at on the next tick.
+    pub fn force(&mut self, weather: i32) {
+        if weather != self.forced {
+            self.forced = weather;
+            self.forced_changed = true;
+        }
     }
 
     /// A player's tracker starts afresh (a teleport).
@@ -595,24 +643,53 @@ mod tests {
         let mut t = Tracker::default();
         // Its section is not there yet: environment 0, no weather, and the
         // first look is spent.
-        assert_eq!(t.look(&weather, [10.5, 70.0, 3.2], |_, _, _| None), None);
+        assert_eq!(t.look(&weather, 0, [10.5, 70.0, 3.2], |_, _, _| None), None);
         assert!(!t.first);
         // Found: the change goes out slowly.
         assert_eq!(
-            t.look(&weather, [10.5, 70.0, 3.2], |_, _, _| Some(4)),
+            t.look(&weather, 0, [10.5, 70.0, 3.2], |_, _, _| Some(4)),
             Some((12, CHANGE_TRANSITION))
         );
         // Nothing new: nothing sent.
-        assert_eq!(t.look(&weather, [10.5, 70.0, 3.2], |_, _, _| Some(4)), None);
+        assert_eq!(
+            t.look(&weather, 0, [10.5, 70.0, 3.2], |_, _, _| Some(4)),
+            None
+        );
         // A teleport: sent again, quickly.
         t.clear();
         assert_eq!(
-            t.look(&weather, [10.5, 70.0, 3.2], |_, _, _| Some(4)),
+            t.look(&weather, 0, [10.5, 70.0, 3.2], |_, _, _| Some(4)),
             Some((12, JOIN_TRANSITION))
         );
         // Into an environment without weather: 0.
         assert_eq!(
-            t.look(&weather, [11.5, 70.0, 3.2], |_, _, _| Some(9)),
+            t.look(&weather, 0, [11.5, 70.0, 3.2], |_, _, _| Some(9)),
+            Some((0, CHANGE_TRANSITION))
+        );
+    }
+
+    #[test]
+    fn a_forced_weather_goes_to_everyone_at_once() {
+        let b = Book::parse("U 0\nW 0 Unknown\nW 7 Zone1_Rain\nE 0 Unknown\n");
+        assert_eq!(b.index_of("zone1_rain"), Some(7));
+        assert_eq!(b.name_of(7), Some("Zone1_Rain"));
+        let mut s = State::default();
+        let at = date(1, 1, 1, 6, 0, 0, 0);
+        assert!(s.tick(&b, 1, &at, 1.0 / 30.0));
+        assert!(!s.tick(&b, 1, &at, 1.0 / 30.0));
+        // Forced: the players are looked at on the next tick.
+        s.force(7);
+        assert!(s.tick(&b, 1, &at, 1.0 / 30.0));
+        let mut t = Tracker::default();
+        assert_eq!(
+            t.look(&s.weather, s.forced, [0.5, 70.0, 0.5], |_, _, _| Some(4)),
+            Some((7, JOIN_TRANSITION))
+        );
+        // Reset: back to the environment's (none here).
+        s.force(0);
+        assert!(s.tick(&b, 1, &at, 1.0 / 30.0));
+        assert_eq!(
+            t.look(&s.weather, s.forced, [0.5, 70.0, 0.5], |_, _, _| Some(4)),
             Some((0, CHANGE_TRANSITION))
         );
     }

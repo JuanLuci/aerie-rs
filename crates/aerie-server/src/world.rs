@@ -6833,6 +6833,7 @@ impl Hub {
                 self.time_paused_setting(id, rest);
             }
             ("time", rest) => self.time_command(id, rest),
+            ("weather", rest) => self.weather_command(id, rest),
             _ => self.tell(id, &format!("Unknown command /{name}; try /help")),
         }
         Ok(())
