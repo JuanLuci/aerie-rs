@@ -191,9 +191,6 @@ pub struct Play {
     gather: HashMap<u16, Gather>,
     /// Cells the server reported a blow on (block damage going down).
     pub damage_hits: Vec<[i32; 3]>,
-    /// Where the inventory's character panel shows the player (pixels:
-    /// x, y, width, height), this frame; none when it is closed.
-    pub preview: Option<[f32; 4]>,
     /// The hit flash, the low-health vignette and the low-health audio
     /// cut (spec client-20).
     pub feedback: aerie_game::damage::DamageFeedback,
@@ -238,6 +235,10 @@ pub struct Play {
     /// The other entities' hitboxes in the world (network id, min x, y, z,
     /// max x, y, z), given by the app each frame.
     pub entity_boxes: Vec<(i32, [f32; 6])>,
+    /// Where the inventory's character preview is, in pixels (x, y, w, h),
+    /// while the inventory shows it: the renderer draws the player's own
+    /// model there.
+    pub preview: Option<[f32; 4]>,
     /// The inventory screen is open; a slot picked on it (section, slot).
     pub inventory_open: bool,
     pub picked: Option<(i32, i32)>,
@@ -328,7 +329,6 @@ impl Play {
             usable: HashMap::new(),
             gather: HashMap::new(),
             damage_hits: Vec::new(),
-            preview: None,
             feedback: Default::default(),
             last_health: None,
             shapes: shapes::Shapes::default(),
@@ -350,6 +350,7 @@ impl Play {
             target: None,
             target_entity: None,
             entity_boxes: Vec::new(),
+            preview: None,
             inventory_open: false,
             picked: None,
             hud_hits: Vec::new(),
