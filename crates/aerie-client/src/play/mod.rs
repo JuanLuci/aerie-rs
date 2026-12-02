@@ -182,6 +182,11 @@ pub struct Play {
     gather: HashMap<u16, Gather>,
     /// Cells the server reported a blow on (block damage going down).
     pub damage_hits: Vec<[i32; 3]>,
+    /// The hit flash, the low-health vignette and the low-health audio
+    /// cut (spec client-20).
+    pub feedback: aerie_game::damage::DamageFeedback,
+    /// The health last seen, to see it drop.
+    last_health: Option<f32>,
     /// Block shapes (hitboxes) for the outline.
     pub shapes: shapes::Shapes,
     /// Damaged blocks and their crack decals.
@@ -305,6 +310,8 @@ impl Play {
             usable: HashMap::new(),
             gather: HashMap::new(),
             damage_hits: Vec::new(),
+            feedback: Default::default(),
+            last_health: None,
             shapes: shapes::Shapes::default(),
             cracks: cracks::Cracks::default(),
             perf: debug::Perf::default(),
@@ -940,6 +947,25 @@ impl Play {
     /// One frame (spec client-08's new frame): the fixed ticks the frame
     /// time adds up to (movement, interactions), then aiming with the
     /// camera placed between the last two ticks.
+    /// The damage feedback for one frame: a drop in health flashes, low
+    /// health draws the vignette (spec client-20). Health unknown (no
+    /// stats yet, or dead and gone) shows nothing.
+    fn feel_health(&mut self, dt: f32) {
+        let h = self
+            .stats
+            .get("Health")
+            .filter(|b| b.max > b.min)
+            .map(|b| b.fraction());
+        if let (Some(now), Some(was)) = (h, self.last_health)
+            && now < was
+        {
+            self.feedback.hit(1.0);
+        }
+        self.last_health = h;
+        // No heartbeat sound is known to the client yet: no pulse.
+        self.feedback.update(dt, h.unwrap_or(1.0), false, false);
+    }
+
     /// The effects of the step the player's running chain is at.
     pub fn running_effects(&self) -> Option<&proto::InteractionEffects> {
         self.actor.running_effects()
@@ -948,6 +974,7 @@ impl Play {
     pub fn update(&mut self, dt: f32, c: &mut Controls, world: &World, size: (f32, f32)) {
         self.clock.tick(dt as f64);
         self.cracks.tick(dt);
+        self.feel_health(dt);
         c.playing = true;
         c.touch.flying = self.body.flying;
         let i = c.take_actions();

@@ -120,6 +120,27 @@ impl Audio {
         }
     }
 
+    /// The low-health cut (spec client-20): the music and the ambience
+    /// turned down by `db` (the spec leaves the two categories open; these
+    /// are its best guess).
+    pub fn low_health(&mut self, db: [f32; 2]) {
+        #[cfg(feature = "audio")]
+        if let Some(mut e) = self.engine() {
+            for (k, (id, d)) in ["AudioCat_Music", "AudioCat_Ambient"]
+                .into_iter()
+                .zip(db)
+                .enumerate()
+            {
+                if let Some(c) = e.category(id) {
+                    let d = if d.is_finite() { d } else { 0.0 };
+                    e.duck_direct(k as u32, c, d);
+                }
+            }
+        }
+        #[cfg(not(feature = "audio"))]
+        let _ = db;
+    }
+
     /// Plays event `index` (0: none) at `at` (`None`: not positioned).
     pub fn play(&mut self, index: i32, at: Option<Vec3>) {
         if index <= 0 {

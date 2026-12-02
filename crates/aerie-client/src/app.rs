@@ -591,6 +591,7 @@ impl Session {
             }
         }
         self.entities.tick(dt);
+        self.audio.low_health(self.play.feedback.audio_cut_db);
         self.audio
             .update(dt, self.controls.eye(), self.controls.yaw);
         let (world, play) = (&self.world, &self.play);

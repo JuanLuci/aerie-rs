@@ -50,6 +50,8 @@ pub struct Engine {
     pub ducking: Ducking,
     /// Sources ducking others while their sounds play.
     ducks: HashSet<ducking::Source>,
+    /// Category ids (`AudioCat_Music`) to their index.
+    category_ids: HashMap<String, usize>,
 }
 
 impl Engine {
@@ -69,6 +71,7 @@ impl Engine {
             listener: Listener::default(),
             ducking: Ducking::default(),
             ducks: HashSet::new(),
+            category_ids: HashMap::new(),
         }
     }
 
@@ -82,8 +85,29 @@ impl Engine {
     pub fn set_categories(&mut self, list: &[(usize, AudioCategory)]) {
         for (i, c) in list {
             self.set_category_volume(*i, c.volume);
+            if let Some(id) = &c.id {
+                self.category_ids.insert(id.clone(), *i);
+            }
         }
         self.ducking.set_categories(list);
+    }
+
+    /// A category's index by its id.
+    pub fn category(&self, id: &str) -> Option<usize> {
+        self.category_ids.get(id).copied()
+    }
+
+    /// Turns `category` down by `db` straight away (a damage effect, spec
+    /// client-22's direct duck), source `slot`; 0 dB or more lets it go.
+    pub fn duck_direct(&mut self, slot: u32, category: usize, db: f32) {
+        let s = ducking::Source::Damage(slot);
+        if db < -0.01 {
+            self.ducking
+                .set_direct(s, category, ducking::db_gain(db), 0);
+        } else {
+            self.ducking
+                .release_direct(s, 0.0, aerie_protocol::proto::FadeCurve::LINEAR);
+        }
     }
 
     fn category_of(&self, event: usize) -> usize {

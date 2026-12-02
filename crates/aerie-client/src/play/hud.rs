@@ -47,9 +47,29 @@ fn black(a: f32) -> Color {
     [0.0, 0.0, 0.0, a]
 }
 
+/// The hit flash and the low-health vignette over the whole screen, under
+/// the rest of the HUD (spec client-20), each the game's own picture at the
+/// opacity the feedback gives it. A missing picture is skipped.
+fn screen_effects(ui: &mut Ui<Hit>, p: &Play, size: (f32, f32)) {
+    let f = &p.feedback;
+    for (path, opacity) in [
+        ("/Common/UI/HealthAlertScreenEffect.png", f.vignette),
+        ("/Common/UI/DamageScreenEffect.png", f.flash),
+    ] {
+        if opacity <= 0.0 {
+            continue;
+        }
+        match p.ui.picture(path) {
+            Some(pic) => ui.image_px((0.0, 0.0), size, pic.a, pic.b, white(opacity.min(1.0))),
+            None => log::debug!("Missing damage asset {path}"),
+        }
+    }
+}
+
 pub fn draw(p: &mut Play, size: (f32, f32), c: &Controls) -> Vec<UiVertex> {
     let mut ui: Ui<Hit> = Ui::new(size, false);
     ui.set_insets(crate::platform::safe_insets());
+    screen_effects(&mut ui, p, size);
     nameplates(&mut ui, p, size, c);
     perf(&mut ui, p);
     if !p.wants_pointer() {
