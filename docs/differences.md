@@ -18,9 +18,10 @@ server).
   view a few cells differ for a while (9 cells in 4 of 1198 fresh
   sections, joining the official world of seed 1796049298795 at x 8100,
   z 8500; 5124 cells in 94 sections before fluids flowed).
-- **missing — chests from block spawners are empty.** The picked block is
-  right, but its block entity (a chest's container and loot list) is not
-  made.
+- **timing — loot of block spawners' chests.** It is drawn the first
+  time the chest is opened or broken, not when its column loads (spec
+  21); nothing visible differs. A prefab's own containers (one asset) are
+  still empty.
 - **missing — `ServerSetBlock` after a spawner's chunk.** For 29 of 141
   spawner cells the official server sends the same block and rotation
   again shortly after the chunk; Aerie does not. Nothing visible changes.
@@ -359,8 +360,8 @@ front of the probe after 0.9–1.2 s on both.
   listed in Aerie's order (x, then y, then z), not in the official spatial
   tree's (spec 09). Only matters with two containers at the same distance
   holding the same material.
-- **missing — loot lists**: containers placed by the world generator with a
-  drop list are not filled (Aerie's prefabs place no container data).
+- **missing — loot of prefab containers**: the one prefab whose chest has
+  its own drop list leaves it empty (block spawners' chests are filled).
 - **missing — the roles' action that turns health regeneration off** (a
   few bosses): creatures always regenerate (spec 17).
 - **timing — a creature's first health regeneration** came 448 ticks after

@@ -121,6 +121,9 @@ pub struct Extras {
     /// The spawn markers and suppressors the column's prefabs placed
     /// (spec 46).
     pub entities: Vec<crate::worldgen::prefabs::Entity>,
+    /// Containers its block spawners made with a drop list (spec 21): the
+    /// cell and the list.
+    pub loot: Vec<([i32; 3], String)>,
 }
 
 type ExtrasMap = Mutex<HashMap<(u64, i32, i32), Arc<Extras>>>;
@@ -414,6 +417,7 @@ fn empty_column() -> Column {
             envs: none(SECTIONS as usize),
             ticking: vec![Vec::new(); SECTIONS as usize],
             entities: Vec::new(),
+            loot: Vec::new(),
         },
     )
 }
@@ -462,7 +466,10 @@ impl Made<'_> {
     /// The block-spawner cells of a generated column resolved, by cell
     /// index: the block id and rotation each becomes (spec 40). A cell
     /// whose table or block is unknown stays as the generator left it.
-    fn spawned(&self, g: &crate::worldgen::Generated) -> HashMap<usize, (i32, u8)> {
+    fn spawned(
+        &self,
+        g: &crate::worldgen::Generated,
+    ) -> HashMap<usize, (i32, u8, [i32; 3], Option<String>)> {
         let s = SIZE as i32;
         let variants = |name: &str| {
             self.ids
@@ -491,7 +498,7 @@ impl Made<'_> {
                 tracing::warn!("worldgen: no block id for {} (spawner at {pos:?})", e.block);
                 continue;
             };
-            out.insert(*at, (id, rotation));
+            out.insert(*at, (id, rotation, pos, e.droplist.clone()));
         }
         out
     }
@@ -517,7 +524,7 @@ impl Mapper {
                         let at = ((cy * SIZE + y) * SIZE + z) * SIZE + x;
                         let c = g.cells[at];
                         let i = index(x, y, z);
-                        if let Some(&(id, rotation)) = spawned.get(&at) {
+                        if let Some(&(id, rotation, ..)) = spawned.get(&at) {
                             // A block spawner: the block it becomes, whole.
                             s.blocks[i] = id;
                             s.rotations[i] = rotation as i32;
@@ -580,6 +587,16 @@ impl Mapper {
                 envs,
                 ticking,
                 entities: g.entities.clone(),
+                loot: {
+                    let loot: Vec<([i32; 3], String)> = spawned
+                        .values()
+                        .filter_map(|(_, _, pos, d)| Some((*pos, d.clone()?)))
+                        .collect();
+                    for (p, d) in &loot {
+                        tracing::debug!("worldgen: container with {d} at {p:?}");
+                    }
+                    loot
+                },
             },
         )
     }
@@ -587,7 +604,7 @@ impl Mapper {
 
 /// The version of the kept columns' files: raise it when the generator's
 /// output changes, so worlds make their columns again.
-const STORE_VERSION: u32 = 5;
+const STORE_VERSION: u32 = 6;
 
 /// A column as a file: its tint bytes, then per section its block data,
 /// fluids, environments and fluid cells left marked (u16 indexes), then
@@ -620,6 +637,11 @@ fn write_column(c: &Column) -> Vec<u8> {
         ents += &format!("{t} {k} {} {} {} {}\n", e.pos[0], e.pos[1], e.pos[2], e.yaw);
     }
     put(ents.as_bytes());
+    let mut loot = String::new();
+    for (p, d) in &c.1.loot {
+        loot += &format!("{} {} {} {d}\n", p[0], p[1], p[2]);
+    }
+    put(loot.as_bytes());
     zstd::bulk::compress(&out, 3).unwrap_or_default()
 }
 
@@ -648,6 +670,16 @@ fn read_column(bytes: &[u8]) -> Option<Column> {
         );
     }
     let entities = read_entities(&String::from_utf8(take()?).ok()?)?;
+    let loot = String::from_utf8(take()?)
+        .ok()?
+        .lines()
+        .filter_map(|l| {
+            let mut w = l.splitn(4, ' ');
+            let mut n = || w.next()?.parse::<i32>().ok();
+            let p = [n()?, n()?, n()?];
+            Some((p, w.next()?.to_string()))
+        })
+        .collect();
     Some((
         data,
         Extras {
@@ -657,6 +689,7 @@ fn read_column(bytes: &[u8]) -> Option<Column> {
             envs,
             ticking,
             entities,
+            loot,
         },
     ))
 }
