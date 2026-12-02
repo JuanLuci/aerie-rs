@@ -1070,6 +1070,11 @@ impl Session {
             held.map(|_| &look),
             &mut out,
         );
+        // Lit by where the eye is, like the entities by their feet.
+        let l = light_at(&self.light, eye);
+        for v in &mut out {
+            v.light = l;
+        }
         if std::env::var_os("AERIE_FP_DEBUG").is_some() {
             let own = self
                 .entities
