@@ -81,6 +81,9 @@ pub struct BlockInfo {
     /// How wind moves its model (`ShaderType`: 1 wind, 2 attached, 3
     /// random, 4 fractal; 0 none).
     pub wind: u8,
+    /// How its cube faces are lit (`ShadingMode`): 0 standard, 1 flat (no
+    /// face exposure), 2 full bright (light 1 everywhere), 3 reflective.
+    pub shading: u8,
 }
 
 impl BlockInfo {
@@ -95,6 +98,7 @@ impl BlockInfo {
             opacity: 3,
             light: [0; 3],
             wind: 0,
+            shading: 0,
         }
     }
 }
@@ -728,6 +732,7 @@ fn describe(id: i32, t: &proto::BlockType) -> (BlockInfo, Option<Wanted>) {
                 .map(|e| e.0)
                 .find(|e| (1..=4).contains(e))
                 .unwrap_or(0) as u8,
+            shading: t.cube_shading_mode.0.clamp(0, 3) as u8,
         },
         Some(wanted),
     )

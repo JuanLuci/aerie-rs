@@ -482,7 +482,12 @@ impl Snapshot {
                 continue;
             }
             let t = biome_mix(bi.tint[f], biome, bi.biome[f]);
-            let shade = shade_of(Vec3::new(n[0] as f32, n[1] as f32, n[2] as f32));
+            // Flat and full-bright faces get no face exposure (client-07).
+            let shade = if bi.shading == 1 || bi.shading == 2 {
+                1.0
+            } else {
+                shade_of(Vec3::new(n[0] as f32, n[1] as f32, n[2] as f32))
+            };
             let tile = look.tiles[f];
             let mut pos = [[0.0f32; 3]; 4];
             let mut uv = [[0.0f32; 2]; 4];
@@ -512,7 +517,12 @@ impl Snapshot {
                 ao[k] = level;
                 // Corner darkening in place of the official SSAO
                 // (`AERIE_NO_AO` turns it off).
-                light[k] = shade * if ao_on() { AO[level as usize] } else { 1.0 };
+                light[k] = shade
+                    * if ao_on() && bi.shading != 2 {
+                        AO[level as usize]
+                    } else {
+                        1.0
+                    };
             }
             let colors = light.map(|l| {
                 [
@@ -527,7 +537,12 @@ impl Snapshot {
             let flip = ao[0] + ao[2] < ao[1] + ao[3];
             // The light of the cell the face looks into (official: one
             // value per face).
-            let lv = cells.vertex(x + n[0], y + n[1], z + n[2]);
+            // Full bright: lit as by full block light, whatever is around.
+            let lv = if bi.shading == 2 {
+                [255; 4]
+            } else {
+                cells.vertex(x + n[0], y + n[1], z + n[2])
+            };
             b.quad(pos, uv, colors, lv, cutout, flip);
         }
     }
@@ -830,6 +845,7 @@ mod tests {
             opacity: 0,
             light: [0; 3],
             wind: 0,
+            shading: 0,
         }
     }
 

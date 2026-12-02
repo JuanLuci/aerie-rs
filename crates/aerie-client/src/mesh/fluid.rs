@@ -271,6 +271,7 @@ mod tests {
                 opacity: 0,
                 light: [0; 3],
                 wind: 0,
+                shading: 0,
             },
         );
         info
