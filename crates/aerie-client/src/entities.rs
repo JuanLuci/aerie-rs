@@ -265,6 +265,8 @@ pub struct Entities {
     ticker: aerie_game::FixedTicker,
     /// The item animation sets' third-person files (from the play state).
     pub item_third: Arc<ItemAnims>,
+    /// The own player's name (a look is made up from it without a skin).
+    pub own_name: Option<String>,
 }
 
 /// Item animation sets by id: animation name (Idle, Walk, SwingLeft...)
@@ -285,6 +287,14 @@ fn v3(p: &proto::Position) -> Vec3 {
 }
 
 impl Entities {
+    /// No entities yet; the own player is called `name`.
+    pub fn named(name: String) -> Self {
+        Self {
+            own_name: Some(name),
+            ..Default::default()
+        }
+    }
+
     /// An animation the server plays on an entity (`PlayAnimation`): from
     /// an item's set (its third-person file) or the model's own sets; none
     /// stops the one playing.
@@ -572,7 +582,7 @@ impl Entities {
                 if look.path.ends_with("Player.blockymodel") {
                     // A player: the pieces of its skin on its body.
                     if !self.dressed.contains_key(&id) {
-                        let d = self.cosmetics.dress(blocks, e.skin.as_ref());
+                        let d = self.dress_of(blocks, id, &e);
                         self.dressed.insert(id, d);
                     }
                     let d = &self.dressed[&id];
@@ -758,6 +768,23 @@ impl Entities {
         changed
     }
 
+    /// A player's pieces: its skin's, or a look made up from its name
+    /// when the server relays none.
+    fn dress_of(&mut self, blocks: &Blocks, id: i32, e: &Ent) -> crate::skin::Dressed {
+        let name = if id == self.own {
+            self.own_name.clone()
+        } else {
+            e.name.clone()
+        };
+        match (&e.skin, name) {
+            (None, Some(n)) if !n.is_empty() => {
+                let s = self.cosmetics.made_up(blocks, &n);
+                self.cosmetics.dress(blocks, Some(&s))
+            }
+            (s, _) => self.cosmetics.dress(blocks, s.as_ref()),
+        }
+    }
+
     /// The own player whole, standing at `at` and turned by `yaw`, as the
     /// inventory's character panel shows it (dressed, idle, with what it
     /// holds).
@@ -777,7 +804,7 @@ impl Entities {
         let mut look = look.clone();
         if look.path.ends_with("Player.blockymodel") {
             if !self.dressed.contains_key(&own) {
-                let d = self.cosmetics.dress(blocks, e.skin.as_ref());
+                let d = self.dress_of(blocks, own, &e);
                 self.dressed.insert(own, d);
             }
             let d = &self.dressed[&own];
@@ -922,7 +949,7 @@ impl Entities {
         let mut look = look.clone();
         if look.path.ends_with("Player.blockymodel") {
             if !self.dressed.contains_key(&own) {
-                let d = self.cosmetics.dress(blocks, e.skin.as_ref());
+                let d = self.dress_of(blocks, own, &e);
                 self.dressed.insert(own, d);
             }
             let d = &self.dressed[&own];
@@ -1023,7 +1050,15 @@ fn attach_pose(att: &Rig, main: &Rig, main_pose: &rig::Pose) -> rig::Pose {
             p.world[i] = main_pose.world[mi];
             p.visible[i] = main_pose.visible[mi];
         } else if let Some(pi) = n.parent {
-            let local = Mat4::from_rotation_translation(n.rot, n.pos / crate::model::UNIT);
+            // A node sits after its parent's shape offset. Under a node the
+            // main model has (a piece's `Head`, often an empty node), that
+            // is the main model's shape offset: the face sits on the head's
+            // box, not 20 units under it.
+            let mut pos = n.pos;
+            if let Some(&mp) = main.by_name.get(&att.nodes[pi].name) {
+                pos += main.nodes[mp].offset - att.nodes[pi].offset;
+            }
+            let local = Mat4::from_rotation_translation(n.rot, pos / crate::model::UNIT);
             p.world[i] = p.world[pi] * local;
         }
     }

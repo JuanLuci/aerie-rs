@@ -102,6 +102,7 @@ impl Cosmetics {
         blocks: &Blocks,
         list: &'static str,
         spec: Option<&str>,
+        body: Option<&(String, String)>,
     ) -> Option<(Part, Option<(String, String)>)> {
         let mut words = spec.unwrap_or_default().split('.');
         let id = words.next().filter(|s| !s.is_empty());
@@ -151,7 +152,12 @@ impl Cosmetics {
         let set = s("GradientSet");
         let gradient = match (&set, colour) {
             (Some(set), Some(c)) => Some((set.clone(), c)),
-            (Some(set), None) => self.first_gradient(blocks, set).map(|c| (set.clone(), c)),
+            // No colour named: the body's own when it is of the same set
+            // (the face, ears and mouth in the skin's tone).
+            (Some(set), None) => match body {
+                Some(b) if &b.0 == set => Some(b.clone()),
+                _ => self.first_gradient(blocks, set).map(|c| (set.clone(), c)),
+            },
             _ => None,
         };
         let part = Part {
@@ -160,6 +166,90 @@ impl Cosmetics {
             gradient: gradient.clone(),
         };
         Some((part, gradient))
+    }
+
+    /// A look made up for a player without a skin (the server relays
+    /// none): the same for the same name, so every client shows a player
+    /// alike. A natural skin tone and hair colour, a haircut, a shirt
+    /// (sometimes a jacket over it), trousers and shoes, from the pieces
+    /// anyone may wear.
+    pub fn made_up(&mut self, blocks: &Blocks, name: &str) -> proto::PlayerSkin {
+        // FNV-1a of the name, then xorshift.
+        let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+        for b in name.bytes() {
+            h = (h ^ b as u64).wrapping_mul(0x100_0000_01b3);
+        }
+        let mut next = move |n: usize| -> usize {
+            h ^= h << 13;
+            h ^= h >> 7;
+            h ^= h << 17;
+            if n == 0 { 0 } else { (h % n as u64) as usize }
+        };
+        // The human tones come first in the skin set (the rest are
+        // fantasy colours); the natural hair colours likewise.
+        const TONES: usize = 22;
+        const HAIRS: usize = 12;
+        const EYES: usize = 6;
+        let pick_set = |me: &mut Self, set: &str, first: usize, r: usize| -> Option<String> {
+            me.first_gradient(blocks, set)?;
+            let ids = me.gradient_ids.get(set)?;
+            let n = ids.len().min(first);
+            ids.get(r % n.max(1)).cloned()
+        };
+        let skin_tone = pick_set(self, "Skin", TONES, next(1000));
+        let hair = pick_set(self, "Hair", HAIRS, next(1000));
+        let eye = pick_set(self, "Eyes_Gradient", EYES, next(1000));
+        let jacket = next(10) < 4;
+        // One wearable piece of a list, coloured: `Id.Colour`.
+        let mut piece = |me: &mut Self, list: &'static str, colour: Option<&String>| {
+            let r = next(100_000);
+            let r2 = next(100_000);
+            let all: Vec<Value> = me
+                .list(blocks, list)
+                .iter()
+                .filter(|e| e.get("Model").is_some() && e.get("Entitlements").is_none())
+                .cloned()
+                .collect();
+            let e = all.get(r % all.len().max(1))?;
+            let id = e.get("Id")?.as_str()?.to_owned();
+            if let Some(t) = e.get("Textures").and_then(Value::as_object) {
+                let keys: Vec<&String> = t.keys().collect();
+                let k = keys.get(r2 % keys.len().max(1))?;
+                return Some(format!("{id}.{k}"));
+            }
+            let set = e.get("GradientSet")?.as_str()?.to_owned();
+            let c = match colour {
+                Some(c) => c.clone(),
+                None => pick_set(me, &set, usize::MAX, r2)?,
+            };
+            Some(format!("{id}.{c}"))
+        };
+        let haircut = piece(self, "Haircuts", hair.as_ref());
+        let eyebrows = hair.as_ref().map(|h| format!("Medium.{h}"));
+        let eyes = piece(self, "Eyes", eye.as_ref());
+        let undertop = piece(self, "Undertops", None);
+        let pants = piece(self, "Pants", None);
+        let shoes = piece(self, "Shoes", None);
+        let overtop = if jacket {
+            piece(self, "Overtops", None)
+        } else {
+            None
+        };
+        proto::PlayerSkin {
+            body_characteristic: skin_tone.map(|t| format!("Default.{t}")),
+            underwear: Some("Suit".into()),
+            face: Some("Face_Neutral".into()),
+            eyes,
+            ears: None,
+            mouth: Some("Mouth_Default".into()),
+            haircut,
+            eyebrows,
+            pants,
+            undertop,
+            overtop,
+            shoes,
+            ..Default::default()
+        }
     }
 
     /// The pieces of a skin (or the defaults).
@@ -171,7 +261,12 @@ impl Cosmetics {
             if spec.is_none() && (skin.is_some() || !DEFAULTS.contains(&list)) {
                 continue;
             }
-            let Some((part, gradient)) = self.piece(blocks, list, spec.map(String::as_str)) else {
+            if std::env::var("AERIE_SKIN_SKIP").is_ok_and(|v| v.split(',').any(|x| x == list)) {
+                continue;
+            }
+            let Some((part, gradient)) =
+                self.piece(blocks, list, spec.map(String::as_str), out.body.as_ref())
+            else {
                 continue;
             };
             if list == "BodyCharacteristics" {

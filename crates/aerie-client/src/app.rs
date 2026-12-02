@@ -177,7 +177,7 @@ impl Session {
             playing: cfg.shot.is_none() || !cfg.steps.is_empty(),
             particles: crate::particles::Particles::new(fx_pack),
             audio: crate::audio::Audio::new(sound_pack),
-            entities: Default::default(),
+            entities: crate::entities::Entities::named(profile_name.clone()),
         })
     }
 
