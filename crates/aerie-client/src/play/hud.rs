@@ -69,6 +69,7 @@ fn screen_effects(ui: &mut Ui<Hit>, p: &Play, size: (f32, f32)) {
 pub fn draw(p: &mut Play, size: (f32, f32), c: &Controls) -> Vec<UiVertex> {
     let mut ui: Ui<Hit> = Ui::new(size, false);
     ui.set_insets(crate::platform::safe_insets());
+    p.preview = None;
     screen_effects(&mut ui, p, size);
     nameplates(&mut ui, p, size, c);
     perf(&mut ui, p, c.touch_seen);
@@ -282,6 +283,12 @@ fn inventory_doc(ui: &mut Ui<Hit>, p: &mut Play, size: (f32, f32), touch: bool) 
     let items = |sec: i32, i: i32| slot_view(p, sec, i);
     let scale = screen_scale(&p.ui, &page.roots, size, touch);
     let drawn = crate::uidoc::view::draw_at(&p.ui, ui, &page.roots, size, None, &items, scale);
+    // The player in the character panel (drawn by the renderer, over this).
+    p.preview = drawn
+        .boxes
+        .iter()
+        .find(|(_, id)| id == "Preview")
+        .map(|(b, _)| [b.x, b.y, b.w, b.h]);
     // The panels first: what is on them is found before them.
     for (b, id) in &drawn.boxes {
         if matches!(id.as_str(), "Character" | "Crafting" | "Storage") {

@@ -191,6 +191,9 @@ pub struct Play {
     gather: HashMap<u16, Gather>,
     /// Cells the server reported a blow on (block damage going down).
     pub damage_hits: Vec<[i32; 3]>,
+    /// Where the inventory's character panel shows the player (pixels:
+    /// x, y, width, height), this frame; none when it is closed.
+    pub preview: Option<[f32; 4]>,
     /// The hit flash, the low-health vignette and the low-health audio
     /// cut (spec client-20).
     pub feedback: aerie_game::damage::DamageFeedback,
@@ -325,6 +328,7 @@ impl Play {
             usable: HashMap::new(),
             gather: HashMap::new(),
             damage_hits: Vec::new(),
+            preview: None,
             feedback: Default::default(),
             last_health: None,
             shapes: shapes::Shapes::default(),

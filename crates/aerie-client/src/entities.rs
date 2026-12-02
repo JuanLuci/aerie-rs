@@ -532,7 +532,23 @@ impl Entities {
                     }
                     look.attachments.extend(d.parts.iter().cloned());
                 }
-                changed |= self.draw_model(blocks, &e, &look, &mut out);
+                // What it holds: right hand, then left.
+                let held: Vec<Held> = e
+                    .hands
+                    .iter()
+                    .enumerate()
+                    .filter_map(|(k, id)| {
+                        let il = items(id.as_deref()?)?;
+                        Some(Held {
+                            model: il.model,
+                            texture: il.texture,
+                            scale: il.scale,
+                            block: il.block,
+                            left: k == 1,
+                        })
+                    })
+                    .collect();
+                changed |= self.draw_model(blocks, &e, &look, &held, &mut out);
             } else if let Some(item) = &e.item {
                 let Some(il) = items(item) else { continue };
                 // Turning slowly, bobbing a little.
@@ -581,6 +597,7 @@ impl Entities {
         blocks: &mut Blocks,
         e: &Ent,
         look: &Look,
+        held: &[Held],
         out: &mut Vec<Vertex>,
     ) -> bool {
         let Some(rig) = self.rig(blocks, &look.path) else {
@@ -639,7 +656,92 @@ impl Entities {
             let ap = attach_pose(&att, &rig, &pose);
             emit(&att, &ap, place, (spot, scale), out);
         }
+        for h in held {
+            changed |= self.draw_held(blocks, &rig, &pose, place, look.rig_scale(), h, out);
+        }
         changed
+    }
+
+    /// The own player whole, standing at `at` and turned by `yaw`, as the
+    /// inventory's character panel shows it (dressed, idle, with what it
+    /// holds).
+    pub fn preview(
+        &mut self,
+        blocks: &mut Blocks,
+        at: Vec3,
+        yaw: f32,
+        held: &[Held],
+        out: &mut Vec<Vertex>,
+    ) -> bool {
+        let own = self.own;
+        let Some(mut e) = self.list.get(&own).cloned() else {
+            return false;
+        };
+        let Some(look) = &e.look else { return false };
+        let mut look = look.clone();
+        if look.path.ends_with("Player.blockymodel") {
+            if !self.dressed.contains_key(&own) {
+                let d = self.cosmetics.dress(blocks, e.skin.as_ref());
+                self.dressed.insert(own, d);
+            }
+            let d = &self.dressed[&own];
+            if let Some(b) = &d.body {
+                look.gradient = Some(b.clone());
+            }
+            look.attachments.extend(d.parts.iter().cloned());
+        }
+        e.at = at;
+        e.yaw = yaw;
+        e.states = proto::MovementStates::default();
+        e.hurt = 0.0;
+        self.draw_model(blocks, &e, &look, held, out)
+    }
+
+    /// What is held, in its hand (`place` carries the rig's scale).
+    #[allow(clippy::too_many_arguments)]
+    fn draw_held(
+        &mut self,
+        blocks: &mut Blocks,
+        rig: &Rig,
+        pose: &rig::Pose,
+        place: Mat4,
+        rig_scale: f32,
+        h: &Held,
+        out: &mut Vec<Vertex>,
+    ) -> bool {
+        let node = if h.left {
+            "L-Attachment"
+        } else {
+            "R-Attachment"
+        };
+        let Some(&hand) = rig.by_name.get(node) else {
+            return false;
+        };
+        let at = place * pose.world[hand];
+        match (&h.model, h.block) {
+            (Some(model), _) => {
+                let s = if h.scale > 0.0 { h.scale } else { 1.0 };
+                self.draw_static(
+                    blocks,
+                    model,
+                    h.texture.as_deref(),
+                    at * Mat4::from_scale(Vec3::splat(s)),
+                    out,
+                )
+            }
+            (None, Some(b)) => {
+                // A model (a torch) at its own size; a cube at half a
+                // block. `at` carries the rig's scale: undone here.
+                let size = match blocks.info.get(&b) {
+                    Some(i) if i.cube.is_empty() => 1.0,
+                    _ => 0.5,
+                };
+                let s = size / rig_scale;
+                block_item(blocks, b, at * Mat4::from_scale(Vec3::splat(s)), out);
+                false
+            }
+            _ => false,
+        }
     }
 
     fn draw_static(
@@ -662,7 +764,8 @@ impl Entities {
     }
 }
 
-/// What the player holds, as first person shows it.
+/// What a player holds, in which hand.
+#[derive(Clone, Debug)]
 pub struct Held {
     pub model: Option<String>,
     pub texture: Option<String>,
@@ -784,41 +887,8 @@ impl Entities {
             }
             emit(&att, &ap, place, (spot, scale), out);
         }
-        // What is held, in the right hand.
-        let hand_node = |h: &Held| {
-            if h.left {
-                "L-Attachment"
-            } else {
-                "R-Attachment"
-            }
-        };
-        if let Some(h) = held
-            && let Some(&hand) = rig.by_name.get(hand_node(h))
-        {
-            let at = place * pose.world[hand];
-            match (&h.model, h.block) {
-                (Some(model), _) => {
-                    let s = if h.scale > 0.0 { h.scale } else { 1.0 };
-                    changed |= self.draw_static(
-                        blocks,
-                        model,
-                        h.texture.as_deref(),
-                        at * Mat4::from_scale(Vec3::splat(s)),
-                        out,
-                    );
-                }
-                (None, Some(b)) => {
-                    // A model (a torch) at its own size; a cube at half a
-                    // block. `at` carries the rig's scale: undone here.
-                    let size = match blocks.info.get(&b) {
-                        Some(i) if i.cube.is_empty() => 1.0,
-                        _ => 0.5,
-                    };
-                    let s = size / look.rig_scale();
-                    block_item(blocks, b, at * Mat4::from_scale(Vec3::splat(s)), out)
-                }
-                _ => {}
-            }
+        if let Some(h) = held {
+            changed |= self.draw_held(blocks, &rig, &pose, place, look.rig_scale(), h, out);
         }
         changed
     }

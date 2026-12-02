@@ -934,6 +934,9 @@ impl Session {
         let (fp, new) = self.first_person_quads();
         self.atlas_changed |= new;
         r.set_first_person(&g.device, &g.queue, &fp);
+        let (pv, new, at) = self.preview_quads();
+        self.atlas_changed |= new;
+        r.set_preview(&g.device, &g.queue, &pv, at);
         if self.atlas_changed {
             self.blocks.build_atlas();
         }
@@ -1097,6 +1100,72 @@ impl Session {
     /// posed by the held item's first-person animation for how the player
     /// moves (or the empty hand's, `Default`), placed so the model's eye is
     /// the camera and turned with the look.
+    /// The own player for the inventory's character panel: its quads, and
+    /// where and how they show (the panel's rectangle in pixels, its
+    /// camera); nothing while the panel is closed.
+    #[allow(clippy::type_complexity)]
+    fn preview_quads(
+        &mut self,
+    ) -> (
+        Vec<crate::mesh::Vertex>,
+        bool,
+        Option<([u32; 4], glam::Mat4)>,
+    ) {
+        let none = (Vec::new(), false, None);
+        let Some([x, y, w, h]) = self.play.preview else {
+            return none;
+        };
+        if w < 8.0 || h < 8.0 {
+            return none;
+        }
+        let held: Vec<crate::entities::Held> = self
+            .play
+            .items
+            .held()
+            .and_then(|s| self.play.items.types.get(&s.id))
+            .map(|t| crate::entities::Held {
+                model: t.model.clone(),
+                texture: t.texture.clone(),
+                scale: t.scale,
+                block: t.block.map(|b| b as u16),
+                left: t.utility,
+            })
+            .into_iter()
+            .collect();
+        // The player stands at the origin, turned a little from the camera
+        // (a yaw of 0 looks toward -Z, where the camera is).
+        let mut out = Vec::new();
+        let new = self
+            .entities
+            .preview(&mut self.blocks, glam::Vec3::ZERO, 0.4, &held, &mut out);
+        if out.is_empty() {
+            return (out, new, None);
+        }
+        // Framed whole: its height (and width, in a narrow panel) in a
+        // narrow field of view.
+        let (lo, hi) = out.iter().fold(
+            (glam::Vec3::splat(f32::MAX), glam::Vec3::splat(f32::MIN)),
+            |(lo, hi), v| {
+                let p = glam::Vec3::from(v.pos);
+                (lo.min(p), hi.max(p))
+            },
+        );
+        let centre = (lo + hi) * 0.5;
+        let aspect = w / h;
+        let half = 15f32.to_radians();
+        let tall = (hi.y - lo.y) * 0.5 * 1.1;
+        let wide = (hi.x - lo.x).max(hi.z - lo.z) * 0.5 * 1.1;
+        let d = (tall / half.tan()).max(wide / (half.tan() * aspect)) + wide;
+        let view = glam::Mat4::look_at_rh(
+            centre + glam::Vec3::new(0.0, 0.0, -d),
+            centre,
+            glam::Vec3::Y,
+        );
+        let vp = glam::Mat4::perspective_rh(2.0 * half, aspect, 0.05, d * 3.0) * view;
+        let rect = [x.max(0.0) as u32, y.max(0.0) as u32, w as u32, h as u32];
+        (out, new, Some((rect, vp)))
+    }
+
     fn first_person_quads(&mut self) -> (Vec<crate::mesh::Vertex>, bool) {
         // `AERIE_FIRST_PERSON=0` leaves the arms out.
         static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();

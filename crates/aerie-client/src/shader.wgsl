@@ -44,6 +44,8 @@ struct Globals {
     light_count: vec4<f32>,
     // The weather's colour filter: the finished picture is multiplied by it.
     color_filter: vec4<f32>,
+    // World to clip for the character preview (the inventory's panel).
+    preview_vp: mat4x4<f32>,
 };
 
 @group(3) @binding(0) var shadow_map: texture_depth_2d;
@@ -153,6 +155,20 @@ fn vs_fp(
     var o = terrain_vertex(pos, uv, color, light);
     o.clip = g.fp_vp * vec4<f32>(pos, 1.0);
     o.clip.z = o.clip.z * 0.02;
+    return o;
+}
+
+// The character preview (the inventory's panel): the own player seen by
+// its own camera, in its own rectangle over the interface.
+@vertex
+fn vs_preview(
+    @location(0) pos: vec3<f32>,
+    @location(1) uv: vec2<f32>,
+    @location(2) color: vec4<f32>,
+    @location(3) light: vec4<f32>,
+) -> VOut {
+    var o = terrain_vertex(pos, uv, color, light);
+    o.clip = g.preview_vp * vec4<f32>(pos, 1.0);
     return o;
 }
 
@@ -313,6 +329,18 @@ fn lit(i: VOut, t: vec4<f32>, shadow: f32) -> vec3<f32> {
     let light = clamp(max(sun, block * 2.0), vec3<f32>(0.0), vec3<f32>(1.0));
     let amb = mix(g.amb_back.rgb, g.amb_front.rgb, 0.5) * g.amb_front.w * sky;
     return albedo * (light + amb);
+}
+
+// The character preview: an even light (the faces' own shading only), no
+// sun shadow, no fog, whatever the world around the player.
+@fragment
+fn fs_preview(i: VOut) -> @location(0) vec4<f32> {
+    let t = textureSample(atlas_tex, atlas_samp, i.uv);
+    if (t.a < 0.5) {
+        discard;
+    }
+    // No weather filter either.
+    return vec4<f32>(pow(to_gamma(t.rgb) * i.color, vec3<f32>(2.2)), 1.0);
 }
 
 // Solid cubes: no alpha test, so the GPU can drop hidden pixels early.

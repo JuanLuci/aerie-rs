@@ -331,6 +331,8 @@ struct Globals {
     light_count: [f32; 4],
     // The weather's colour filter (rgb).
     color_filter: [f32; 4],
+    // World to clip for the character preview (the inventory's panel).
+    preview_vp: [[f32; 4]; 4],
 }
 
 /// The most point lights drawn (the nearest to the eye).
@@ -474,6 +476,13 @@ pub struct Renderer {
     /// The own arms and held item in first person, over everything.
     first_person: QuadStream,
     fp_pipeline: wgpu::RenderPipeline,
+    /// The own player in the inventory's character panel: drawn last, over
+    /// the interface, in its rectangle (pixels: x, y, width, height) with
+    /// its own camera and depth.
+    preview: QuadStream,
+    preview_pipeline: wgpu::RenderPipeline,
+    preview_at: Option<([u32; 4], Mat4)>,
+    preview_depth: Option<(wgpu::TextureView, (u32, u32))>,
     ui_pipeline: wgpu::RenderPipeline,
     /// The UI atlas: its texture, the group it is bound in and the version
     /// of the pixels that went up.
@@ -1024,6 +1033,15 @@ impl Renderer {
             None,
             wgpu::CompareFunction::Less,
         );
+        let preview_pipeline = terrain(
+            "character preview",
+            "vs_preview",
+            "fs_preview",
+            None,
+            wgpu::DepthBiasState::default(),
+            None,
+            wgpu::CompareFunction::Less,
+        );
         let ui_attrs = wgpu::vertex_attr_array![0 => Float32x2, 1 => Float32x2, 2 => Float32x4];
         let ui_pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
             label: Some("controls"),
@@ -1124,6 +1142,10 @@ impl Renderer {
             entities: QuadStream::default(),
             first_person: QuadStream::default(),
             fp_pipeline,
+            preview: QuadStream::default(),
+            preview_pipeline,
+            preview_at: None,
+            preview_depth: None,
             ui_pipeline,
             ui_tex,
             ui_bind,
@@ -1269,6 +1291,20 @@ impl Renderer {
         quads: &[Vertex],
     ) {
         self.first_person.set(device, queue, quads);
+    }
+
+    /// The character preview: its quads (world places), the rectangle it
+    /// shows in (pixels of the frame) and its camera (world to clip); none
+    /// when the panel is closed.
+    pub fn set_preview(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        quads: &[Vertex],
+        at: Option<([u32; 4], Mat4)>,
+    ) {
+        self.preview.set(device, queue, quads);
+        self.preview_at = at;
     }
 
     pub fn set_entities(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, quads: &[Vertex]) {
@@ -1610,6 +1646,10 @@ impl Renderer {
                 },
                 1.0,
             ),
+            preview_vp: self
+                .preview_at
+                .map_or(Mat4::IDENTITY, |p| p.1)
+                .to_cols_array_2d(),
             shadow: [
                 shadows_on() as u8 as f32,
                 1.0 / SHADOW_SIZE as f32,
@@ -1944,6 +1984,7 @@ impl Renderer {
                 pass.draw(0..ui.len() as u32, 0..1);
             }
         }
+        self.draw_preview(device, &mut enc, target, size);
         queue.submit([enc.finish()]);
         let mut gpu = None;
         if let Some(t) = self.timer.as_mut() {
@@ -1969,6 +2010,74 @@ impl Renderer {
                 None => log::info!("no GPU timestamps on this device, scale {}%", self.scale),
             }
         }
+    }
+}
+
+impl Renderer {
+    /// The character preview over the finished frame, in its rectangle.
+    fn draw_preview(
+        &mut self,
+        device: &wgpu::Device,
+        enc: &mut wgpu::CommandEncoder,
+        target: &wgpu::TextureView,
+        size: (u32, u32),
+    ) {
+        let Some(([x, y, w, h], _)) = self.preview_at else {
+            return;
+        };
+        // Inside the frame, or nothing.
+        let (x, y) = (x.min(size.0), y.min(size.1));
+        let (w, h) = (w.min(size.0 - x), h.min(size.1 - y));
+        let Some(bind) = &self.bind else { return };
+        if w == 0 || h == 0 || self.preview.count == 0 || self.atlas_tex.is_none() {
+            return;
+        }
+        if self.preview_depth.as_ref().is_none_or(|d| d.1 != size) {
+            let t = device.create_texture(&wgpu::TextureDescriptor {
+                label: Some("preview depth"),
+                size: wgpu::Extent3d {
+                    width: size.0,
+                    height: size.1,
+                    depth_or_array_layers: 1,
+                },
+                mip_level_count: 1,
+                sample_count: 1,
+                dimension: wgpu::TextureDimension::D2,
+                format: DEPTH_FORMAT,
+                usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
+                view_formats: &[],
+            });
+            self.preview_depth = Some((t.create_view(&Default::default()), size));
+        }
+        let depth = &self.preview_depth.as_ref().unwrap().0;
+        let mut pass = enc.begin_render_pass(&wgpu::RenderPassDescriptor {
+            label: Some("character preview"),
+            color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                view: target,
+                depth_slice: None,
+                resolve_target: None,
+                ops: wgpu::Operations {
+                    load: wgpu::LoadOp::Load,
+                    store: wgpu::StoreOp::Store,
+                },
+            })],
+            depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
+                view: depth,
+                depth_ops: Some(wgpu::Operations {
+                    load: wgpu::LoadOp::Clear(1.0),
+                    store: wgpu::StoreOp::Discard,
+                }),
+                stencil_ops: None,
+            }),
+            timestamp_writes: None,
+            occlusion_query_set: None,
+            multiview_mask: None,
+        });
+        pass.set_viewport(x as f32, y as f32, w as f32, h as f32, 0.0, 1.0);
+        pass.set_scissor_rect(x, y, w, h);
+        pass.set_bind_group(0, bind, &[]);
+        pass.set_bind_group(3, &self.shadow_bind, &[]);
+        self.preview.draw(&mut pass, &self.preview_pipeline);
     }
 }
 
