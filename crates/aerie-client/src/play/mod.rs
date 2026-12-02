@@ -242,6 +242,8 @@ pub struct Play {
     /// while the inventory shows it: the renderer draws the player's own
     /// model there.
     pub preview: Option<[f32; 4]>,
+    /// The camera button was tapped: first and third person swap.
+    pub camera_toggle: bool,
     /// The inventory screen is open; a slot picked on it (section, slot).
     pub inventory_open: bool,
     pub picked: Option<(i32, i32)>,
@@ -355,6 +357,7 @@ impl Play {
             target_entity: None,
             entity_boxes: Vec::new(),
             preview: None,
+            camera_toggle: false,
             inventory_open: false,
             picked: None,
             hud_hits: Vec::new(),
@@ -1013,6 +1016,9 @@ impl Play {
         self.clock.tick(dt as f64);
         self.cracks.tick(dt);
         self.feel_health(dt);
+        if std::mem::take(&mut self.camera_toggle) {
+            c.third_person = !c.third_person;
+        }
         c.playing = true;
         c.touch.flying = self.body.flying;
         let i = c.take_actions();

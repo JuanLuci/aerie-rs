@@ -652,7 +652,7 @@ impl<H> Pass<'_, H> {
             let free = (len - fixed).max(0.0);
             let mut pos = match m.as_str() {
                 "Bottom" | "Right" if weights == 0.0 => free,
-                "Middle" | "Center" if weights == 0.0 => free / 2.0,
+                "Middle" | "Center" | "LeftCenterWrap" if weights == 0.0 => free / 2.0,
                 _ => 0.0,
             };
             let centred_cross = matches!(m.as_str(), "Middle" | "Center" | "LeftCenterWrap");
