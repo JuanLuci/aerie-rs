@@ -71,6 +71,7 @@ pub struct Session {
     pub playing: bool,
     /// The particle effects in the world.
     pub particles: crate::particles::Particles,
+    pub audio: crate::audio::Audio,
     pub entities: crate::entities::Entities,
 }
 
@@ -133,6 +134,10 @@ impl Session {
         let fx_pack = assets
             .as_ref()
             .and_then(|_| open_assets(cfg, &data_dir(cfg)));
+        // And the sounds (a fifth, read on the sound thread).
+        let sound_pack = assets
+            .as_ref()
+            .and_then(|_| open_assets(cfg, &data_dir(cfg)));
         let mut play = Play::new(out, icons, ui_pack, feet);
         play.name = profile_name.clone();
         // `--at`: the body starts there, before the server says anything.
@@ -160,6 +165,7 @@ impl Session {
             play,
             playing: cfg.shot.is_none() || !cfg.steps.is_empty(),
             particles: crate::particles::Particles::new(fx_pack),
+            audio: crate::audio::Audio::new(sound_pack),
             entities: Default::default(),
         })
     }
@@ -371,6 +377,11 @@ impl Session {
                         .block_event(block, m.particle_type.0 as usize, at, tint);
                 }
                 Event::Fx(m) => self.particles.packet(m),
+                Event::Packet(id, p) if crate::audio::IDS.contains(&id) => {
+                    let ents = &self.entities;
+                    let at = |n: i32| ents.list.get(&n).map(|e| e.at);
+                    self.audio.packet(id, &p, &at);
+                }
                 Event::Packet(id, p) => {
                     if id == 161 {
                         match <aerie_protocol::proto::EntityUpdates as aerie_protocol::wire::Wire>::decode(&p, 0) {
@@ -572,6 +583,8 @@ impl Session {
             }
         }
         self.entities.tick(dt);
+        self.audio
+            .update(dt, self.controls.eye(), self.controls.yaw);
         let (world, play) = (&self.world, &self.play);
         let solid = |x, y, z| play.is_solid(world, x, y, z);
         self.particles.update(dt, self.controls.eye(), &solid);
@@ -705,11 +718,12 @@ impl Session {
             .filter(|e| e.at.distance(self.controls.eye()) < crate::entities::DRAW_DISTANCE)
             .count();
         l.push(format!(
-            "Entities {} ({} near) · particles {} · cracks {}",
+            "Entities {} ({} near) · particles {} · cracks {} · sounds {}",
             self.entities.list.len(),
             drawn,
             f.particles,
-            self.play.cracks.health.len()
+            self.play.cracks.health.len(),
+            self.audio.events()
         ));
         l.push(format!(
             "Frame {:.1} ms (worst {:.0}) · cpu {:.1} ms · gpu {}",

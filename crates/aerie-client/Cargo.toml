@@ -14,9 +14,16 @@ crate-type = ["cdylib", "rlib"]
 name = "aerie-client"
 path = "src/main.rs"
 
+[features]
+default = ["audio"]
+# Sound through the system's output device.
+audio = ["aerie-audio/device"]
+
 [dependencies]
 ab_glyph = "0.2"
 aerie-assets = { path = "../aerie-assets" }
+# Sound (spec client-18); its output device with the `audio` feature.
+aerie-audio = { path = "../aerie-audio" }
 aerie-auth = { path = "../aerie-auth" }
 # The game session: the fixed tick and interaction input (specs client-08, client-09).
 aerie-game = { path = "../aerie-game" }

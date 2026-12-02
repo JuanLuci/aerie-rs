@@ -107,6 +107,11 @@ const GAME_PACKETS: &[u32] = &[
     146, // UpdateTime
     161, // EntityUpdates (the player's own stats)
     177, // SetActiveSlot
+    65,  // UpdateSoundEvents
+    154, // PlaySoundEvent2D
+    155, // PlaySoundEvent3D
+    156, // PlaySoundEventEntity
+    362, // PlaySoundEventLocalPlayer
     200, // OpenWindow
     201, // UpdateWindow
     202, // CloseWindow

@@ -4,6 +4,7 @@
 #[cfg(target_os = "android")]
 mod android;
 mod app;
+mod audio;
 mod blocks;
 mod config;
 mod device;
