@@ -327,6 +327,10 @@ fn inventory_doc(ui: &mut Ui<Hit>, p: &mut Play, size: (f32, f32), touch: bool) 
         };
         let slot = n.is_some_and(|n| n.kind == "ItemSlot");
         let sec = num("Section");
+        // An empty armour slot shows what goes in it.
+        if slot && sec == crate::play::items::ARMOR && p.items.stack(sec, num("Index")).is_none() {
+            armour_outline(ui, px_rect(ui, *b), num("Index"));
+        }
         if slot && sec > inventory::RECIPES {
             ui.hit(px_rect(ui, *b), Hit::Slot(sec, num("Index")));
         } else if slot && sec == inventory::RECIPES {
@@ -783,6 +787,44 @@ fn heart(ui: &mut Ui<Hit>, c: (f32, f32), s: f32) {
         (c.0, c.1 + s * 0.5),
         col,
     );
+}
+
+/// The faint shape of what an empty armour slot takes (the game's
+/// order: head, chest, hands, legs), in the middle of `r`. Aerie's own
+/// shapes: the game's pictures for them are not in the assets.
+fn armour_outline(ui: &mut Ui<Hit>, r: Rect, slot: i32) {
+    let col = white(0.13);
+    let s = r.w.min(r.h) * 0.5;
+    let (cx, cy) = (r.x + r.w / 2.0, r.y + r.h / 2.0);
+    let at = |x: f32, y: f32, w: f32, h: f32| Rect::new(cx + x * s, cy + y * s, w * s, h * s);
+    match slot {
+        // A helmet: the dome and the cheek guards.
+        0 => {
+            ui.rounded(at(-0.5, -0.5, 1.0, 0.62), 0.3 * s, col);
+            ui.fill(at(-0.5, 0.05, 0.22, 0.42), col);
+            ui.fill(at(0.28, 0.05, 0.22, 0.42), col);
+        }
+        // A chest piece: the body and the shoulders.
+        1 => {
+            ui.rounded(at(-0.32, -0.42, 0.64, 0.92), 0.08 * s, col);
+            ui.rounded(at(-0.56, -0.48, 0.3, 0.34), 0.08 * s, col);
+            ui.rounded(at(0.26, -0.48, 0.3, 0.34), 0.08 * s, col);
+        }
+        // A glove: the palm, four fingers and the thumb.
+        2 => {
+            ui.rounded(at(-0.3, -0.05, 0.6, 0.55), 0.1 * s, col);
+            for k in 0..4 {
+                ui.rounded(at(-0.3 + k as f32 * 0.155, -0.5, 0.13, 0.5), 0.06 * s, col);
+            }
+            ui.rounded(at(0.3, -0.02, 0.2, 0.3), 0.08 * s, col);
+        }
+        // Leggings: the waist and two legs.
+        _ => {
+            ui.fill(at(-0.38, -0.5, 0.76, 0.22), col);
+            ui.fill(at(-0.38, -0.28, 0.34, 0.78), col);
+            ui.fill(at(0.04, -0.28, 0.34, 0.78), col);
+        }
+    }
 }
 
 /// A drop (mana) centred on `c`, `s` dp tall.
