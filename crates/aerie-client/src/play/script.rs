@@ -68,6 +68,12 @@ impl<'a> Runner<'a> {
     /// Saves what the screen shows now, HUD included.
     pub fn shot(&mut self, file: &std::path::Path) -> Result<()> {
         self.s.mesh_for(Duration::from_secs(10));
+        self.snap(file)
+    }
+
+    /// Saves what the screen shows now, without waiting for the meshing
+    /// under way (what a window would show this frame).
+    pub fn snap(&mut self, file: &std::path::Path) -> Result<()> {
         self.s.upload(self.g, self.r);
         let size = self.fsize();
         let ui = self.s.ui(size);
@@ -277,6 +283,10 @@ impl<'a> Runner<'a> {
             "shot" => {
                 let f = words.get(1).context("shot: a file name")?;
                 self.shot(std::path::Path::new(f))?;
+            }
+            "snap" => {
+                let f = words.get(1).context("snap: a file name")?;
+                self.snap(std::path::Path::new(f))?;
             }
             "fx" => {
                 // A particle effect a few blocks in front of the camera, as

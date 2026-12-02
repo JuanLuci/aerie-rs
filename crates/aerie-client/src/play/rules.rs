@@ -832,3 +832,28 @@ fn pots_turned_at_random_are_not_small_details() {
         assert!(small(little), "{little}");
     }
 }
+
+// client-04 with client-09: the empty hand's Use root ends in a harvest
+// step. Tall grass is not harvested (only gathered soft), so Use on it
+// shows nothing gone: the grass, a pot or rubble no longer vanish for the
+// second and a half until the server's silence puts them back.
+#[test]
+fn use_on_grass_with_an_empty_hand_predicts_no_break() {
+    let Some(g) = game() else { return };
+    let (mut p, _rx) = g.play();
+    let stone = g.named(|n| n == "Rock_Stone");
+    let grass = g.named(|n| n == "Plant_Grass_Lush_Tall");
+    let cell = [0, 1, 2];
+    let w = floor(stone, &[(cell, grass)]);
+    let mut c = Controls::new();
+    p.creative = false;
+    hold(&mut p, None);
+    aim_at(&mut p, &mut c, &w, cell);
+    ready(&mut p);
+    c.intent.use_block = true;
+    for _ in 0..60 {
+        p.update(1.0 / 60.0, &mut c, &w, (1280.0, 720.0));
+        c.intent.use_block = false;
+        assert!(p.predict.out.is_empty(), "{:?}", p.predict.out);
+    }
+}

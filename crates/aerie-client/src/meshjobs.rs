@@ -29,6 +29,8 @@ pub struct Done {
     pub key: Key,
     pub seq: u64,
     pub mesh: Option<Mesh>,
+    /// The mesher panicked: the section keeps the mesh it has.
+    pub failed: bool,
 }
 
 #[derive(Default)]
@@ -64,10 +66,11 @@ impl Source for Queue {
         let (key, seq) = (job.key, job.seq);
         // A panic in the mesher loses this mesh, not the worker (the pool
         // catches it); the request still has to end.
-        let mesh = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let built = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             job.snap.build(&job.info, &job.fluids)
-        }))
-        .unwrap_or(None);
+        }));
+        let failed = built.is_err();
+        let mesh = built.unwrap_or(None);
         if stats_wanted() {
             let (v, q, o, f) = mesh.as_ref().map_or((0, 0, 0, 0), |m| {
                 let f = (m.indices.len() - m.fluid as usize) / 6;
@@ -83,7 +86,12 @@ impl Source for Queue {
         self.done
             .lock()
             .unwrap_or_else(|e| e.into_inner())
-            .push(Done { key, seq, mesh });
+            .push(Done {
+                key,
+                seq,
+                mesh,
+                failed,
+            });
         self.pending.fetch_sub(1, Ordering::SeqCst);
         true
     }

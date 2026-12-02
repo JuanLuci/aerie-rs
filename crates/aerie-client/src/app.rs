@@ -516,7 +516,7 @@ impl Session {
     /// Moves the finished meshes that are still wanted to `ready`.
     fn collect(&mut self) {
         for d in self.jobs.take_done() {
-            if self.wanted.get(&d.key) == Some(&d.seq) {
+            if !d.failed && self.wanted.get(&d.key) == Some(&d.seq) {
                 self.ready.push((d.key, d.mesh));
             }
         }
