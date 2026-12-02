@@ -289,6 +289,18 @@ pub fn build_all(ctx: &Ctx) -> Vec<(u32, &'static str, Result<Vec<u8>>)> {
     let mut regs = all();
     regs.sort_by_key(|r| r.id == 64);
     regs.into_iter()
-        .map(|r| (r.id, r.name, (r.build)(ctx)))
+        .map(|r| {
+            let t = std::time::Instant::now();
+            let b = (r.build)(ctx);
+            if std::env::var_os("AERIE_TIME_REGISTRIES").is_some() {
+                let sum = b.as_ref().map_or(0u64, |v| {
+                    v.iter().fold(0xcbf2_9ce4_8422_2325u64, |h, x| {
+                        (h ^ *x as u64).wrapping_mul(0x100_0000_01b3)
+                    })
+                });
+                eprintln!("registry {} {} {:?} {sum:016x}", r.id, r.name, t.elapsed());
+            }
+            (r.id, r.name, b)
+        })
         .collect()
 }

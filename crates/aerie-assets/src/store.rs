@@ -37,6 +37,9 @@ pub struct Store {
     pub contained_files: BTreeMap<String, (String, String, String)>,
     /// Size of the folder's files, in bytes.
     pub bytes: usize,
+    /// `resolved` results by (class, key): registries resolve the same assets
+    /// many times, and a child reuses its parent's.
+    merged_memo: Arc<std::sync::Mutex<std::collections::HashMap<(String, String), Arc<Value>>>>,
 }
 
 /// JSON values by key. Each value is shared (`Arc`): the store of a folder
@@ -278,6 +281,7 @@ impl Store {
             contained: Vec::new(),
             contained_files: BTreeMap::new(),
             bytes: 0,
+            merged_memo: Default::default(),
         }
     }
 
@@ -291,16 +295,16 @@ impl Store {
         let mut named = BTreeMap::new();
         let mut files = BTreeMap::new();
         let mut bytes = 0;
-        for name in pack.list(&format!("Server/{path}"), ext) {
+        let names = pack.list(&format!("Server/{path}"), ext);
+        for (name, parsed) in names.iter().copied().zip(read_parsed(pack, &names)) {
             let key = name
                 .rsplit('/')
                 .next()
                 .unwrap()
                 .trim_end_matches(ext)
                 .to_owned();
-            let text = pack.read(name)?;
-            bytes += text.len();
-            let mut v = parse(name, &text)?;
+            let (len, mut v) = parsed?;
+            bytes += len;
             match v.get("Parent").and_then(Value::as_str) {
                 Some(p) => {
                     named.insert(key.clone(), p.to_owned());
@@ -401,6 +405,7 @@ impl Store {
             contained,
             contained_files: BTreeMap::new(),
             bytes: 0,
+            merged_memo: Default::default(),
         })
     }
 
@@ -447,15 +452,41 @@ impl Store {
     pub fn resolved(&self, key: &str, class: &str) -> Value {
         let mut chain = vec![key.to_owned()];
         let mut k = self.parents.get(key);
+        let mut whole = true;
         while let Some(p) = k {
-            if chain.len() > 32 || !self.own.contains_key(p) || chain.contains(p) {
+            if chain.len() > 32 || chain.contains(p) {
+                whole = false;
+                break;
+            }
+            if !self.own.contains_key(p) {
                 break;
             }
             chain.push(p.clone());
             k = self.parents.get(p);
         }
-        let values: Vec<&Value> = chain.iter().rev().filter_map(|k| self.own.get(k)).collect();
-        crate::schema::get().inherit_chain(class, &values)
+        if !whole {
+            // A cycle or a chain cut at 32: each key's own chain differs
+            // from the suffix, so merge it whole, as before.
+            let values: Vec<&Value> = chain.iter().rev().filter_map(|k| self.own.get(k)).collect();
+            return crate::schema::get().inherit_chain(class, &values);
+        }
+        // Every suffix of the chain is the chain of its first key: merge from
+        // the top, reusing what is already merged.
+        let schema = crate::schema::get();
+        let mut memo = self.merged_memo.lock().unwrap();
+        let mut prev: Option<Arc<Value>> = None;
+        for k in chain.iter().rev() {
+            let id = (class.to_owned(), k.clone());
+            if let Some(v) = memo.get(&id) {
+                prev = Some(v.clone());
+                continue;
+            }
+            let Some(own) = self.own.get(k) else { continue };
+            let v = Arc::new(schema.inherit_next(class, own, prev.as_deref()));
+            memo.insert(id, v.clone());
+            prev = Some(v);
+        }
+        prev.map(|v| (*v).clone()).unwrap_or(Value::Null)
     }
 
     /// A map field whose entries combine down the parent chain: the child's
@@ -544,11 +575,13 @@ impl Store {
         }
         while !waiting.is_empty() {
             let keys = waiting.keys();
+            let waiting_set: std::collections::HashSet<&str> =
+                keys.iter().map(String::as_str).collect();
             let now: Vec<String> = keys
                 .iter()
                 .filter(|k| {
                     let p = &self.parents[*k];
-                    loaded.contains(p) || !keys.contains(p)
+                    loaded.contains(p) || !waiting_set.contains(p.as_str())
                 })
                 .cloned()
                 .collect();
@@ -617,9 +650,15 @@ impl Store {
                 .iter()
                 .map(|k| self.contained_files[*k].1.clone())
                 .collect();
+            // Each owner's keys in the order written.
+            let mut by_owner: std::collections::HashMap<&str, Vec<&String>> =
+                std::collections::HashMap::new();
+            for (k, o) in keys.iter().zip(&owners) {
+                by_owner.entry(o.as_str()).or_default().push(k);
+            }
             let mut waiting = Chm::default();
             for o in crate::chm::hashmap_order(&owners) {
-                for k in keys.iter().filter(|k| self.contained_files[**k].1 == o) {
+                for k in by_owner.get(o.as_str()).into_iter().flatten() {
                     if self.parents.contains_key(*k) {
                         waiting.insert(k);
                     } else {
@@ -630,11 +669,13 @@ impl Store {
             }
             while !waiting.is_empty() {
                 let wk = waiting.keys();
+                let wk_set: std::collections::HashSet<&str> =
+                    wk.iter().map(String::as_str).collect();
                 let mut now: Vec<String> = wk
                     .iter()
                     .filter(|k| {
                         let p = &self.parents[*k];
-                        loaded.contains(p) || !wk.contains(p)
+                        loaded.contains(p) || !wk_set.contains(p.as_str())
                     })
                     .cloned()
                     .collect();
@@ -650,6 +691,44 @@ impl Store {
         }
         out
     }
+}
+
+/// Reads and parses `names` (with their sizes), on every core when there
+/// are many: a cold start parses thousands of files. Results keep the
+/// order of `names`.
+fn read_parsed(pack: &Pack, names: &[&str]) -> Vec<Result<(usize, Value)>> {
+    let one = |name: &str| -> Result<(usize, Value)> {
+        let text = pack.read(name)?;
+        Ok((text.len(), parse(name, &text)?))
+    };
+    let threads = std::thread::available_parallelism().map_or(4, |n| n.get());
+    if names.len() < 16 || threads < 2 {
+        return names.iter().map(|n| one(n)).collect();
+    }
+    let next = std::sync::atomic::AtomicUsize::new(0);
+    let mut out: Vec<Option<Result<(usize, Value)>>> = (0..names.len()).map(|_| None).collect();
+    std::thread::scope(|s| {
+        let workers: Vec<_> = (0..threads.min(names.len()))
+            .map(|_| {
+                s.spawn(|| {
+                    let mut done = Vec::new();
+                    loop {
+                        let i = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                        let Some(n) = names.get(i) else { return done };
+                        done.push((i, one(n)));
+                    }
+                })
+            })
+            .collect();
+        for w in workers {
+            for (i, r) in w.join().expect("asset parsing thread panicked") {
+                out[i] = Some(r);
+            }
+        }
+    });
+    out.into_iter()
+        .map(|r| r.expect("every file read"))
+        .collect()
 }
 
 /// Fails as merging the asset down its parent chain would: a parent that
