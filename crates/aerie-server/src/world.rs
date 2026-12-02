@@ -32,6 +32,7 @@ mod projectiles;
 mod spawns;
 mod tier;
 mod time;
+mod weather;
 
 /// Packet ids used here (gen/packets.tsv).
 pub mod id {
@@ -444,6 +445,10 @@ pub struct Hub {
     projectiles: crate::projectile::Book,
     /// World spawning's rules (spec 42).
     spawn_book: crate::spawning::Book,
+    /// Each environment's weather forecasts, and the world seed their
+    /// draws use (spec 36).
+    weather_book: crate::weather::Book,
+    world_seed: i64,
     /// Spawn markers and suppressions (spec 48).
     marker_book: crate::markers::Book,
     /// Creatures appear around players on their own (`--no-npc-spawning`
@@ -680,6 +685,9 @@ struct Inner {
     fluid: fluid::State,
     /// Crops, tilled soil and random block ticks (spec 50).
     living: living::State,
+    /// The weathers drawn for the hour and what each player was told
+    /// (spec 36).
+    weather: crate::weather::State,
 }
 
 impl Inner {
@@ -6305,7 +6313,10 @@ impl Hub {
             e.teleport_id = e.teleport_id.wrapping_add(1);
             e.life.fall.placed(to.y);
             e.position = Some(to.clone());
-            e.teleport_id
+            let teleport_id = e.teleport_id;
+            // A teleport sends the weather again (spec 36).
+            g.weather.clear(id);
+            teleport_id
         };
         let mut p = teleport_packet(teleport_id, to)?;
         if let Some((body, look)) = facing {
@@ -6992,6 +7003,8 @@ impl crate::teleport::Host for Hub {
         if let Ok(p) = own {
             let _ = e.outbox.send(p);
         }
+        // A teleport sends the weather again (spec 36).
+        g.weather.clear(id);
         // Others see it where it is now at the next tick (spec 32).
     }
 
@@ -9186,6 +9199,7 @@ impl Hub {
         let dt = dt * self.time_scale();
         self.world_step(|hub, g, ground, out| {
             hub.time_step(g, dt, out);
+            hub.weather_step(g, ground, dt, out);
             hub.worn_armor_step(g);
             hub.send_player_updates(g, ground, out);
             g.in_tick = true;
