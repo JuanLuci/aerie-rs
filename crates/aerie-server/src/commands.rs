@@ -453,6 +453,7 @@ enum Ty {
     Block,
     Item,
     Quality,
+    Weather,
     Player,
     /// A player's UUID, or the name of one who is online.
     PlayerUuid,
@@ -536,6 +537,11 @@ impl Ty {
             Ty::Quality => (
                 "server.commands.parsing.argtype.asset.itemquality.name",
                 "server.commands.parsing.argtype.asset.itemquality.usage",
+                &[],
+            ),
+            Ty::Weather => (
+                "server.commands.parsing.argtype.asset.weather.name",
+                "server.commands.parsing.argtype.asset.weather.usage",
                 &[],
             ),
             Ty::Player => (
@@ -1710,6 +1716,25 @@ fn tree() -> &'static Vec<Node> {
                 )
                 .done(),
         );
+        // The world's forced weather (spec 36).
+        let weather = Node::new("weather", "server.commands.weather.desc")
+            .grp(WORLD_EDITOR)
+            .group()
+            .sub(
+                world(Node::new("set", "server.commands.weather.set.desc"))
+                    .req(
+                        "weather",
+                        Ty::Weather,
+                        "server.commands.weather.set.weather.desc",
+                    )
+                    .done(),
+            )
+            .sub(world(Node::new("get", "server.commands.weather.get.desc")).done())
+            .sub(
+                world(Node::new("reset", "server.commands.weather.reset.desc"))
+                    .aliases(&["clear"])
+                    .done(),
+            );
         // Fluids (spec 45): the block looked at, moved by `--offset`.
         let offset = |n: Node, desc: &'static str| n.opt("offset", Ty::Pos, desc);
         let fluid = Node::new("fluid", "server.commands.fluid.desc")
@@ -1756,7 +1781,7 @@ fn tree() -> &'static Vec<Node> {
             );
         let mut all = vec![
             block, damage, fluid, gamemode, give, help, kick, kill, maxplayers, op, player, recipe,
-            spawn, stop, time, tp, warp, who_cmd, world_cmd,
+            spawn, stop, time, tp, warp, weather, who_cmd, world_cmd,
         ];
         for n in &mut all {
             finalize(n, None);
@@ -2109,6 +2134,8 @@ fn check(ty: Ty, words: &[&str], env: &dyn Env) -> Result<Vec<String>, Vec<Msg>>
                 }
             }
         },
+        // Looked up when run (`/weather set`).
+        Ty::Weather => one(w.to_owned()),
         Ty::Quality => match env.quality_key(w) {
             Some(k) => one(k),
             None => Err(not_found("ItemQuality", w, &env.quality_keys())),
@@ -2921,7 +2948,7 @@ impl Ty {
             Ty::Int => Kind::Integer,
             Ty::Double => Kind::Double,
             Ty::Hour | Ty::Dilation => Kind::Float,
-            Ty::Str | Ty::Stat => Kind::Text,
+            Ty::Str | Ty::Stat | Ty::Weather => Kind::Text,
             Ty::Bool => Kind::Boolean,
             Ty::Pos => Kind::BlockPos,
             Ty::Coord | Ty::Dbl | Ty::Rel => Kind::Coord,

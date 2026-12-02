@@ -75,8 +75,10 @@ server).
   by lamps, differ.
 - **missing — rain.** The weather is drawn and sent (spec 36), but the
   water growth modifier does not read it yet, so it never sees rain.
-- **missing — forced weather.** A world's forced weather, `/weather` and
-  per-player weather overrides are not there (spec 36).
+- **missing — saved forced weather and per-player overrides.**
+  `/weather set|get|reset` force a weather on the world, but it is not
+  saved (Aerie has no per-world configuration), and entities cannot
+  override one player's weather (spec 36).
 - **value — water for crops.** Water placed beside the soil of a
   growing wheat did not speed it up on the official server (it grew like
   a dry one: `Stage1` 292 s, `Stage2` 597 s); on Aerie it does from the

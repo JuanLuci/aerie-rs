@@ -178,7 +178,19 @@ The clock also drives the weather. What the official server does:
   sends the weather again, with 0.5 s.
 - A world can force a weather (`ForcedWeather` in its configuration, set
   by `/weather set`), which every player gets instead, and an entity can
-  override one player's weather.
+  override one player's weather. While a weather is forced the hourly
+  draws stop. When the forced weather changes (set, or reset to none),
+  the players are looked at on that same tick, not waiting for the
+  second to run out, and the second starts again from there; a reset
+  sends each player its environment's weather again.
+- `/weather` (permission group `WorldEditor`, each with an optional
+  `--world`): `set <weather>` (a weather asset key) forces it and answers
+  `server.commands.weather.set.forcedWeatherSet` (`worldName`,
+  `weather`); `get` answers `server.commands.weather.get.getForcedWeather`
+  with the forced weather's key, or `not locked`; `reset` (alias
+  `clear`) removes it and answers
+  `server.commands.weather.reset.forcedWeatherReset` (`worldName`). An
+  unknown key gets the usual "not found" answer with the closest keys.
 
 In Aerie, `weather.rs` holds the hashes, the generator, the weighted
 pick, the section reader and the per-player trackers; `world/weather.rs`
@@ -188,8 +200,11 @@ from the start-up cache table `weather_forecasts` (aerie-assets
 the terrain uses; a cell's environment is read from the generated
 column's environment data (the bytes `SetChunkEnvironments` sends).
 
-Not done yet: the forced weather, `/weather` and the per-player override
-(Aerie has no per-world configuration). With the stand-in terrain there
+The forced weather is held in memory: Aerie has no per-world
+configuration, so it is not saved and a restart forgets it. The weather
+keys come from the same table (`W index key` lines).
+
+Not done yet: the per-player override, and saving the forced weather. With the stand-in terrain there
 are no environment data, so players stay in environment 0 and get no
 weather. The draws equal the official ones only for the same world seed
 at the same game instant to the nanosecond, which two servers running side
