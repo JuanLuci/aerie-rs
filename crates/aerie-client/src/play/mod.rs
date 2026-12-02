@@ -982,7 +982,7 @@ impl Play {
         let held = self.items.held().map(|s| s.id.clone());
         // Each blow of a breaking chain on a block shows on the face aimed at.
         let hits: Vec<_> = self.actor.hits.drain(..).collect();
-        for cell in hits {
+        for (cell, harvest, soft_only) in hits {
             let Some(id) = world.block(cell.0, cell.1, cell.2).filter(|&b| b != 0) else {
                 continue;
             };
@@ -994,6 +994,13 @@ impl Play {
                 cell.1 as f32 + 0.5,
                 cell.2 as f32 + 0.5,
             );
+            // A harvest step only takes a block that is harvested, a soft
+            // one only a soft block (a Use chain's step on a door is
+            // neither): the rest is the server's to refuse.
+            let g = self.gather.get(&id).cloned().unwrap_or_default();
+            if (harvest && !g.harvest) || (soft_only && g.soft.is_none()) {
+                continue;
+            }
             match self.blow(id, held.as_deref()) {
                 Blow::Breaks => {
                     if single {

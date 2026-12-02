@@ -168,6 +168,22 @@ impl Anim {
         Ok(a)
     }
 
+    /// The time of its last key (frames): where a played-once animation
+    /// rests.
+    pub fn last_key(&self) -> f32 {
+        self.tracks
+            .values()
+            .flat_map(|t| {
+                t.pos
+                    .iter()
+                    .map(|k| k.0)
+                    .chain(t.rot.iter().map(|k| k.0))
+                    .chain(t.stretch.iter().map(|k| k.0))
+                    .chain(t.visible.iter().map(|k| k.0))
+            })
+            .fold(0.0, f32::max)
+    }
+
     /// The time (frames) `secs` into the animation, looping or held.
     pub fn frame(&self, secs: f32, looping: bool) -> f32 {
         let f = secs * FPS;
@@ -248,7 +264,8 @@ pub fn pose(rig: &Rig, anims: &[(&Anim, f32, f32)]) -> Pose {
             let Some(tr) = a.tracks.get(&node.name) else {
                 continue;
             };
-            let d = a.duration;
+            // Played once and held: past its last key a track stays there.
+            let d = if a.hold_last { 0.0 } else { a.duration };
             if let Some(v) = sample(&tr.pos, *t, d, |a, b, f| a.lerp(b, f)) {
                 pos += v * *w;
             }

@@ -731,3 +731,58 @@ fn holding_break_retriggers_until_the_item_changes() {
             .need_new_click
     );
 }
+
+// A door three blocks away, aimed at its middle, is the target.
+#[test]
+fn a_door_three_blocks_away_is_aimed_at() {
+    let Some(g) = game() else { return };
+    let (mut p, _rx) = g.play();
+    let stone = g.named(|n| n == "Rock_Stone");
+    let door = g.named(|n| n == "Furniture_Ancient_Door");
+    let cell = [0, 1, -3];
+    let w = floor(stone, &[(cell, door)]);
+    let mut c = Controls::new();
+    p.placed = true;
+    p.body.feet = [0.5, 1.0, 0.5];
+    p.prev_feet = p.body.feet;
+    c.yaw = 0.0;
+    c.pitch = -0.35;
+    p.update(0.0, &mut c, &w, (1280.0, 720.0));
+    assert_eq!(p.target.map(|t| t.cell), Some(cell));
+}
+
+// Faces drawn one-sided (closed boxes) wind toward where they face, so
+// back-face culling keeps them; a face winding the other way vanishes
+// when seen from the front.
+#[test]
+fn closed_model_faces_wind_outward() {
+    let Some(g) = game() else { return };
+    let blocks = crate::blocks::Blocks::new(Some(g.pack()));
+    let mut bad = Vec::new();
+    let mut seen = std::collections::HashSet::new();
+    for (_, b) in g.types() {
+        let Some(m) = b.model.clone() else { continue };
+        if !seen.insert(m.clone()) {
+            continue;
+        }
+        let Some(bytes) = blocks.read(&m) else {
+            continue;
+        };
+        let Ok(shape) = crate::model::parse(&bytes) else {
+            continue;
+        };
+        for q in shape.quads.iter().filter(|q| q.closed) {
+            let n = (q.pos[1] - q.pos[0]).cross(q.pos[3] - q.pos[0]);
+            if n.dot(q.normal) <= 0.0 {
+                bad.push(m.clone());
+                break;
+            }
+        }
+    }
+    assert!(
+        bad.is_empty(),
+        "{} models: {:?}",
+        bad.len(),
+        &bad[..bad.len().min(20)]
+    );
+}

@@ -95,6 +95,9 @@ struct Wanted {
     /// Grayscale picture laid over the sides, tinted like the top.
     side_mask: Option<String>,
     model: Option<String>,
+    /// An animation the model rests at the end of (a door's open state,
+    /// a chest's lid): played once, it holds its last pose.
+    model_pose: Option<String>,
     model_textures: Vec<(f32, String)>,
 }
 
@@ -384,6 +387,39 @@ impl Blocks {
         spot
     }
 
+    /// A model posed as an animation ends (its last frame), flat.
+    fn posed_model(&mut self, path: &str, anim: &str) -> Option<Arc<Shape>> {
+        let key = format!("{path}|{anim}");
+        if let Some(m) = self.models.get(&key) {
+            return m.clone();
+        }
+        let shape = (|| {
+            let rig = crate::rig::Rig::parse(&self.read(path)?).ok()?;
+            let a = crate::rig::Anim::parse(&self.read(anim)?).ok()?;
+            // Its last key (sampling at the very end would wrap back to
+            // the first one).
+            let pose = crate::rig::pose(&rig, &[(&a, a.last_key(), 1.0)]);
+            let quads = crate::rig::faces(&rig, &pose)
+                .map(|(pos, q)| {
+                    let n = (pos[1] - pos[0]).cross(pos[3] - pos[0]).normalize_or_zero();
+                    crate::model::Quad {
+                        pos,
+                        tex: q.tex,
+                        normal: if n == glam::Vec3::ZERO { q.normal } else { n },
+                        shaded: q.shaded,
+                        closed: q.closed,
+                    }
+                })
+                .collect();
+            Some(Arc::new(Shape { quads }))
+        })();
+        if shape.is_none() {
+            log::warn!("model {path} posed by {anim}: not read");
+        }
+        self.models.insert(key, shape.clone());
+        shape
+    }
+
     fn model(&mut self, path: &str) -> Option<Arc<Shape>> {
         if let Some(m) = self.models.get(path) {
             return m.clone();
@@ -480,7 +516,12 @@ impl Blocks {
                     tiles,
                 });
             }
-            let model = w.model.as_deref().and_then(|m| self.model(m)).map(|shape| {
+            let shape = match (&w.model, &w.model_pose) {
+                (Some(m), Some(a)) => self.posed_model(m, a).or_else(|| self.model(m)),
+                (Some(m), None) => self.model(m),
+                _ => None,
+            };
+            let model = shape.map(|shape| {
                 let textures: Vec<(f32, Spot)> = w
                     .model_textures
                     .iter()
@@ -594,6 +635,7 @@ fn describe(id: i32, t: &proto::BlockType) -> (BlockInfo, Option<Wanted>) {
         cube: Vec::new(),
         side_mask: None,
         model: None,
+        model_pose: None,
         model_textures: Vec::new(),
     };
     if cube {
@@ -622,6 +664,9 @@ fn describe(id: i32, t: &proto::BlockType) -> (BlockInfo, Option<Wanted>) {
     let mut model = None;
     if with_model && let Some(path) = t.model.clone() {
         wanted.model = Some(path);
+        // A state shown by its model's animation (a door opened in or
+        // out): the model as the animation leaves it.
+        wanted.model_pose = t.model_animation.clone().filter(|_| !t.looping);
         wanted.model_textures = t
             .model_texture
             .iter()

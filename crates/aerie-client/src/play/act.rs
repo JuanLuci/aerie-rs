@@ -75,7 +75,8 @@ pub struct Actor {
     /// names them, whatever changed since).
     started: (i32, Option<String>),
     /// Blocks the chain struck since the game last looked (their effects).
-    pub hits: Vec<Pos>,
+    /// With the step's flags: a harvest, soft blocks only.
+    pub hits: Vec<(Pos, bool, bool)>,
     /// Blocks the chain placed since the game last looked: where, which.
     pub places: Vec<(Pos, i32)>,
 }
@@ -301,7 +302,7 @@ fn as_client(
 struct ClientHost<'a, 'b> {
     view: &'a View<'b>,
     placement: Option<(Pos, i32, proto::BlockFace)>,
-    hits: &'a mut Vec<Pos>,
+    hits: &'a mut Vec<(Pos, bool, bool)>,
     /// The chain reported the placement.
     placed: std::cell::Cell<bool>,
 }
@@ -345,14 +346,14 @@ impl Host for ClientHost<'_, '_> {
         &mut self,
         pos: Pos,
         _ctx: &Ctx,
-        _harvest: bool,
-        _soft_only: bool,
+        harvest: bool,
+        soft_only: bool,
         _tool: Option<&str>,
         _match_tool: bool,
     ) -> bool {
         // Shown at once, before the server answers (a few at most).
         if self.hits.len() < 8 {
-            self.hits.push(pos);
+            self.hits.push((pos, harvest, soft_only));
         }
         true
     }
