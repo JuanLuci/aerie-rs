@@ -21,6 +21,14 @@ const LEVEL_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba16Float;
 /// How strongly the sunshafts are added (the official sunshaft intensity).
 pub const SHAFT_INTENSITY: f32 = 0.3;
 
+/// Whether the composite smooths edges (FXAA, as the official post effect
+/// can): off unless `AERIE_FXAA` is 1, since it also softens the blocks'
+/// pixel-art textures.
+pub fn fxaa_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("AERIE_FXAA").is_ok_and(|v| v == "1"))
+}
+
 pub fn on() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| std::env::var_os("AERIE_NO_BLOOM").is_none())
@@ -298,9 +306,9 @@ impl Bloom {
                     ],
                 })
             };
-        let params = |src: (u32, u32)| {
+        let params_with = |src: (u32, u32), w: f32| {
             use wgpu::util::DeviceExt;
-            let k = [1.0 / src.0 as f32, 1.0 / src.1 as f32, INTENSITY, POWER];
+            let k = [1.0 / src.0 as f32, 1.0 / src.1 as f32, INTENSITY, w];
             let buf = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
                 label: Some("bloom params"),
                 contents: bytemuck::cast_slice(&k),
@@ -315,6 +323,7 @@ impl Bloom {
                 }],
             })
         };
+        let params = |src: (u32, u32)| params_with(src, POWER);
         let mut downs = vec![Step {
             bind: bind(&scene, &self.blank, &self.blank),
             params: params(size),
@@ -349,7 +358,7 @@ impl Bloom {
         ];
         let composite = (
             bind(&scene, &levels[0].view, &levels[n + 1].view),
-            params(size),
+            params_with(size, fxaa_on() as u8 as f32),
         );
         self.targets = Some(Targets {
             size,

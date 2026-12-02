@@ -427,6 +427,9 @@ front of the probe after 0.9–1.2 s on both.
   of halved textures (a dual filter, ours); the official chain's blur,
   the emissive texture and the power-of-colour select were not
   reproduced. `AERIE_NO_BLOOM` turns it off, with the sunshafts.
+- **approximate — anti-aliasing**: FXAA in the bloom's composite, off
+  unless `AERIE_FXAA=1` (it softens the pixel-art textures; the official
+  one is followed by a sharpen, not done here).
 - **approximate — sunshafts**: the scene's light near the sun on screen,
   weighted by its brightness, smeared towards the sun at a quarter of
   the resolution and added (official intensity 0.3) where brighter than
