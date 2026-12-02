@@ -292,6 +292,9 @@ impl<'a> Runner<'a> {
                 self.shot(std::path::Path::new(f))?;
             }
             // The left mouse button held down / let go (a swing, breaking).
+            // W held down / let go (a shot while walking).
+            "walkdown" => self.s.controls.key(KeyCode::KeyW, true),
+            "walkup" => self.s.controls.key(KeyCode::KeyW, false),
             "mousedown" => self.s.controls.mouse_button(true, true),
             "mouseup" => self.s.controls.mouse_button(true, false),
             // A damage number on the nearest other entity, as if the
