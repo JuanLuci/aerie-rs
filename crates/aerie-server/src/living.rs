@@ -82,6 +82,8 @@ pub enum Modifier {
     Water {
         factor: f64,
         fluids: Vec<i32>,
+        /// The weathers that water it as rain (keys).
+        weathers: Vec<String>,
     },
     Light {
         factor: f64,
@@ -337,6 +339,14 @@ impl Book {
                     .filter_map(Value::as_str)
                     .filter_map(fluid)
                     .collect(),
+                weathers: v
+                    .get("Weathers")
+                    .and_then(Value::as_array)
+                    .into_iter()
+                    .flatten()
+                    .filter_map(Value::as_str)
+                    .map(str::to_owned)
+                    .collect(),
             },
             "LightLevel" => {
                 let a = v.get("ArtificialLight");
@@ -539,7 +549,7 @@ mod tests {
 
     #[test]
     fn crops_and_soil_read_their_stages() {
-        let t = "F Crop {\"Stages\":{\"Default\":[{\"Duration\":{\"Min\":10,\"Max\":20},\"Type\":\"BlockState\",\"State\":\"default\"},{\"Type\":\"BlockState\",\"State\":\"StageFinal\",\"SoundEventId\":\"S\"}]},\"StartingStageSet\":\"Default\",\"StageSetAfterHarvest\":\"Harvested\",\"ActiveGrowthModifiers\":[\"Water\"]}\nF Soil_Dirt {\"SoilConfig\":{\"Lifetime\":{\"Min\":5,\"Max\":6},\"TargetBlock\":\"Soil_Mud_Dry\"}}\nE Soil_Dirt TilledSoil\nE Crop FarmingBlock\nM Water {\"Type\":\"Water\",\"Modifier\":2.5,\"Fluids\":[\"Water_Source\"]}\n";
+        let t = "F Crop {\"Stages\":{\"Default\":[{\"Duration\":{\"Min\":10,\"Max\":20},\"Type\":\"BlockState\",\"State\":\"default\"},{\"Type\":\"BlockState\",\"State\":\"StageFinal\",\"SoundEventId\":\"S\"}]},\"StartingStageSet\":\"Default\",\"StageSetAfterHarvest\":\"Harvested\",\"ActiveGrowthModifiers\":[\"Water\"]}\nF Soil_Dirt {\"SoilConfig\":{\"Lifetime\":{\"Min\":5,\"Max\":6},\"TargetBlock\":\"Soil_Mud_Dry\"}}\nE Soil_Dirt TilledSoil\nE Crop FarmingBlock\nM Water {\"Type\":\"Water\",\"Modifier\":2.5,\"Fluids\":[\"Water_Source\"],\"Weathers\":[\"Zone1_Rain\"]}\n";
         let b = Book::new(t, ids, |f| (f == "Water_Source").then_some(7));
         let c = &b.farming[&20];
         assert_eq!(c.sets["Default"].len(), 2);
@@ -552,7 +562,8 @@ mod tests {
             b.modifiers["Water"],
             Modifier::Water {
                 factor: 2.5,
-                fluids: vec![7]
+                fluids: vec![7],
+                weathers: vec!["Zone1_Rain".into()],
             }
         );
     }
