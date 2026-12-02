@@ -28,6 +28,8 @@ pub enum Hit {
     Chat,
     /// The pause button (touch).
     PauseButton,
+    /// Switches between first and third person (touch screens).
+    CameraButton,
     /// A button of the pause menu: back, touch controls, leave.
     Pause(u8),
     /// A recipe of the pocket crafting list.
@@ -97,6 +99,7 @@ pub fn draw(p: &mut Play, size: (f32, f32), c: &Controls) -> Vec<UiVertex> {
         } else if c.touch_seen {
             chat_button(&mut ui);
             pause_button(&mut ui);
+            camera_button(&mut ui);
         } else {
             hints(&mut ui, &[("Chat", "ENTER"), ("Inventory", "TAB")]);
         }
@@ -396,6 +399,21 @@ fn pause_menu(ui: &mut Ui<Hit>, p: &mut Play, size: (f32, f32), touch: bool) {
 }
 
 /// The pause button (a phone has no escape key), right of the chat's.
+/// The camera button, right of the pause button: first or third person
+/// (a phone has no V key). A camera: body, lens and viewfinder.
+fn camera_button(ui: &mut Ui<Hit>) {
+    let safe = ui.safe();
+    let r = Rect::new(safe.x + 102.0, safe.y + 10.0, 40.0, 32.0);
+    ui.rounded(r, 4.0, tone::plate());
+    ui.border(r, 4.0, 1.0, tone::edge());
+    let body = Rect::new(r.x + 9.0, r.y + 10.0, 22.0, 14.0);
+    ui.rounded(body, 3.0, white(0.85));
+    ui.fill(Rect::new(r.x + 13.0, r.y + 7.0, 7.0, 4.0), white(0.85));
+    ui.disc((r.x + 20.0, r.y + 17.0), 4.5, tone::plate());
+    ui.disc((r.x + 20.0, r.y + 17.0), 2.5, white(0.85));
+    ui.hit(r, Hit::CameraButton);
+}
+
 fn pause_button(ui: &mut Ui<Hit>) {
     let safe = ui.safe();
     let r = Rect::new(safe.x + 56.0, safe.y + 10.0, 40.0, 32.0);
@@ -476,10 +494,10 @@ fn page(ui: &mut Ui<Hit>, p: &mut Play, size: (f32, f32), touch: bool) {
 /// frames' times as bars, and the debug screen's lines.
 fn perf(ui: &mut Ui<Hit>, p: &Play, touch: bool) {
     let safe = ui.safe();
-    // On a touch screen the chat and pause buttons hold the corner: right
-    // of them, level with them.
+    // On a touch screen the chat, pause and camera buttons hold the
+    // corner: right of them, level with them.
     let (x, y) = if touch {
-        (safe.x + 104.0, safe.y + 18.0)
+        (safe.x + 150.0, safe.y + 18.0)
     } else {
         (safe.x + 6.0, safe.y + 6.0)
     };
@@ -1258,6 +1276,10 @@ impl Play {
             self.paused = true;
             return true;
         }
+        if hit == Some(Hit::CameraButton) {
+            self.camera_toggle = true;
+            return true;
+        }
         if self.chat_input.is_some() {
             // A tap outside the line closes the chat.
             if hit != Some(Hit::Panel) {
@@ -1310,6 +1332,7 @@ impl Play {
                 | Hit::Page(_)
                 | Hit::Chat
                 | Hit::PauseButton
+                | Hit::CameraButton
                 | Hit::Pause(_)
                 | Hit::Use
                 | Hit::Perf,
