@@ -447,6 +447,47 @@ impl Entities {
     /// The quads of every entity near `eye`; `items` says what a dropped
     /// item looks like. True with them when a texture went into the atlas
     /// (it must be built again).
+    /// The hitboxes of the entities in the world (not the player's own), by
+    /// network id: a model's in its pose, a dropped item's small box, a
+    /// falling block's cell (spec client-05 aims at them).
+    pub fn boxes(&self) -> Vec<(i32, [f32; 6])> {
+        self.list
+            .iter()
+            .filter(|(id, e)| **id != self.own && e.placed)
+            .map(|(id, e)| {
+                let local = if let Some(look) = &e.look {
+                    let s = &e.states;
+                    let pose = if s.sleeping {
+                        HitboxPose::Sleeping
+                    } else if s.sitting {
+                        HitboxPose::Sitting
+                    } else if s.crouching {
+                        HitboxPose::Crouching
+                    } else {
+                        HitboxPose::Standing
+                    };
+                    look.hitbox_in(pose)
+                } else if e.block.is_some() {
+                    [-0.5, 0.0, -0.5, 0.5, 1.0, 0.5]
+                } else {
+                    [-0.2, 0.0, -0.2, 0.2, 0.4, 0.2]
+                };
+                let a = e.at;
+                (
+                    *id,
+                    [
+                        local[0] + a.x,
+                        local[1] + a.y,
+                        local[2] + a.z,
+                        local[3] + a.x,
+                        local[4] + a.y,
+                        local[5] + a.z,
+                    ],
+                )
+            })
+            .collect()
+    }
+
     pub fn quads(
         &mut self,
         blocks: &mut Blocks,

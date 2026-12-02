@@ -887,3 +887,45 @@ fn a_running_chain_names_its_first_person_animation() {
     }
     assert!(!named.is_empty(), "no step named an animation");
 }
+
+// client-05, check 6 and client-09's chain data: an entity between the
+// eye and the block aimed at is the target (no outline on the block), and
+// a primary chain names it with where the ray met it; one behind the
+// block is not.
+#[test]
+fn an_entity_in_front_of_the_block_is_the_target() {
+    let Some(g) = game() else { return };
+    let (mut p, mut rx) = g.play();
+    ready(&mut p);
+    let stone = g.named(|n| n == "Rock_Stone");
+    let cell = [0, 1, -4];
+    let w = floor(stone, &[(cell, stone)]);
+    let mut c = Controls::new();
+    hold(&mut p, None);
+    aim_at(&mut p, &mut c, &w, cell);
+    // A creature two blocks in front, astride the line of sight.
+    p.entity_boxes = vec![(42, [0.1, 1.0, -2.3, 0.9, 2.0, -1.7])];
+    p.update(0.0, &mut c, &w, (1280.0, 720.0));
+    let (id, at, _) = p.target_entity.expect("the entity is aimed at");
+    assert_eq!(id, 42);
+    assert!((at[2] + 1.7).abs() < 1e-3, "met on its near side: {at:?}");
+    assert!(p.target.is_none(), "the block behind it is not the target");
+    sent_chains(&mut rx);
+    c.intent.break_pressed = true;
+    c.intent.breaking = true;
+    p.update(1.0 / 60.0, &mut c, &w, (1280.0, 720.0));
+    let sent = sent_chains(&mut rx);
+    let data = sent
+        .iter()
+        .flat_map(|s| &s.updates)
+        .find_map(|u| u.data.clone())
+        .expect("a primary chain");
+    assert_eq!(data.entity_id, 42);
+    assert!(data.hit_location.is_some());
+    // Behind the block: the block again.
+    p.entity_boxes = vec![(42, [0.1, 1.0, -6.3, 0.9, 2.0, -5.7])];
+    c.intent.breaking = false;
+    p.update(0.0, &mut c, &w, (1280.0, 720.0));
+    assert!(p.target_entity.is_none());
+    assert_eq!(p.target.map(|t| t.cell), Some(cell));
+}

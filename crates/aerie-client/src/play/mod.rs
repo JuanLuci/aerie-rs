@@ -220,6 +220,12 @@ pub struct Play {
     out: Outbox,
     /// What the crosshair (or the finger) aims at.
     pub target: Option<Hit>,
+    /// The entity aimed at, when one is nearer than the block (spec
+    /// client-05): its network id, where the ray met it, the side.
+    pub target_entity: Option<(i32, [f32; 3], [f32; 3])>,
+    /// The other entities' hitboxes in the world (network id, min x, y, z,
+    /// max x, y, z), given by the app each frame.
+    pub entity_boxes: Vec<(i32, [f32; 6])>,
     /// The inventory screen is open; a slot picked on it (section, slot).
     pub inventory_open: bool,
     pub picked: Option<(i32, i32)>,
@@ -329,6 +335,8 @@ impl Play {
             icons: icons::Icons::new(pack),
             out,
             target: None,
+            target_entity: None,
+            entity_boxes: Vec::new(),
             inventory_open: false,
             picked: None,
             hud_hits: Vec::new(),
@@ -1026,6 +1034,11 @@ impl Play {
         // crosshair.
         let at = if i.breaking { i.break_at } else { i.place_at };
         self.target = self.aim(world, c, at, size);
+        // Then entities, up to the block: the nearest wins over it.
+        self.target_entity = self.aim_entity(c, at, size);
+        if self.target_entity.is_some() {
+            self.target = None;
+        }
         let key = if c.touch_seen { "Use" } else { "F" };
         self.hint = self.use_hint(world, key);
         // The block aimed at, for its outline: its own cell (a filler
@@ -1336,6 +1349,39 @@ impl Play {
         )
     }
 
+    /// The entity the ray meets first, before the block aimed at (or the
+    /// reach when there is none): its id, the point and the side.
+    fn aim_entity(
+        &self,
+        c: &Controls,
+        at: Option<[f32; 2]>,
+        size: (f32, f32),
+    ) -> Option<(i32, [f32; 3], [f32; 3])> {
+        if !self.placed || self.wants_pointer() {
+            return None;
+        }
+        let dir = match at {
+            Some(p) => screen_ray(c.yaw, c.pitch, p, size),
+            None => look_dir(c.yaw, c.pitch),
+        }
+        .normalize_or_zero();
+        let d = [dir.x as f64, dir.y as f64, dir.z as f64];
+        let limit = self.target.map_or(self.reach(), |t| t.distance);
+        let mut best: Option<(f64, i32, [i32; 3])> = None;
+        for (id, b) in &self.entity_boxes {
+            if let Some((t, n)) = ray::ray_box(c.pos, d, *b, limit)
+                && t > 0.0
+                && best.is_none_or(|(bt, _, _)| t < bt)
+            {
+                best = Some((t, *id, n));
+            }
+        }
+        best.map(|(t, id, n)| {
+            let p = std::array::from_fn(|k| (c.pos[k] + d[k] * t) as f32);
+            (id, p, n.map(|v| v as f32))
+        })
+    }
+
     /// How far the player reaches (spec client-05): 5 blocks in
     /// Adventure, 10 in Creative, unless the held item's `UseDistance`
     /// says otherwise for the mode (no entry for it: nothing in reach).
@@ -1528,12 +1574,15 @@ impl Play {
             target: target.map(|t| t.cell),
             normal: target.map(|t| t.normal),
             slot,
+            entity: self.target_entity,
         };
         let ok = self.actor.start(start, &view);
         if ok && press == Press::Fresh {
             log::info!(
-                "{ty:?} on {:?}{}",
+                "{ty:?} on {:?}{}{}",
                 target.map(|t| t.cell),
+                self.target_entity
+                    .map_or(String::new(), |e| format!(", entity {} at {:?}", e.0, e.1)),
                 placement.map_or(String::new(), |p| format!(", place {} at {:?}", p.1, p.0))
             );
         }
