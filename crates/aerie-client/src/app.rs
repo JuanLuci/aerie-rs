@@ -2096,6 +2096,9 @@ impl App {
                     s.controls.pacings = g.pacings();
                 }
                 g.set_pacing(s.controls.touch.settings.pacing);
+                crate::gfx::set_full_effects(
+                    s.controls.touch.settings.effects == crate::touch::Effects::Full,
+                );
                 s.controls.update(dt, fsize, window.scale_factor() as f32);
                 s.step(dt, fsize);
                 let want = s.play.wants_pointer();

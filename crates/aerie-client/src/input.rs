@@ -377,6 +377,10 @@ impl Controls {
                 self.touch.settings.pacing = p;
                 self.save();
             }
+            Hit::Effects(e) => {
+                self.touch.settings.effects = e;
+                self.save();
+            }
             Hit::Close => self.overlay.panel = None,
             Hit::Outside if panel == Some(Panel::Settings) => self.overlay.panel = None,
             Hit::Outside | Hit::Card => {}
@@ -456,6 +460,7 @@ impl Controls {
             mode: s.mode,
             pacing: s.pacing,
             offered: &self.pacings,
+            effects: s.effects,
         };
         let ui = self.overlay.draw(now, ui);
         let (verts, hits) = ui.finish();

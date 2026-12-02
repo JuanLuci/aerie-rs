@@ -156,6 +156,17 @@ pub struct Settings {
     /// How frames reach the screen (kept here, with the panel's other
     /// choices).
     pub pacing: Pacing,
+    /// How much of the world look is drawn.
+    pub effects: Effects,
+}
+
+/// The world look's costly parts: all of them, or none of the bloom, the
+/// sunshafts and the sun's shadows (for slower devices).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum Effects {
+    #[default]
+    Full,
+    Light,
 }
 
 /// How frames are handed to the screen: `Fifo` waits for the display (the
@@ -203,6 +214,7 @@ impl Default for Settings {
             button_scale: 1.0,
             button_art: ButtonArt::Ask,
             pacing: Pacing::Fifo,
+            effects: Effects::Full,
         }
     }
 }

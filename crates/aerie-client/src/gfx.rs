@@ -362,7 +362,19 @@ const SHADOW_STRENGTH: f32 = 0.6;
 /// Sun shadows on unless `AERIE_NO_SHADOWS` is set.
 fn shadows_on() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("AERIE_NO_SHADOWS").is_none())
+    full_effects() && *ON.get_or_init(|| std::env::var_os("AERIE_NO_SHADOWS").is_none())
+}
+
+static FULL_EFFECTS: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);
+
+/// Draws the costly parts of the world look (bloom, sunshafts, shadows) or
+/// not: the player's "Effects" setting.
+pub fn set_full_effects(on: bool) {
+    FULL_EFFECTS.store(on, std::sync::atomic::Ordering::Relaxed);
+}
+
+pub fn full_effects() -> bool {
+    FULL_EFFECTS.load(std::sync::atomic::Ordering::Relaxed)
 }
 
 /// The sky's pictures' colours and places this frame (spec client-21).
@@ -1606,7 +1618,7 @@ impl Renderer {
             sky_flags: [
                 self.sky_look.cloud_count as f32,
                 self.sky_look.stars as u8 as f32,
-                crate::bloom::on() as u8 as f32,
+                bloom as u8 as f32,
                 0.0,
             ],
         };
@@ -1774,7 +1786,7 @@ impl Renderer {
                             g: sky[1],
                             b: sky[2],
                             // Nothing glows (the bloom's mask); else opaque.
-                            a: if crate::bloom::on() { 0.0 } else { 1.0 },
+                            a: if bloom { 0.0 } else { 1.0 },
                         }),
                         store: wgpu::StoreOp::Store,
                     },

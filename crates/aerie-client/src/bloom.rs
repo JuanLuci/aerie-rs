@@ -31,7 +31,7 @@ pub fn fxaa_on() -> bool {
 
 pub fn on() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("AERIE_NO_BLOOM").is_none())
+    crate::gfx::full_effects() && *ON.get_or_init(|| std::env::var_os("AERIE_NO_BLOOM").is_none())
 }
 
 pub struct Bloom {

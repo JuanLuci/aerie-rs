@@ -4,7 +4,7 @@
 //! touch settings panel where the choice (and the movement scheme) can be
 //! changed later.
 
-use super::layout::{ButtonArt, Mode, Pacing};
+use super::layout::{ButtonArt, Effects, Mode, Pacing};
 use crate::ui::theme::{control, size, space};
 use crate::ui::{Face, Look, Rect, Style, Ui};
 
@@ -34,6 +34,7 @@ pub enum Hit {
     Art(ButtonArt),
     Mode(Mode),
     Pacing(Pacing),
+    Effects(Effects),
     Close,
     /// The card itself: the tap is taken, nothing happens.
     Card,
@@ -49,6 +50,7 @@ pub struct Choices<'a> {
     pub mode: Mode,
     pub pacing: Pacing,
     pub offered: &'a [Pacing],
+    pub effects: Effects,
 }
 
 #[derive(Default)]
@@ -197,7 +199,11 @@ fn consent<H: Copy>(ui: &mut Ui<H>, w: f32, h: f32, cw: f32, map: &impl Fn(Hit) 
 
 fn settings(ui: &mut Ui<Hit>, w: f32, h: f32, cw: f32, now: Choices) {
     let Choices {
-        art, mode, pacing, ..
+        art,
+        mode,
+        pacing,
+        effects,
+        ..
     } = now;
     let pacings = if now.offered.len() > 1 {
         now.offered
@@ -209,7 +215,7 @@ fn settings(ui: &mut Ui<Hit>, w: f32, h: f32, cw: f32, now: Choices) {
     let title = Style::new(Face::SemiBold, size::HEADING, ui.c.ink);
     let label = Style::new(Face::Regular, size::CAPTION, ui.c.muted);
     let row = ui.line_h(label) + space::XS + control::BUTTON + space::L;
-    let rows = if pacings.is_empty() { 2.0 } else { 3.0 };
+    let rows = if pacings.is_empty() { 3.0 } else { 4.0 };
     let ch = pad + ui.line_h(title) + space::L + rows * row + control::BUTTON + pad;
     let r = card(ui, w, h, cw, ch, Hit::Card);
     let (x, cx) = (r.x + pad, r.x + r.w / 2.0);
@@ -249,6 +255,25 @@ fn settings(ui: &mut Ui<Hit>, w: f32, h: f32, cw: f32, now: Choices) {
             look(mode == Mode::Joystick),
         ),
         ("D-pad", Hit::Mode(Mode::Dpad), look(mode == Mode::Dpad)),
+    );
+    y += control::BUTTON + space::L;
+    ui.text(x, y, label, "Effects");
+    y += ui.line_h(label) + space::XS;
+    pair(
+        ui,
+        x,
+        y,
+        inner,
+        (
+            "Full",
+            Hit::Effects(Effects::Full),
+            look(effects == Effects::Full),
+        ),
+        (
+            "Light",
+            Hit::Effects(Effects::Light),
+            look(effects == Effects::Light),
+        ),
     );
     y += control::BUTTON + space::L;
     if !pacings.is_empty() {
@@ -291,6 +316,7 @@ mod tests {
             mode: Mode::Joystick,
             pacing: Pacing::Fifo,
             offered: &Pacing::ALL,
+            effects: Effects::Full,
         };
         let ui = o.draw(now, Ui::new(size, true));
         let (_, hits) = ui.finish();
