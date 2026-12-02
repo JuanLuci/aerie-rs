@@ -46,7 +46,7 @@ impl TouchControls {
                 Control::Inventory => Icon::Inventory,
                 Control::Fly => Icon::Fly,
                 // No picture of its own: a label on the place button's plate.
-                Control::Use => Icon::Place,
+                Control::Use | Control::Drop | Control::Ability => Icon::Place,
                 _ => Icon::Settings,
             };
             let label = match c {
@@ -59,6 +59,8 @@ impl TouchControls {
                 Control::Inventory => "Bag",
                 Control::Fly => "Fly",
                 Control::Use => "Use",
+                Control::Drop => "Drop",
+                Control::Ability => "Skill",
                 _ => "...",
             };
             button(ui, art, r, icon, label, self.held(c, &s), opacity);

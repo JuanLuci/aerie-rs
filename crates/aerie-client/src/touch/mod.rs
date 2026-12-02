@@ -58,6 +58,9 @@ pub struct TouchInput {
     pub fly: bool,
     /// The use button was tapped since the last poll.
     pub use_block: bool,
+    /// The drop and ability buttons were tapped since the last poll.
+    pub drop: bool,
+    pub ability: bool,
     /// A short tap on the world since the last poll, where it landed (0..1).
     pub tap: Option<[f32; 2]>,
     /// The second of two quick taps at the same place.
@@ -94,6 +97,8 @@ pub struct TouchControls {
     pub settings_requested: bool,
     /// The player flies (the down button shows only then, with the joystick).
     pub flying: bool,
+    /// The held item has a first ability (its button shows only then).
+    pub has_ability: bool,
     fingers: BTreeMap<u64, (Role, [f32; 2])>,
     /// Presses that reach the next poll even when released before it.
     pending: TouchInput,
@@ -112,6 +117,7 @@ impl Default for TouchControls {
             settings: Settings::default(),
             settings_requested: false,
             flying: false,
+            has_ability: false,
             fingers: BTreeMap::new(),
             pending: TouchInput::default(),
             sprint_latched: false,
@@ -159,6 +165,12 @@ impl TouchControls {
     }
 
     fn visible(&self, c: Control) -> bool {
+        if c == Control::Ability
+            && !self.has_ability
+            && self.settings.visibility[c as usize] == layout::FOLLOW_SCHEME
+        {
+            return false;
+        }
         if c == Control::Down
             && !self.flying
             && self.settings.mode != Mode::Dpad
@@ -311,6 +323,14 @@ impl TouchControls {
                 self.pending.use_block = true;
                 Role::Ignore
             }
+            Some(Control::Drop) => {
+                self.pending.drop = true;
+                Role::Ignore
+            }
+            Some(Control::Ability) => {
+                self.pending.ability = true;
+                Role::Ignore
+            }
             Some(c) => Role::Button(c),
             None => Role::Look {
                 start: point,
@@ -389,6 +409,8 @@ impl TouchControls {
         s.inventory = pending.inventory;
         s.fly = pending.fly;
         s.use_block = pending.use_block;
+        s.drop = pending.drop;
+        s.ability = pending.ability;
         s.tap = pending.tap;
         s.double_tap = pending.double_tap;
         for (role, point) in self.fingers.values_mut() {
@@ -460,7 +482,11 @@ impl TouchControls {
                 .fingers
                 .values()
                 .any(|(r, _)| matches!(r, Role::Button(Control::Place))),
-            Control::Settings | Control::Inventory | Control::Use => false,
+            Control::Settings
+            | Control::Inventory
+            | Control::Use
+            | Control::Drop
+            | Control::Ability => false,
             Control::Fly => self.flying,
         }
     }

@@ -457,6 +457,8 @@ impl Controls {
             i.inventory |= t.inventory;
             i.fly |= t.fly;
             i.use_block |= t.use_block;
+            i.drop |= t.drop;
+            i.ability1 |= t.ability;
             i.place_held = self.mouse_place;
             i.use_held = held(KeyCode::KeyF);
             i.ability1_held = held(KeyCode::KeyQ);
