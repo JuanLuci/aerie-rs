@@ -272,6 +272,20 @@ impl<'a> Runner<'a> {
             }
             // The frame rate's tap: the graph, then the debug screen too.
             "third" => self.s.controls.third_person = !self.s.controls.third_person,
+            // N frames each with an upload of everything drawn (the
+            // CPU side of drawing; `AERIE_UPLOAD_PROF` logs its parts).
+            "bench" => {
+                let n = num(1)? as usize;
+                let t = Instant::now();
+                for _ in 0..n {
+                    self.frame();
+                    self.s.upload(self.g, self.r);
+                }
+                log::info!(
+                    "bench: {:.2} ms a frame",
+                    t.elapsed().as_secs_f64() * 1000.0 / n as f64
+                );
+            }
             "perf" => {
                 self.s.play.perf.cycle();
                 self.frame();

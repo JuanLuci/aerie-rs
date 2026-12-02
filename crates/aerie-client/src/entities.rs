@@ -35,7 +35,8 @@ pub struct Look {
     pub scale: f32,
     /// Animation set name (`Idle`, `Walk`, ...) to its animations' files
     /// and their speeds.
-    pub sets: HashMap<String, Vec<(String, f32)>>,
+    /// Shared: a look is copied each frame for a dressed player.
+    pub sets: Arc<HashMap<String, Vec<(String, f32)>>>,
     pub attachments: Vec<Part>,
     /// The gradient colouring a greyscale texture (set, id).
     pub gradient: Option<(String, String)>,
@@ -105,7 +106,8 @@ impl Look {
                     .collect();
                 (name.clone(), list)
             })
-            .collect();
+            .collect::<HashMap<_, _>>();
+        let sets = Arc::new(sets);
         Some(Look {
             path,
             texture: m.texture.clone(),
@@ -270,6 +272,11 @@ pub struct Entities {
     pub item_third: Arc<ItemAnims>,
     /// The own player's name (a look is made up from it without a skin).
     pub own_name: Option<String>,
+    /// Each player's look with its skin's pieces and colour, made once.
+    dressed_looks: HashMap<i32, Look>,
+    /// How many vertices the last frame's entities took (the next frame's
+    /// list starts that big).
+    last_len: usize,
     /// Damage numbers shown over entities (`CombatTextUpdate`), newest
     /// last.
     pub combat_texts: Vec<CombatText>,
@@ -343,6 +350,7 @@ impl Entities {
         for id in m.removed.iter().flatten() {
             self.list.remove(id);
             self.dressed.remove(id);
+            self.dressed_looks.remove(id);
         }
         let now = self.clock.0.clock;
         let mut hits = Vec::new();
@@ -364,7 +372,10 @@ impl Entities {
                 match c {
                     // The model's own scale only: its `entityScale` is
                     // ignored (spec client-11).
-                    C::ModelUpdate(m) => e.look = m.model.as_ref().and_then(Look::of),
+                    C::ModelUpdate(m) => {
+                        e.look = m.model.as_ref().and_then(Look::of);
+                        self.dressed_looks.remove(&u.network_id);
+                    }
                     C::ItemUpdate(i) => {
                         e.item = Some(i.item.item_id.clone());
                         if i.entity_scale > 0.0 {
@@ -380,9 +391,15 @@ impl Entities {
                     C::PlayerSkinUpdate(k) => {
                         e.skin = k.skin.clone();
                         self.dressed.remove(&u.network_id);
+                        self.dressed_looks.remove(&u.network_id);
                     }
                     C::NameplateUpdate(n) => {
                         e.name = (!n.text.is_empty()).then(|| n.text.clone());
+                        // A look made up from the name: made again.
+                        if e.skin.is_none() {
+                            self.dressed.remove(&u.network_id);
+                            self.dressed_looks.remove(&u.network_id);
+                        }
                     }
                     C::MovementStatesUpdate(s) => e.states = s.movement_states.clone(),
                     C::CombatTextUpdate(t) => {
@@ -606,21 +623,19 @@ impl Entities {
         light: &dyn Fn(Vec3) -> [u8; 4],
         own: Option<&OwnPose>,
     ) -> (Vec<Vertex>, bool) {
-        let mut out = Vec::new();
+        let mut out = Vec::with_capacity(self.last_len + 64);
         let mut changed = false;
         // Where each entity's quads start, and the light it stands in.
         let mut lit: Vec<(usize, [u8; 4])> = Vec::new();
         let ids: Vec<i32> = self.list.keys().copied().collect();
         for id in ids {
-            if id == self.own && own.is_none() {
-                continue;
-            }
-            let mut e = self.list[&id].clone();
-            // The own player (third person): where the game has it now,
-            // not where the server last echoed it.
-            if id == self.own
-                && let Some(o) = own
-            {
+            if id == self.own {
+                // The own player (third person): where the game has it
+                // now, not where the server last echoed it.
+                let Some(o) = own else { continue };
+                let Some(mut e) = self.list.get(&id).cloned() else {
+                    continue;
+                };
                 e.at = o.at;
                 e.yaw = o.yaw;
                 e.speed = o.speed;
@@ -632,80 +647,25 @@ impl Entities {
                     .action
                     .as_ref()
                     .map(|(p, speed, t)| (p.clone(), *speed, e.clock - t));
-            }
-            if !e.placed || e.at.distance(eye) > DRAW_DISTANCE {
-                continue;
-            }
-            lit.push((out.len(), light(e.at + Vec3::Y * 0.5)));
-            if let Some(look) = &e.look {
-                let mut look = look.clone();
-                if look.path.ends_with("Player.blockymodel") {
-                    // A player: the pieces of its skin on its body.
-                    if !self.dressed.contains_key(&id) {
-                        let d = self.dress_of(blocks, id, &e);
-                        self.dressed.insert(id, d);
-                    }
-                    let d = &self.dressed[&id];
-                    if let Some(b) = &d.body {
-                        look.gradient = Some(b.clone());
-                    }
-                    look.attachments.extend(d.parts.iter().cloned());
-                }
-                // What it holds: right hand, then left.
-                let mut held: Vec<Held> = e
-                    .hands
-                    .iter()
-                    .enumerate()
-                    .filter_map(|(k, id)| {
-                        let il = items(id.as_deref()?)?;
-                        Some(Held {
-                            model: il.model,
-                            texture: il.texture,
-                            scale: il.scale,
-                            block: il.block,
-                            left: k == 1,
-                            anims: il.anims,
-                        })
-                    })
-                    .collect();
-                if id == self.own
-                    && let Some(o) = own
-                {
-                    held = o.held.clone();
-                }
-                changed |= self.draw_model(blocks, &e, &look, &held, &mut out);
-            } else if let Some(item) = &e.item {
-                let Some(il) = items(item) else { continue };
-                // Turning slowly, bobbing a little.
-                let bob = (e.clock * 2.0).sin() * 0.06 + 0.15;
-                let place = Mat4::from_translation(e.at + Vec3::Y * bob)
-                    * Mat4::from_rotation_y(e.clock * 1.2);
-                match (&il.model, il.block) {
-                    (Some(model), _) => {
-                        let s = if il.scale > 0.0 { il.scale } else { 1.0 } * 0.5 * e.scale;
-                        changed |= self.draw_static(
-                            blocks,
-                            model,
-                            il.texture.as_deref(),
-                            place * Mat4::from_scale(Vec3::splat(s)),
-                            &mut out,
-                        );
-                    }
-                    (None, Some(b)) => block_item(
-                        blocks,
-                        b,
-                        place * Mat4::from_scale(Vec3::splat(0.3)),
-                        &mut out,
-                    ),
-                    _ => {}
-                }
-            } else if let Some(b) = e.block {
-                cube(
+                changed |= self.draw_one(
                     blocks,
-                    b,
-                    Mat4::from_translation(e.at + Vec3::Y * 0.5),
+                    id,
+                    &e,
+                    eye,
+                    items,
+                    light,
+                    Some(&o.held),
+                    &mut lit,
                     &mut out,
                 );
+            } else {
+                // Out of the list while drawn (no copy), then back.
+                let Some(e) = self.list.remove(&id) else {
+                    continue;
+                };
+                changed |=
+                    self.draw_one(blocks, id, &e, eye, items, light, None, &mut lit, &mut out);
+                self.list.insert(id, e);
             }
         }
         for (k, &(start, l)) in lit.iter().enumerate() {
@@ -714,7 +674,104 @@ impl Entities {
                 v.light = l;
             }
         }
+        self.last_len = out.len();
         (out, changed)
+    }
+
+    /// One entity's quads (see `quads`).
+    #[allow(clippy::too_many_arguments)]
+    fn draw_one(
+        &mut self,
+        blocks: &mut Blocks,
+        id: i32,
+        e: &Ent,
+        eye: Vec3,
+        items: &dyn Fn(&str) -> Option<ItemLook>,
+        light: &dyn Fn(Vec3) -> [u8; 4],
+        own_held: Option<&[Held]>,
+        lit: &mut Vec<(usize, [u8; 4])>,
+        out: &mut Vec<Vertex>,
+    ) -> bool {
+        let mut changed = false;
+        if !e.placed || e.at.distance(eye) > DRAW_DISTANCE {
+            return changed;
+        }
+        lit.push((out.len(), light(e.at + Vec3::Y * 0.5)));
+        if let Some(look) = &e.look {
+            // Players: their skin's pieces and colour on their look (made
+            // once); others as they are.
+            let mut dressed_look = None;
+            let mut look = look;
+            if look.path.ends_with("Player.blockymodel") {
+                if !self.dressed_looks.contains_key(&id) {
+                    let mut l = look.clone();
+                    if !self.dressed.contains_key(&id) {
+                        let d = self.dress_of(blocks, id, e);
+                        self.dressed.insert(id, d);
+                    }
+                    let d = &self.dressed[&id];
+                    if let Some(b) = &d.body {
+                        l.gradient = Some(b.clone());
+                    }
+                    l.attachments.extend(d.parts.iter().cloned());
+                    self.dressed_looks.insert(id, l);
+                }
+                // Taken out while drawn (`draw_model` needs `self`).
+                dressed_look = self.dressed_looks.remove(&id);
+                look = dressed_look.as_ref().unwrap_or(look);
+            }
+            // What it holds: right hand, then left.
+            let mut held: Vec<Held> = e
+                .hands
+                .iter()
+                .enumerate()
+                .filter_map(|(k, id)| {
+                    let il = items(id.as_deref()?)?;
+                    Some(Held {
+                        model: il.model,
+                        texture: il.texture,
+                        scale: il.scale,
+                        block: il.block,
+                        left: k == 1,
+                        anims: il.anims,
+                    })
+                })
+                .collect();
+            if let Some(h) = own_held {
+                held = h.to_vec();
+            }
+            changed |= self.draw_model(blocks, e, look, &held, out);
+            if let Some(l) = dressed_look {
+                self.dressed_looks.insert(id, l);
+            }
+        } else if let Some(item) = &e.item {
+            let Some(il) = items(item) else {
+                return changed;
+            };
+            // Turning slowly, bobbing a little.
+            let bob = (e.clock * 2.0).sin() * 0.06 + 0.15;
+            let place =
+                Mat4::from_translation(e.at + Vec3::Y * bob) * Mat4::from_rotation_y(e.clock * 1.2);
+            match (&il.model, il.block) {
+                (Some(model), _) => {
+                    let s = if il.scale > 0.0 { il.scale } else { 1.0 } * 0.5 * e.scale;
+                    changed |= self.draw_static(
+                        blocks,
+                        model,
+                        il.texture.as_deref(),
+                        place * Mat4::from_scale(Vec3::splat(s)),
+                        out,
+                    );
+                }
+                (None, Some(b)) => {
+                    block_item(blocks, b, place * Mat4::from_scale(Vec3::splat(0.3)), out)
+                }
+                _ => {}
+            }
+        } else if let Some(b) = e.block {
+            cube(blocks, b, Mat4::from_translation(e.at + Vec3::Y * 0.5), out);
+        }
+        changed
     }
 
     fn draw_model(
@@ -876,22 +933,19 @@ impl Entities {
     /// person: the model is not drawn, only its shadow is cast.
     pub fn own_model(&mut self, blocks: &mut Blocks, o: &OwnPose, out: &mut Vec<Vertex>) -> bool {
         let own = self.own;
-        let Some(mut e) = self.list.get(&own).cloned() else {
+        // Out of the list while drawn (no copy), the way it was put back.
+        let Some((mut e, look)) = self.take_dressed(blocks, own) else {
             return false;
         };
-        let Some(look) = &e.look else { return false };
-        let mut look = look.clone();
-        if look.path.ends_with("Player.blockymodel") {
-            if !self.dressed.contains_key(&own) {
-                let d = self.dress_of(blocks, own, &e);
-                self.dressed.insert(own, d);
-            }
-            let d = &self.dressed[&own];
-            if let Some(b) = &d.body {
-                look.gradient = Some(b.clone());
-            }
-            look.attachments.extend(d.parts.iter().cloned());
-        }
+        let kept = (
+            e.at,
+            e.yaw,
+            e.speed,
+            e.states.clone(),
+            e.head,
+            e.action.take(),
+            e.hurt,
+        );
         e.at = o.at;
         e.yaw = o.yaw;
         e.speed = o.speed;
@@ -901,7 +955,10 @@ impl Entities {
             .action
             .as_ref()
             .map(|(p, speed, t)| (p.clone(), *speed, e.clock - t));
-        self.draw_model(blocks, &e, &look, &o.held, out)
+        let changed = self.draw_model(blocks, &e, &look, &o.held, out);
+        (e.at, e.yaw, e.speed, e.states, e.head, e.action, e.hurt) = kept;
+        self.give_back(own, e, look);
+        changed
     }
 
     /// The own player whole, standing at `at` and turned by `yaw`, as the
@@ -916,27 +973,65 @@ impl Entities {
         out: &mut Vec<Vertex>,
     ) -> bool {
         let own = self.own;
-        let Some(mut e) = self.list.get(&own).cloned() else {
+        // Out of the list while drawn (no copy), the way it was put back.
+        let Some((mut e, look)) = self.take_dressed(blocks, own) else {
             return false;
         };
-        let Some(look) = &e.look else { return false };
-        let mut look = look.clone();
-        if look.path.ends_with("Player.blockymodel") {
-            if !self.dressed.contains_key(&own) {
-                let d = self.dress_of(blocks, own, &e);
-                self.dressed.insert(own, d);
-            }
-            let d = &self.dressed[&own];
-            if let Some(b) = &d.body {
-                look.gradient = Some(b.clone());
-            }
-            look.attachments.extend(d.parts.iter().cloned());
-        }
+        let kept = (
+            e.at,
+            e.yaw,
+            e.speed,
+            e.states.clone(),
+            e.head,
+            e.action.take(),
+            e.hurt,
+        );
         e.at = at;
         e.yaw = yaw;
         e.states = proto::MovementStates::default();
         e.hurt = 0.0;
-        self.draw_model(blocks, &e, &look, held, out)
+        let changed = self.draw_model(blocks, &e, &look, held, out);
+        (e.at, e.yaw, e.speed, e.states, e.head, e.action, e.hurt) = kept;
+        self.give_back(own, e, look);
+        changed
+    }
+
+    /// Entity `id` out of the list, with its look (a player's dressed in
+    /// its skin, made once); `give_back` puts both back.
+    fn take_dressed(&mut self, blocks: &Blocks, id: i32) -> Option<(Ent, Look)> {
+        let e = self.list.remove(&id)?;
+        let Some(base) = &e.look else {
+            self.list.insert(id, e);
+            return None;
+        };
+        let look = if base.path.ends_with("Player.blockymodel") {
+            match self.dressed_looks.remove(&id) {
+                Some(l) => l,
+                None => {
+                    let mut l = base.clone();
+                    if !self.dressed.contains_key(&id) {
+                        let d = self.dress_of(blocks, id, &e);
+                        self.dressed.insert(id, d);
+                    }
+                    let d = &self.dressed[&id];
+                    if let Some(b) = &d.body {
+                        l.gradient = Some(b.clone());
+                    }
+                    l.attachments.extend(d.parts.iter().cloned());
+                    l
+                }
+            }
+        } else {
+            base.clone()
+        };
+        Some((e, look))
+    }
+
+    fn give_back(&mut self, id: i32, e: Ent, look: Look) {
+        if look.path.ends_with("Player.blockymodel") {
+            self.dressed_looks.insert(id, look);
+        }
+        self.list.insert(id, e);
     }
 
     /// What is held, in its hand (`place` carries the rig's scale).

@@ -84,6 +84,8 @@ pub struct Session {
     /// The third-person camera's distance behind the shoulder (eased out)
     /// and when it was last worked out.
     cam_back: std::cell::Cell<(f32, Option<Instant>)>,
+    /// `AERIE_UPLOAD_PROF`: the time each part of `upload` took, summed.
+    prof: ProfSums,
 }
 
 impl Session {
@@ -182,6 +184,7 @@ impl Session {
             audio: crate::audio::Audio::new(sound_pack),
             entities: crate::entities::Entities::named(profile_name.clone()),
             cam_back: std::cell::Cell::new((0.0, None)),
+            prof: ProfSums::default(),
         })
     }
 
@@ -558,7 +561,13 @@ impl Session {
                 .world
                 .block(p.x.floor() as i32, p.y.floor() as i32, p.z.floor() as i32)
                 .and_then(|b| self.blocks.info.get(&b))
-                .is_some_and(|i| i.kind == crate::blocks::Kind::Solid);
+                .is_some_and(|i| {
+                    // Leaves and glass too: whole cubes the camera would sit in.
+                    matches!(
+                        i.kind,
+                        crate::blocks::Kind::Solid | crate::blocks::Kind::Cutout
+                    )
+                });
             if solid {
                 return (d - MARGIN).max(0.0);
             }
@@ -973,6 +982,7 @@ impl Session {
 
     /// Gives the renderer the atlas and the meshes that are ready.
     pub fn upload(&mut self, g: &Gfx, r: &mut Renderer) {
+        let mut prof = Prof::start();
         // The meshes first: the entities take their light from them.
         for (k, m) in self.ready.drain(..) {
             match m.as_ref().and_then(|m| m.light.clone()) {
@@ -981,6 +991,7 @@ impl Session {
             };
             r.set_mesh(&g.device, k, m.as_ref());
         }
+        prof.mark("meshes");
         // Blocks shown only as items (held, dropped): their textures and
         // models are read when the world first shows them, and these may
         // not be in it yet.
@@ -1002,6 +1013,7 @@ impl Session {
             self.info = Arc::new(self.blocks.info.clone());
             self.atlas_changed = true;
         }
+        prof.mark("item blocks");
         // Creatures, players, dropped items.
         let item_look = |id: &str| {
             let t = types.get(id)?;
@@ -1039,7 +1051,9 @@ impl Session {
         {
             self.atlas_changed |= self.entities.own_model(&mut self.blocks, o, &mut shadow);
         }
+        prof.mark("own model");
         r.set_own_shadow(&g.device, &g.queue, &shadow);
+        prof.mark("own shadow");
         let (ents, new) = self.entities.quads(
             &mut self.blocks,
             self.controls.eye(),
@@ -1048,15 +1062,20 @@ impl Session {
             own,
         );
         self.atlas_changed |= new;
+        prof.mark("entity quads");
         let mut ents = ents;
         self.wobbling_blocks(&mut ents);
+        prof.mark("wobble");
         r.set_entities(&g.device, &g.queue, &ents);
+        prof.mark("entities");
         let (fp, new) = self.first_person_quads();
         self.atlas_changed |= new;
         r.set_first_person(&g.device, &g.queue, &fp);
+        prof.mark("first person");
         let (pv, new, at) = self.preview_quads();
         self.atlas_changed |= new;
         r.set_preview(&g.device, &g.queue, &pv, at);
+        prof.mark("preview");
         if self.atlas_changed {
             self.blocks.build_atlas();
         }
@@ -1069,6 +1088,7 @@ impl Session {
             );
             self.atlas_changed = false;
         }
+        prof.mark("atlas");
         // The cracks on the blocks being broken.
         let cracks = self.crack_quads();
         r.set_decals(&g.device, &g.queue, &cracks);
@@ -1077,11 +1097,14 @@ impl Session {
             // A crack stage went into the atlas: up again next frame.
             self.blocks.build_atlas();
         }
+        prof.mark("cracks, outline");
         // The particles as this frame's camera sees them.
         self.particles.build(self.controls.eye());
         r.fx.upload(&g.queue, &mut self.particles);
+        prof.mark("particles");
         r.underwater = self.underwater();
         r.lights = self.point_lights();
+        prof.mark("lights");
         // The time of day: the sun's light and the sky.
         let y = self.play.clock.sun_y();
         r.sun = crate::play::time::sunlight(y);
@@ -1099,7 +1122,10 @@ impl Session {
         } else {
             Some(self.play.weathers.frame_now(hour, r.fog.1, paused))
         };
+        prof.mark("weather");
         self.sky_pictures(g, r, hour);
+        prof.mark("sky");
+        prof.done(&mut self.prof);
     }
 }
 
@@ -2733,5 +2759,62 @@ fn light_at(light: &HashMap<(i32, i32, i32), Arc<crate::mesh::Coarse>>, p: glam:
             c.z.rem_euclid(32),
         ),
         None => crate::mesh::FULL_SKY,
+    }
+}
+
+/// The time each part of a frame's upload takes, summed over frames and
+/// logged every 120 (`AERIE_UPLOAD_PROF`).
+#[derive(Default)]
+struct ProfSums {
+    frames: u32,
+    parts: Vec<(&'static str, f64)>,
+}
+
+struct Prof {
+    on: bool,
+    last: Instant,
+    parts: Vec<(&'static str, f64)>,
+}
+
+impl Prof {
+    fn start() -> Self {
+        static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        Prof {
+            on: *ON.get_or_init(|| std::env::var_os("AERIE_UPLOAD_PROF").is_some()),
+            last: Instant::now(),
+            parts: Vec::new(),
+        }
+    }
+
+    fn mark(&mut self, name: &'static str) {
+        if self.on {
+            let now = Instant::now();
+            self.parts
+                .push((name, (now - self.last).as_secs_f64() * 1000.0));
+            self.last = now;
+        }
+    }
+
+    fn done(self, sums: &mut ProfSums) {
+        if !self.on {
+            return;
+        }
+        for (name, ms) in self.parts {
+            match sums.parts.iter_mut().find(|p| p.0 == name) {
+                Some(p) => p.1 += ms,
+                None => sums.parts.push((name, ms)),
+            }
+        }
+        sums.frames += 1;
+        if sums.frames == 120 {
+            let n = sums.frames as f64;
+            let line: Vec<String> = sums
+                .parts
+                .iter()
+                .map(|(k, v)| format!("{k} {:.3}", v / n))
+                .collect();
+            log::info!("upload ms/frame: {}", line.join(", "));
+            *sums = ProfSums::default();
+        }
     }
 }
