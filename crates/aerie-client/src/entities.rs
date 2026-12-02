@@ -751,6 +751,30 @@ impl Entities {
         pose: &rig::Pose,
         out: &mut Vec<Vertex>,
     ) -> bool {
+        let start = out.len();
+        let changed = self.draw_posed_plain(blocks, e, look, held, rig, pose, out);
+        // Just hit: flushed red, fading over the hurt time.
+        if e.hurt > 0.0 {
+            let k = (e.hurt / HURT).clamp(0.0, 1.0) * 0.6;
+            for v in &mut out[start..] {
+                v.color[1] = (v.color[1] as f32 * (1.0 - k)) as u8;
+                v.color[2] = (v.color[2] as f32 * (1.0 - k)) as u8;
+            }
+        }
+        changed
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn draw_posed_plain(
+        &mut self,
+        blocks: &mut Blocks,
+        e: &Ent,
+        look: &Look,
+        held: &[Held],
+        rig: &Rig,
+        pose: &rig::Pose,
+        out: &mut Vec<Vertex>,
+    ) -> bool {
         // Models face +Z; a yaw of 0 looks toward -Z.
         let place = Mat4::from_translation(e.at)
             * Mat4::from_quat(Quat::from_rotation_y(e.yaw + std::f32::consts::PI))
