@@ -388,6 +388,9 @@ pub struct Inter {
     pub next: i32,
     pub failed: i32,
     pub use_latest: bool,
+    /// What the step shows and plays while it runs (animations, sounds,
+    /// particles): the client's first person takes its animation from it.
+    pub effects: Option<p::InteractionEffects>,
     /// A damage entity step's damage calculator and effects (spec 39).
     pub damage: Option<serde_json::Value>,
     /// A wielding step's guard (spec 39): its damage and knockback
@@ -477,9 +480,9 @@ macro_rules! base_of {
     ($i:expr, [$($nf:ident),*], [$($o:ident),*]) => {
         match $i {
             $(p::Interaction::$nf(x) => (x.wait_for_data_from, x.run_time, x.on_item_change_behavior,
-                &x.settings, &x.rules, &x.tags, x.next, x.failed),)*
+                &x.settings, &x.rules, &x.tags, x.next, x.failed, &x.effects),)*
             $(p::Interaction::$o(x) => (x.wait_for_data_from, x.run_time, x.on_item_change_behavior,
-                &x.settings, &x.rules, &x.tags, NONE, NONE),)*
+                &x.settings, &x.rules, &x.tags, NONE, NONE, &x.effects),)*
         }
     };
 }
@@ -593,7 +596,7 @@ impl Book {
     }
 
     fn inter(x: &p::Interaction, ty: String, extra: &serde_json::Value) -> Inter {
-        let (wait, run_time, item_change, settings, rules, tags, next, failed) = base_of!(
+        let (wait, run_time, item_change, settings, rules, tags, next, failed, effects) = base_of!(
             x,
             [
                 SimpleBlockInteraction,
@@ -1007,6 +1010,7 @@ impl Book {
             kind,
             wait,
             run_time,
+            effects: effects.clone(),
             item_change,
             skip_on_click: settings
                 .iter()
@@ -2079,6 +2083,16 @@ impl Default for Manager {
 }
 
 impl Manager {
+    /// The interaction the first running chain is at (its root's current
+    /// step), if any.
+    pub fn running(&self, book: &Book) -> Option<i32> {
+        let c = self.chains.first()?;
+        match book.root(c.root)?.ops.get(c.counter)? {
+            Op::Run { inter, .. } => Some(*inter),
+            Op::Jump(_) => None,
+        }
+    }
+
     /// The client's chain packets: queued for the next tick.
     pub fn receive(&mut self, updates: Vec<p::SyncInteractionChain>, host: &mut dyn Host) {
         for u in updates {
@@ -4674,6 +4688,7 @@ mod tests {
             kind,
             wait: W::NONE,
             run_time,
+            effects: None,
             item_change: p::InteractionItemChangeBehavior::IGNORE,
             skip_on_click: Vec::new(),
             view_distance: 96.0,

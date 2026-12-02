@@ -940,6 +940,11 @@ impl Play {
     /// One frame (spec client-08's new frame): the fixed ticks the frame
     /// time adds up to (movement, interactions), then aiming with the
     /// camera placed between the last two ticks.
+    /// The effects of the step the player's running chain is at.
+    pub fn running_effects(&self) -> Option<&proto::InteractionEffects> {
+        self.actor.running_effects()
+    }
+
     pub fn update(&mut self, dt: f32, c: &mut Controls, world: &World, size: (f32, f32)) {
         self.clock.tick(dt as f64);
         self.cracks.tick(dt);

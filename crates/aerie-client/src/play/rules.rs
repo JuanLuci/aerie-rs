@@ -857,3 +857,33 @@ fn use_on_grass_with_an_empty_hand_predicts_no_break() {
         assert!(p.predict.out.is_empty(), "{:?}", p.predict.out);
     }
 }
+
+// First person plays the animation the running step names (its effects'
+// itemAnimationId), as the official client picks it: mining stone with a
+// pickaxe names one while the chain runs.
+#[test]
+fn a_running_chain_names_its_first_person_animation() {
+    let Some(g) = game() else { return };
+    let (mut p, _rx) = g.play();
+    ready(&mut p);
+    let stone = g.named(|n| n == "Rock_Stone");
+    let cell = [0, 1, 2];
+    let w = floor(stone, &[(cell, stone)]);
+    let mut c = Controls::new();
+    p.creative = false;
+    let pick = g.tool_for(stone);
+    hold(&mut p, Some(&pick));
+    aim_at(&mut p, &mut c, &w, cell);
+    c.intent.breaking = true;
+    let mut named = Vec::new();
+    for _ in 0..60 {
+        p.update(1.0 / 60.0, &mut c, &w, (1280.0, 720.0));
+        if let Some(a) = p
+            .running_effects()
+            .and_then(|fx| fx.item_animation_id.clone())
+        {
+            named.push(a);
+        }
+    }
+    assert!(!named.is_empty(), "no step named an animation");
+}
