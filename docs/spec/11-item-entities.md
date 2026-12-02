@@ -133,6 +133,13 @@ Per tick, in `EntityUpdates`:
 - an item whose stack changed (merge, partial pickup): `ItemUpdate`;
 - removed items in the `removed` list.
 
+An item that gives light also carries a dynamic light, sent with it as
+`DynamicLightUpdate` (when it first appears, and to each viewer that
+first sees it): an item that places a block takes that block type's
+`Light`, if it has one (and none otherwise, whatever the item says);
+any other item takes its own `Light`. Clients light the world around it
+with it. Merging two items of the same kind keeps it.
+
 ## Checked against the official server
 
 The tree drops of spec 10: the four trunks spawn one tick apart, rise and
