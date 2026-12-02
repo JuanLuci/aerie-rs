@@ -270,6 +270,7 @@ mod tests {
                 hides_own: false,
                 opacity: 0,
                 light: [0; 3],
+                wind: 0,
             },
         );
         info

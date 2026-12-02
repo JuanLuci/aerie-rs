@@ -102,6 +102,29 @@ fn vs_main(
     return terrain_vertex(pos, uv, color, light);
 }
 
+// Terrain: foliage sways in the wind (the official "attached wind"
+// motion); the strength 0..15 is 255 minus the colour's alpha.
+@vertex
+fn vs_terrain(
+    @location(0) pos: vec3<f32>,
+    @location(1) uv: vec2<f32>,
+    @location(2) color: vec4<f32>,
+    @location(3) light: vec4<f32>,
+) -> VOut {
+    let strength = round((1.0 - color.a) * 255.0);
+    var p = pos;
+    if (strength > 0.0) {
+        let dist = strength / 255.0 * 8.0;
+        let seed = floor(pos.xz);
+        let t = g.cam.w;
+        p.x += (cos(seed.x * PI + t * 1.2) + sin(seed.y * PI + t * 1.8) + cos(t * 0.6)) * 0.15 * dist;
+        p.z += (cos(seed.x * PI + t * 1.6) + sin(seed.y * PI + t * 1.2) + sin(t * 0.6)) * 0.10 * dist;
+    }
+    var o = terrain_vertex(p, uv, color, light);
+    o.alpha = 1.0;
+    return o;
+}
+
 fn terrain_vertex(pos: vec3<f32>, uv: vec2<f32>, color: vec4<f32>, light: vec4<f32>) -> VOut {
     var o: VOut;
     o.clip = g.view_proj * vec4<f32>(pos, 1.0);

@@ -428,7 +428,9 @@ impl Snapshot {
                             b.detail_ok = !bi.hides_own;
                             let tint = biome_mix(m.tint, biome, bi.biome[2]);
                             let lv = light.vertex(x, y, z);
+                            b.wind = bi.wind;
                             model(&mut b, m, tint, lv, [wx, wy, wz], rot, h, &covers);
+                            b.wind = 0;
                         }
                     }
                 }
@@ -680,7 +682,22 @@ fn model(
         // Opaque faces of closed boxes in the opaque pass (one side, no
         // alpha test: much cheaper); the rest are cutouts.
         let cutout = !m.opaque.get(qi).copied().unwrap_or(false);
-        b.quad(pos, uv, [c; 4], lv, cutout, false);
+        // Wind: each corner sways by its height in the cell (the base stays
+        // put); leaves and attached parts sway a little all over. The
+        // strength (0..=15) goes in the colour's alpha as 255 - strength.
+        let colors = if b.wind == 0 {
+            [c; 4]
+        } else {
+            std::array::from_fn(|k| {
+                let up = (pos[k][1] - w[1] as f32).clamp(0.0, 1.0);
+                let s = match b.wind {
+                    2 => 4.0,
+                    _ => 15.0 * up,
+                };
+                [c[0], c[1], c[2], 255 - s.round() as u8]
+            })
+        };
+        b.quad(pos, uv, colors, lv, cutout, false);
     }
     b.in_detail = false;
 }
@@ -709,6 +726,8 @@ struct Builder {
     in_detail: bool,
     /// The model about to be added may be a detail.
     detail_ok: bool,
+    /// The wind effect of the model being added (`BlockInfo::wind`).
+    wind: u8,
     fluid: Vec<u32>,
 }
 
@@ -803,6 +822,7 @@ mod tests {
             hides_own: false,
             opacity: 0,
             light: [0; 3],
+            wind: 0,
         }
     }
 

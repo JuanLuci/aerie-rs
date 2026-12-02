@@ -78,6 +78,9 @@ pub struct BlockInfo {
     pub opacity: u8,
     /// The light the block gives, red, green and blue, 0..=15.
     pub light: [u8; 3],
+    /// How wind moves its model (`ShaderType`: 1 wind, 2 attached, 3
+    /// random, 4 fractal; 0 none).
+    pub wind: u8,
 }
 
 impl BlockInfo {
@@ -91,6 +94,7 @@ impl BlockInfo {
             hides_own: false,
             opacity: 3,
             light: [0; 3],
+            wind: 0,
         }
     }
 }
@@ -717,6 +721,13 @@ fn describe(id: i32, t: &proto::BlockType) -> (BlockInfo, Option<Wanted>) {
             light: t.light.as_ref().map_or([0; 3], |l| {
                 [l.red, l.green, l.blue].map(|c| c.clamp(0, 15) as u8)
             }),
+            wind: t
+                .shader_effect
+                .iter()
+                .flatten()
+                .map(|e| e.0)
+                .find(|e| (1..=4).contains(e))
+                .unwrap_or(0) as u8,
         },
         Some(wanted),
     )

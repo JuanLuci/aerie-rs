@@ -186,6 +186,7 @@ mod tests {
                 hides_own: false,
                 opacity: 0,
                 light: [0; 3],
+                wind: 0,
             },
         );
         // A 3x1x3 patch of sections with a pseudo-random fill.

@@ -713,7 +713,7 @@ impl Renderer {
         };
         let pipeline = terrain(
             "terrain",
-            "vs_main",
+            "vs_terrain",
             "fs_opaque",
             Some(wgpu::Face::Back),
             wgpu::DepthBiasState::default(),
@@ -722,7 +722,7 @@ impl Renderer {
         );
         let cutout_pipeline = terrain(
             "terrain cutout",
-            "vs_main",
+            "vs_terrain",
             "fs_cutout",
             None,
             wgpu::DepthBiasState {
