@@ -93,7 +93,14 @@ fn rows(section: i32, count: i32, cols: i32) -> Vec<Node> {
 
 /// The screen for a player with `storage` and `hotbar` slots and `recipes`
 /// craftable things.
-pub fn page(lib: &Library, storage: i32, hotbar: i32, recipes: i32) -> Option<Page> {
+pub fn page(
+    lib: &Library,
+    storage: i32,
+    hotbar: i32,
+    recipes: i32,
+    armor: i32,
+    utility: i32,
+) -> Option<Page> {
     let doc = lib.compile("Inventory.ui", DOC)?;
     let ctx = Ctx::root(doc.clone());
     let mut p = Page {
@@ -117,6 +124,32 @@ pub fn page(lib: &Library, storage: i32, hotbar: i32, recipes: i32) -> Option<Pa
     }
     if let Some(r) = root.find_mut("Recipes") {
         r.children = rows(RECIPES, recipes.min(RECIPES_SHOWN), 3);
+    }
+    // The armour down the left of the character, the utility slots under
+    // it.
+    if let Some(a) = root.find_mut("Armor") {
+        a.children = (0..armor)
+            .map(|i| {
+                let mut s = slot(super::super::play::items::ARMOR, i, true);
+                s.set(
+                    "Anchor",
+                    tuple(&[("Width", SLOT), ("Height", SLOT), ("Bottom", GAP)]),
+                );
+                s
+            })
+            .collect();
+    }
+    if let Some(u) = root.find_mut("Utility") {
+        u.set(
+            "Anchor",
+            tuple(&[
+                ("Width", utility.max(0) as f64 * (SLOT + GAP) - GAP),
+                ("Height", SLOT),
+            ]),
+        );
+        u.children = (0..utility)
+            .map(|i| slot(super::super::play::items::UTILITY, i, i + 1 == utility))
+            .collect();
     }
     Some(p)
 }

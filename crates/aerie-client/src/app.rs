@@ -1486,8 +1486,8 @@ pub fn screenshot(cfg: &Config) -> Result<()> {
     if cfg.screen.as_deref() == Some("ui-inventory") {
         let size = (shot.size.0 as f32, shot.size.1 as f32);
         let lib = crate::uidoc::Library::new(open_assets(cfg, &data));
-        let mut page =
-            crate::uidoc::inventory::page(&lib, 36, 9, 9).context("the inventory document")?;
+        let mut page = crate::uidoc::inventory::page(&lib, 36, 9, 9, 4, 3)
+            .context("the inventory document")?;
         crate::uidoc::inventory::set_text(&mut page, "Name", "AerieClient");
         let sample = |section: i32, i: i32| -> crate::uidoc::view::SlotView {
             const HOT: [(&str, i32); 9] = [
