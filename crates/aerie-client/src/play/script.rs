@@ -288,6 +288,29 @@ impl<'a> Runner<'a> {
             // The left mouse button held down / let go (a swing, breaking).
             "mousedown" => self.s.controls.mouse_button(true, true),
             "mouseup" => self.s.controls.mouse_button(true, false),
+            // A damage number on the nearest other entity, as if the
+            // player had hit it (tests the numbers and the red flush).
+            "hitnum" => {
+                let text = words.get(1).context("hitnum: a text")?.to_string();
+                let ents = &mut self.s.entities;
+                let eye = self.s.controls.eye();
+                let near = ents
+                    .list
+                    .iter()
+                    .filter(|(id, e)| **id != ents.own && e.at.distance(eye) > 2.0)
+                    .min_by(|a, b| a.1.at.distance(eye).total_cmp(&b.1.at.distance(eye)))
+                    .map(|(id, _)| *id);
+                if let Some(id) = near {
+                    let at = ents.list[&id].at + glam::Vec3::Y * 0.6;
+                    ents.hit(id, text, [255, 90, 70], 0.0);
+                    // Facing it, a little above.
+                    let d = (at - eye).normalize_or_zero();
+                    let c = &mut self.s.controls;
+                    c.yaw = (-d.x).atan2(-d.z);
+                    c.pitch = d.y.asin() + 0.15;
+                }
+                self.frame();
+            }
             "snap" => {
                 let f = words.get(1).context("snap: a file name")?;
                 self.snap(std::path::Path::new(f))?;

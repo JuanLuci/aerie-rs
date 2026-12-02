@@ -680,6 +680,26 @@ impl Session {
         if crate::play::hud_hidden() {
             return Vec::new();
         }
+        self.play.camera = Some(self.camera());
+        // Damage numbers, rising over what was hit.
+        let life = crate::entities::COMBAT_TEXT_SECONDS;
+        self.play.combat_texts = self
+            .entities
+            .combat_texts
+            .iter()
+            // The own player's only in third person (over the camera else).
+            .filter(|t| t.entity != self.entities.own || self.controls.third_person)
+            .filter_map(|t| {
+                let e = self.entities.list.get(&t.entity)?;
+                let top = e.look.as_ref().map_or(1.0, |l| l.hitbox[4]);
+                let k = t.age / life;
+                // Up, and away from where the hit came from.
+                let away = (t.angle.to_radians() + e.yaw).sin_cos();
+                let side = glam::Vec3::new(away.0, 0.0, away.1) * 0.4 * k;
+                let at = e.at + glam::Vec3::Y * (top + 0.3 + 0.8 * k) + side;
+                Some((at, t.text.clone(), t.color, k))
+            })
+            .collect();
         // Names over the entities near.
         self.play.nameplates = self
             .entities

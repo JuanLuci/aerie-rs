@@ -224,6 +224,12 @@ pub struct Play {
     /// What the block aimed at can be used for (shown under the crosshair).
     /// Names over entities: where (world, the top of the name), what.
     pub nameplates: Vec<(glam::Vec3, String)>,
+    /// Damage numbers: where (world), the text, its colour and how far
+    /// through its life (0..1).
+    pub combat_texts: Vec<(glam::Vec3, String, [u8; 3], f32)>,
+    /// Where the camera is and looks this frame (eye, yaw, pitch): the
+    /// eyes, or behind the player in third person.
+    pub camera: Option<(glam::Vec3, f32, f32)>,
     pub hint: Option<String>,
     /// The prompt was tapped (touch): use the block.
     pub use_tapped: bool,
@@ -349,6 +355,8 @@ impl Play {
             target_boxes: None,
             hint: None,
             nameplates: Vec::new(),
+            combat_texts: Vec::new(),
+            camera: None,
             use_tapped: false,
             actor: Actor::default(),
             icons: icons::Icons::new(pack),

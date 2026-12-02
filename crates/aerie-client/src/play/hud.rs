@@ -575,8 +575,9 @@ fn rgba_hud(c: u32) -> Color {
 /// Names over the entities that have one, nearest last (on top).
 fn nameplates(ui: &mut Ui<Hit>, p: &Play, size: (f32, f32), c: &Controls) {
     use glam::{Mat4, Vec3};
-    let eye = c.eye();
-    let view = Mat4::look_to_rh(eye, crate::gfx::look_dir(c.yaw, c.pitch), Vec3::Y);
+    // From the camera (behind the player in third person).
+    let (eye, yaw, pitch) = p.camera.unwrap_or((c.eye(), c.yaw, c.pitch));
+    let view = Mat4::look_to_rh(eye, crate::gfx::look_dir(yaw, pitch), Vec3::Y);
     let aspect = size.0 / size.1.max(1.0);
     let proj = Mat4::perspective_rh(super::fov_y().to_radians(), aspect, 0.1, 2000.0);
     let vp = proj * view;
@@ -602,6 +603,40 @@ fn nameplates(ui: &mut Ui<Hit>, p: &Play, size: (f32, f32), c: &Controls) {
             black(0.4),
         );
         ui.text(x - w / 2.0, y - 12.0, st, name);
+    }
+    // Damage numbers: bold, in their colour, fading as they rise.
+    for (at, text, col, k) in &p.combat_texts {
+        if at.distance(eye) > 32.0 {
+            continue;
+        }
+        let q = vp * at.extend(1.0);
+        if q.w <= 0.05 {
+            continue;
+        }
+        let x = (q.x / q.w * 0.5 + 0.5) * size.0 / s;
+        let y = (0.5 - q.y / q.w * 0.5) * size.1 / s;
+        let a = (1.0 - k * k).clamp(0.0, 1.0);
+        let rgba = |c: [u8; 3], a: f32| {
+            crate::ui::theme::rgba((c[0] as u32) << 16 | (c[1] as u32) << 8 | c[2] as u32, a)
+        };
+        // A little bigger at first, settling.
+        let size_pt = 11.0 + 4.0 * (1.0 - (k * 4.0).min(1.0));
+        let w = ui.measure(Style::new(Face::SemiBold, size_pt, white(a)), text);
+        // A dark outline under it, then the number.
+        for (dx, dy) in [(-1.0, 0.0), (1.0, 0.0), (0.0, -1.0), (0.0, 1.0)] {
+            ui.text(
+                x - w / 2.0 + dx,
+                y + dy,
+                Style::new(Face::SemiBold, size_pt, black(0.7 * a)),
+                text,
+            );
+        }
+        ui.text(
+            x - w / 2.0,
+            y,
+            Style::new(Face::SemiBold, size_pt, rgba(*col, a)),
+            text,
+        );
     }
 }
 

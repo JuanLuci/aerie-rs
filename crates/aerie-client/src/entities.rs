@@ -270,7 +270,25 @@ pub struct Entities {
     pub item_third: Arc<ItemAnims>,
     /// The own player's name (a look is made up from it without a skin).
     pub own_name: Option<String>,
+    /// Damage numbers shown over entities (`CombatTextUpdate`), newest
+    /// last.
+    pub combat_texts: Vec<CombatText>,
 }
+
+/// A number shown over an entity when it is hit.
+#[derive(Clone, Debug)]
+pub struct CombatText {
+    pub entity: i32,
+    pub text: String,
+    pub color: [u8; 3],
+    /// Where the hit came from (degrees): the number drifts away from it.
+    pub angle: f32,
+    /// Seconds since it appeared.
+    pub age: f32,
+}
+
+/// How long a damage number shows, in seconds.
+pub const COMBAT_TEXT_SECONDS: f32 = 1.2;
 
 /// Item animation sets by id: animation name (Idle, Walk, SwingLeft...)
 /// to its file, speed and looping.
@@ -327,6 +345,7 @@ impl Entities {
             self.dressed.remove(id);
         }
         let now = self.clock.0.clock;
+        let mut hits = Vec::new();
         for u in m.updates.iter().flatten() {
             let e = self.list.entry(u.network_id).or_default();
             for r in u.removed.iter().flatten() {
@@ -366,7 +385,13 @@ impl Entities {
                         e.name = (!n.text.is_empty()).then(|| n.text.clone());
                     }
                     C::MovementStatesUpdate(s) => e.states = s.movement_states.clone(),
-                    C::CombatTextUpdate(_) => e.hurt = HURT,
+                    C::CombatTextUpdate(t) => {
+                        e.hurt = HURT;
+                        let color = t.color.as_ref().map_or([255, 255, 255], |c| {
+                            [c.red as u8, c.green as u8, c.blue as u8]
+                        });
+                        hits.push((u.network_id, t.text.clone(), color, t.hit_angle_deg));
+                    }
                     C::EquipmentUpdate(q) => {
                         let item = |s: &Option<String>| {
                             s.clone().filter(|s| !s.is_empty() && s != "Empty")
@@ -433,6 +458,24 @@ impl Entities {
                 }
             }
         }
+        for (id, text, color, angle) in hits {
+            self.hit(id, text, color, angle);
+        }
+    }
+
+    /// Entity `id` was hit: it flushes red and `text` (the damage) rises
+    /// over it, drifting away from `angle` (degrees).
+    pub fn hit(&mut self, id: i32, text: String, color: [u8; 3], angle: f32) {
+        if let Some(e) = self.list.get_mut(&id) {
+            e.hurt = HURT;
+        }
+        self.combat_texts.push(CombatText {
+            entity: id,
+            text,
+            color,
+            angle,
+            age: 0.0,
+        });
     }
 
     pub fn clear(&mut self) {
@@ -443,6 +486,10 @@ impl Entities {
     /// render tick (the server's tick a little in the past, spec
     /// client-16); frames draw between the last two ticks' states.
     pub fn tick(&mut self, dt: f32) {
+        for t in &mut self.combat_texts {
+            t.age += dt;
+        }
+        self.combat_texts.retain(|t| t.age < COMBAT_TEXT_SECONDS);
         let k = 1.0 - (-FOLLOW * dt).exp();
         let ticks = self.ticker.advance(dt as f64);
         for _ in 0..ticks {
