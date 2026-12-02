@@ -993,6 +993,9 @@ impl Session {
     }
 }
 
+/// Shown while the hosted world starts.
+const HOST_WAIT: &str = "Getting the world ready (the first time takes longer).";
+
 /// Where the camera sits above the player model's feet in first person.
 /// The first-person animations pose the hands about 0.2 blocks above the
 /// feet and 0.9 in front, so the camera is put low enough for them to show
@@ -1824,8 +1827,7 @@ impl App {
                         }
                     }
                 }
-                self.menu.hosting =
-                    Some("Getting the world ready. The first time takes a minute or two.".into());
+                self.menu.hosting = Some(HOST_WAIT.into());
             }
         }
     }
@@ -1874,6 +1876,17 @@ impl App {
         if self.menu.hosting.is_some() && h.ready() {
             self.menu.hosting = None;
             self.join(&format!("127.0.0.1:{}", crate::host::PORT));
+        } else if self.menu.hosting.is_some() {
+            // What the server is doing, so a long first start shows progress.
+            let stage = aerie_server::stage();
+            let text = if stage.is_empty() {
+                HOST_WAIT.to_owned()
+            } else {
+                format!("{stage}... {HOST_WAIT}")
+            };
+            if self.menu.hosting.as_deref() != Some(text.as_str()) {
+                self.menu.hosting = Some(text);
+            }
         }
     }
 

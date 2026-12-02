@@ -89,6 +89,20 @@ pub fn listening() -> bool {
     LISTENING.load(std::sync::atomic::Ordering::Relaxed)
 }
 
+static STAGE: std::sync::Mutex<&str> = std::sync::Mutex::new("");
+
+/// What a server started with `run` is doing while it starts (for an app
+/// hosting it to show); empty before and once it listens.
+pub fn stage() -> &'static str {
+    STAGE.lock().map_or("", |s| *s)
+}
+
+fn set_stage(s: &'static str) {
+    if let Ok(mut g) = STAGE.lock() {
+        *g = s;
+    }
+}
+
 /// Runs the server (or one of its commands) with these command-line
 /// arguments, until `stop` resolves (a command returns when it is done).
 pub async fn run(args: Vec<String>, stop: impl std::future::Future<Output = ()>) -> Result<()> {
@@ -189,8 +203,10 @@ pub async fn run(args: Vec<String>, stop: impl std::future::Future<Output = ()>)
     let replay = arg(&args, "--replay-setup")
         .map(|d| login::load_capture(std::path::Path::new(&d)))
         .transpose()?;
+    set_stage("Reading the game files");
     let (mut registries, blocks, block_names, mut extras) =
         build_registries_cached(arg(&args, "--assets"), replay.as_deref(), use_cache)?;
+    set_stage("Listing the game files");
     // The world's gameplay configuration (the official world setting
     // `GameplayConfig`): the default one unless `--gameplay NAME`.
     let gameplay = arg(&args, "--gameplay");
@@ -345,6 +361,7 @@ pub async fn run(args: Vec<String>, stop: impl std::future::Future<Output = ()>)
         .find(|(n, _)| n == crafting::BENCHES)
         .map(|(_, b)| String::from_utf8_lossy(b).into_owned())
         .unwrap_or_default();
+    set_stage("Setting up the world");
     let book = crafting::Book::new(&registries, &benches);
     let consume = extras
         .iter()
@@ -707,6 +724,7 @@ pub async fn run(args: Vec<String>, stop: impl std::future::Future<Output = ()>)
         "insecure: run `aerie-server login` for release clients"
     };
     info!("Aerie listening on {bind} ({mode})");
+    set_stage("");
     LISTENING.store(true, std::sync::atomic::Ordering::Relaxed);
     tokio::pin!(stop);
     loop {
@@ -835,174 +853,176 @@ fn build_registries(assets: Option<String>, capture: Option<&[(u32, Vec<u8>)]>) 
     let block_names = ctx
         .order(registries::blocks::PATH, registries::blocks::BUILTIN)
         .unwrap_or_default();
-    // The player's model, for the player's own entity in the built world.
-    let mut extras = Vec::new();
-    match registries::models::model(&ctx, "Player", None) {
-        Ok(Some(m)) => {
-            let mut b = Vec::new();
-            aerie_protocol::wire::Wire::encode(&m, &mut b)?;
-            extras.push((join::PLAYER_MODEL.to_string(), b));
+    // The slowest tables are built on their own threads meanwhile (they
+    // only read the assets), and taken in the same order as before.
+    let extras = std::thread::scope(|sc| -> Result<Vec<(String, Vec<u8>)>> {
+        let npc_roles = sc.spawn(|| registries::npc_roles::build(&ctx));
+        let projectiles = sc.spawn(|| registries::projectile_server::build(&ctx));
+        let world_spawns = sc.spawn(|| registries::world_spawns::table(&ctx));
+        let forecasts = sc.spawn(|| registries::weather_forecasts::table(&ctx));
+        fn joined<T>(h: std::thread::ScopedJoinHandle<'_, T>) -> T {
+            h.join().unwrap_or_else(|p| std::panic::resume_unwind(p))
         }
-        Ok(None) => warn!("no Player model in the assets"),
-        Err(e) => warn!("Player model not built: {e}"),
-    }
-    // What breaking blocks takes and gives.
-    match registries::gathering::table(&ctx) {
-        Ok(t) => {
-            let count = |c: &str| t.lines().filter(|l| l.starts_with(c)).count();
-            info!(
-                "gathering: {} blocks, {} tool specs, {} bare-hand specs",
-                count("B "),
-                count("T "),
-                count("U ")
-            );
-            extras.push((crate::gather::TABLE.to_string(), t.into_bytes()))
-        }
-        Err(e) => warn!("gathering table not built: {e}"),
-    }
-    // Items used up by an interaction (eating).
-    match registries::consume::table(&ctx) {
-        Ok(t) => extras.push(("consume".to_string(), t.into_bytes())),
-        Err(e) => warn!("consume table not built: {e}"),
-    }
-    // How long dropped items last.
-    match registries::items::life_table(&ctx) {
-        Ok(t) => extras.push((items::LIFE_TABLE.to_string(), t.into_bytes())),
-        Err(e) => warn!("item lifetime table not built: {e}"),
-    }
-    // The NPC roles and their models (spec 37).
-    match registries::npc_roles::build(&ctx) {
-        Ok((t, models)) => {
-            info!(
-                "npc roles: {} roles, {} models",
-                t.lines().filter(|l| l.starts_with("R ")).count(),
-                t.lines().filter(|l| l.starts_with("M ")).count()
-            );
-            extras.push((npc::TABLE.to_string(), t.into_bytes()));
-            extras.push((npc::MODELS.to_string(), models));
-        }
-        Err(e) => warn!("npc roles not built: {e}"),
-    }
-    // How projectiles fly (spec 44).
-    match registries::projectile_server::build(&ctx) {
-        Ok((t, models)) => {
-            extras.push((projectile::TABLE.to_string(), t.into_bytes()));
-            extras.push((projectile::MODELS.to_string(), models));
-        }
-        Err(e) => warn!("projectile table not built: {e}"),
-    }
-    // The world spawning rules (spec 42).
-    match registries::world_spawns::table(&ctx) {
-        Ok(t) => {
-            info!(
-                "world spawns: {} rules, {} environments",
-                t.lines().filter(|l| l.starts_with("S ")).count(),
-                t.lines().filter(|l| l.starts_with("E ")).count()
-            );
-            extras.push((spawning::TABLE.to_string(), t.into_bytes()));
-        }
-        Err(e) => warn!("world spawns not built: {e}"),
-    }
-    // Each environment's weather forecasts (spec 36).
-    match registries::weather_forecasts::table(&ctx) {
-        Ok(t) => {
-            info!(
-                "weather: {} environments",
-                t.lines().filter(|l| l.starts_with("E ")).count()
-            );
-            extras.push((weather::TABLE.to_string(), t.into_bytes()));
-        }
-        Err(e) => warn!("weather forecasts not built: {e}"),
-    }
-    // The editor tools players start with.
-    match registries::builder_tools::table(&ctx) {
-        Ok(t) => extras.push(("tools".to_string(), t.into_bytes())),
-        Err(e) => warn!("tools table not built: {e}"),
-    }
-    // Random block ticks and farming (spec 50).
-    match registries::living::table(&ctx) {
-        Ok(t) => extras.push((living::TABLE.to_string(), t.into_bytes())),
-        Err(e) => warn!("living world table not built: {e}"),
-    }
-    // Block support: drop types, physics drops, drop lists.
-    match registries::physics::table(&ctx) {
-        Ok(t) => extras.push((crate::support::TABLE.to_string(), t.into_bytes())),
-        Err(e) => warn!("physics table not built: {e}"),
-    }
-    // What the server needs of entity effects beyond their packets.
-    match registries::entity_effects::server_table(&ctx) {
-        Ok(t) => extras.push((crate::effects::TABLE.to_string(), t.into_bytes())),
-        Err(e) => warn!("effects table not built: {e}"),
-    }
-    // Interaction types as the server runs them.
-    match registries::interactions::server_table(&ctx) {
-        Ok(t) => extras.push((crate::chains::TABLE.to_string(), t.into_bytes())),
-        Err(e) => warn!("interaction types table not built: {e}"),
-    }
-    // Stat types as the server runs them.
-    match registries::entity_stat_types::table(&ctx) {
-        Ok(t) => extras.push((crate::stats::TABLE.to_string(), t.into_bytes())),
-        Err(e) => warn!("stats table not built: {e}"),
-    }
-    // Game mode types.
-    match registries::game_modes::table(&ctx) {
-        Ok(t) => extras.push((gamemode::TABLE.to_string(), t.into_bytes())),
-        Err(e) => warn!("game mode table not built: {e}"),
-    }
-    // Crafting benches.
-    match registries::benches::table(&ctx) {
-        Ok(t) => extras.push((crate::crafting::BENCHES.to_string(), t.into_bytes())),
-        Err(e) => warn!("bench table not built: {e}"),
-    }
-    // World settings for the built world, from the gameplay configuration:
-    // the default one, and each named one (`world_gameplay_config:NAME`,
-    // for a world set to another configuration, `--gameplay NAME` or the
-    // world settings command).
-    let mut configs: Vec<(String, Option<String>)> = vec![(String::new(), None)];
-    for n in registries::world_config::names(&ctx).unwrap_or_default() {
-        configs.push((format!(":{n}"), Some(n)));
-    }
-    // The built-in configuration, for a world set to a name that is no
-    // asset (`/world settings gameplayconfig set`, spec 15): no asset has
-    // the name `*`, so it is built from the schema's defaults.
-    configs.push((
-        format!(":{}", gameplay::BUILTIN),
-        Some(gameplay::BUILTIN.into()),
-    ));
-    for (suffix, name) in configs {
-        let g = match &name {
-            None => registries::world_config::config(&ctx),
-            Some(n) => registries::world_config::config_named(&ctx, n),
-        };
-        match g {
-            Ok(g) => {
+        // The player's model, for the player's own entity in the built world.
+        let mut extras = Vec::new();
+        match registries::models::model(&ctx, "Player", None) {
+            Ok(Some(m)) => {
                 let mut b = Vec::new();
-                aerie_protocol::wire::Wire::encode(
-                    &registries::world_config::gameplay(&ctx, &g),
-                    &mut b,
-                )?;
-                extras.push((format!("{}{suffix}", join::WORLD_GAMEPLAY), b));
-                let mut b = Vec::new();
-                aerie_protocol::wire::Wire::encode(&registries::world_config::time(&g), &mut b)?;
-                extras.push((format!("{}{suffix}", join::TIME_SETTINGS), b));
-                let mut b = Vec::new();
-                aerie_protocol::wire::Wire::encode(
-                    &registries::world_config::creative_sound_set(&ctx, &g)?,
-                    &mut b,
-                )?;
-                extras.push((format!("{}{suffix}", join::CREATIVE_SOUND_SET), b));
-                if let Ok(Some(m)) = registries::world_config::movement(&ctx, &g, false) {
+                aerie_protocol::wire::Wire::encode(&m, &mut b)?;
+                extras.push((join::PLAYER_MODEL.to_string(), b));
+            }
+            Ok(None) => warn!("no Player model in the assets"),
+            Err(e) => warn!("Player model not built: {e}"),
+        }
+        // What breaking blocks takes and gives.
+        match registries::gathering::table(&ctx) {
+            Ok(t) => {
+                let count = |c: &str| t.lines().filter(|l| l.starts_with(c)).count();
+                info!(
+                    "gathering: {} blocks, {} tool specs, {} bare-hand specs",
+                    count("B "),
+                    count("T "),
+                    count("U ")
+                );
+                extras.push((crate::gather::TABLE.to_string(), t.into_bytes()))
+            }
+            Err(e) => warn!("gathering table not built: {e}"),
+        }
+        // Items used up by an interaction (eating).
+        match registries::consume::table(&ctx) {
+            Ok(t) => extras.push(("consume".to_string(), t.into_bytes())),
+            Err(e) => warn!("consume table not built: {e}"),
+        }
+        // How long dropped items last.
+        match registries::items::life_table(&ctx) {
+            Ok(t) => extras.push((items::LIFE_TABLE.to_string(), t.into_bytes())),
+            Err(e) => warn!("item lifetime table not built: {e}"),
+        }
+        // The NPC roles and their models (spec 37).
+        match joined(npc_roles) {
+            Ok((t, models)) => {
+                info!(
+                    "npc roles: {} roles, {} models",
+                    t.lines().filter(|l| l.starts_with("R ")).count(),
+                    t.lines().filter(|l| l.starts_with("M ")).count()
+                );
+                extras.push((npc::TABLE.to_string(), t.into_bytes()));
+                extras.push((npc::MODELS.to_string(), models));
+            }
+            Err(e) => warn!("npc roles not built: {e}"),
+        }
+        // How projectiles fly (spec 44).
+        match joined(projectiles) {
+            Ok((t, models)) => {
+                extras.push((projectile::TABLE.to_string(), t.into_bytes()));
+                extras.push((projectile::MODELS.to_string(), models));
+            }
+            Err(e) => warn!("projectile table not built: {e}"),
+        }
+        // The world spawning rules (spec 42).
+        match joined(world_spawns) {
+            Ok(t) => {
+                info!(
+                    "world spawns: {} rules, {} environments",
+                    t.lines().filter(|l| l.starts_with("S ")).count(),
+                    t.lines().filter(|l| l.starts_with("E ")).count()
+                );
+                extras.push((spawning::TABLE.to_string(), t.into_bytes()));
+            }
+            Err(e) => warn!("world spawns not built: {e}"),
+        }
+        // Each environment's weather forecasts (spec 36).
+        match joined(forecasts) {
+            Ok(t) => {
+                info!(
+                    "weather: {} environments",
+                    t.lines().filter(|l| l.starts_with("E ")).count()
+                );
+                extras.push((weather::TABLE.to_string(), t.into_bytes()));
+            }
+            Err(e) => warn!("weather forecasts not built: {e}"),
+        }
+        // The editor tools players start with.
+        match registries::builder_tools::table(&ctx) {
+            Ok(t) => extras.push(("tools".to_string(), t.into_bytes())),
+            Err(e) => warn!("tools table not built: {e}"),
+        }
+        // Random block ticks and farming (spec 50).
+        match registries::living::table(&ctx) {
+            Ok(t) => extras.push((living::TABLE.to_string(), t.into_bytes())),
+            Err(e) => warn!("living world table not built: {e}"),
+        }
+        // Block support: drop types, physics drops, drop lists.
+        match registries::physics::table(&ctx) {
+            Ok(t) => extras.push((crate::support::TABLE.to_string(), t.into_bytes())),
+            Err(e) => warn!("physics table not built: {e}"),
+        }
+        // What the server needs of entity effects beyond their packets.
+        match registries::entity_effects::server_table(&ctx) {
+            Ok(t) => extras.push((crate::effects::TABLE.to_string(), t.into_bytes())),
+            Err(e) => warn!("effects table not built: {e}"),
+        }
+        // Interaction types as the server runs them.
+        match registries::interactions::server_table(&ctx) {
+            Ok(t) => extras.push((crate::chains::TABLE.to_string(), t.into_bytes())),
+            Err(e) => warn!("interaction types table not built: {e}"),
+        }
+        // Stat types as the server runs them.
+        match registries::entity_stat_types::table(&ctx) {
+            Ok(t) => extras.push((crate::stats::TABLE.to_string(), t.into_bytes())),
+            Err(e) => warn!("stats table not built: {e}"),
+        }
+        // Game mode types.
+        match registries::game_modes::table(&ctx) {
+            Ok(t) => extras.push((gamemode::TABLE.to_string(), t.into_bytes())),
+            Err(e) => warn!("game mode table not built: {e}"),
+        }
+        // Crafting benches.
+        match registries::benches::table(&ctx) {
+            Ok(t) => extras.push((crate::crafting::BENCHES.to_string(), t.into_bytes())),
+            Err(e) => warn!("bench table not built: {e}"),
+        }
+        // World settings for the built world, from the gameplay configuration:
+        // the default one, and each named one (`world_gameplay_config:NAME`,
+        // for a world set to another configuration, `--gameplay NAME` or the
+        // world settings command).
+        let mut configs: Vec<(String, Option<String>)> = vec![(String::new(), None)];
+        for n in registries::world_config::names(&ctx).unwrap_or_default() {
+            configs.push((format!(":{n}"), Some(n)));
+        }
+        // The built-in configuration, for a world set to a name that is no
+        // asset (`/world settings gameplayconfig set`, spec 15): no asset has
+        // the name `*`, so it is built from the schema's defaults.
+        configs.push((
+            format!(":{}", gameplay::BUILTIN),
+            Some(gameplay::BUILTIN.into()),
+        ));
+        for (suffix, name) in configs {
+            let g = match &name {
+                None => registries::world_config::config(&ctx),
+                Some(n) => registries::world_config::config_named(&ctx, n),
+            };
+            match g {
+                Ok(g) => {
                     let mut b = Vec::new();
                     aerie_protocol::wire::Wire::encode(
-                        &aerie_protocol::proto::UpdateMovementSettings {
-                            movement_settings: m,
-                        },
+                        &registries::world_config::gameplay(&ctx, &g),
                         &mut b,
                     )?;
-                    extras.push((format!("{}{suffix}", gamemode::MOVEMENT_ADVENTURE), b));
-                }
-                match registries::world_config::movement(&ctx, &g, true) {
-                    Ok(Some(m)) => {
+                    extras.push((format!("{}{suffix}", join::WORLD_GAMEPLAY), b));
+                    let mut b = Vec::new();
+                    aerie_protocol::wire::Wire::encode(
+                        &registries::world_config::time(&g),
+                        &mut b,
+                    )?;
+                    extras.push((format!("{}{suffix}", join::TIME_SETTINGS), b));
+                    let mut b = Vec::new();
+                    aerie_protocol::wire::Wire::encode(
+                        &registries::world_config::creative_sound_set(&ctx, &g)?,
+                        &mut b,
+                    )?;
+                    extras.push((format!("{}{suffix}", join::CREATIVE_SOUND_SET), b));
+                    if let Ok(Some(m)) = registries::world_config::movement(&ctx, &g, false) {
                         let mut b = Vec::new();
                         aerie_protocol::wire::Wire::encode(
                             &aerie_protocol::proto::UpdateMovementSettings {
@@ -1010,25 +1030,46 @@ fn build_registries(assets: Option<String>, capture: Option<&[(u32, Vec<u8>)]>) 
                             },
                             &mut b,
                         )?;
-                        extras.push((format!("{}{suffix}", join::MOVEMENT_SETTINGS), b));
+                        extras.push((format!("{}{suffix}", gamemode::MOVEMENT_ADVENTURE), b));
                     }
-                    Ok(None) => {
-                        if name.is_none() {
-                            warn!("the player's movement configuration is not an asset")
+                    match registries::world_config::movement(&ctx, &g, true) {
+                        Ok(Some(m)) => {
+                            let mut b = Vec::new();
+                            aerie_protocol::wire::Wire::encode(
+                                &aerie_protocol::proto::UpdateMovementSettings {
+                                    movement_settings: m,
+                                },
+                                &mut b,
+                            )?;
+                            extras.push((format!("{}{suffix}", join::MOVEMENT_SETTINGS), b));
                         }
+                        Ok(None) => {
+                            if name.is_none() {
+                                warn!("the player's movement configuration is not an asset")
+                            }
+                        }
+                        Err(e) => warn!("movement settings not built: {e}"),
                     }
-                    Err(e) => warn!("movement settings not built: {e}"),
                 }
+                Err(e) => warn!("gameplay configuration not read: {e}"),
             }
-            Err(e) => warn!("gameplay configuration not read: {e}"),
+        }
+        info!(
+            "built {} registries from {} in {:.1?}",
+            out.len(),
+            path.display(),
+            t.elapsed()
+        );
+        Ok(extras)
+    })?;
+    if std::env::var_os("AERIE_TIME_REGISTRIES").is_some() {
+        for (name, b) in &extras {
+            let sum = b.iter().fold(0xcbf2_9ce4_8422_2325u64, |h, x| {
+                (h ^ *x as u64).wrapping_mul(0x100_0000_01b3)
+            });
+            eprintln!("extra {name} {} {sum:016x}", b.len());
         }
     }
-    info!(
-        "built {} registries from {} in {:.1?}",
-        out.len(),
-        path.display(),
-        t.elapsed()
-    );
     Ok((out, blocks, block_names, extras))
 }
 
