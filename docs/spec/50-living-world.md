@@ -113,8 +113,8 @@ A stage has a `Duration` (game seconds, a range; the last stage has
 none) and shows either a state of the crop's block (`BlockState`, `State`)
 or another block (`BlockType`, `Block`); entering it plays its
 `SoundEventId`. A third kind, `Prefab`, grows a prefab around the crop
-(saplings into trees; see below). (`Spread` stages, vines, are not run by
-Aerie.)
+(saplings into trees; see below), and a fourth, `Spread`, puts copies
+around the crop (mushrooms; see below).
 
 A crop keeps its stage set, its progress (stage index plus the part of
 the stage done), the game time of its last check, and a generation
@@ -136,6 +136,35 @@ stage ends at that pace even if the full ×2 applied from the start.
 
 With the game's assets a wheat crop takes 10 500, then three times 25 300
 game seconds (86 400, one game day): 48 real minutes unhelped.
+
+### Spread stages (mushrooms)
+
+A `Spread` stage has `Executions` and `SpreadDecayPercent` (integer
+ranges, `[min, max]`; a range's value for a factor f in [0, 1) is
+`min + floor((max - min + 1)·f)`, at most `max`) and `GrowthBehaviours`.
+A crop keeps a spread rate (1, unless a spread put it) and how many times
+its current stage has run (0 on entering a stage).
+
+- Entering the stage, and again each time its duration passes while it
+  is the last stage (the crop stays in it instead of having grown), it
+  runs once if the rate is above 0 and it has run fewer than
+  `floor(Executions(r) × rate)` times (`r` the hash random of the cell and
+  the generation): every behaviour runs, with the rate less
+  `SpreadDecayPercent(r_i)/100` (`r_i` the hash random of
+  `i | generation << 32`, x, y, z) for what it puts, then the count goes
+  up.
+- Checked before each stage's time: when the rate is 0 or below or the
+  count has reached `Executions(r) × rate`, the crop stops.
+- `Directional`: one of `GrowthBlockTypes` is drawn by weight, then up to
+  100 tries: a place at a drawn angle and a radius drawn from
+  `Horizontal` (none: the crop's column), its height moved by a value
+  drawn from `Vertical` up, down or either (`VerticalDirection`), or
+  without `Vertical` the cell above the column's top. The first place
+  that is empty, meets every `LocationConditions` entry and holds the
+  block gets it, with the new rate. These draws are not seeded.
+- `NeighbourBlockTags`: the block below (`Below`), above (`Above`) or how
+  many of the four beside it (`Sideways`, within `Support`, default 1 to
+  4) match the tag pattern; never at y 0 or below.
 
 ### Prefab stages (saplings)
 
@@ -241,8 +270,9 @@ processing benches. Fertilizer and watering cans are the chain steps
 - Rain: the column is taken as open above the crop when nothing opaque
   is over it (the same stand-in as the sky light), not by the official
   heightmap.
-- `Spread` farming stages (spreading plants); multi-cell crops are not
-  checked for room; prefabs with blocks placed by chance cannot be
+- Multi-cell crops are not checked for room; a spread's place is
+  checked against the support rules but not the placement rules; the
+  column top a spread lands on is the highest opaque block; prefabs with blocks placed by chance cannot be
   grown (none of the trees has such blocks); the prefab blocks' block
   entities are not placed; a prefab stage's particles when blocks break
   or appear are not shown.
