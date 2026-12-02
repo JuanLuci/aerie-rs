@@ -583,14 +583,27 @@ impl Hub {
                         m *= k;
                     }
                 }
-                Some(Modifier::Water { factor, fluids }) => {
+                Some(Modifier::Water {
+                    factor,
+                    fluids,
+                    weathers,
+                }) => {
                     let has_soil = g.living.soils.contains_key(&below);
-                    let mut active = has_soil
+                    let water = has_soil
                         && [(-1, 0), (1, 0), (0, -1), (0, 1)].iter().any(|(dx, dz)| {
                             let (fl, level) =
                                 g.fluid.at(ground, below.0 + dx, below.1, below.2 + dz);
                             level > 0 && fluids.contains(&fl)
                         });
+                    // Rain: one of the modifier's weathers over the crop,
+                    // with nothing opaque above it.
+                    let raining = !weathers.is_empty() && {
+                        let w = self.weather_at(g, ground, at.0, at.1, at.2);
+                        let name = self.weather_book.name_of(w).unwrap_or("");
+                        weathers.iter().any(|k| k.eq_ignore_ascii_case(name))
+                            && self.sky_at(g, ground, at) == 15
+                    };
+                    let mut active = water || raining;
                     if let Some(s) = g.living.soils.get_mut(&below) {
                         if s.external_water != active {
                             s.external_water = active;
@@ -894,6 +907,46 @@ mod tests {
                 .contains_key(&(1, 4, 1))
         );
         assert_eq!(hub.block_at(3, 3, 3), Some(7), "the soil dried out");
+    }
+
+    #[test]
+    fn rain_waters_an_open_crop() {
+        let blocks: HashMap<String, i32> = [("soil_dirt_tilled", 4), ("crop", 5)]
+            .into_iter()
+            .map(|(k, v)| (k.to_owned(), v))
+            .collect();
+        let table = "F Soil_Dirt_Tilled {\"SoilConfig\":{\"Lifetime\":{\"Min\":100,\"Max\":100}}}\nE Soil_Dirt_Tilled TilledSoil\nF Crop {\"Stages\":{\"Default\":[{\"Duration\":{\"Min\":60,\"Max\":60},\"Type\":\"BlockType\",\"Block\":\"Crop\"}]},\"StartingStageSet\":\"Default\",\"ActiveGrowthModifiers\":[\"Water\"]}\nE Crop FarmingBlock\nM Water {\"Type\":\"Water\",\"Modifier\":2.5,\"Fluids\":[],\"Weathers\":[\"Zone1_Rain\"]}\n";
+        // The crop lets the sky through, as plants do.
+        let mut crop = crate::support::Block::default();
+        crop.key = "Crop".into();
+        crop.transparent = true;
+        let mut list = vec![None; 8];
+        list[5] = Some(crop);
+        let hub = Hub::new(blocks)
+            .with_rules(crate::support::Rules::of_blocks(list))
+            .with_living(table)
+            .with_weather("U 0\nW 0 Unknown\nW 7 Zone1_Rain\n", 1);
+        hub.set_ground(vec![3, 3, 3], None);
+        {
+            let mut g = hub.inner.lock().unwrap();
+            g.fluid.loaded.insert((0, 0));
+        }
+        hub.set_block(1, 3, 1, 4).unwrap();
+        hub.set_block(1, 4, 1, 5).unwrap();
+        let wet = |hub: &Hub| hub.inner.lock().unwrap().living.soils[&(1, 3, 1)].external_water;
+        step(&hub);
+        step(&hub);
+        assert!(!wet(&hub), "dry without rain");
+        hub.inner.lock().unwrap().weather.force(7);
+        // The crop is looked at again when its stage was due.
+        {
+            let mut t = hub.time.lock().unwrap();
+            let (s, n) = t.instant();
+            *t = crate::worldtime::WorldTime::at(s + 120, n);
+        }
+        step(&hub);
+        step(&hub);
+        assert!(wet(&hub), "rain over an open crop waters its soil");
     }
 
     #[test]

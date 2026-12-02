@@ -11,7 +11,9 @@
 //! - `H hour weather:weight …`: one hour of the last `E` environment's
 //!   `WeatherForecasts`, its entries in file order (weather registry index,
 //!   `Weight` with 0 when absent). The forecasts are the environment's own,
-//!   else the nearest ancestor's whole; hours not listed have none.
+//!   else the nearest ancestor's whole; hours not listed have none;
+//! - `W index key`: every weather by its registry index and key, in index
+//!   order (what `/weather set` names).
 
 use std::collections::HashMap;
 use std::fmt::Write;
@@ -59,6 +61,17 @@ pub fn table(ctx: &Ctx) -> Result<String> {
     let weather = index_map(ctx, weathers::PATH, weathers::BUILTIN)?;
     let unknown = weather.get("unknown").copied().unwrap_or(0);
     let _ = writeln!(out, "U {unknown}");
+    let order = ctx.order(weathers::PATH, weathers::BUILTIN)?;
+    let idx = ctx.indexes(weathers::PATH, weathers::BUILTIN)?;
+    let mut named: Vec<(i32, &String)> = order
+        .iter()
+        .enumerate()
+        .map(|(n, k)| (idx.get(&k.to_lowercase()).copied().unwrap_or(n as i32), k))
+        .collect();
+    named.sort();
+    for (i, k) in named {
+        let _ = writeln!(out, "W {i} {k}");
+    }
     let envs = ctx.store(environments::PATH)?;
     let order = ctx.order(environments::PATH, environments::BUILTIN)?;
     let idx = ctx.indexes(environments::PATH, environments::BUILTIN)?;
