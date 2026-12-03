@@ -385,7 +385,7 @@ mod tests {
     #[test]
     fn products_before_sums() {
         let d = ctx(
-            "@A = 2 + 3 * 4; @B = 3 * 4 + 2; @C = 20 / 4 - 1; @D = 10 - 2 * 3;",
+            "@A = 2 + 3 * 4; @B = 3 * 4 + 2; @C = 20 / 4 - 1; @D = 10 - 2 * 3; @E = 74 + (2 * 2); @F = (3 + 4) * 2;",
             &[],
         );
         let c = Ctx::root(d);
@@ -403,6 +403,8 @@ mod tests {
         assert_eq!(n("B"), Some(14.0));
         assert_eq!(n("C"), Some(4.0));
         assert_eq!(n("D"), Some(4.0));
+        assert_eq!(n("E"), Some(78.0));
+        assert_eq!(n("F"), Some(14.0));
     }
 
     #[test]

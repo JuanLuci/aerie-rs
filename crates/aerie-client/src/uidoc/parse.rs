@@ -355,7 +355,24 @@ impl P {
                     name: n,
                 }
             }
-            Some(Tok::Sym('(')) => self.tuple()?,
+            // A tuple (`(Width: 10)`, `()`, `(...@Style, …)`), or brackets
+            // around a sum (`@Size + (2 * @Padding)`).
+            Some(Tok::Sym('(')) => {
+                let tuple = match (self.peek(), self.peek2()) {
+                    (Some(Tok::Sym(')')) | Some(Tok::Ellipsis), _) => true,
+                    (Some(Tok::Ident(_)), Some(Tok::Sym(':'))) => true,
+                    _ => false,
+                };
+                if tuple {
+                    self.tuple()?
+                } else {
+                    let e = self.expr()?;
+                    if !self.eat(')') {
+                        bail!("a bracketed value is not closed");
+                    }
+                    e
+                }
+            }
             Some(Tok::Ident(w)) => {
                 if self.eat('(') {
                     // A typed tuple: the type name is not needed.
@@ -450,6 +467,8 @@ mod tests {
     #[test]
     fn a_tuple_entry_that_is_not_a_field_says_what_it_found() {
         let e = parse("@A = ( Size: 2, 5 );").unwrap_err().to_string();
+        // Brackets around a sum are not a tuple.
+        assert!(parse("@H = 74 + (2 * $C.@Pad); @W = (3 + 4) * 2;").is_ok());
         assert!(
             e.contains("after field Size") && e.contains("Num(5.0)"),
             "{e}"
