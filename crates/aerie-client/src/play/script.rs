@@ -312,6 +312,8 @@ impl<'a> Runner<'a> {
             // W held down / let go (a shot while walking).
             "walkdown" => self.s.controls.key(KeyCode::KeyW, true),
             "walkup" => self.s.controls.key(KeyCode::KeyW, false),
+            "jumpdown" => self.s.controls.key(KeyCode::Space, true),
+            "jumpup" => self.s.controls.key(KeyCode::Space, false),
             "mousedown" => self.s.controls.mouse_button(true, true),
             "mouseup" => self.s.controls.mouse_button(true, false),
             // A damage number on the nearest other entity, as if the

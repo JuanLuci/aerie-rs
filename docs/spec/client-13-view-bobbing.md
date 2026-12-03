@@ -104,3 +104,18 @@ each frame:
 - Ease in, ease out and smooth the intensity as above. A client that
   switches profiles instantly or adds a fixed sine bob will look and
   feel different from the official one.
+
+## In Aerie
+
+The client plays the profiles as above (`bob.rs`). There is no bobbing
+setting yet, so the intensity is always 1. With no walk key, a moving
+player is running (or sprinting). The first-person arms and held item
+are placed at the rocked camera, so the bob shows as the world moving
+while the arms keep their own movement animation.
+
+The first-person movement animation is picked from the held item's set
+by the same state: `Fly`/`FlyIdle`/`FlyFast`/`FlyBackward` when flying,
+`Jump`/`JumpWalk`/`JumpRun` rising, `Fall` falling, `RunBackward`,
+`Sprint`, `Run` or `Idle` on the ground, each falling back to the next
+plainer one (and last to `Idle`) when the set lacks it. A new one plays
+from its start.

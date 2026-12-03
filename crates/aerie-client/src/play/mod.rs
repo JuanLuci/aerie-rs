@@ -211,6 +211,8 @@ pub struct Play {
     pub clock: time::Clock,
     /// The weathers and the one in use (spec client-21).
     pub weathers: weather::Weathers,
+    /// The first-person view bobbing (spec client-13).
+    pub bob: crate::bob::Bobbing,
     /// The animations the player plays holding an item, by their id
     /// (`UpdateItemPlayerAnimations`): animation name to its first-person
     /// file, speed and looping.
@@ -349,6 +351,7 @@ impl Play {
             container: None,
             clock: time::Clock::default(),
             weathers: weather::Weathers::default(),
+            bob: Default::default(),
             item_anims: HashMap::new(),
             item_anims_third: Default::default(),
             predict: predict::Predict::default(),
@@ -671,6 +674,9 @@ impl Play {
                         self.item_anims.insert(id, set);
                     }
                 }
+                76 => self
+                    .bob
+                    .set_profiles(&proto::UpdateViewBobbing::decode(p, 0)?.0),
                 47 => self
                     .weathers
                     .update_types(&proto::UpdateWeathers::decode(p, 0)?.0),

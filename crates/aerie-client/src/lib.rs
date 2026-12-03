@@ -6,6 +6,7 @@ mod android;
 mod app;
 mod audio;
 mod blockfx;
+mod bob;
 mod blocks;
 mod bloom;
 mod config;

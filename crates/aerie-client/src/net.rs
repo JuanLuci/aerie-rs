@@ -106,6 +106,7 @@ const GAME_PACKETS: &[u32] = &[
     145, // UpdateTimeSettings
     146, // UpdateTime
     47,  // UpdateWeathers
+    76,  // UpdateViewBobbing
     52,  // UpdateItemPlayerAnimations
     149, // UpdateWeather
     161, // EntityUpdates (the player's own stats)

@@ -609,6 +609,9 @@ impl Session {
     pub fn camera(&self) -> (glam::Vec3, f32, f32) {
         let c = &self.controls;
         let Some(shoulder) = self.shoulder() else {
+            if self.playing {
+                return self.play.bob.apply(c.eye(), c.yaw, c.pitch);
+            }
             return (c.eye(), c.yaw, c.pitch);
         };
         let dir = crate::gfx::look_dir(c.yaw, c.pitch);
@@ -625,6 +628,27 @@ impl Session {
         };
         self.cam_back.set((back, Some(now)));
         (shoulder - dir * back, c.yaw, c.pitch)
+    }
+
+    /// Rocks the first-person camera by the view bobbing profile for how
+    /// the player moves (spec client-13).
+    fn bob_view(&mut self, dt: f32) {
+        let i = &self.controls.intent;
+        let s = self.play.states(i);
+        let moving = aerie_game::anim::Moving {
+            idle: s.idle,
+            horizontal_idle: s.horizontal_idle,
+            jumping: s.jumping,
+            flying: s.flying,
+            sprinting: s.sprinting,
+            falling: s.falling,
+            on_ground: s.on_ground,
+            // No walk key: moving is running (`walking` in the states
+            // only means "not sprinting").
+            ..Default::default()
+        };
+        let on = !self.controls.third_person;
+        self.play.bob.update(dt, &moving, false, on);
     }
 
     /// Tells the connection where the player is.
@@ -652,6 +676,7 @@ impl Session {
                 .shoulder()
                 .map(|p| [p.x as f64, p.y as f64, p.z as f64]);
             self.play.update(dt, &mut self.controls, &self.world, size);
+            self.bob_view(dt);
             // Breaks and placements shown before the server answers (or
             // put back when it refused them).
             for c in self.play.predict.out.drain(..) {
@@ -1261,6 +1286,44 @@ struct FpAction {
     /// behind it (yaw, pitch).
     last_look: Option<(f32, f32, f32)>,
     sway: (f32, f32),
+    /// The movement animation shown and when it started (seconds), so a
+    /// new one (a jump) plays from its start.
+    motion: Option<(&'static str, f32)>,
+}
+
+/// The first-person movement animations for how the own player moves,
+/// best first (the item sets name them like the third-person ones; a set
+/// without the first falls back to the next).
+fn fp_motion(
+    s: &aerie_protocol::proto::MovementStates,
+    moving: bool,
+    sprint: bool,
+    back: bool,
+) -> &'static [&'static str] {
+    if s.flying {
+        match (moving, back, sprint) {
+            (false, _, _) => &["FlyIdle", "Idle"],
+            (true, true, _) => &["FlyBackward", "Fly", "Idle"],
+            (true, false, true) => &["FlyFast", "Fly", "Idle"],
+            (true, false, false) => &["Fly", "Idle"],
+        }
+    } else if !s.on_ground && s.jumping {
+        match (moving, sprint) {
+            (false, _) => &["Jump", "Idle"],
+            (true, true) => &["JumpRun", "Jump", "Idle"],
+            (true, false) => &["JumpWalk", "Jump", "Idle"],
+        }
+    } else if !s.on_ground && s.falling {
+        &["Fall", "Idle"]
+    } else if moving {
+        match (back, sprint) {
+            (true, _) => &["RunBackward", "Run", "Idle"],
+            (false, true) => &["Sprint", "Run", "Idle"],
+            (false, false) => &["Run", "Idle"],
+        }
+    } else {
+        &["Idle"]
+    }
 }
 
 /// The first of `names` that the set has.
@@ -1364,11 +1427,12 @@ impl Session {
         }
         let c = &self.controls;
         let moving = c.intent.forward.abs() + c.intent.right.abs() > 0.1;
-        let set = match (moving, c.intent.sprint) {
-            (false, _) => "Idle",
-            (true, true) => "Sprint",
-            (true, false) => "Run",
-        };
+        let motion = fp_motion(
+            &self.play.states(&c.intent),
+            moving,
+            c.intent.sprint,
+            c.intent.forward < -0.1,
+        );
         let held = self
             .play
             .items
@@ -1468,10 +1532,18 @@ impl Session {
         }
         let (anim, clock) = match action {
             Some((a, start)) => (Some(a), clock - start),
-            None => (
-                anims.and_then(|a| a.get(set).or_else(|| a.get("Idle"))),
-                clock,
-            ),
+            None => match anims.and_then(|a| first_of(a, motion)) {
+                Some((name, a)) => {
+                    let name: &'static str = motion.iter().find(|n| **n == name).unwrap();
+                    let since = match self.fp.motion {
+                        Some((n, t)) if n == name => t,
+                        _ => clock,
+                    };
+                    self.fp.motion = Some((name, since));
+                    (Some(a), clock - since)
+                }
+                None => (None, clock),
+            },
         };
         let look = crate::entities::Held {
             model: held.and_then(|t| t.model.clone()),
@@ -1489,11 +1561,11 @@ impl Session {
                 }
             }),
         };
-        let eye = c.eye();
+        // The arms ride with the camera, its view bobbing included.
+        let (eye, yaw, pitch) = self.camera();
         // The arms lag a little behind the turning camera and swing back
         // (a damped follow of the turn's speed).
         let now = START.get_or_init(Instant::now).elapsed().as_secs_f32();
-        let (yaw, pitch) = (c.yaw, c.pitch);
         if let Some((ly, lp, lt)) = self.fp.last_look {
             let dt = (now - lt).clamp(1e-4, 0.1);
             let wrap = |a: f32| {
