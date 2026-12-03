@@ -139,6 +139,15 @@ fn run(img: &Image, fx: &Fixups, args: &[String]) {
     })
     .unwrap_or_else(|e| fail(&e.0));
     eprintln!("{answered} of {} imports answered", names.len());
+    if std::env::var_os("AERIE_MISSING").is_some() {
+        let mut missing: Vec<&str> = names
+            .iter()
+            .filter(|n| answer(n).is_none())
+            .map(String::as_str)
+            .collect();
+        missing.sort();
+        eprintln!("unanswered: {}", missing.join(" "));
+    }
     if tracing {
         stubs::trace(targets);
     }

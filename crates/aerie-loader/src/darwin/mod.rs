@@ -7,8 +7,11 @@
 
 use std::ffi::CString;
 
+pub mod cc;
 pub mod errno;
 pub mod fs;
+pub mod net;
+pub mod objc;
 pub mod pthread;
 pub mod signal;
 pub mod sys;
@@ -85,6 +88,11 @@ const SAME: &[&str] = &[
     // process
     "getenv",
     "getpid",
+    "closedir",
+    "gethostname",
+    "getgroups",
+    "setgroups",
+    "getgrouplist",
     "getegid",
     "geteuid",
     "getsid",
@@ -170,19 +178,14 @@ const SAME: &[&str] = &[
     "dlerror",
     "dlclose",
     // networking (the structures that differ are shimmed)
-    "socket",
     "shutdown",
     "close",
     "read",
     "write",
-    "freeaddrinfo",
-    "gai_strerror",
     "if_nametoindex",
     "if_indextoname",
     "freeifaddrs",
     "poll",
-    "recv",
-    "send",
 ];
 
 /// Where import `name` is answered, if anywhere yet.
@@ -200,10 +203,13 @@ pub fn resolve(name: &str) -> Option<u64> {
 /// The shims and data, by Darwin name.
 fn shim(name: &str) -> Option<u64> {
     errno::resolve(name)
+        .or_else(|| cc::resolve(name))
         .or_else(|| tlv::resolve(name))
         .or_else(|| signal::resolve(name))
         .or_else(|| va::resolve(name))
         .or_else(|| fs::resolve(name))
+        .or_else(|| net::resolve(name))
+        .or_else(|| objc::resolve(name))
         .or_else(|| time::resolve(name))
         .or_else(|| pthread::resolve(name))
         .or_else(|| sys::resolve(name))

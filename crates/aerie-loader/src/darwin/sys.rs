@@ -856,6 +856,15 @@ fn process_barrier() {
     }
 }
 
+/// TLS through SecureTransport is not done yet: a context cannot be made,
+/// so the client's HTTPS requests fail as if offline.
+extern "C" fn ssl_create_context() -> u64 {
+    if std::env::var_os("AERIE_TRACE").is_some() {
+        eprintln!("aerie-loader: TLS asked for; not done yet");
+    }
+    0
+}
+
 extern "C" fn vm_remap() -> c_int {
     KERN_NO_SPACE
 }
@@ -1032,6 +1041,7 @@ pub fn resolve(name: &str) -> Option<u64> {
         "vm_deallocate" => crate::addr!(vm_deallocate),
         "vm_remap" => crate::addr!(vm_remap),
         "task_threads" => crate::addr!(task_threads),
+        "SSLCreateContext" => crate::addr!(ssl_create_context),
         "dispatch_once_f" => crate::addr!(dispatch_once_f),
         "dispatch_queue_create" => crate::addr!(dispatch_queue_create),
         "dispatch_release" => crate::addr!(dispatch_release),
