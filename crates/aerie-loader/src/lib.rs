@@ -5,6 +5,7 @@
 
 pub mod fixups;
 pub mod macho;
+pub mod opcodes;
 #[cfg(unix)]
 pub mod map;
 #[cfg(unix)]

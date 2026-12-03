@@ -62,3 +62,42 @@ Mach-O structures; no game code is copied.
 fixups; `aerie-loader imports FILE` lists its imports by library. The
 loader is tested on a development machine with qemu's arm64 user mode
 before it goes to a phone.
+
+## The rest of the app bundle
+
+Next to the executable (`Hytale.app/Contents/MacOS`) the build ships its
+libraries. Most are open-source libraries that Android builds natively, so
+the loader does not map their macOS copies: the client's lookups for them
+are answered with native Android builds of the same libraries.
+
+| library | what it is | on Android |
+|---|---|---|
+| libSDL3, libSDL3_image | window, input, images | native build |
+| libopenal | 3D audio | native build (OpenAL Soft) |
+| libogg, libvorbis, libvorbisfile, libopus | audio codecs | native build |
+| libpng16, libz, libzstd, libwuffs | images and compression | native build |
+| libquiche | QUIC | native build |
+| libsodium | cryptography | native build |
+| librnnoise | voice noise removal | native build |
+| Noesis | interface library (closed) | mapped by the loader |
+| libdiscord_partner_sdk | Discord (closed) | turned off |
+
+Noesis, Discord and libsodium are universal files (x86_64 and arm64); the
+loader takes the arm64 slice. Noesis and Discord use the older fixup format
+(`LC_DYLD_INFO` rebase and bind opcodes), which the loader reads into the
+same fixup list as the chained format.
+
+Noesis (measured): 224 imports, 1 039 bound slots, 110 248 rebased slots,
+5 061 exported names (a C interface, `new_*` and the like, that the client
+calls). Its imports:
+
+| library | imports | answered by |
+|---|---|---|
+| libSystem | 73 | Darwin ABI shims over bionic |
+| OpenGL | 63 | the GL translation (Noesis draws with GL itself) |
+| libc++ | 62 | Android's libc++: Apple's `std::__1` names map to its `std::__ndk1` names |
+| CoreFoundation | 11 | shims |
+| CoreText | 6 | font lookup, over Android's font files |
+| libobjc, AppKit, Foundation | 9 | clipboard; shims |
+
+`aerie-loader exports FILE` lists the names an image defines.

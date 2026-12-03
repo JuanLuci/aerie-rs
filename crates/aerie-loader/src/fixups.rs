@@ -43,7 +43,7 @@ const PTR_64_OFFSET: u16 = 6;
 impl Fixups {
     pub fn read(img: &Image) -> Result<Fixups> {
         let Some(blob) = img.chained_fixups else {
-            return Ok(Fixups::default());
+            return crate::opcodes::read(img);
         };
         let raw = img.blob(blob)?;
         let b = Bytes(raw);

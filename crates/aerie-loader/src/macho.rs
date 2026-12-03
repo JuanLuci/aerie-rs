@@ -130,6 +130,16 @@ pub struct Blob {
     pub size: u32,
 }
 
+/// A `dyld_info_command`: the old-style opcode streams and export trie.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct DyldInfo {
+    pub rebase: Blob,
+    pub bind: Blob,
+    pub weak_bind: Blob,
+    pub lazy_bind: Blob,
+    pub export: Blob,
+}
+
 #[derive(Debug)]
 pub struct Image<'a> {
     pub data: &'a [u8],
@@ -145,8 +155,46 @@ pub struct Image<'a> {
     pub stack_size: u64,
     pub chained_fixups: Option<Blob>,
     pub exports_trie: Option<Blob>,
-    /// Old-style rebase/bind opcodes (`LC_DYLD_INFO`), not handled yet.
-    pub dyld_info: bool,
+    /// Old-style rebase/bind opcodes and export trie (`LC_DYLD_INFO`).
+    pub dyld_info: Option<DyldInfo>,
+}
+
+/// The arm64 image of a file: the file itself, or its arm64 slice when it
+/// is a universal ("fat") file holding several architectures.
+pub fn arm64_slice(data: &[u8]) -> Result<&[u8]> {
+    const FAT_MAGIC: u32 = 0xcafe_babe;
+    const FAT_MAGIC_64: u32 = 0xcafe_babf;
+    let be32 = |at: usize| -> Result<u32> {
+        data.get(at..at + 4)
+            .map(|b| u32::from_be_bytes(b.try_into().unwrap()))
+            .ok_or_else(|| Error("fat header is past the end".into()))
+    };
+    let be64 = |at: usize| -> Result<u64> {
+        data.get(at..at + 8)
+            .map(|b| u64::from_be_bytes(b.try_into().unwrap()))
+            .ok_or_else(|| Error("fat header is past the end".into()))
+    };
+    let magic = be32(0)?;
+    if magic != FAT_MAGIC && magic != FAT_MAGIC_64 {
+        return Ok(data);
+    }
+    let wide = magic == FAT_MAGIC_64;
+    let entry = if wide { 32 } else { 20 };
+    for k in 0..be32(4)? as usize {
+        let at = 8 + k * entry;
+        if be32(at)? != CPU_TYPE_ARM64 {
+            continue;
+        }
+        let (off, size) = if wide {
+            (be64(at + 8)?, be64(at + 16)?)
+        } else {
+            (be32(at + 8)? as u64, be32(at + 12)? as u64)
+        };
+        return data
+            .get(off as usize..(off + size) as usize)
+            .ok_or_else(|| Error("the arm64 slice is past the end".into()));
+    }
+    bad("this universal file has no arm64 slice")
 }
 
 impl<'a> Image<'a> {
@@ -172,7 +220,7 @@ impl<'a> Image<'a> {
             stack_size: 0,
             chained_fixups: None,
             exports_trie: None,
-            dyld_info: false,
+            dyld_info: None,
         };
         let mut at = 32;
         for _ in 0..ncmds {
@@ -239,7 +287,21 @@ impl<'a> Image<'a> {
                         img.exports_trie = Some(blob);
                     }
                 }
-                LC_DYLD_INFO | LC_DYLD_INFO_ONLY => img.dyld_info = true,
+                LC_DYLD_INFO | LC_DYLD_INFO_ONLY => {
+                    let blob = |k: usize| -> Result<Blob> {
+                        Ok(Blob {
+                            offset: b.u32(at + 8 + 8 * k)?,
+                            size: b.u32(at + 12 + 8 * k)?,
+                        })
+                    };
+                    img.dyld_info = Some(DyldInfo {
+                        rebase: blob(0)?,
+                        bind: blob(1)?,
+                        weak_bind: blob(2)?,
+                        lazy_bind: blob(3)?,
+                        export: blob(4)?,
+                    });
+                }
                 _ => {}
             }
             at += size;
