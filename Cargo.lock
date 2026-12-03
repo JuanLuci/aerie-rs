@@ -110,6 +110,7 @@ version = "0.0.0"
 dependencies = [
  "aerie-auth",
  "libc",
+ "serde_json",
  "tokio",
 ]
 

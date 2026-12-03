@@ -7,6 +7,7 @@ license-file.workspace = true
 
 [dependencies]
 aerie-auth = { path = "../aerie-auth" }
+serde_json = "1"
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "time", "fs"] }
 
 [target.'cfg(unix)'.dependencies]

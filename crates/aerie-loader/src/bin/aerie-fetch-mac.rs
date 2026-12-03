@@ -50,18 +50,7 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
     std::fs::create_dir_all(&out)?;
     let http = aerie_auth::http();
     let oauth = OAuth::server(http.clone());
-    let code = oauth.start().await?;
-    let link = code
-        .verification_uri_complete
-        .clone()
-        .unwrap_or_else(|| code.verification_uri.clone());
-    println!(
-        "Log in to your Hytale account:\n\n  {link}\n\n  code: {}\n",
-        code.user_code
-    );
-    println!("Waiting for the login...");
-    let tokens = oauth.wait(&code).await?;
-    println!("Logged in.");
+    let tokens = login(&oauth).await?;
     // What the service says, for Windows (known to work) and each guess.
     let short = |s: &str| s.chars().take(300).collect::<String>();
     match game::patches_answer(&http, &tokens, "windows", "amd64", game::DEFAULT_PATCHLINE).await {
@@ -146,6 +135,50 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
     );
     println!("(The .pwr file can be deleted.)");
     Ok(())
+}
+
+/// Where the login is kept between runs: next to the program, never in
+/// the output folder (it is a password-like secret; do not share it).
+fn login_file() -> PathBuf {
+    std::env::current_exe()
+        .ok()
+        .and_then(|p| p.parent().map(|d| d.join("aerie-login.json")))
+        .unwrap_or_else(|| PathBuf::from("aerie-login.json"))
+}
+
+/// The saved login (renewed when it has expired), else a new one.
+async fn login(oauth: &OAuth) -> Result<aerie_auth::oauth::Tokens, Box<dyn std::error::Error>> {
+    let path = login_file();
+    if let Ok(raw) = std::fs::read(&path)
+        && let Ok(saved) = serde_json::from_slice::<aerie_auth::oauth::Tokens>(&raw)
+    {
+        if !saved.expires_soon() {
+            println!("Using the saved login.");
+            return Ok(saved);
+        }
+        match oauth.refresh(&saved).await {
+            Ok(t) => {
+                println!("Saved login renewed.");
+                std::fs::write(&path, serde_json::to_vec(&t)?)?;
+                return Ok(t);
+            }
+            Err(e) => println!("The saved login no longer works ({e}); logging in again."),
+        }
+    }
+    let code = oauth.start().await?;
+    let link = code
+        .verification_uri_complete
+        .clone()
+        .unwrap_or_else(|| code.verification_uri.clone());
+    println!(
+        "Log in to your Hytale account:\n\n  {link}\n\n  code: {}\n",
+        code.user_code
+    );
+    println!("Waiting for the login...");
+    let tokens = oauth.wait(&code).await?;
+    println!("Logged in (saved in {}).", path.display());
+    std::fs::write(&path, serde_json::to_vec(&tokens)?)?;
+    Ok(tokens)
 }
 
 /// The program, its libraries and small metadata; not the game's data.
