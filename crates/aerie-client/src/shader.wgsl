@@ -151,7 +151,8 @@ fn mood_thickness(rel: vec3<f32>) -> f32 {
         let t = g.mood_fog.x * rel.y;
         amount = amount * (1.0 - exp(-t)) / t;
     }
-    return clamp(1.0 - exp(-g.mood_fog.y * amount), 0.01, 1.0);
+    // Times the scene's brightness factor: none deep indoors.
+    return clamp(1.0 - exp(-g.mood_fog.y * amount), 0.01, 1.0) * g.sky_flags.w;
 }
 
 // How much of a surface at `rel` the fogs hide, 0..1.

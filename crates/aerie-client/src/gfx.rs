@@ -523,6 +523,12 @@ pub struct Renderer {
     /// The colour of the fluid the camera is in (sRGB): the fog closes in
     /// and takes it.
     pub underwater: Option<crate::fluids::Under>,
+    /// The sky light where the eye is, 0..1 (set by the game each frame).
+    pub eye_sky: f32,
+    /// The scene's brightness (spec client-24 1.5), ours: the eye's sky
+    /// light smoothed over about half a second, and when it was last moved.
+    scene_bright: f32,
+    bright_at: Option<std::time::Instant>,
     /// The sky's colour (sRGB) and the sun's light (linear), from the time
     /// of day: used while the server has sent no weathers.
     pub sky: [f32; 3],
@@ -1297,6 +1303,9 @@ impl Renderer {
             ui_buf,
             fog: (200.0, 300.0),
             underwater: None,
+            eye_sky: 1.0,
+            scene_bright: 1.0,
+            bright_at: None,
             sky: [SKY[0] as f32, SKY[1] as f32, SKY[2] as f32],
             sun: [1.0; 3],
             light: None,
@@ -1796,6 +1805,12 @@ impl Renderer {
             lights[2 * k] = [l.at.x, l.at.y, l.at.z, 0.0];
             lights[2 * k + 1] = [l.color[0] as f32, l.color[1] as f32, l.color[2] as f32, 0.0];
         }
+        let now = std::time::Instant::now();
+        let dt = self
+            .bright_at
+            .map_or(1.0, |t| (now - t).as_secs_f32().min(1.0));
+        self.bright_at = Some(now);
+        self.scene_bright += (self.eye_sky - self.scene_bright) * (1.0 - (-dt * 2.0).exp());
         let g = Globals {
             view_proj: vp.to_cols_array_2d(),
             inv_view_proj: vp.inverse().to_cols_array_2d(),
@@ -1868,7 +1883,8 @@ impl Renderer {
                 self.sky_look.cloud_count as f32,
                 self.sky_look.stars as u8 as f32,
                 bloom as u8 as f32,
-                0.0,
+                // The mood fog fades out indoors (spec client-24 5.2).
+                (-0.2 + 1.4 * (self.scene_bright + 0.1)).clamp(0.0, 1.0),
             ],
         };
         let fog_color = [sky[0] as f32, sky[1] as f32, sky[2] as f32, 1.0];

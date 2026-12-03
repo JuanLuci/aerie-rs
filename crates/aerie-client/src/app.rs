@@ -1111,6 +1111,8 @@ impl Session {
         r.fx.upload(&g.queue, &mut self.particles);
         prof.mark("particles");
         r.underwater = self.underwater();
+        // The sky light where the eye is (the scene's brightness, below).
+        r.eye_sky = light_at(&self.light, self.controls.eye())[3] as f32 / 255.0;
         r.lights = self.point_lights();
         prof.mark("lights");
         // The time of day: the sun's light and the sky.
