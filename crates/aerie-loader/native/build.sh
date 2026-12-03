@@ -47,12 +47,19 @@ cc() {
     fi
 }
 
+# The autotools --host triple for a compiler: the file name without its
+# directory, API suffix and the -gcc/-clang tool name (aarch64-linux-gnu,
+# aarch64-linux-android).
+config_host() {
+    basename "$1" | sed -E 's/[0-9]*-(clang|gcc)(\+\+)?$//'
+}
+
 autotools_lib() { # name source-dir [configure args]
     local name=$1 dir=$2 c
     shift 2
     c=$(cc)
     rm -rf "$WORK/$name" && cp -r "$dir" "$WORK/$name"
-    (cd "$WORK/$name" && CC=$c ./configure --host="${c%-gcc}" --prefix="$WORK/prefix" \
+    (cd "$WORK/$name" && CC=$c ./configure --host="$(config_host "$c")" --prefix="$WORK/prefix" \
         --enable-shared --disable-static "$@" && make -j"$(nproc)" && make install) >"$WORK/$name.log" 2>&1
 }
 
