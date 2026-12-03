@@ -361,7 +361,8 @@ const SHADOW_SIZE: u32 = if cfg!(target_os = "android") {
 } else {
     2048
 };
-/// How much of the sunlight a full shadow takes away.
+/// How much of all the light a full shadow takes away (the official
+/// client leaves a floor of light in shadow, spec client-24 3.2).
 const SHADOW_STRENGTH: f32 = 0.6;
 
 /// Sun shadows on unless `AERIE_NO_SHADOWS` is set.
@@ -1691,7 +1692,7 @@ impl Renderer {
                 shadows_on() as u8 as f32,
                 1.0 / SHADOW_SIZE as f32,
                 SHADOW_STRENGTH * shadow_fade,
-                0.0,
+                SHADOW_REACH,
             ],
             sky_flags: [
                 self.sky_look.cloud_count as f32,

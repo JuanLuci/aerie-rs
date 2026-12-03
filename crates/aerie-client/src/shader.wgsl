@@ -34,7 +34,8 @@ struct Globals {
     sky_flags: vec4<f32>,
     // World to the sun's shadow map.
     shadow_vp: mat4x4<f32>,
-    // On, one texel in uv, strength.
+    // On, one texel in uv, strength (1 - the light left in a full shadow),
+    // the distance at which shadows are gone (client-24 3.2).
     shadow: vec4<f32>,
     // World to clip for first person (its own projection).
     fp_vp: mat4x4<f32>,
@@ -272,16 +273,17 @@ fn vs_fluid(
 // The alpha is the bloom's mask: full-bright faces glow (their light is
 // marked by a sky value of 254, never a cell's: those are steps of 17).
 fn shade(i: VOut, t: vec4<f32>) -> vec4<f32> {
-    let shadow = sun_shadow(i.rel + g.cam.xyz);
-    var c = lit(i, t, shadow);
     // Derivatives only in uniform control flow: the face's normal first.
     let world = i.rel + g.cam.xyz;
     let face = cross(dpdx(world), dpdy(world));
+    let n = face_normal(world, i.rel);
+    let shadow = sun_shadow(world);
+    var c = lit(i, t, shadow, n);
     if (shiny(i.light)) {
         c = gloss(i, c, shadow, face);
     }
     let bright = abs(i.light.a * 255.0 - 254.0) < 0.5;
-    return vec4<f32>(out(apply_fog(c, i.rel)), mask(select(0.0, 1.0, bright)));
+    return vec4<f32>(dither(out(apply_fog(c, i.rel)), i.clip.xy), mask(select(0.0, 1.0, bright)));
 }
 
 // Reflective faces (crystals) carry their red light one off a step of 17
@@ -324,30 +326,71 @@ fn mask(glow: f32) -> f32 {
     return select(1.0, glow, g.sky_flags.z > 0.5);
 }
 
-// The point lights at `world`, as block light (0..1): each falls one level
-// a block, as block light spreads, but through anything (ours).
+// The point lights at `world` (client-24 3.4): per channel of strength c
+// (0..1), (1 - 0.1 d / c)^1.5 c 0.8, so a channel reaches 10 c blocks; the
+// lights combine by the brightest, and the sum is tripled. Added to the
+// light, through anything.
 fn moving_light(world: vec3<f32>) -> vec3<f32> {
     var l = vec3<f32>(0.0);
     let n = i32(g.light_count.x);
     for (var k = 0; k < n; k = k + 1) {
         let p = g.lights[2 * k];
-        let c = g.lights[2 * k + 1].rgb;
+        let c = max(g.lights[2 * k + 1].rgb / 15.0, vec3<f32>(0.001));
         let d = distance(world, p.xyz);
-        l = max(l, (c - vec3<f32>(d)) / 15.0);
+        let f = pow(max(vec3<f32>(1.0) - 0.1 * d / c, vec3<f32>(0.0)), vec3<f32>(1.5));
+        l = max(l, f * c * 0.8);
     }
-    return l;
+    return l * 3.0;
 }
 
-// The lit colour in gamma space, before fog; `shadow` is the sun's reach.
-fn lit(i: VOut, t: vec4<f32>, shadow: f32) -> vec3<f32> {
+// How much light a shadow leaves (client-24 3.2), from the map's reach `s`
+// (1 lit, 0 shadowed): a full shadow leaves the floor I, the step is short;
+// shadows fade where little sky reaches (caves are not doubly dark) and
+// with distance, gone at the map's edge.
+fn shadow_factor(s: f32, sky: f32, rel: vec3<f32>) -> f32 {
+    let floor_i = 1.0 - g.shadow.z;
+    var f = clamp(floor_i + s / max(1.0 - floor_i, 0.001), 0.0, 1.0);
+    f = clamp(mix(f, 1.0, 0.1 / max(sky, 0.0001)), 0.0, 1.0);
+    if (g.shadow.w > 0.0) {
+        f = max(f, pow(clamp(length(rel) / g.shadow.w, 0.0, 1.0), 0.75));
+    }
+    return f;
+}
+
+// A tiny animated noise against banding in smooth gradients (fog, sky):
+// triangular, in square-root space (client-24 6.4), at `px` on screen.
+fn dither(c: vec3<f32>, px: vec2<f32>) -> vec3<f32> {
+    let seed = px + vec2<f32>(fract(g.cam.w * 7.13) * 64.0, fract(g.cam.w * 3.71) * 64.0);
+    let a = fract(52.9829189 * fract(dot(seed, vec2<f32>(0.06711056, 0.00583715))));
+    let b = fract(52.9829189 * fract(dot(seed + vec2<f32>(17.0, 31.0), vec2<f32>(0.06711056, 0.00583715))));
+    let r = sqrt(max(c, vec3<f32>(0.0))) + vec3<f32>((a + b - 1.0) / 255.0);
+    return r * r;
+}
+
+// The lit colour in gamma space, before fog (client-24 3.1); `shadow` is
+// the sun's reach and `n` the face's normal. The baked light (the brighter
+// of the sunlight times the sky light and twice the block light) plus the
+// moving lights, plus the sky ambient by how much the face turns to the
+// sun; the shadow then scales all of it.
+fn lit(i: VOut, t: vec4<f32>, shadow: f32, n: vec3<f32>) -> vec3<f32> {
     let albedo = to_gamma(t.rgb) * i.color;
     let sky = i.light.a;
-    let unshaded = 1.0 - g.shadow.z * (1.0 - shadow);
-    let sun = g.sunlight.rgb * g.sunlight.a * sky * unshaded;
-    let block = max(block_light(i.light), moving_light(i.rel + g.cam.xyz));
-    let light = clamp(max(sun, block * 2.0), vec3<f32>(0.0), vec3<f32>(1.0));
-    let amb = mix(g.amb_back.rgb, g.amb_front.rgb, 0.5) * g.amb_front.w * sky;
-    return albedo * (light + amb);
+    let sun = g.sunlight.rgb * g.sunlight.a * sky;
+    let baked = clamp(max(sun, block_light(i.light) * 2.0), vec3<f32>(0.0), vec3<f32>(1.0));
+    let light = baked + moving_light(i.rel + g.cam.xyz);
+    let k = dot(n, g.sun_dir.xyz) * 0.5 + 0.5;
+    let amb = mix(g.amb_back.rgb, g.amb_front.rgb, k) * g.amb_front.w * sky;
+    return albedo * (light + amb) * shadow_factor(shadow, sky, i.rel);
+}
+
+// The unit normal of the face being drawn, towards the eye, from screen
+// derivatives (call in uniform control flow).
+fn face_normal(world: vec3<f32>, rel: vec3<f32>) -> vec3<f32> {
+    var n = normalize(cross(dpdx(world), dpdy(world)));
+    if (dot(n, rel) > 0.0) {
+        n = -n;
+    }
+    return n;
 }
 
 // The character preview: an even light (the faces' own shading only), no
@@ -409,7 +452,7 @@ fn fs_fluid(i: VOut) -> @location(0) vec4<f32> {
     let t = textureSampleGrad(atlas_tex, atlas_samp, (tile + f) / size, dpdx(local) / size, dpdy(local) / size);
     let world = i.rel + g.cam.xyz;
     let shadow = sun_shadow(world);
-    var c = lit(i, t, shadow);
+    var c = lit(i, t, shadow, face_normal(world, i.rel));
     var a = t.a * i.alpha;
     // Water (not glowing fluids like lava) mirrors the sky: more at
     // grazing angles (Fresnel), with small moving ripples on its top and
