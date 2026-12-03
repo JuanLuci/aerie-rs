@@ -1044,6 +1044,7 @@ impl Session {
                 scale: t.scale,
                 block: t.block.map(|b| b as u16),
                 anims: t.animations.clone(),
+                particles: t.particles.clone(),
             })
         };
         if !Arc::ptr_eq(&self.entities.item_third, &self.play.item_anims_third) {
@@ -1093,7 +1094,7 @@ impl Session {
         self.atlas_changed |= new;
         r.set_first_person(&g.device, &g.queue, &fp);
         let held = std::mem::take(&mut self.entities.held_fx);
-        self.held_fx.update(held, &self.blocks, &mut self.particles);
+        self.held_fx.update(held, &mut self.particles);
         prof.mark("first person");
         let (pv, new, at) = self.preview_quads();
         self.atlas_changed |= new;
@@ -1349,6 +1350,7 @@ impl Session {
                 block: t.block.map(|b| b as u16),
                 left: self.off_handed(t.animations.as_deref()),
                 anims: t.animations.clone(),
+                particles: t.particles.clone(),
             })
             .into_iter()
             .collect()
@@ -1478,6 +1480,14 @@ impl Session {
             block: held.and_then(|t| t.block).map(|b| b as u16),
             left: self.off_handed(held.and_then(|t| t.animations.as_deref())),
             anims: None,
+            // Its first-person effects when it has some.
+            particles: held.map_or_else(Default::default, |t| {
+                if t.fp_particles.is_empty() {
+                    t.particles.clone()
+                } else {
+                    t.fp_particles.clone()
+                }
+            }),
         };
         let eye = c.eye();
         // The arms lag a little behind the turning camera and swing back

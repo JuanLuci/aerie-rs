@@ -252,6 +252,8 @@ pub struct ItemLook {
     pub block: Option<u16>,
     /// Its animation set's id.
     pub anims: Option<String>,
+    /// The particle effects on its model (`Particles`).
+    pub particles: Arc<Vec<proto::ModelParticle>>,
 }
 
 /// The tag of what the own player holds in first person (entities' are
@@ -260,10 +262,9 @@ pub const FIRST_PERSON: u64 = 1 << 40;
 
 #[derive(Default)]
 pub struct Entities {
-    /// Blocks held this frame, for their particle effects (a torch's
-    /// flame): whose (an entity's id, or `FIRST_PERSON`), the block, and
-    /// where `block_item` drew it. Taken by the caller each frame.
-    pub held_fx: Vec<(u64, u16, Mat4)>,
+    /// The particle effects of what is held this frame (a torch's flame,
+    /// a staff's glow), taken by the caller each frame.
+    pub held_fx: Vec<HeldFx>,
     /// Whose held items are being drawn (none: not recorded).
     drawing: Option<u64>,
     pub list: HashMap<i32, Ent>,
@@ -744,6 +745,7 @@ impl Entities {
                         block: il.block,
                         left: k == 1,
                         anims: il.anims,
+                        particles: il.particles,
                     })
                 })
                 .collect();
@@ -1070,13 +1072,46 @@ impl Entities {
         match (&h.model, h.block) {
             (Some(model), _) => {
                 let s = if h.scale > 0.0 { h.scale } else { 1.0 };
-                self.draw_static(
-                    blocks,
-                    model,
-                    h.texture.as_deref(),
-                    at * Mat4::from_scale(Vec3::splat(s)),
-                    out,
-                )
+                let item = at * Mat4::from_scale(Vec3::splat(s));
+                if let Some(who) = self.drawing
+                    && !h.particles.is_empty()
+                    && let Some(rig) = self.rig(blocks, model)
+                {
+                    let pose = rig::pose(&rig, &[]);
+                    // How big it is drawn (the rig's scale and its own).
+                    let size = item.x_axis.truncate().length();
+                    let fx = h
+                        .particles
+                        .iter()
+                        .filter_map(|p| {
+                            let system = p.system_id.clone()?;
+                            // The offset is in the target node's frame, in
+                            // blocks (a flame sword's runs along its blade).
+                            let off = p.position_offset.map_or(Vec3::ZERO, Vec3::from);
+                            let local = p
+                                .target_node_name
+                                .as_ref()
+                                .and_then(|n| rig.by_name.get(n))
+                                .map_or(off, |&i| {
+                                    pose.world[i].transform_point3(
+                                        rig.nodes[i].offset / crate::model::UNIT + off,
+                                    )
+                                });
+                            let at = item.transform_point3(local);
+                            let tint = p.color.as_ref().map_or([1.0; 3], |c| {
+                                [c.red, c.green, c.blue].map(|v| (v as u8) as f32 / 255.0)
+                            });
+                            let scale = if p.scale > 0.0 { p.scale } else { 1.0 };
+                            Some((system, at, scale * size, tint))
+                        })
+                        .collect();
+                    let mut what = 0xcbf2_9ce4_8422_2325u64;
+                    for b in model.bytes() {
+                        what = (what ^ b as u64).wrapping_mul(0x100_0000_01b3);
+                    }
+                    self.held_fx.push(HeldFx { who, what, fx });
+                }
+                self.draw_static(blocks, model, h.texture.as_deref(), item, out)
             }
             (None, Some(b)) => {
                 // Half its size in the world (a torch, a loaf), times the
@@ -1090,9 +1125,24 @@ impl Entities {
                 let s = size / rig_scale;
                 let item = at * Mat4::from_scale(Vec3::splat(s));
                 if let Some(who) = self.drawing
-                    && blocks.info.get(&b).is_some_and(|i| !i.fx.is_empty())
+                    && let Some(info) = blocks.info.get(&b)
+                    && !info.fx.is_empty()
                 {
-                    self.held_fx.push((who, b, item));
+                    let model_scale = info.model.as_ref().map_or(1.0, |m| m.scale);
+                    let fx = info
+                        .fx
+                        .iter()
+                        .filter_map(|f| {
+                            let p = f.at + f.offset / model_scale;
+                            let at = block_item_point(blocks, b, item, p)?;
+                            Some((f.system.clone(), at, f.scale * size, f.tint))
+                        })
+                        .collect();
+                    self.held_fx.push(HeldFx {
+                        who,
+                        what: b as u64,
+                        fx,
+                    });
                 }
                 block_item(blocks, b, item, out);
                 false
@@ -1146,6 +1196,8 @@ pub struct Held {
     pub left: bool,
     /// Its animation set's id (`PlayerAnimationsId`).
     pub anims: Option<String>,
+    /// The particle effects on its model.
+    pub particles: Arc<Vec<proto::ModelParticle>>,
 }
 
 /// The nodes of the arms: under `R-Shoulder` or `L-Shoulder`.
@@ -1369,6 +1421,18 @@ fn emit(
             });
         }
     }
+}
+
+/// The particle effects on something held this frame.
+#[derive(Clone, Debug)]
+pub struct HeldFx {
+    /// Whose hand (an entity's id, or `FIRST_PERSON`).
+    pub who: u64,
+    /// What is held (a block id, or a model's hash): another thing starts
+    /// its effects anew.
+    pub what: u64,
+    /// Each effect: its system, where, its scale and its tint.
+    pub fx: Vec<(String, Vec3, f32, [f32; 3])>,
 }
 
 /// Where point `p` of block `b`'s model (model space, blocks) is when

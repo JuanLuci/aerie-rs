@@ -51,7 +51,12 @@ colour, a scale and a rotation given by whoever spawned it.
   The official reach and count were not traced.
 - An item held with no model of its own uses its block's particles
   (the item's `Particles` and `FirstPersonParticles` apply only when it
-  has a `Model`).
+  has a `Model`). An item with a model runs its `Particles` (in first
+  person its `FirstPersonParticles` when it has some) at the target node
+  of the item's model, `PositionOffset` in that node's frame (a flame
+  sword's `Handle` node runs along the blade: X 1 puts the fire on it).
+  Each runs while the item is in the hand, carried with it, scaled with
+  the item's drawn size, and stops when it is put away.
 
 ## Drawing a particle
 

@@ -44,6 +44,10 @@ pub struct ItemType {
     pub light: Option<[u8; 3]>,
     /// A utility (a torch): held in the left hand.
     pub utility: bool,
+    /// The particle effects on its model held (`Particles`), and in first
+    /// person (`FirstPersonParticles`).
+    pub particles: std::sync::Arc<Vec<proto::ModelParticle>>,
+    pub fp_particles: std::sync::Arc<Vec<proto::ModelParticle>>,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -146,6 +150,10 @@ impl Items {
                     texture: it.texture.clone(),
                     scale: it.scale,
                     animations: it.player_animations_id.clone(),
+                    particles: std::sync::Arc::new(it.particles.clone().unwrap_or_default()),
+                    fp_particles: std::sync::Arc::new(
+                        it.first_person_particles.clone().unwrap_or_default(),
+                    ),
                 },
             );
         }

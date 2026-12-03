@@ -166,13 +166,13 @@ fn runs_fx(ids: &[u16], fillers: Option<&Vec<u16>>, blocks: &Blocks) -> Vec<(u32
     out
 }
 
-/// The particle effects of blocks held (a torch in the hand): started when
-/// one shows in a hand, carried with it every frame, stopped when it is
-/// put away.
+/// The particle effects of what is held (a torch's flame, a staff's
+/// glow): started when it shows in a hand, carried with it every frame,
+/// stopped when it is put away or another thing is held.
 #[derive(Default)]
 pub struct HeldFxs {
-    /// Whose hand holds a block running effects, and which block.
-    running: HashMap<u64, u16>,
+    /// Whose hand holds something running effects, and what.
+    running: HashMap<u64, u64>,
 }
 
 /// The tag of effect `k` of what `who` holds (never 0, apart from the
@@ -182,49 +182,38 @@ fn held_tag(who: u64, k: usize) -> u64 {
 }
 
 impl HeldFxs {
-    /// `now`: the blocks held this frame (whose, the block, where
-    /// `block_item` drew it).
-    pub fn update(
-        &mut self,
-        now: Vec<(u64, u16, glam::Mat4)>,
-        blocks: &Blocks,
-        fx: &mut Particles,
-    ) {
-        let mut seen: HashMap<u64, u16> = HashMap::new();
-        for (who, b, place) in now {
-            if seen.contains_key(&who) {
+    /// `now`: what is held this frame with its effects' places.
+    pub fn update(&mut self, now: Vec<crate::entities::HeldFx>, fx: &mut Particles) {
+        let mut seen: HashMap<u64, u64> = HashMap::new();
+        for h in now {
+            if seen.contains_key(&h.who) {
                 continue;
             }
-            let Some(info) = blocks.info.get(&b) else {
-                continue;
-            };
-            let was = self.running.get(&who).copied();
-            if was.is_some_and(|w| w != b) {
-                stop(fx, who);
-                self.running.remove(&who);
+            if self.running.get(&h.who).is_some_and(|w| *w != h.what) {
+                stop(fx, h.who);
+                self.running.remove(&h.who);
             }
-            let size = place.x_axis.truncate().length();
-            let model_scale = info.model.as_ref().map_or(1.0, |m| m.scale);
+            let on = self.running.contains_key(&h.who);
             let mut started = false;
-            for (k, f) in info.fx.iter().enumerate() {
-                let p = f.at + f.offset / model_scale;
-                let Some(at) = crate::entities::block_item_point(blocks, b, place, p) else {
-                    continue;
-                };
-                if self.running.contains_key(&who) {
-                    fx.move_tag(held_tag(who, k), at);
+            for (k, (system, at, scale, tint)) in h.fx.iter().enumerate() {
+                if on {
+                    fx.move_tag(held_tag(h.who, k), *at);
                 } else {
                     let place = Place {
-                        scale: f.scale * size,
-                        tint: f.tint,
-                        ..Place::at(at)
+                        scale: *scale,
+                        tint: *tint,
+                        ..Place::at(*at)
                     };
-                    started |= fx.spawn_attached(&f.system, place, held_tag(who, k));
+                    started |= fx.spawn_attached(system, place, held_tag(h.who, k));
+                    log::debug!(
+                        "held {:x} {k}: {system} at {at} scale {scale} -> {started}",
+                        h.who
+                    );
                 }
             }
-            if started || self.running.contains_key(&who) {
-                self.running.insert(who, b);
-                seen.insert(who, b);
+            if started || on {
+                self.running.insert(h.who, h.what);
+                seen.insert(h.who, h.what);
             }
         }
         self.running.retain(|who, _| {
