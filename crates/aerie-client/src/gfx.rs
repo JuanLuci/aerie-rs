@@ -19,9 +19,6 @@ use crate::upload::Uploads;
 pub const DEPTH_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Depth32Float;
 const SKY: [f64; 3] = [0.45, 0.65, 0.95];
 
-/// Where the fog starts and is whole inside a fluid, in blocks.
-const UNDERWATER_FOG: (f32, f32) = (0.0, 24.0);
-
 /// The backends to try, in order. Vulkan leads on every platform that has
 /// it; OpenGL ES covers phones whose Vulkan driver does not work out.
 fn backend_order() -> Vec<wgpu::Backends> {
@@ -522,7 +519,7 @@ pub struct Renderer {
     pub fog: (f32, f32),
     /// The colour of the fluid the camera is in (sRGB): the fog closes in
     /// and takes it.
-    pub underwater: Option<[u8; 3]>,
+    pub underwater: Option<crate::fluids::Under>,
     /// The sky's colour (sRGB) and the sun's light (linear), from the time
     /// of day: used while the server has sent no weathers.
     pub sky: [f32; 3],
@@ -1671,15 +1668,17 @@ impl Renderer {
             }
         });
         // Inside a fluid the fog is its colour and close.
+        // Inside a fluid: its fog (distance and depth), no mood fog.
         let (fog, l) = match self.underwater {
-            Some(c) => {
-                let c = c.map(|v| v as f32 / 255.0);
+            Some(u) => {
+                let c = u.color.map(|v| v as f32 / 255.0);
                 let mut l = l;
                 l.fog_top = c;
                 l.fog_front = c;
                 l.fog_back = c;
-                l.fog = [UNDERWATER_FOG.0, UNDERWATER_FOG.1, 0.0, 0.0];
-                (UNDERWATER_FOG, l)
+                l.fog = u.fog;
+                l.mood_fog = [0.0; 2];
+                ((u.fog[0], u.fog[1]), l)
             }
             None => ((l.fog[0], l.fog[1]), l),
         };
@@ -1792,12 +1791,12 @@ impl Renderer {
                 wsize.1 as f32,
             ],
             color_filter: v4(
-                if self.light.is_some() {
-                    l.color_filter
-                } else {
-                    [1.0; 3]
+                match (self.underwater, self.light.is_some()) {
+                    (Some(u), _) => u.filter,
+                    (None, true) => l.color_filter,
+                    (None, false) => [1.0; 3],
                 },
-                1.0,
+                self.underwater.map_or(1.0, |u| u.saturation),
             ),
             mood_fog: {
                 let [f, d] = l.mood_fog;
@@ -1841,6 +1840,9 @@ impl Renderer {
                 0.0
             };
             self.bloom.set_sun(queue, at, strength, aspect);
+            let wobble = self.underwater.map_or([0.0; 2], |u| u.distortion);
+            self.bloom
+                .set_distortion(queue, wobble, self.born.elapsed().as_secs_f32() % 1000.0);
         }
         queue.write_buffer(&self.globals, 0, bytemuck::bytes_of(&g));
         self.fx.set_camera(queue, vp, eye, dir, fog, fog_color);

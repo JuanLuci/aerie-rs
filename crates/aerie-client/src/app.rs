@@ -448,7 +448,7 @@ impl Session {
     }
 
     /// The colour of the fluid the camera is in, if it is in one.
-    pub fn underwater(&self) -> Option<[u8; 3]> {
+    pub fn underwater(&self) -> Option<crate::fluids::Under> {
         let e = self.controls.eye();
         let (x, y, z) = (e.x.floor() as i32, e.y.floor() as i32, e.z.floor() as i32);
         let (id, level) = self.world.fluid(x, y, z)?;
@@ -460,7 +460,7 @@ impl Session {
         if e.y - y as f32 >= h {
             return None;
         }
-        self.fluids.fog_color(id, self.world.env(x, y, z))
+        self.fluids.under(id, self.world.env(x, y, z))
     }
 
     /// Sections that left the view: their meshes and what is kept about

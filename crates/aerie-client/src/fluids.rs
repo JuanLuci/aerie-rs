@@ -160,13 +160,34 @@ pub struct FluidInfo {
     pub light: [u8; 3],
 }
 
-/// The fog of a fluid's effects.
+/// What a fluid's effects (`FluidFX`) do to the view from inside it.
 #[derive(Clone, Copy, Debug)]
 pub struct FluidFog {
     /// The environment's water tint is the colour.
     pub env: bool,
     pub color: [u8; 3],
+    /// Distance fog start and end, depth fog start and falloff.
+    pub fog: [f32; 4],
+    /// The scene's saturation and colour filter.
+    pub saturation: f32,
+    pub filter: [f32; 3],
+    /// The screen's wobble: amplitude (pixels) and frequency.
+    pub distortion: [f32; 2],
 }
+
+/// The view from inside a fluid (spec client-06 "Inside a fluid").
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Under {
+    /// The fog's colour (sRGB).
+    pub color: [u8; 3],
+    pub fog: [f32; 4],
+    pub saturation: f32,
+    pub filter: [f32; 3],
+    pub distortion: [f32; 2],
+}
+
+/// Inside a fluid whose effects were not sent: a close fog.
+const UNDER_FOG: [f32; 4] = [0.0, 24.0, 0.0, 0.0];
 
 /// Everything the mesher and the renderer know about fluids.
 #[derive(Clone, Default)]
@@ -236,11 +257,20 @@ impl FluidTable {
                 self.fog.remove(id);
                 continue;
             }
+            let unit = |c: &proto::Color| color(c).map(|v| v as f32 / 255.0);
+            let fog = fx
+                .fog_distance
+                .as_ref()
+                .map_or([0.0, 24.0], |d| [d.near, d.far]);
             self.fog.insert(
                 *id,
                 FluidFog {
                     env: fx.fog_mode == proto::FluidFog::ENVIRONMENT_TINT,
                     color: fx.fog_color.as_ref().map_or([0; 3], color),
+                    fog: [fog[0], fog[1], fx.fog_depth_start, fx.fog_depth_falloff],
+                    saturation: fx.color_saturation,
+                    filter: fx.color_filter.as_ref().map_or([1.0; 3], unit),
+                    distortion: [fx.distortion_amplitude, fx.distortion_frequency],
                 },
             );
         }
@@ -276,14 +306,36 @@ impl FluidTable {
 
     /// The colour of the fog inside a fluid, in an environment.
     pub fn fog_color(&self, id: u16, env: u16) -> Option<[u8; 3]> {
+        self.under(id, env).map(|u| u.color)
+    }
+
+    /// The view from inside a fluid, in an environment.
+    pub fn under(&self, id: u16, env: u16) -> Option<Under> {
         let f = self.kinds.get(&id).filter(|f| f.drawn)?;
-        Some(match self.fog.get(&f.fx) {
+        let fx = self.fog.get(&f.fx);
+        let color = match fx {
             Some(fog) if !fog.env => fog.color,
             _ => {
                 // Darker than the surface: the light is not as strong down there.
                 let t = self.water_tint(env);
                 t.map(|c| (c as u16 * 3 / 5) as u8)
             }
+        };
+        Some(match fx {
+            Some(fx) => Under {
+                color,
+                fog: fx.fog,
+                saturation: fx.saturation,
+                filter: fx.filter,
+                distortion: fx.distortion,
+            },
+            None => Under {
+                color,
+                fog: UNDER_FOG,
+                saturation: 1.0,
+                filter: [1.0; 3],
+                distortion: [0.0; 2],
+            },
         })
     }
 

@@ -165,7 +165,7 @@ impl Bloom {
         });
         let sun_buf = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("bloom sun"),
-            size: 16,
+            size: 32,
             usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
             mapped_at_creation: false,
         });
@@ -382,6 +382,13 @@ impl Bloom {
         self.shafts = strength > 0.0;
         let k = [at[0], at[1], strength * SHAFT_INTENSITY, aspect];
         queue.write_buffer(&self.sun_buf, 0, bytemuck::cast_slice(&k));
+    }
+
+    /// The screen's wobble inside a fluid (spec client-06): amplitude in
+    /// pixels and frequency (amplitude 0: none), at `time` seconds.
+    pub fn set_distortion(&mut self, queue: &wgpu::Queue, wobble: [f32; 2], time: f32) {
+        let k = [wobble[0], wobble[1], time, 0.0];
+        queue.write_buffer(&self.sun_buf, 16, bytemuck::cast_slice(&k));
     }
 
     /// Picks the glow and the sunshafts out of the scene and blurs them.

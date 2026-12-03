@@ -114,7 +114,10 @@ fn to_gamma(c: vec3<f32>) -> vec3<f32> {
 }
 
 fn out(c: vec3<f32>) -> vec3<f32> {
-    return pow(max(c * g.color_filter.rgb, vec3<f32>(0.0)), vec3<f32>(2.2));
+    // Saturation (inside a fluid, spec client-06) and the colour filter.
+    let grey = vec3<f32>(dot(c, vec3<f32>(0.299, 0.587, 0.114)));
+    let s = mix(grey, c, g.color_filter.a);
+    return pow(max(s * g.color_filter.rgb, vec3<f32>(0.0)), vec3<f32>(2.2));
 }
 
 // Fog colour seen along `dir`: away from / towards the sun at the bottom,

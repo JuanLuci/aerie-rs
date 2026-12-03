@@ -23,6 +23,9 @@ struct S {
     // x, y: the sun on screen (0..1, y down); z: the shafts' strength
     // times their intensity (0: none); w: width over height.
     sun: vec4<f32>,
+    // Inside a fluid: x the wobble's amplitude in pixels (0: none), y its
+    // frequency, z the time in seconds.
+    wobble: vec4<f32>,
 };
 @group(2) @binding(0) var<uniform> s: S;
 
@@ -160,9 +163,16 @@ fn fxaa(uv: vec2<f32>, m: vec3<f32>) -> vec3<f32> {
 // frame.
 @fragment
 fn composite_fs(i: B) -> @location(0) vec4<f32> {
-    var c = to_gamma(textureSample(src, samp, i.uv).rgb);
+    // Inside a fluid the picture wobbles (spec client-06).
+    var uv = i.uv;
+    if (s.wobble.x > 0.0) {
+        let f = s.wobble.y * 3.14159265;
+        let off = vec2<f32>(cos(uv.x * f + s.wobble.z), sin(uv.y * f + s.wobble.z));
+        uv = clamp(uv + off * p.k.xy * s.wobble.x, vec2<f32>(0.0), vec2<f32>(1.0));
+    }
+    var c = to_gamma(textureSample(src, samp, uv).rgb);
     if (p.k.w > 0.5) {
-        c = fxaa(i.uv, c);
+        c = fxaa(uv, c);
     }
     let b = textureSample(bloom, samp, i.uv).rgb * p.k.z;
     let sh = textureSample(shaft, samp, i.uv).rgb * s.sun.z;
