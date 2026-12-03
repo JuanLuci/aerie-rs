@@ -51,6 +51,7 @@ impl BlockFxs {
             return;
         }
         self.wait = EVERY;
+        let mut table: Option<Vec<bool>> = None;
         for k in world.edited.drain() {
             self.sections.remove(&k);
         }
@@ -72,7 +73,8 @@ impl BlockFxs {
                     let cells = match self.sections.get(&key) {
                         Some((a, c)) if *a == addr => c,
                         _ => {
-                            let c = runs_fx(ids, sec.fillers.as_deref(), blocks);
+                            let t = table.get_or_insert_with(|| fx_table(blocks));
+                            let c = runs_fx(ids, sec.fillers.as_deref(), t);
                             &self
                                 .sections
                                 .entry(key)
@@ -149,21 +151,23 @@ impl BlockFxs {
 }
 
 /// The cells of a section whose block runs effects.
-fn runs_fx(ids: &[u16], fillers: Option<&Vec<u16>>, blocks: &Blocks) -> Vec<(u32, u16)> {
-    let mut fx_of: HashMap<u16, bool> = HashMap::new();
+fn runs_fx(ids: &[u16], fillers: Option<&Vec<u16>>, table: &[bool]) -> Vec<(u32, u16)> {
     let mut out = Vec::new();
     for (i, &id) in ids.iter().enumerate() {
-        if id == 0 || fillers.is_some_and(|f| f[i] != 0) {
-            continue;
-        }
-        let runs = *fx_of
-            .entry(id)
-            .or_insert_with(|| blocks.info.get(&id).is_some_and(|b| !b.fx.is_empty()));
-        if runs {
+        if table[id as usize] && fillers.is_none_or(|f| f[i] == 0) {
             out.push((i as u32, id));
         }
     }
     out
+}
+
+/// Which block ids run effects, by id.
+fn fx_table(blocks: &Blocks) -> Vec<bool> {
+    let mut t = vec![false; 65536];
+    for (id, b) in &blocks.info {
+        t[*id as usize] = !b.fx.is_empty();
+    }
+    t
 }
 
 /// The particle effects of what is held (a torch's flame, a staff's
