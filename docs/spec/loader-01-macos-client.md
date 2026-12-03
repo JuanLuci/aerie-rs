@@ -101,3 +101,55 @@ calls). Its imports:
 | libobjc, AppKit, Foundation | 9 | clipboard; shims |
 
 `aerie-loader exports FILE` lists the names an image defines.
+
+## The Darwin layer (what answers the imports)
+
+The client is compiled for macOS, so it speaks Apple's ABI: variadic
+arguments on the stack, Darwin's errno and signal numbers, Darwin struct
+layouts (stat, sockaddr, msghdr, kevent, …) and Darwin's framework calls.
+`crates/aerie-loader/src/darwin` is the layer that answers each import over
+bionic (Android's C library) or Rust. One module per area:
+
+| module | what it answers |
+|---|---|
+| `errno`, `va`, `signal`, `time` | errno translation, variadic shims, the GC's signals, Mach time |
+| `fs`, `net` | files and `mmap`; sockets, name lookup and kqueue over epoll, with Darwin's struct layouts |
+| `pthread`, `tlv` | Darwin's static mutex/cond initializers made lazily; thread-local variables and `_tlv_atexit` |
+| `cc` | CommonCrypto (MD5/SHA/HMAC/PBKDF2) over `sha2` |
+| `objc`, `cf` | a small Objective-C runtime (`objc_msgSend` trampoline) and CoreFoundation, toll-free bridged to the same objects |
+| `sec`, `tls` | Security.framework (EC keys, certificates, SecTrust over webpki) and SecureTransport over rustls |
+| `sys` | `sysctl`/`sysconf`, the Mach VM calls, `dlopen`/`dlsym`/`dlclose`, NativeAOT's thunk pool |
+| `image` | mapping a bundled Mach-O (Noesis) and answering its imports by the library it names |
+
+Two details the client's .NET runtime (NativeAOT) depends on:
+
+- **16 KiB pages.** Apple's arm64 uses 16 KiB pages, and the runtime finds
+  a thunk's data page from the thunk's address by rounding down to the page
+  size. Every mapping the loader hands back (`mmap`, `vm_allocate`,
+  `vm_remap`) is aligned to 16 KiB, and `getpagesize`/`sysconf` report it.
+- **The thunk pool.** `vm_remap` copies the template thunk pages into place
+  and makes them executable; `FlushProcessWriteBuffers` (`task_threads`) is
+  emulated with a `membarrier`.
+
+## Running so far (under qemu arm64)
+
+The client reaches, in order: SDL 3 starts and makes an OpenGL 4.5 core
+context (llvmpipe in the test); it builds its 77 GPU programs; audio
+initialises (silent, no device); input actions map; Noesis loads with all
+224 imports answered and runs its initializers; the session service is
+reached over TLS (the loader's SecureTransport opens the HTTPS connection,
+the JWKS is fetched and the server's certificate chain checked against the
+system roots); and the client validates the player's identity and session
+tokens.
+
+That last step is where an offline test stops: the tokens are signed by the
+game's real keys, so the client only passes it with tokens from a real
+login (the Aerie launcher mints them on the device). Everything before it
+runs.
+
+Still to do: the GL → GLES 3.2 translation for Android (the test uses
+desktop GL through `$AERIE_GL_LIB`); `waitid$NOCANCEL` for the crash
+reporter; the parts of Network.framework and GSS the client has not needed
+yet. `AERIE_SIGNALS=1` names each frame of a fault as `image+offset`;
+`AERIE_SHOT=<dir>` saves presented frames; `AERIE_MISSING=1` lists any
+unanswered import.
