@@ -984,6 +984,31 @@ fn caustics(at: vec3<f32>, tm: f32) -> f32 {
 const CAUSTICS_SCALE: f32 = 0.6;
 const CAUSTICS_INTENSITY: f32 = 0.5;
 
+/// Marches a ray from `start` along `dir` through the solid world's
+/// distances; returns the screen place (0..1) where it first passes just
+/// behind something drawn, z 1 on a hit.
+fn ssr(start: vec3<f32>, dir: vec3<f32>, size: vec2<f32>) -> vec3<f32> {
+    var t = 0.4;
+    for (var k = 0; k < 24; k++) {
+        let p = start + dir * t;
+        let clip = g.view_proj * vec4<f32>(p, 1.0);
+        if (clip.w <= 0.0) {
+            break;
+        }
+        let uv = clip.xy / clip.w * vec2<f32>(0.5, -0.5) + 0.5;
+        if (any(uv < vec2<f32>(0.0)) || any(uv > vec2<f32>(1.0))) {
+            break;
+        }
+        let ray = length(p - g.cam.xyz);
+        let scene = behind_dist(uv * size);
+        if (scene < ray && ray - scene < max(1.0, t * 0.25)) {
+            return vec3<f32>(uv, 1.0);
+        }
+        t *= 1.25;
+    }
+    return vec3<f32>(0.0);
+}
+
 fn schlick(cos_a: f32) -> f32 {
     // Refractive index 1.5: R0 = 0.04.
     return 0.04 + 0.96 * pow(1.0 - clamp(cos_a, 0.0, 1.0), 5.0);
@@ -1052,7 +1077,22 @@ fn water(i: VOut, c: vec3<f32>, world: vec3<f32>, n: vec3<f32>) -> vec3<f32> {
         let near_sun = pow(dot(-to_eye, g.sun_dir.xyz) * 0.5 + 0.5, 300.0);
         let sky_col = mix(fog_color(g.fog_top.rgb, g.fog_front.rgb, g.fog_back.rgb, reflect(-to_eye, bent)), g.sun_color.rgb, near_sun);
         surface = mix(c, sky_col, clamp(fresnel_real * sky, 0.0, 1.0));
-        let glint = pow(max(dot(reflect(-g.sun_dir.xyz, small), to_eye), 0.0), 2000.0) * 25.0 * sky;
+        var glint = pow(max(dot(reflect(-g.sun_dir.xyz, small), to_eye), 0.0), 2000.0) * 25.0 * sky;
+        // Screen-space reflection at grazing angles (the official medium
+        // quality's threshold): the scene's copy where the reflected ray
+        // passes behind something drawn, at most 80 %, fading towards the
+        // screen's edges; no sun glint where something is reflected.
+        if (min(fresnel_real, fresnel_bent) > 0.5) {
+            let hit = ssr(world, reflect(-to_eye, bent), size);
+            if (hit.z > 0.5) {
+                let e = abs(vec2<f32>(0.5) - hit.xy);
+                let edge = clamp(e.x + e.y, 0.0, 1.0);
+                let k = smoothstep(0.5, 1.0, fresnel_real * 1.25) * 0.8 * (1.0 - edge * edge);
+                let seen = to_gamma(textureSampleLevel(water_scene, water_samp, hit.xy, 0.0).rgb);
+                surface = mix(surface, seen, k);
+                glint = 0.0;
+            }
+        }
         surface += g.sun_color.rgb * g.sunlight.a * glint;
     }
     let blend = clamp(fresnel_bent * fresnel_real * horizontal, 0.0, 1.0);
