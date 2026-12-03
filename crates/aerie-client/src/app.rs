@@ -79,6 +79,8 @@ pub struct Session {
     pub playing: bool,
     /// The particle effects in the world.
     pub particles: crate::particles::Particles,
+    /// The effects placed blocks run (torch flames).
+    pub block_fx: crate::blockfx::BlockFxs,
     pub audio: crate::audio::Audio,
     pub entities: crate::entities::Entities,
     /// The third-person camera's distance behind the shoulder (eased out)
@@ -189,6 +191,7 @@ impl Session {
             play,
             playing: cfg.shot.is_none() || !cfg.steps.is_empty(),
             particles: crate::particles::Particles::new(fx_pack),
+            block_fx: Default::default(),
             audio: crate::audio::Audio::new(sound_pack),
             entities: crate::entities::Entities::named(profile_name.clone()),
             cam_back: std::cell::Cell::new((0.0, None)),
@@ -686,6 +689,13 @@ impl Session {
         self.audio
             .update(dt, self.controls.eye(), self.controls.yaw);
         self.weather_particles();
+        self.block_fx.update(
+            dt,
+            self.controls.eye(),
+            &mut self.world,
+            &self.blocks,
+            &mut self.particles,
+        );
         let (world, play) = (&self.world, &self.play);
         let solid = |x, y, z| play.is_solid(world, x, y, z);
         self.particles.update(dt, self.controls.eye(), &solid);

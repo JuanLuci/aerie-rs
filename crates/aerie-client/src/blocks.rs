@@ -84,6 +84,22 @@ pub struct BlockInfo {
     /// How its cube faces are lit (`ShadingMode`): 0 standard, 1 flat (no
     /// face exposure), 2 full bright (light 1 everywhere), 3 reflective.
     pub shading: u8,
+    /// The particle effects it keeps running (a torch's flame), known
+    /// once its model is read.
+    pub fx: Arc<Vec<BlockFx>>,
+}
+
+/// A particle effect a block keeps running (spec client-03).
+#[derive(Clone, Debug)]
+pub struct BlockFx {
+    pub system: String,
+    /// Where, in the model's space (blocks, before its scale): its target
+    /// node's centre, or the model's origin.
+    pub at: glam::Vec3,
+    /// `PositionOffset`, blocks, in the model's turned frame.
+    pub offset: glam::Vec3,
+    pub scale: f32,
+    pub tint: [f32; 3],
 }
 
 impl BlockInfo {
@@ -99,6 +115,7 @@ impl BlockInfo {
             light: [0; 3],
             wind: 0,
             shading: 0,
+            fx: Arc::new(Vec::new()),
         }
     }
 }
@@ -114,6 +131,8 @@ struct Wanted {
     /// a chest's lid): played once, it holds its last pose.
     model_pose: Option<String>,
     model_textures: Vec<(f32, String)>,
+    /// The particle effects it runs, their nodes still to be found.
+    fx: Vec<proto::ModelParticle>,
 }
 
 /// An image placed in the atlas.
@@ -549,9 +568,19 @@ impl Blocks {
                     .collect();
                 (shape, textures)
             });
+            let fx = if w.fx.is_empty() {
+                Vec::new()
+            } else {
+                let rig = w.model.as_ref().and_then(|path| {
+                    let b = self.pack.as_ref()?.read(&format!("Common/{path}")).ok()?;
+                    crate::rig::Rig::parse(&b).ok()
+                });
+                fx_of(&w.fx, rig.as_ref(), w.model.is_some())
+            };
             let Some(info) = self.info.get_mut(id) else {
                 continue;
             };
+            info.fx = Arc::new(fx);
             info.cube = cube;
             if let (Some(m), Some((shape, textures))) = (info.model.as_mut(), model) {
                 let opaque = shape
@@ -657,6 +686,7 @@ fn describe(id: i32, t: &proto::BlockType) -> (BlockInfo, Option<Wanted>) {
         model: None,
         model_pose: None,
         model_textures: Vec::new(),
+        fx: t.particles.clone().unwrap_or_default(),
     };
     if cube {
         for set in t.cube_textures.iter().flatten() {
@@ -738,9 +768,46 @@ fn describe(id: i32, t: &proto::BlockType) -> (BlockInfo, Option<Wanted>) {
                 .find(|e| (1..=4).contains(e))
                 .unwrap_or(0) as u8,
             shading: t.cube_shading_mode.0.clamp(0, 3) as u8,
+            fx: Arc::new(fx_of(
+                t.particles.as_deref().unwrap_or_default(),
+                None,
+                with_model && t.model.is_some(),
+            )),
         },
         Some(wanted),
     )
+}
+
+/// A block's particle effects placed on its model (`rig`, when read):
+/// each at its target node's centre in the model's rest pose, else at the
+/// model's origin (a cube's centre without a model).
+fn fx_of(list: &[proto::ModelParticle], rig: Option<&crate::rig::Rig>, model: bool) -> Vec<BlockFx> {
+    let pose = rig.map(|r| crate::rig::pose(r, &[]));
+    list.iter()
+        .filter_map(|p| {
+            let system = p.system_id.clone()?;
+            let at = match (rig, &pose, &p.target_node_name) {
+                (Some(r), Some(pose), Some(n)) => r.by_name.get(n).map(|&i| {
+                    pose.world[i].transform_point3(r.nodes[i].offset / model::UNIT)
+                }),
+                _ => None,
+            };
+            let at = at.unwrap_or(if model {
+                glam::Vec3::ZERO
+            } else {
+                glam::Vec3::new(0.0, 0.5, 0.0)
+            });
+            Some(BlockFx {
+                system,
+                at,
+                offset: p.position_offset.map_or(glam::Vec3::ZERO, glam::Vec3::from),
+                scale: if p.scale > 0.0 { p.scale } else { 1.0 },
+                tint: p.color.as_ref().map_or([1.0; 3], |c| {
+                    [c.red, c.green, c.blue].map(|v| (v as u8) as f32 / 255.0)
+                }),
+            })
+        })
+        .collect()
 }
 
 /// Magenta and black squares.

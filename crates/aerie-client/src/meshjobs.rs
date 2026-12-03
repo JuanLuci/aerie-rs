@@ -188,6 +188,7 @@ mod tests {
                 light: [0; 3],
                 wind: 0,
                 shading: 0,
+                fx: Default::default(),
             },
         );
         // A 3x1x3 patch of sections with a pseudo-random fill.

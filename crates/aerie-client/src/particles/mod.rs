@@ -50,7 +50,7 @@ pub fn sheet_size() -> u32 {
 }
 
 /// Emitters at most.
-const EMITTERS: usize = 384;
+const EMITTERS: usize = 640;
 /// An effect that never ends by itself is stopped after this long.
 const ENDLESS: f32 = 30.0;
 /// Effects farther than this (when the effect gives no distance) are not started.
@@ -114,6 +114,11 @@ struct Emitter {
     /// The share of particles emitted, for distance and load.
     lod: f32,
     name: u64,
+    /// The thing it hangs on (a block, a held item; 0 for none): such an
+    /// emitter runs until stopped, and moves with it.
+    tag: u64,
+    /// Where it was started or last moved to (`Place::at`).
+    anchor: Vec3,
 }
 
 /// A small fast random generator (xorshift).
@@ -444,6 +449,37 @@ impl Particles {
 
     /// Starts the effect `name`; false when it is unknown or too far.
     pub fn spawn(&mut self, name: &str, place: Place) -> bool {
+        self.spawn_tagged(name, place, 0)
+    }
+
+    /// Starts the effect `name` hung on the thing `tag` (not 0): it runs
+    /// until `stop_tag`, and `move_tag` carries it.
+    pub fn spawn_attached(&mut self, name: &str, place: Place, tag: u64) -> bool {
+        self.spawn_tagged(name, place, tag)
+    }
+
+    /// Stops what hangs on `tag`: nothing more starts, what flies lives
+    /// out its life.
+    pub fn stop_tag(&mut self, tag: u64) {
+        for e in self.emitters.iter_mut().flatten() {
+            if e.tag == tag {
+                e.done = true;
+                e.tag = 0;
+            }
+        }
+    }
+
+    /// Moves what hangs on `tag` to `at` (what flies keeps flying).
+    pub fn move_tag(&mut self, tag: u64, at: Vec3) {
+        for e in self.emitters.iter_mut().flatten() {
+            if e.tag == tag {
+                e.origin += at - e.anchor;
+                e.anchor = at;
+            }
+        }
+    }
+
+    fn spawn_tagged(&mut self, name: &str, place: Place, tag: u64) -> bool {
         let Some(sys) = self.lib.systems.get(name).cloned() else {
             if self.missing.insert(name.to_owned()) {
                 log::debug!("particle effect {name} is not defined");
@@ -503,7 +539,7 @@ impl Particles {
                     stop_at = stop_at.min(place.max);
                 }
                 let endless = life <= 0.0 && total.is_none() && !def.burst && stop_at == f32::MAX;
-                if endless {
+                if endless && tag == 0 {
                     stop_at = ENDLESS;
                 }
                 let max_live = match (g.max_live, def.max_live) {
@@ -534,6 +570,8 @@ impl Particles {
                     kill: false,
                     lod,
                     name: name_hash,
+                    tag,
+                    anchor: place.at,
                 });
                 started = true;
             }

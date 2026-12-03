@@ -138,6 +138,9 @@ pub struct World {
     /// Each column's biome colours (`SetColumn.tintmap`), 0xAARRGGBB by
     /// `z * 32 + x`.
     pub tints: HashMap<(i32, i32), Arc<Vec<u32>>>,
+    /// Sections changed block by block since last taken (the blocks'
+    /// particle effects look at them again).
+    pub edited: std::collections::HashSet<(i32, i32, i32)>,
 }
 
 /// A column's biome colours from `SetColumn.tintmap`: an i16 number of
@@ -233,6 +236,7 @@ impl World {
         let s = self.sections.get_mut(&(sx, sy, sz))?;
         let i = index(lx, ly, lz);
         Arc::make_mut(s.blocks.get_or_insert_with(|| Arc::new(vec![0; VOLUME])))[i] = id;
+        self.edited.insert((sx, sy, sz));
         for (v, arr) in [(filler, &mut s.fillers), (rotation, &mut s.rotations)] {
             if v != 0 || arr.is_some() {
                 Arc::make_mut(arr.get_or_insert_with(|| Arc::new(vec![0; VOLUME])))[i] = v;

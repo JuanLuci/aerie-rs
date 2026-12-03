@@ -275,7 +275,12 @@ impl SpawnerDef {
             rate: s.spawn_rate.as_ref().map_or(Span::ZERO, Span::of),
             burst: s.spawn_burst,
             wave_delay: s.wave_delay.as_ref().map(Span::of),
-            total: s.total_particles.as_ref().map(Span::of_int),
+            // Negative (-1): no total, it keeps spawning.
+            total: s
+                .total_particles
+                .as_ref()
+                .filter(|r| r.max >= 0)
+                .map(Span::of_int),
             max_live: s.max_concurrent_particles.max(0) as u32,
             launch: s.initial_velocity.as_ref().map(Launch::of),
             stretch: s.velocity_stretch_multiplier,

@@ -5,6 +5,7 @@
 mod android;
 mod app;
 mod audio;
+mod blockfx;
 mod blocks;
 mod bloom;
 mod config;

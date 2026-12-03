@@ -182,6 +182,30 @@ fn times(m: &[[i32; 3]; 3], v: [i32; 3]) -> [i32; 3] {
     std::array::from_fn(|i| m[i][0] * v[0] + m[i][1] * v[1] + m[i][2] * v[2])
 }
 
+/// Where point `p` of a block's model (model space, blocks) is in the
+/// world, for the block at `w` turned by `rot`: placed as the mesh places
+/// the model (its scale, the block's turn and its random one). A block
+/// without a model has its cube's centre at the model's origin raised by
+/// half a block.
+pub fn model_point(m: Option<&ModelLook>, rot: u16, w: [i32; 3], p: Vec3) -> Vec3 {
+    let r = rotation(rot % 64);
+    let block_turn = Mat3::from_cols(
+        Vec3::new(r[0][0] as f32, r[1][0] as f32, r[2][0] as f32),
+        Vec3::new(r[0][1] as f32, r[1][1] as f32, r[2][1] as f32),
+        Vec3::new(r[0][2] as f32, r[1][2] as f32, r[2][2] as f32),
+    );
+    let (turn, scale) = match m {
+        Some(m) => (
+            block_turn * Mat3::from_quat(random_turn(m, hash(w[0], w[1], w[2]))),
+            m.scale,
+        ),
+        None => (block_turn, 1.0),
+    };
+    let pivot = Vec3::new(0.0, 0.5, 0.0);
+    let at = Vec3::new(w[0] as f32 + 0.5, w[1] as f32, w[2] as f32 + 0.5);
+    at + pivot + turn * (p * scale - pivot)
+}
+
 fn hash(x: i32, y: i32, z: i32) -> u32 {
     let mut h = (x as u32).wrapping_mul(0x8da6_b343)
         ^ (y as u32).wrapping_mul(0xd816_3841)
@@ -1061,6 +1085,7 @@ mod tests {
             light: [0; 3],
             wind: 0,
             shading: 0,
+            fx: Default::default(),
         }
     }
 

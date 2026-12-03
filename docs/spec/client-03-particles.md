@@ -30,7 +30,28 @@ colour, a scale and a rotation given by whoever spawned it.
   `MaxConcurrent` / `TotalSpawners` per group, `SpawnRate`, `SpawnBurst`
   (all at once), `WaveDelay`, `LifeSpan` of the spawner and
   `ParticleLifeSpan` of each particle. The client adds no global
-  particle count limit beyond the 300 systems.
+  particle count limit beyond the 300 systems. A negative
+  `TotalParticles` (the assets write `-1`, 140 spawners) means no total:
+  the spawner keeps spawning at its rate.
+
+## Effects blocks keep running
+
+- A block type's `Particles` (a list of model particles: `SystemId`,
+  `TargetNodeName`, `PositionOffset`, `Scale`, `Color`) run for as long as
+  the block is there: a torch's flame (`Torch_Fire` on its model's `Flame`
+  node), a candle's, a campfire's.
+- Each is placed at its target node's centre in the block model's rest
+  pose (the model's origin without one; a cube's centre for a block
+  without a model), then where the mesh places the model in the cell:
+  its scale, the block's rotation and its random turn. `PositionOffset`
+  is in blocks, in the model's turned frame. `Scale` scales the effect.
+- Aerie starts them for the 32 nearest such blocks within 28 blocks of
+  the camera, looked at twice a second, and stops them (what flies lives
+  out its life) when the block goes out of that set, changes or rotates.
+  The official reach and count were not traced.
+- An item held with no model of its own uses its block's particles
+  (the item's `Particles` and `FirstPersonParticles` apply only when it
+  has a `Model`).
 
 ## Drawing a particle
 

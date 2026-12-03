@@ -285,6 +285,7 @@ mod tests {
                 light: [0; 3],
                 wind: 0,
                 shading: 0,
+                fx: Default::default(),
             },
         );
         info
