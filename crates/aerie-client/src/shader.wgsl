@@ -428,8 +428,19 @@ fn lit(i: VOut, t: vec4<f32>, shadow: f32, n: vec3<f32>) -> vec3<f32> {
     let light = baked + moving_light(i.rel + g.cam.xyz);
     let k = dot(n, g.sun_dir.xyz) * 0.5 + 0.5;
     let amb = mix(g.amb_back.rgb, g.amb_front.rgb, k) * g.amb_front.w * sky;
-    let clouds = 1.0 - cloud_shadow(i.rel + g.cam.xyz, sky);
-    return albedo * (light + amb) * clouds * shadow_factor(shadow, sky, i.rel);
+    // Under water (client-24 5.3): caustics on what the sky reaches,
+    // fading by 1.5 % a block, in place of the clouds' shadows.
+    var clouds = 1.0;
+    var caustic = 0.0;
+    if (g.mood_fog.w > 0.5) {
+        let fade = max(1.0 - length(i.rel) * 0.015, 0.0);
+        if (fade > 0.0) {
+            caustic = caustics(i.rel + g.cam.xyz, g.cam.w) * fade * sky;
+        }
+    } else {
+        clouds = 1.0 - cloud_shadow(i.rel + g.cam.xyz, sky);
+    }
+    return albedo * (light + amb + caustic) * clouds * shadow_factor(shadow, sky, i.rel);
 }
 
 // Cloud shadows on the ground (client-24 5.3): the first cloud layer's

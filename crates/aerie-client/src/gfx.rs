@@ -1806,7 +1806,8 @@ impl Renderer {
                     l.fog_camera_offset,
                     l.fog_camera_fixed,
                 );
-                [f, d, at, 0.0]
+                // w: the camera is in a fluid (caustics for cloud shadows).
+                [f, d, at, self.underwater.is_some() as u8 as f32]
             },
             preview_vp: self
                 .preview_at
