@@ -107,6 +107,10 @@ version = "0.0.0"
 [[package]]
 name = "aerie-loader"
 version = "0.0.0"
+dependencies = [
+ "aerie-auth",
+ "tokio",
+]
 
 [[package]]
 name = "aerie-protocol"

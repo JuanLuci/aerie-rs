@@ -103,7 +103,12 @@ pub const CLIENT_ARCH: &str = "amd64";
 
 /// The fresh-install patch of build `to`.
 pub fn client_patch_url(channel: &str, to: u64) -> String {
-    format!("{CLIENT_PATCHES}/{CLIENT_OS}/{CLIENT_ARCH}/{channel}/0/{to}.pwr")
+    client_patch_url_on(CLIENT_OS, CLIENT_ARCH, channel, to)
+}
+
+/// The fresh-install patch of build `to` of another platform's client.
+pub fn client_patch_url_on(os: &str, arch: &str, channel: &str, to: u64) -> String {
+    format!("{CLIENT_PATCHES}/{os}/{arch}/{channel}/0/{to}.pwr")
 }
 
 /// The newest client build of `channel` and the link to its fresh-install
@@ -115,26 +120,39 @@ pub async fn client_patch(
     oauth: &Tokens,
     channel: &str,
 ) -> Result<(u64, String)> {
-    match listed_patches(http, oauth, channel).await {
+    client_patch_on(http, oauth, CLIENT_OS, CLIENT_ARCH, channel).await
+}
+
+/// `client_patch` for the client of platform `os`/`arch` (the macOS
+/// arm64 build for the loader).
+pub async fn client_patch_on(
+    http: &reqwest::Client,
+    oauth: &Tokens,
+    os: &str,
+    arch: &str,
+    channel: &str,
+) -> Result<(u64, String)> {
+    match listed_patches(http, oauth, os, arch, channel).await {
         Ok(Some(found)) => return Ok(found),
         Ok(None) => info!("the account service lists no client patch; asking the patch host"),
         Err(e) => {
             info!("no client patch list from the account service ({e}); asking the patch host")
         }
     }
-    let build = newest_build(|n| exists(http, client_patch_url(channel, n))).await?;
-    Ok((build, client_patch_url(channel, build)))
+    let url = |n| client_patch_url_on(os, arch, channel, n);
+    let build = newest_build(|n| exists(http, url(n))).await?;
+    Ok((build, url(build)))
 }
 
 async fn listed_patches(
     http: &reqwest::Client,
     oauth: &Tokens,
+    os: &str,
+    arch: &str,
     channel: &str,
 ) -> Result<Option<(u64, String)>> {
     let r = http
-        .get(format!(
-            "{ACCOUNT_DATA}/patches/{CLIENT_OS}/{CLIENT_ARCH}/{channel}/0"
-        ))
+        .get(format!("{ACCOUNT_DATA}/patches/{os}/{arch}/{channel}/0"))
         .bearer_auth(&oauth.access_token)
         .header("Accept", "application/json")
         .send()
