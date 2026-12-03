@@ -137,10 +137,29 @@ pub fn eval(e: &Expr, ctx: &Rc<Ctx>) -> Val {
         Expr::Color(c) => Val::Color(*c),
         Expr::Word(w) => Val::Word(w.clone()),
         Expr::Text(k) => Val::Text(k.clone()),
-        Expr::Ref { doc: None, name } => ctx.lookup(name),
+        Expr::Ref { doc: None, name } => {
+            let v = ctx.lookup(name);
+            if matches!(v, Val::None) {
+                log::debug!("{}: @{name} is not defined", ctx.doc.path);
+            }
+            v
+        }
         Expr::Ref { doc: Some(d), name } => match ctx.doc.imports.get(d) {
-            Some(dc) => dc.def(name),
-            None => Val::None,
+            Some(dc) => {
+                let v = dc.def(name);
+                if matches!(v, Val::None) {
+                    log::debug!(
+                        "{}: ${d}.@{name} is not defined in {}",
+                        ctx.doc.path,
+                        dc.path
+                    );
+                }
+                v
+            }
+            None => {
+                log::debug!("{}: no import ${d} (for @{name})", ctx.doc.path);
+                Val::None
+            }
         },
         Expr::Tuple(entries) => {
             let mut out: Vec<(String, Val)> = Vec::new();
@@ -168,6 +187,7 @@ pub fn eval(e: &Expr, ctx: &Rc<Ctx>) -> Val {
                 '+' => x + y,
                 '-' => x - y,
                 '*' => x * y,
+                '/' if y != 0.0 => x / y,
                 _ => x,
             }),
             (x, _) => x,
@@ -360,6 +380,29 @@ mod tests {
             })
             .collect();
         DocCtx::new("page".into(), parse(src).unwrap(), imp)
+    }
+
+    #[test]
+    fn products_before_sums() {
+        let d = ctx(
+            "@A = 2 + 3 * 4; @B = 3 * 4 + 2; @C = 20 / 4 - 1; @D = 10 - 2 * 3;",
+            &[],
+        );
+        let c = Ctx::root(d);
+        let n = |k: &str| {
+            eval(
+                &Expr::Ref {
+                    doc: None,
+                    name: k.into(),
+                },
+                &c,
+            )
+            .num()
+        };
+        assert_eq!(n("A"), Some(14.0));
+        assert_eq!(n("B"), Some(14.0));
+        assert_eq!(n("C"), Some(4.0));
+        assert_eq!(n("D"), Some(4.0));
     }
 
     #[test]

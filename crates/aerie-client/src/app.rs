@@ -1854,9 +1854,34 @@ pub fn screenshot(cfg: &Config) -> Result<()> {
         let mut page = crate::uidoc::page::Page::default();
         page.demo(&lib, doc);
         let mut ui: crate::ui::Ui<()> = crate::ui::Ui::new(size, false);
-        crate::uidoc::view::draw(&lib, &mut ui, &page.roots, size, None, &|_, _| {
+        let drawn = crate::uidoc::view::draw(&lib, &mut ui, &page.roots, size, None, &|_, _| {
             Default::default()
         });
+        // `AERIE_UI_DUMP=1`: the document's controls and where the named
+        // ones were laid out, to see why a document draws what it draws.
+        if std::env::var_os("AERIE_UI_DUMP").is_some() {
+            fn walk(n: &crate::uidoc::eval::Node, depth: usize) {
+                let prop = |k: &str| n.get(k).map(|v| format!(" {k}={v:?}")).unwrap_or_default();
+                println!(
+                    "{}{}{}{}{}{}",
+                    "  ".repeat(depth),
+                    n.kind,
+                    n.id.as_ref().map(|i| format!(" #{i}")).unwrap_or_default(),
+                    prop("Anchor"),
+                    prop("LayoutMode"),
+                    prop("Visible"),
+                );
+                for c in &n.children {
+                    walk(c, depth + 1);
+                }
+            }
+            for r in &page.roots {
+                walk(r, 0);
+            }
+            for (b, id) in &drawn.boxes {
+                println!("box #{id}: {:.0} {:.0} {:.0}x{:.0}", b.x, b.y, b.w, b.h);
+            }
+        }
         let (ui, _) = ui.finish();
         let g = Gfx::headless()?;
         let mut r = Renderer::new(&g.device, wgpu::TextureFormat::Rgba8UnormSrgb);
