@@ -332,7 +332,8 @@ fn shade(i: VOut, t: vec4<f32>) -> vec4<f32> {
     if (shiny(i.light)) {
         c = gloss(i, c, shadow, face);
     }
-    let bright = abs(i.light.a * 255.0 - 254.0) < 0.5;
+    // Full-bright faces glow, unless the fog nearly hides them (client-24 5.2).
+    let bright = abs(i.light.a * 255.0 - 254.0) < 0.5 && fog_cover(i.rel) < 0.9;
     return vec4<f32>(dither(out(apply_fog(c, i.rel)), i.clip.xy), mask(select(0.0, 1.0, bright)));
 }
 
