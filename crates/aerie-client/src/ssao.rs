@@ -171,6 +171,12 @@ impl Ssao {
         });
     }
 
+    /// The smoothed occlusion with the packed distance (the water reads
+    /// the distance).
+    pub fn dist_view(&self) -> Option<&wgpu::TextureView> {
+        self.targets.as_ref().map(|t| &t.smooth)
+    }
+
     /// The size the targets were made for.
     pub fn size(&self) -> Option<(u32, u32)> {
         self.targets.as_ref().map(|t| t.size)

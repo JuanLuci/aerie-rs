@@ -565,6 +565,7 @@ pub struct Renderer {
     /// The glow around bright things (when on, the world is drawn into it).
     bloom: crate::bloom::Bloom,
     ssao: crate::ssao::Ssao,
+    water: crate::water::Water,
     /// This frame's point lights (set by the game).
     pub lights: Vec<PointLight>,
     ui_flat: wgpu::RenderPipeline,
@@ -899,11 +900,13 @@ impl Renderer {
         // The sky's pictures (group 2): the sky, and the clouds' shadows on
         // the ground (`cloud_shadow`).
         let sky_tex = crate::sky::SkyTextures::new(device);
+        // What the water reads (group 1): the scene behind it.
+        let water = crate::water::Water::new(device);
         let pl_terrain = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
             label: Some("terrain"),
             bind_group_layouts: &[
                 Some(&layout),
-                None,
+                Some(&water.layout),
                 Some(&sky_tex.layout),
                 Some(&shadow_layout),
             ],
@@ -1281,6 +1284,7 @@ impl Renderer {
             blit,
             bloom,
             ssao,
+            water,
             lights: Vec::new(),
             ui_flat,
             last_frame: None,
@@ -1623,6 +1627,25 @@ impl Renderer {
         if crate::ssao::on() && self.ssao.size() != Some(wsize) {
             self.ssao
                 .prepare(device, wsize, &self.depth.as_ref().unwrap().0);
+            self.water.drop_copy();
+        }
+        // The water's copy of the scene: only with the bloom's scene (a
+        // texture of ours) and the occlusion's distance.
+        match (self.bloom.scene().filter(|_| bloom), self.ssao.dist_view()) {
+            (Some(scene), Some(dist)) if crate::ssao::on() => {
+                if self.water.size() != Some(wsize) {
+                    self.water.prepare(
+                        device,
+                        wsize,
+                        scene,
+                        dist,
+                        &self.blit.layout,
+                        &self.blit.sampler,
+                        self.format,
+                    );
+                }
+            }
+            _ => self.water.drop_copy(),
         }
         let dir = look_dir(yaw, pitch);
         let view = Mat4::look_to_rh(eye, dir, Vec3::Y);
@@ -1709,6 +1732,13 @@ impl Renderer {
         self.last_shadow_vp[drawing] = Some(fresh);
         let shadow_vps =
             [0, 1].map(|k| self.last_shadow_vp[k].unwrap_or_else(|| cascade_vp(reaches[k])));
+        // The water refracts the scene behind it (`water.rs`) when the world
+        // is split for the occlusion and the copy is there.
+        let water_active = crate::ssao::on()
+            && self.atlas_tex.is_some()
+            && self.bind.is_some()
+            && self.ssao.size().is_some()
+            && self.water.size().is_some();
         // The point lights nearest the eye.
         let mut near_lights = self.lights.clone();
         near_lights.sort_by(|a, b| {
@@ -1755,7 +1785,12 @@ impl Renderer {
             fp_vp: (Mat4::perspective_rh(FP_FOV.to_radians(), aspect, 0.01, 10.0) * view)
                 .to_cols_array_2d(),
             lights,
-            light_count: [n_lights as f32, 0.0, 0.0, 0.0],
+            light_count: [
+                n_lights as f32,
+                water_active as u8 as f32,
+                wsize.0 as f32,
+                wsize.1 as f32,
+            ],
             color_filter: v4(
                 if self.light.is_some() {
                     l.color_filter
@@ -2039,9 +2074,10 @@ impl Renderer {
             }
             self.entities.draw(pass, &self.cutout_pipeline);
         };
-        let bind_scene = |pass: &mut wgpu::RenderPass<'_>| {
+        let bind_scene = |pass: &mut wgpu::RenderPass<'_>, water: bool| {
             if let Some(bind) = &self.bind {
                 pass.set_bind_group(0, bind, &[]);
+                pass.set_bind_group(1, self.water.bind(water), &[]);
                 pass.set_bind_group(2, &self.sky_tex.bind, &[]);
                 pass.set_bind_group(3, &self.shadow_bind, &[]);
             }
@@ -2109,7 +2145,7 @@ impl Renderer {
         };
         {
             let mut pass = world_pass(&mut enc, "world", true, true);
-            bind_scene(&mut pass);
+            bind_scene(&mut pass, false);
             if atlas_ready {
                 solid(&mut pass);
             }
@@ -2121,8 +2157,11 @@ impl Renderer {
             if let Some(bind) = &self.bind {
                 self.ssao.run(&mut enc, bind, world_target);
             }
+            if water_active {
+                self.water.copy(&mut enc, &self.blit.pipeline);
+            }
             let mut pass = world_pass(&mut enc, "world after occlusion", false, false);
-            bind_scene(&mut pass);
+            bind_scene(&mut pass, water_active);
             rest(&mut pass);
         }
         if let Some(t) = self.timer.as_mut() {
@@ -2259,6 +2298,7 @@ impl Renderer {
         pass.set_viewport(x as f32, y as f32, w as f32, h as f32, 0.0, 1.0);
         pass.set_scissor_rect(x, y, w, h);
         pass.set_bind_group(0, bind, &[]);
+        pass.set_bind_group(1, self.water.bind(false), &[]);
         pass.set_bind_group(2, &self.sky_tex.bind, &[]);
         pass.set_bind_group(3, &self.shadow_bind, &[]);
         self.preview.draw(&mut pass, &self.preview_pipeline);

@@ -37,6 +37,7 @@ mod touch;
 mod ui;
 mod uidoc;
 mod upload;
+mod water;
 mod world;
 
 pub use config::{Config, USAGE};

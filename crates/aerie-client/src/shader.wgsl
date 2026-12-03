@@ -515,12 +515,19 @@ fn fs_fluid(i: VOut) -> @location(0) vec4<f32> {
     let t = textureSampleGrad(atlas_tex, atlas_samp, (tile + f) / size, dpdx(local) / size, dpdy(local) / size);
     let world = i.rel + g.cam.xyz;
     let shadow = sun_shadow(world);
-    var c = lit(i, t, shadow, face_normal(world, i.rel));
+    let face_n = face_normal(world, i.rel);
+    var c = lit(i, t, shadow, face_n);
     var a = t.a * i.alpha;
-    // Water (not glowing fluids like lava) mirrors the sky: more at
+    let is_water = max(i.light.r, max(i.light.g, i.light.b)) < 0.5;
+    // The full water shading (client-06, client-24 4.3) where the scene
+    // behind is at hand (`water.rs`); blended over it in the shader.
+    if (is_water && g.light_count.y > 0.5) {
+        return vec4<f32>(out(apply_fog(water(i, c, world, face_n), i.rel)), 1.0);
+    }
+    // Else: water (not glowing fluids like lava) mirrors the sky: more at
     // grazing angles (Fresnel), with small moving ripples on its top and
     // the sun's glint. Our own stand-in for the official water shading.
-    if (max(i.light.r, max(i.light.g, i.light.b)) < 0.5) {
+    if (is_water) {
         var n = normalize(cross(dpdx(world), dpdy(world)));
         if (dot(n, i.rel) > 0.0) {
             n = -n;
@@ -871,5 +878,94 @@ fn fs_ssao_apply(@builtin(position) pos: vec4<f32>) -> @location(0) vec4<f32> {
     let a = pow(sum / wsum, 1.5);
     let k = mix(pow(a, 2.2), 1.0, fog_cover(rel));
     return vec4<f32>(k, k, k, 1.0);
+}
+
+// ---- Water (spec client-06, client-24 4.3) ----
+//
+// The solid world behind the surface at half resolution, and its distance
+// from the eye (packed as the occlusion keeps it).
+@group(1) @binding(11) var water_scene: texture_2d<f32>;
+@group(1) @binding(12) var water_samp: sampler;
+@group(1) @binding(13) var water_dist: texture_2d<f32>;
+
+fn behind_dist(px: vec2<f32>) -> f32 {
+    let size = vec2<i32>(textureDimensions(water_dist));
+    let q = clamp(vec2<i32>(px * 0.5), vec2<i32>(0), size - vec2<i32>(1));
+    return ao_dist(textureLoad(water_dist, q, 0));
+}
+
+fn schlick(cos_a: f32) -> f32 {
+    // Refractive index 1.5: R0 = 0.04.
+    return 0.04 + 0.96 * pow(1.0 - clamp(cos_a, 0.0, 1.0), 5.0);
+}
+
+// The water's colour (gamma space, before fog): the refracted scene behind
+// tinted by the water by how deep it is, under the surface's sky
+// reflection and the sun's glint by the Fresnel terms, and a bright line
+// where it meets the shore. `c` is the lit water texture.
+fn water(i: VOut, c: vec3<f32>, world: vec3<f32>, n: vec3<f32>) -> vec3<f32> {
+    let size = g.light_count.zw;
+    let px = i.clip.xy;
+    let uv = px / size;
+    let dist = length(i.rel);
+    let to_eye = -i.rel / max(dist, 0.0001);
+    let horizontal = select(0.0, 1.0, abs(n.y) > 0.8);
+    // Small waves (ours: a few moving sines for the official wave
+    // textures) and the bent normal they make with the face's.
+    let q = world.xz;
+    let tm = g.cam.w;
+    let r = vec2<f32>(
+        sin(q.x * 1.7 + tm * 1.3) + 0.7 * sin(q.y * 2.3 - tm * 1.1),
+        cos(q.y * 1.9 + tm * 1.2) + 0.6 * cos(q.x * 2.1 + tm * 0.9),
+    ) * 0.12;
+    let small = normalize(vec3<f32>(r.x, 1.0, r.y));
+    let bent = normalize(small * 3.0 + vec3<f32>(0.0, 10.5 * horizontal, 0.0)) * sign(n.y + 0.0001);
+    let fresnel_real = schlick(dot(to_eye, n));
+    let fresnel_bent = schlick(dot(to_eye, bent));
+    let above = to_eye.y > 0.0;
+
+    // Refraction: the scene behind, offset by the waves (a steady size in
+    // the world, less near what is under the surface), or straight through
+    // where the offset lands on something in front of the water.
+    var depth = behind_dist(px) - dist;
+    let strength = clamp(75.0 / max(dist, 0.001) * 3.0, 0.0, 75.0) * clamp(abs(depth), 0.0, 1.0);
+    var ruv = uv + small.xz / size * strength * 0.5;
+    let rdepth = behind_dist(ruv * size) - dist;
+    if (rdepth > 0.0) {
+        depth = rdepth;
+    } else {
+        ruv = uv;
+    }
+    let refracted = to_gamma(textureSampleLevel(water_scene, water_samp, ruv, 0.0).rgb);
+    // Deeper water: darker, less red, more of the water's own colour.
+    let deep = clamp(depth * 0.075, 0.0, 1.0);
+    var under = c * mix(1.0, 0.75, deep);
+    under.r *= mix(0.1, 1.0, deep);
+    var coef = mix(0.7, 0.99, deep);
+    if (!above) {
+        coef -= 0.05;
+    }
+    let under_col = mix(refracted, under, coef);
+
+    // The surface: the sky (towards the sun's colour near it) by the
+    // Fresnel term where the sky reaches, and the sun's glint.
+    var surface = c;
+    let sky = i.light.a;
+    if (above && horizontal > 0.5) {
+        let near_sun = pow(dot(-to_eye, g.sun_dir.xyz) * 0.5 + 0.5, 300.0);
+        let sky_col = mix(fog_color(g.fog_top.rgb, g.fog_front.rgb, g.fog_back.rgb, reflect(-to_eye, bent)), g.sun_color.rgb, near_sun);
+        surface = mix(c, sky_col, clamp(fresnel_real * sky, 0.0, 1.0));
+        let glint = pow(max(dot(reflect(-g.sun_dir.xyz, small), to_eye), 0.0), 2000.0) * 25.0 * sky;
+        surface += g.sun_color.rgb * g.sunlight.a * glint;
+    }
+    let blend = clamp(fresnel_bent * fresnel_real * horizontal, 0.0, 1.0);
+    var col = mix(under_col, surface, blend);
+    // The shoreline: a bright edge where the water is thinner than half a
+    // block against what is behind it.
+    if (depth > -0.025 && depth < 0.5 && dist < 128.0) {
+        let shore = mix(under_col, vec3<f32>(1.0), dot(under_col, vec3<f32>(0.299, 0.587, 0.114)));
+        col = mix(col, shore, 1.0 - clamp(depth * 5.0, 0.0, 1.0));
+    }
+    return col;
 }
 
