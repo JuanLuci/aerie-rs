@@ -468,6 +468,9 @@ pub struct Renderer {
     pipeline: wgpu::RenderPipeline,
     /// The same with the alpha test, for faces with transparent parts.
     cutout_pipeline: wgpu::RenderPipeline,
+    /// The two above, also writing the occlusion's mask.
+    pipeline_ao: wgpu::RenderPipeline,
+    cutout_ao: wgpu::RenderPipeline,
     /// Fluid faces: blended over what is drawn, without writing depth.
     fluid_pipeline: wgpu::RenderPipeline,
     /// Marks the glowing fluids in the bloom's mask (alpha only).
@@ -950,7 +953,27 @@ impl Renderer {
         };
         let shadow_pipeline = shadow("sun shadow", None);
         let shadow_cutout_pipeline = shadow("sun shadow cutout", Some("fs_shadow"));
-        let terrain = |label, vs, fs, cull_mode, bias, blend: Option<wgpu::BlendState>, compare| {
+        // `mask`: also writes the occlusion's mask (`ssao::MASK_FORMAT`).
+        let make = |label,
+                    vs,
+                    fs,
+                    cull_mode,
+                    bias,
+                    blend: Option<wgpu::BlendState>,
+                    compare,
+                    mask: bool| {
+            let targets = [
+                Some(wgpu::ColorTargetState {
+                    format,
+                    blend,
+                    write_mask: wgpu::ColorWrites::ALL,
+                }),
+                Some(wgpu::ColorTargetState {
+                    format: crate::ssao::MASK_FORMAT,
+                    blend: None,
+                    write_mask: wgpu::ColorWrites::ALL,
+                }),
+            ];
             device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
                 label: Some(label),
                 layout: Some(&pl_terrain),
@@ -980,16 +1003,36 @@ impl Renderer {
                     module: &module,
                     entry_point: Some(fs),
                     compilation_options: Default::default(),
-                    targets: &[Some(wgpu::ColorTargetState {
-                        format,
-                        blend,
-                        write_mask: wgpu::ColorWrites::ALL,
-                    })],
+                    targets: &targets[..if mask { 2 } else { 1 }],
                 }),
                 multiview_mask: None,
                 cache: None,
             })
         };
+        let terrain = |label, vs, fs, cull_mode, bias, blend, compare| {
+            make(label, vs, fs, cull_mode, bias, blend, compare, false)
+        };
+        // The solid world when the occlusion follows it.
+        let pipeline_ao = make(
+            "terrain (occlusion mask)",
+            "vs_terrain",
+            "fs_opaque_ao",
+            Some(wgpu::Face::Back),
+            wgpu::DepthBiasState::default(),
+            None,
+            wgpu::CompareFunction::Less,
+            true,
+        );
+        let cutout_ao = make(
+            "terrain cutout (occlusion mask)",
+            "vs_terrain",
+            "fs_cutout_ao",
+            None,
+            wgpu::DepthBiasState::default(),
+            None,
+            wgpu::CompareFunction::Less,
+            true,
+        );
         let pipeline = terrain(
             "terrain",
             "vs_terrain",
@@ -1217,6 +1260,8 @@ impl Renderer {
         Self {
             pipeline,
             cutout_pipeline,
+            pipeline_ao,
+            cutout_ao,
             fluid_pipeline,
             fluid_glow_pipeline,
             decal_pipeline,
@@ -2005,10 +2050,23 @@ impl Renderer {
         });
         self.drawn = seen.len();
         let depth = &self.depth.as_ref().unwrap().0;
+        // The occlusion's mask, written with the solid world when split.
+        let mask_view = if split { self.ssao.mask_view() } else { None };
         let world_pass = |enc: &mut wgpu::CommandEncoder, label, first: bool, timed: bool| {
-            enc.begin_render_pass(&wgpu::RenderPassDescriptor {
-                label: Some(label),
-                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+            let mask = mask_view
+                .filter(|_| first)
+                .map(|view| wgpu::RenderPassColorAttachment {
+                    view,
+                    depth_slice: None,
+                    resolve_target: None,
+                    ops: wgpu::Operations {
+                        load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT),
+                        store: wgpu::StoreOp::Store,
+                    },
+                });
+            let n = 1 + mask.is_some() as usize;
+            let colors = [
+                Some(wgpu::RenderPassColorAttachment {
                     view: world_target,
                     depth_slice: None,
                     resolve_target: None,
@@ -2026,7 +2084,12 @@ impl Renderer {
                         },
                         store: wgpu::StoreOp::Store,
                     },
-                })],
+                }),
+                mask,
+            ];
+            enc.begin_render_pass(&wgpu::RenderPassDescriptor {
+                label: Some(label),
+                color_attachments: &colors[..n],
                 depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
                     view: depth,
                     depth_ops: Some(wgpu::Operations {
@@ -2055,15 +2118,20 @@ impl Renderer {
             .forget_lifetime()
         };
         // The solid world.
+        let (opaque_pl, cutout_pl) = if mask_view.is_some() {
+            (&self.pipeline_ao, &self.cutout_ao)
+        } else {
+            (&self.pipeline, &self.cutout_pipeline)
+        };
         let solid = |pass: &mut wgpu::RenderPass<'_>| {
             // Opaque faces first, so the cutouts behind them are not shaded.
-            pass.set_pipeline(&self.pipeline);
+            pass.set_pipeline(opaque_pl);
             for m in seen.iter().filter(|m| m.opaque > 0) {
                 pass.set_vertex_buffer(0, m.vb.slice(..));
                 pass.set_index_buffer(m.ib.slice(..), wgpu::IndexFormat::Uint32);
                 pass.draw_indexed(0..m.opaque, 0, 0..1);
             }
-            pass.set_pipeline(&self.cutout_pipeline);
+            pass.set_pipeline(cutout_pl);
             for m in seen.iter() {
                 // The details only near the camera.
                 let near = m.center.distance(eye) < DETAIL_DISTANCE;
@@ -2075,7 +2143,7 @@ impl Renderer {
                 pass.set_index_buffer(m.ib.slice(..), wgpu::IndexFormat::Uint32);
                 pass.draw_indexed(m.opaque..end, 0, 0..1);
             }
-            self.entities.draw(pass, &self.cutout_pipeline);
+            self.entities.draw(pass, cutout_pl);
         };
         let bind_scene = |pass: &mut wgpu::RenderPass<'_>, water: bool| {
             if let Some(bind) = &self.bind {

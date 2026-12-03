@@ -9,6 +9,10 @@
 /// The occlusion targets: occlusion and packed distance, 8 bits each.
 const AO_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba8Unorm;
 
+/// The solid world's second target: whether a pixel receives the
+/// occlusion and its exponent (`ao_info` in the shader).
+pub const MASK_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rg8Unorm;
+
 pub fn on() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     crate::gfx::full_effects() && *ON.get_or_init(|| std::env::var_os("AERIE_NO_SSAO").is_none())
@@ -27,6 +31,8 @@ struct Targets {
     size: (u32, u32),
     raw: wgpu::TextureView,
     smooth: wgpu::TextureView,
+    /// Full resolution, written by the solid world (`MASK_FORMAT`).
+    mask: wgpu::TextureView,
     /// Depth and the smoothed occlusion: for the occlusion pass (which
     /// reads only the depth) and the apply pass.
     read_smooth: wgpu::BindGroup,
@@ -57,6 +63,16 @@ impl Ssao {
                 },
                 wgpu::BindGroupLayoutEntry {
                     binding: 9,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Texture {
+                        sample_type: wgpu::TextureSampleType::Float { filterable: false },
+                        view_dimension: wgpu::TextureViewDimension::D2,
+                        multisampled: false,
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 10,
                     visibility: wgpu::ShaderStages::FRAGMENT,
                     ty: wgpu::BindingType::Texture {
                         sample_type: wgpu::TextureSampleType::Float { filterable: false },
@@ -125,6 +141,23 @@ impl Ssao {
     /// (made with `TEXTURE_BINDING`); call when either changes.
     pub fn prepare(&mut self, device: &wgpu::Device, size: (u32, u32), depth: &wgpu::TextureView) {
         let half = ((size.0 / 2).max(1), (size.1 / 2).max(1));
+        let mask = device
+            .create_texture(&wgpu::TextureDescriptor {
+                label: Some("ssao mask"),
+                size: wgpu::Extent3d {
+                    width: size.0.max(1),
+                    height: size.1.max(1),
+                    depth_or_array_layers: 1,
+                },
+                mip_level_count: 1,
+                sample_count: 1,
+                dimension: wgpu::TextureDimension::D2,
+                format: MASK_FORMAT,
+                usage: wgpu::TextureUsages::RENDER_ATTACHMENT
+                    | wgpu::TextureUsages::TEXTURE_BINDING,
+                view_formats: &[],
+            })
+            .create_view(&Default::default());
         let target = |label| {
             device
                 .create_texture(&wgpu::TextureDescriptor {
@@ -159,6 +192,10 @@ impl Ssao {
                         binding: 9,
                         resource: wgpu::BindingResource::TextureView(ao),
                     },
+                    wgpu::BindGroupEntry {
+                        binding: 10,
+                        resource: wgpu::BindingResource::TextureView(&mask),
+                    },
                 ],
             })
         };
@@ -168,6 +205,7 @@ impl Ssao {
             read_raw: bind("ssao read raw", &raw),
             raw,
             smooth,
+            mask,
         });
     }
 
@@ -175,6 +213,11 @@ impl Ssao {
     /// the distance).
     pub fn dist_view(&self) -> Option<&wgpu::TextureView> {
         self.targets.as_ref().map(|t| &t.smooth)
+    }
+
+    /// The solid world's second target.
+    pub fn mask_view(&self) -> Option<&wgpu::TextureView> {
+        self.targets.as_ref().map(|t| &t.mask)
     }
 
     /// The size the targets were made for.

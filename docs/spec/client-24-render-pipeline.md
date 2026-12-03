@@ -498,6 +498,13 @@ no cloud shadows, plain water.
 - Step 5: water (`water.rs`): the solid scene copied at half resolution
   before the fluids, refraction, depth tint from the occlusion's packed
   distance, Fresnel sky, glint, shoreline. No SSR yet.
+- Step 2, second part: the solid world writes a second target (RG8,
+  `ssao::MASK_FORMAT`) when the occlusion follows: whether the pixel
+  receives occlusion (not swaying plants, not full-bright) and the
+  official exponent (2.5 − sky light) × (1 − min(0.5, luma(albedo)))
+  over 2.5, which the apply pass uses in place of the fixed 1.5.
+- Inside a fluid: its FluidFX fog, saturation, filter and wobble, and
+  caustics on lit surfaces in place of the cloud shadows.
 
 ### 8.2 Build order for wgpu on phones
 

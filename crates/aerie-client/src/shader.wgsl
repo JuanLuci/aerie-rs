@@ -284,7 +284,8 @@ fn vs_terrain(
     @location(3) light: vec4<f32>,
 ) -> VOut {
     var o = terrain_vertex(sway(pos, color.a), uv, color, light);
-    o.alpha = 1.0;
+    // 0 for what sways (grass, foliage): no ambient occlusion on it.
+    o.alpha = select(1.0, 0.0, color.a < 0.999);
     return o;
 }
 
@@ -486,6 +487,38 @@ fn fs_preview(i: VOut) -> @location(0) vec4<f32> {
 @fragment
 fn fs_opaque(i: VOut) -> @location(0) vec4<f32> {
     return shade(i, textureSample(atlas_tex, atlas_samp, i.uv));
+}
+
+// The solid world before the occlusion also writes what the occlusion
+// needs (spec client-24 2 and 3.1 step 4): whether the pixel receives it
+// (not swaying plants, not full-bright) and its exponent, (2.5 − sky
+// light) × (1 − min(0.5, luma of the albedo)), over 2.5.
+struct WorldOut {
+    @location(0) color: vec4<f32>,
+    @location(1) ao: vec4<f32>,
+};
+
+fn ao_info(i: VOut, t: vec4<f32>) -> vec4<f32> {
+    let bright = abs(i.light.a * 255.0 - 254.0) < 0.5;
+    let receives = i.alpha > 0.5 && !bright;
+    let b = min(0.5, dot(to_gamma(t.rgb) * i.color, vec3<f32>(0.299, 0.587, 0.114)));
+    let e = (2.5 - clamp(i.light.a, 0.0, 1.0)) * (1.0 - b);
+    return vec4<f32>(select(0.0, 1.0, receives), e / 2.5, 0.0, 1.0);
+}
+
+@fragment
+fn fs_opaque_ao(i: VOut) -> WorldOut {
+    let t = textureSample(atlas_tex, atlas_samp, i.uv);
+    return WorldOut(shade(i, t), ao_info(i, t));
+}
+
+@fragment
+fn fs_cutout_ao(i: VOut) -> WorldOut {
+    let t = textureSample(atlas_tex, atlas_samp, i.uv);
+    if (t.a < 0.5) {
+        discard;
+    }
+    return WorldOut(shade(i, t), ao_info(i, t));
 }
 
 // Leaves, plants, glass: transparent texels are not drawn.
@@ -756,6 +789,8 @@ fn ui_fs(i: UOut) -> @location(0) vec4<f32> {
 
 @group(1) @binding(8) var ao_depth: texture_depth_2d;
 @group(1) @binding(9) var ao_tex: texture_2d<f32>;
+// Full resolution: receives occlusion (r), its exponent over 2.5 (g).
+@group(1) @binding(10) var ao_mask: texture_2d<f32>;
 
 // The world position of the depth texel `px`, and its depth (1: sky).
 fn ao_world(px: vec2<i32>) -> vec4<f32> {
@@ -867,7 +902,8 @@ fn fs_ssao_blur(@builtin(position) pos: vec4<f32>) -> @location(0) vec4<f32> {
 fn fs_ssao_apply(@builtin(position) pos: vec4<f32>) -> @location(0) vec4<f32> {
     let full = vec2<i32>(pos.xy);
     let c = ao_world(full);
-    if (c.w >= 1.0) {
+    let m = textureLoad(ao_mask, full, 0);
+    if (c.w >= 1.0 || m.r < 0.5) {
         return vec4<f32>(1.0);
     }
     let rel = c.xyz - g.cam.xyz;
@@ -889,7 +925,7 @@ fn fs_ssao_apply(@builtin(position) pos: vec4<f32>) -> @location(0) vec4<f32> {
             wsum += w;
         }
     }
-    let a = pow(sum / wsum, 1.5);
+    let a = pow(sum / wsum, m.g * 2.5);
     let k = mix(pow(a, 2.2), 1.0, fog_cover(rel));
     return vec4<f32>(k, k, k, 1.0);
 }
