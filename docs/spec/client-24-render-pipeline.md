@@ -237,7 +237,10 @@ Per pixel with depth < 1 (sky pixels are left for the weather pass):
   channel reaches 10 × c blocks); lights combine with **max** per channel,
   stopping early when every channel passes 1/3; the result is × 3.
 - Blended into the light buffer with source-alpha/one, **additive** by
-  default (a **max** blend mode exists).
+  default (a **max** blend mode exists). The light buffer is a normalised
+  RGB10 target, so the sum of the baked light and the point lights holds
+  at 1 per channel (a torch adds nothing to a surface already in full
+  sunlight); the sky ambient is added after, in 3.1.
 - **Resolution modes:** full resolution; low resolution then mixed in, with
   depth-edge pixels (stencil bit from pass 11) redone at full resolution;
   or low resolution everywhere. The mix pass copies low-res texels with

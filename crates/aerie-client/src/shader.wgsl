@@ -428,7 +428,10 @@ fn lit(i: VOut, t: vec4<f32>, shadow: f32, n: vec3<f32>) -> vec3<f32> {
     let sky = i.light.a;
     let sun = g.sunlight.rgb * g.sunlight.a * sky;
     let baked = clamp(max(sun, block_light(i.light) * 2.0), vec3<f32>(0.0), vec3<f32>(1.0));
-    let light = baked + moving_light(i.rel + g.cam.xyz);
+    // The official full light is a normalised RGB10 target the moving lights
+    // are blended into: the sum holds at 1 a channel (a torch at noon does
+    // not burn the grass).
+    let light = min(baked + moving_light(i.rel + g.cam.xyz), vec3<f32>(1.0));
     let k = dot(n, g.sun_dir.xyz) * 0.5 + 0.5;
     let amb = mix(g.amb_back.rgb, g.amb_front.rgb, k) * g.amb_front.w * sky;
     // Under water (client-24 5.3): caustics on what the sky reaches,
