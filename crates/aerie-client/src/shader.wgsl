@@ -117,6 +117,25 @@ fn fog_amount(rel: vec3<f32>) -> f32 {
     return f;
 }
 
+// How thick the mood fog is at `rel` (only when the weather has some).
+fn mood_thickness(rel: vec3<f32>) -> f32 {
+    var amount = length(rel) * g.mood_fog.z;
+    if (abs(rel.y) > 0.01) {
+        let t = g.mood_fog.x * rel.y;
+        amount = amount * (1.0 - exp(-t)) / t;
+    }
+    return clamp(1.0 - exp(-g.mood_fog.y * amount), 0.01, 1.0);
+}
+
+// How much of a surface at `rel` the fogs hide, 0..1.
+fn fog_cover(rel: vec3<f32>) -> f32 {
+    var f = fog_amount(rel);
+    if (g.mood_fog.y > 0.0) {
+        f = max(f, mood_thickness(rel));
+    }
+    return f;
+}
+
 fn apply_fog(c: vec3<f32>, rel: vec3<f32>) -> vec3<f32> {
     let dir = normalize(rel);
     var col = fog_color(g.fog_top.rgb, g.fog_front.rgb, g.fog_back.rgb, dir);
@@ -126,12 +145,7 @@ fn apply_fog(c: vec3<f32>, rel: vec3<f32>) -> vec3<f32> {
     // back colour from below to the front's towards the sun, at least
     // 1 % thick where the weather has some.
     if (g.mood_fog.y > 0.0) {
-        var amount = length(rel) * g.mood_fog.z;
-        if (abs(rel.y) > 0.01) {
-            let t = g.mood_fog.x * rel.y;
-            amount = amount * (1.0 - exp(-t)) / t;
-        }
-        let thick = clamp(1.0 - exp(-g.mood_fog.y * amount), 0.01, 1.0);
+        let thick = mood_thickness(rel);
         let mood = fog_color(g.fog_back.rgb, g.fog_front.rgb, g.fog_back.rgb, dir);
         col = mix(col, mood, thick);
         f = max(f, thick);
@@ -659,3 +673,154 @@ fn ui_fs(i: UOut) -> @location(0) vec4<f32> {
     }
     return vec4<f32>(i.color.rgb, i.color.a * cov);
 }
+
+// ---- Ambient occlusion (spec client-24 3.3, without a G-buffer yet) ----
+//
+// After the solid world (terrain, cutouts, entities) is drawn: at half
+// resolution, `fs_ssao` works out the occlusion from the depth alone (the
+// normal from the depth's neighbours), `fs_ssao_blur` smooths it keeping
+// edges, and `fs_ssao_apply` multiplies the frame by it, fading under fog.
+// The AO targets are RGBA8: occlusion in red, the distance from the eye
+// packed in green and blue (as the official client does, no float target
+// needed).
+
+@group(1) @binding(8) var ao_depth: texture_depth_2d;
+@group(1) @binding(9) var ao_tex: texture_2d<f32>;
+
+// The world position of the depth texel `px`, and its depth (1: sky).
+fn ao_world(px: vec2<i32>) -> vec4<f32> {
+    let size = vec2<i32>(textureDimensions(ao_depth));
+    let q = clamp(px, vec2<i32>(0), size - vec2<i32>(1));
+    let d = textureLoad(ao_depth, q, 0);
+    let uv = (vec2<f32>(q) + 0.5) / vec2<f32>(size);
+    let w = g.inv_view_proj * vec4<f32>(uv.x * 2.0 - 1.0, 1.0 - uv.y * 2.0, d, 1.0);
+    return vec4<f32>(w.xyz / w.w, d);
+}
+
+// The occlusion reaches this far from the eye, in blocks.
+const AO_FAR: f32 = 90.0;
+// Its radius, in blocks.
+const AO_RADIUS: f32 = 0.95;
+const AO_TAPS: i32 = 10;
+
+fn ao_pack(ao: f32, dist: f32) -> vec4<f32> {
+    let d = clamp(dist / 256.0, 0.0, 1.0) * 255.0;
+    return vec4<f32>(ao, floor(d) / 255.0, fract(d), 1.0);
+}
+
+fn ao_dist(t: vec4<f32>) -> f32 {
+    return (t.g * 255.0 + t.b) / 255.0 * 256.0;
+}
+
+// A 4x4 ordered pattern (0..1): the blur's 4x4 box takes it out exactly.
+fn bayer4(p: vec2<i32>) -> f32 {
+    let x = u32(p.x) & 3u;
+    let y = u32(p.y) & 3u;
+    var m = array<f32, 16>(0.0, 8.0, 2.0, 10.0, 12.0, 4.0, 14.0, 6.0, 3.0, 11.0, 1.0, 9.0, 15.0, 7.0, 13.0, 5.0);
+    return (m[y * 4u + x] + 0.5) / 16.0;
+}
+
+@fragment
+fn fs_ssao(@builtin(position) pos: vec4<f32>) -> @location(0) vec4<f32> {
+    let half = vec2<i32>(pos.xy);
+    let full = half * 2;
+    let c = ao_world(full);
+    if (c.w >= 1.0) {
+        return ao_pack(1.0, 255.0);
+    }
+    let rel = c.xyz - g.cam.xyz;
+    let dist = length(rel);
+    if (dist > AO_FAR) {
+        return ao_pack(1.0, dist);
+    }
+    // The normal: of the two neighbours each way, the one on the same
+    // surface (the smaller step).
+    let r = ao_world(full + vec2<i32>(2, 0)).xyz - c.xyz;
+    let l = c.xyz - ao_world(full - vec2<i32>(2, 0)).xyz;
+    let u = ao_world(full + vec2<i32>(0, 2)).xyz - c.xyz;
+    let dn = c.xyz - ao_world(full - vec2<i32>(0, 2)).xyz;
+    let dx = select(l, r, dot(r, r) < dot(l, l));
+    let dy = select(dn, u, dot(u, u) < dot(dn, dn));
+    var n = normalize(cross(dx, dy));
+    if (dot(n, rel) > 0.0) {
+        n = -n;
+    }
+    let size = vec2<f32>(textureDimensions(ao_depth));
+    // The radius on screen (full resolution pixels): 500 x the radius at
+    // one block away on a 1920 wide picture.
+    let screen_r = clamp(500.0 * AO_RADIUS * (size.x / 1920.0) / max(dist, 0.1), 2.0, size.x * 0.2);
+    let bias = mix(0.075, 0.25, dist / AO_FAR);
+    let spin = bayer4(half) * 6.2831853;
+    var sum = 0.0;
+    for (var k = 0; k < AO_TAPS; k = k + 1) {
+        let a = f32(k) * 2.3999632 + spin;
+        let rr = sqrt((f32(k) + 0.5) / f32(AO_TAPS)) * screen_r;
+        let off = vec2<f32>(cos(a) * 0.75, sin(a)) * rr;
+        let t = ao_world(full + vec2<i32>(round(off)));
+        if (t.w >= 1.0) {
+            continue;
+        }
+        let v = t.xyz - c.xyz;
+        sum += 4.0 * max(1.0 - dot(v, v) / (AO_RADIUS * AO_RADIUS), 0.0) * max(dot(v, n) - bias, 0.0);
+    }
+    let occl = clamp(2.0 * sum / f32(AO_TAPS), 0.0, 0.2);
+    // Faded in over the first blocks and out towards the far end.
+    let w = clamp(0.3 * dist, 0.0, 1.0) * clamp(1.0 - dist / AO_FAR, 0.0, 1.0);
+    return ao_pack(1.0 - occl * w, dist);
+}
+
+@fragment
+fn fs_ssao_blur(@builtin(position) pos: vec4<f32>) -> @location(0) vec4<f32> {
+    let p = vec2<i32>(pos.xy);
+    let size = vec2<i32>(textureDimensions(ao_tex));
+    let c = textureLoad(ao_tex, p, 0);
+    let d0 = ao_dist(c);
+    var sum = 0.0;
+    var wsum = 0.0;
+    for (var y = -2; y <= 1; y = y + 1) {
+        for (var x = -2; x <= 1; x = x + 1) {
+            let q = clamp(p + vec2<i32>(x, y), vec2<i32>(0), size - vec2<i32>(1));
+            let t = textureLoad(ao_tex, q, 0);
+            let w = max(1.0 - abs(ao_dist(t) - d0) / (0.05 * d0 + 0.3), 0.0);
+            sum += t.r * w;
+            wsum += w;
+        }
+    }
+    return vec4<f32>(select(c.r, sum / wsum, wsum > 0.0), c.g, c.b, 1.0);
+}
+
+// Multiplies the frame (blend: destination x source): the occlusion,
+// stronger than it is (the official raises it to a power by the light and
+// the surface's brightness; without those, a fixed one), back to linear
+// for the target, and less where the fog covers the surface.
+@fragment
+fn fs_ssao_apply(@builtin(position) pos: vec4<f32>) -> @location(0) vec4<f32> {
+    let full = vec2<i32>(pos.xy);
+    let c = ao_world(full);
+    if (c.w >= 1.0) {
+        return vec4<f32>(1.0);
+    }
+    let rel = c.xyz - g.cam.xyz;
+    let dist = length(rel);
+    if (dist > AO_FAR) {
+        return vec4<f32>(1.0);
+    }
+    // The four nearest half resolution texels, by how close their distance is.
+    let size = vec2<i32>(textureDimensions(ao_tex));
+    let base = (full - vec2<i32>(1)) / 2;
+    var sum = 0.0;
+    var wsum = 0.0;
+    for (var y = 0; y <= 1; y = y + 1) {
+        for (var x = 0; x <= 1; x = x + 1) {
+            let q = clamp(base + vec2<i32>(x, y), vec2<i32>(0), size - vec2<i32>(1));
+            let t = textureLoad(ao_tex, q, 0);
+            let w = 1.0 / (0.0001 + abs(ao_dist(t) - dist));
+            sum += t.r * w;
+            wsum += w;
+        }
+    }
+    let a = pow(sum / wsum, 1.5);
+    let k = mix(pow(a, 2.2), 1.0, fog_cover(rel));
+    return vec4<f32>(k, k, k, 1.0);
+}
+

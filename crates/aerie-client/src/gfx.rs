@@ -557,6 +557,7 @@ pub struct Renderer {
     blit: Blit,
     /// The glow around bright things (when on, the world is drawn into it).
     bloom: crate::bloom::Bloom,
+    ssao: crate::ssao::Ssao,
     /// This frame's point lights (set by the game).
     pub lights: Vec<PointLight>,
     ui_flat: wgpu::RenderPipeline,
@@ -999,6 +1000,7 @@ impl Renderer {
             bind_group_layouts: &[Some(&layout), None, Some(&sky_tex.layout)],
             immediate_size: 0,
         });
+        let ssao = crate::ssao::Ssao::new(device, &module, &layout, format);
         let sky_pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
             label: Some("sky"),
             layout: Some(&sky_pl),
@@ -1204,6 +1206,7 @@ impl Renderer {
             scaled: None,
             blit,
             bloom,
+            ssao,
             lights: Vec::new(),
             ui_flat,
             last_frame: None,
@@ -1536,10 +1539,16 @@ impl Renderer {
                 sample_count: 1,
                 dimension: wgpu::TextureDimension::D2,
                 format: DEPTH_FORMAT,
-                usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
+                // The occlusion reads it.
+                usage: wgpu::TextureUsages::RENDER_ATTACHMENT
+                    | wgpu::TextureUsages::TEXTURE_BINDING,
                 view_formats: &[],
             });
             self.depth = Some((t.create_view(&Default::default()), wsize));
+        }
+        if crate::ssao::on() && self.ssao.size() != Some(wsize) {
+            self.ssao
+                .prepare(device, wsize, &self.depth.as_ref().unwrap().0);
         }
         let dir = look_dir(yaw, pitch);
         let view = Mat4::look_to_rh(eye, dir, Vec3::Y);
@@ -1854,93 +1863,126 @@ impl Renderer {
         // The UI goes over the finished frame where the world is drawn
         // elsewhere.
         let ui_later = bloom || scaled.is_some();
-        {
-            let depth = &self.depth.as_ref().unwrap().0;
-            let mut pass = enc.begin_render_pass(&wgpu::RenderPassDescriptor {
-                label: Some("world"),
+        // With ambient occlusion the world is drawn in two passes: the solid
+        // world (terrain, cutouts, creatures), whose depth the occlusion
+        // reads and whose colour it darkens, then the rest over it.
+        let split =
+            crate::ssao::on() && atlas_ready && self.bind.is_some() && self.ssao.size().is_some();
+        // A section's bounding sphere: 16 * sqrt(3), and a little for
+        // models that reach past its edge.
+        let mut seen: Vec<&GpuMesh> = if atlas_ready {
+            self.meshes
+                .values()
+                .filter(|m| !planes.iter().any(|p| p.dot(m.center.extend(1.0)) < -30.0))
+                .collect()
+        } else {
+            Vec::new()
+        };
+        // Nearest first: what is in front hides more of what follows.
+        seen.sort_by(|a, b| {
+            a.center
+                .distance_squared(eye)
+                .total_cmp(&b.center.distance_squared(eye))
+        });
+        self.drawn = seen.len();
+        let depth = &self.depth.as_ref().unwrap().0;
+        let world_pass = |enc: &mut wgpu::CommandEncoder, label, first: bool, timed: bool| {
+            enc.begin_render_pass(&wgpu::RenderPassDescriptor {
+                label: Some(label),
                 color_attachments: &[Some(wgpu::RenderPassColorAttachment {
                     view: world_target,
                     depth_slice: None,
                     resolve_target: None,
                     ops: wgpu::Operations {
-                        load: wgpu::LoadOp::Clear(wgpu::Color {
-                            r: sky[0],
-                            g: sky[1],
-                            b: sky[2],
-                            // Nothing glows (the bloom's mask); else opaque.
-                            a: if bloom { 0.0 } else { 1.0 },
-                        }),
+                        load: if first {
+                            wgpu::LoadOp::Clear(wgpu::Color {
+                                r: sky[0],
+                                g: sky[1],
+                                b: sky[2],
+                                // Nothing glows (the bloom's mask); else opaque.
+                                a: if bloom { 0.0 } else { 1.0 },
+                            })
+                        } else {
+                            wgpu::LoadOp::Load
+                        },
                         store: wgpu::StoreOp::Store,
                     },
                 })],
                 depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
                     view: depth,
                     depth_ops: Some(wgpu::Operations {
-                        load: wgpu::LoadOp::Clear(1.0),
-                        store: wgpu::StoreOp::Discard,
+                        load: if first {
+                            wgpu::LoadOp::Clear(1.0)
+                        } else {
+                            wgpu::LoadOp::Load
+                        },
+                        store: if first && split {
+                            wgpu::StoreOp::Store
+                        } else {
+                            wgpu::StoreOp::Discard
+                        },
                     }),
                     stencil_ops: None,
                 }),
-                timestamp_writes: self.timer.as_ref().and_then(|t| t.pass_writes()),
+                timestamp_writes: if timed {
+                    self.timer.as_ref().and_then(|t| t.pass_writes())
+                } else {
+                    None
+                },
                 occlusion_query_set: None,
                 multiview_mask: None,
-            });
-            self.drawn = 0;
+            })
+            // Ends before the encoder is used again (checked by wgpu).
+            .forget_lifetime()
+        };
+        // The solid world.
+        let solid = |pass: &mut wgpu::RenderPass<'_>| {
+            // Opaque faces first, so the cutouts behind them are not shaded.
+            pass.set_pipeline(&self.pipeline);
+            for m in seen.iter().filter(|m| m.opaque > 0) {
+                pass.set_vertex_buffer(0, m.vb.slice(..));
+                pass.set_index_buffer(m.ib.slice(..), wgpu::IndexFormat::Uint32);
+                pass.draw_indexed(0..m.opaque, 0, 0..1);
+            }
+            pass.set_pipeline(&self.cutout_pipeline);
+            for m in seen.iter() {
+                // The details only near the camera.
+                let near = m.center.distance(eye) < DETAIL_DISTANCE;
+                let end = if near { m.fluid } else { m.cutout };
+                if end <= m.opaque {
+                    continue;
+                }
+                pass.set_vertex_buffer(0, m.vb.slice(..));
+                pass.set_index_buffer(m.ib.slice(..), wgpu::IndexFormat::Uint32);
+                pass.draw_indexed(m.opaque..end, 0, 0..1);
+            }
+            self.entities.draw(pass, &self.cutout_pipeline);
+        };
+        let bind_scene = |pass: &mut wgpu::RenderPass<'_>| {
             if let Some(bind) = &self.bind {
                 pass.set_bind_group(0, bind, &[]);
                 pass.set_bind_group(3, &self.shadow_bind, &[]);
             }
-            // The sky, after the solid world (see below), only where it shows.
-            let sky = |pass: &mut wgpu::RenderPass<'_>| {
-                if self.bind.is_some() {
-                    pass.set_pipeline(&self.sky_pipeline);
-                    pass.set_bind_group(2, &self.sky_tex.bind, &[]);
-                    pass.draw(0..3, 0..1);
-                }
-            };
+        };
+        // The sky, after the solid world (see below), only where it shows.
+        let draw_sky = |pass: &mut wgpu::RenderPass<'_>| {
+            if self.bind.is_some() {
+                pass.set_pipeline(&self.sky_pipeline);
+                pass.set_bind_group(2, &self.sky_tex.bind, &[]);
+                pass.draw(0..3, 0..1);
+            }
+        };
+        // Everything after the solid world.
+        let rest = |pass: &mut wgpu::RenderPass<'_>| {
             if !atlas_ready {
-                sky(&mut pass);
+                draw_sky(pass);
             }
             if atlas_ready {
-                // A section's bounding sphere: 16 * sqrt(3), and a little for
-                // models that reach past its edge.
-                let mut seen: Vec<&GpuMesh> = self
-                    .meshes
-                    .values()
-                    .filter(|m| !planes.iter().any(|p| p.dot(m.center.extend(1.0)) < -30.0))
-                    .collect();
-                // Nearest first: what is in front hides more of what follows.
-                seen.sort_by(|a, b| {
-                    a.center
-                        .distance_squared(eye)
-                        .total_cmp(&b.center.distance_squared(eye))
-                });
-                self.drawn = seen.len();
-                // Opaque faces first, so the cutouts behind them are not shaded.
-                pass.set_pipeline(&self.pipeline);
-                for m in seen.iter().filter(|m| m.opaque > 0) {
-                    pass.set_vertex_buffer(0, m.vb.slice(..));
-                    pass.set_index_buffer(m.ib.slice(..), wgpu::IndexFormat::Uint32);
-                    pass.draw_indexed(0..m.opaque, 0, 0..1);
-                }
-                pass.set_pipeline(&self.cutout_pipeline);
-                for m in seen.iter() {
-                    // The details only near the camera.
-                    let near = m.center.distance(eye) < DETAIL_DISTANCE;
-                    let end = if near { m.fluid } else { m.cutout };
-                    if end <= m.opaque {
-                        continue;
-                    }
-                    pass.set_vertex_buffer(0, m.vb.slice(..));
-                    pass.set_index_buffer(m.ib.slice(..), wgpu::IndexFormat::Uint32);
-                    pass.draw_indexed(m.opaque..end, 0, 0..1);
-                }
-                self.entities.draw(&mut pass, &self.cutout_pipeline);
                 // The sky now: the solid world has its depth, so the sky's
                 // costly pixels are only worked out where it shows; what
                 // blends (fluids, particles) comes after it.
-                sky(&mut pass);
-                self.decals.draw(&mut pass, &self.decal_pipeline);
+                draw_sky(pass);
+                self.decals.draw(pass, &self.decal_pipeline);
                 // Fluids last, the farthest sections first, so nearer water
                 // blends over farther water.
                 let mut fluid: Vec<&&GpuMesh> = seen.iter().filter(|m| m.count > m.fluid).collect();
@@ -1965,14 +2007,14 @@ impl Renderer {
                         }
                     }
                 }
-                self.outline.draw(&mut pass, &self.outline_pipeline);
+                self.outline.draw(pass, &self.outline_pipeline);
                 // Particles last: they test the terrain's depth and write none.
-                self.fx.draw(&mut pass);
+                self.fx.draw(pass);
                 // The particles bind their own group 0: the scene's again.
                 if let Some(bind) = &self.bind {
                     pass.set_bind_group(0, bind, &[]);
                 }
-                self.first_person.draw(&mut pass, &self.fp_pipeline);
+                self.first_person.draw(pass, &self.fp_pipeline);
             }
             // The controls and the menus, with or without terrain under them (at full
             // resolution: over the stretched world, below).
@@ -1982,6 +2024,24 @@ impl Renderer {
                 pass.set_vertex_buffer(0, self.ui_buf.slice(..));
                 pass.draw(0..ui.len() as u32, 0..1);
             }
+        };
+        {
+            let mut pass = world_pass(&mut enc, "world", true, true);
+            bind_scene(&mut pass);
+            if atlas_ready {
+                solid(&mut pass);
+            }
+            if !split {
+                rest(&mut pass);
+            }
+        }
+        if split {
+            if let Some(bind) = &self.bind {
+                self.ssao.run(&mut enc, bind, world_target);
+            }
+            let mut pass = world_pass(&mut enc, "world after occlusion", false, false);
+            bind_scene(&mut pass);
+            rest(&mut pass);
         }
         if let Some(t) = self.timer.as_mut() {
             t.resolve(&mut enc);

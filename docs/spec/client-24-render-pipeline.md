@@ -475,6 +475,20 @@ under entities look flat), the flat ambient (all faces in shade look the
 same), the weak shadow model (shadows only dim the sun, no indoor fade),
 no cloud shadows, plain water.
 
+### 8.1a Done so far
+
+- Step 1 (light combination: directional ambient, shadow over all the
+  light with floor, indoor and distance fade, point-light falloff,
+  dithering).
+- Step 2, first part: SSAO without a G-buffer (`ssao.rs`). The world pass
+  is split after the solid world; the occlusion is worked out at half
+  resolution from the depth alone (normals rebuilt from neighbouring
+  depths), 10 taps, a 4×4 edge-keeping blur that also removes the 4×4
+  ordered rotation pattern (no temporal filter), and multiplied into the
+  frame by blending, faded under fog. Without the G-buffer the official
+  exponent (by sky light and albedo) is a fixed 1.5, and foliage is not
+  skipped. Off with `AERIE_NO_SSAO` or the low-cost look.
+
 ### 8.2 Build order for wgpu on phones
 
 1. **Shader-only, no new passes** (biggest gain per cost):

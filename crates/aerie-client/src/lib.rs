@@ -32,6 +32,7 @@ mod rig;
 mod setup;
 mod skin;
 mod sky;
+mod ssao;
 mod touch;
 mod ui;
 mod uidoc;
