@@ -48,9 +48,10 @@ use anyhow::Result;
 pub fn run(cfg: Config) -> Result<()> {
     if cfg.shot.is_some() {
         // A screenshot is a tool, not a run to keep a log of; a scripted one
-        // says what it did on the console.
+        // says what it did on the console, and so does one whose RUST_LOG
+        // asks for it (why a document draws nothing, say).
         #[cfg(not(target_os = "android"))]
-        if !cfg.steps.is_empty() {
+        if !cfg.steps.is_empty() || std::env::var_os("RUST_LOG").is_some() {
             let _ = env_logger::Builder::from_env(
                 env_logger::Env::default().default_filter_or("aerie_client=info"),
             )
