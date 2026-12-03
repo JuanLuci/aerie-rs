@@ -349,8 +349,10 @@ pub struct PointLight {
 }
 
 /// First person's vertical field of view, in degrees (its own projection,
-/// independent of the world's).
-const FP_FOV: f32 = 90.0;
+/// independent of the world's): the world's default, so the arms keep the
+/// proportions they have in the animations (a wider one stretches the
+/// forearm across the corner of the screen).
+const FP_FOV: f32 = 70.0;
 
 /// The sun's shadow map: one square covering this far around the eye
 /// (each way), in blocks, and its size in texels.

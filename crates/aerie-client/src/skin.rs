@@ -267,8 +267,14 @@ impl Cosmetics {
             let Some((part, gradient)) =
                 self.piece(blocks, list, spec.map(String::as_str), out.body.as_ref())
             else {
+                if std::env::var_os("AERIE_SKIN_DEBUG").is_some() {
+                    eprintln!("skin: {list} {spec:?} not dressed");
+                }
                 continue;
             };
+            if std::env::var_os("AERIE_SKIN_DEBUG").is_some() {
+                eprintln!("skin: {list} {spec:?} -> {:?}", part.model);
+            }
             if list == "BodyCharacteristics" {
                 // The body is the player's own model: only its colour.
                 out.body = gradient;
