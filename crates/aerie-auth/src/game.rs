@@ -144,6 +144,25 @@ pub async fn client_patch_on(
     Ok((build, url(build)))
 }
 
+/// The account service's raw answer about platform `os`/`arch`'s client
+/// patches (for finding a platform's name).
+pub async fn patches_answer(
+    http: &reqwest::Client,
+    oauth: &Tokens,
+    os: &str,
+    arch: &str,
+    channel: &str,
+) -> Result<(u16, String)> {
+    let r = http
+        .get(format!("{ACCOUNT_DATA}/patches/{os}/{arch}/{channel}/0"))
+        .bearer_auth(&oauth.access_token)
+        .header("Accept", "application/json")
+        .send()
+        .await?;
+    let status = r.status().as_u16();
+    Ok((status, r.text().await.unwrap_or_default()))
+}
+
 async fn listed_patches(
     http: &reqwest::Client,
     oauth: &Tokens,

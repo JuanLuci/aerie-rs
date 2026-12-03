@@ -14,11 +14,19 @@ use aerie_auth::game;
 use aerie_auth::oauth::OAuth;
 
 /// The names the patch host may use for the macOS arm64 build.
-const PLATFORMS: [(&str, &str); 4] = [
+const PLATFORMS: [(&str, &str); 12] = [
     ("darwin", "arm64"),
     ("macos", "arm64"),
-    ("darwin", "aarch64"),
+    ("osx", "arm64"),
     ("mac", "arm64"),
+    ("darwin", "aarch64"),
+    ("macos", "aarch64"),
+    ("osx", "aarch64"),
+    ("darwin", "universal"),
+    ("macos", "universal"),
+    ("darwin", "amd64"),
+    ("macos", "amd64"),
+    ("osx", "amd64"),
 ];
 
 #[tokio::main]
@@ -54,6 +62,19 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
     println!("Waiting for the login...");
     let tokens = oauth.wait(&code).await?;
     println!("Logged in.");
+    // What the service says, for Windows (known to work) and each guess.
+    let short = |s: &str| s.chars().take(300).collect::<String>();
+    match game::patches_answer(&http, &tokens, "windows", "amd64", game::DEFAULT_PATCHLINE).await {
+        Ok((st, body)) => println!("windows/amd64 -> {st}: {}", short(&body)),
+        Err(e) => println!("windows/amd64 -> {e}"),
+    }
+    for (os, arch) in PLATFORMS {
+        match game::patches_answer(&http, &tokens, os, arch, game::DEFAULT_PATCHLINE).await {
+            Ok((st, body)) => println!("{os}/{arch} -> {st}: {}", short(&body)),
+            Err(e) => println!("{os}/{arch} -> {e}"),
+        }
+    }
+    println!();
     let mut found = None;
     for (os, arch) in PLATFORMS {
         match game::client_patch_on(&http, &tokens, os, arch, game::DEFAULT_PATCHLINE).await {

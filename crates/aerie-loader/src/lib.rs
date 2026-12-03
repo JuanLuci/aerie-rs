@@ -5,3 +5,7 @@
 
 pub mod fixups;
 pub mod macho;
+#[cfg(unix)]
+pub mod map;
+#[cfg(unix)]
+pub mod stubs;

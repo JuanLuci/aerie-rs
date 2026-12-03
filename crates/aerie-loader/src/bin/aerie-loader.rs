@@ -1,5 +1,7 @@
 //! `aerie-loader inspect FILE`: what a Mach-O image is made of.
 //! `aerie-loader imports FILE`: its imports, one `dylib symbol` a line.
+//! `aerie-loader run FILE [ARGS]`: maps it and starts it (arm64 only);
+//! every import still stops it with its name.
 
 use std::collections::BTreeMap;
 
@@ -22,6 +24,7 @@ fn main() {
                 println!("{lib} {}{}", i.name, if i.weak { " (weak)" } else { "" });
             }
         }
+        "run" => run(&img, &fx, &args[2..]),
         _ => fail("unknown command"),
     }
 }
@@ -76,4 +79,63 @@ fn inspect(img: &Image, fx: &Fixups) {
     if img.dyld_info {
         println!("note: has old-style dyld info (not handled)");
     }
+}
+
+fn run(img: &Image, fx: &Fixups, args: &[String]) {
+    use aerie_loader::stubs::{self, Stubs};
+    let names: Vec<String> = fx.imports.iter().map(|i| i.name.clone()).collect();
+    let st = Stubs::new(names.clone()).unwrap_or_else(|e| fail(&format!("stubs: {e}")));
+    let m = aerie_loader::map::map(img, fx, |k| {
+        Ok(if stubs::is_data(&names[k]) {
+            stubs::data_block()
+        } else {
+            st.addr(k)
+        })
+    })
+    .unwrap_or_else(|e| fail(&e.0));
+    let text = img.segment("__TEXT").map_or(img.base(), |s| s.vmaddr);
+    let Some(entry) = img.entry else {
+        fail("no entry point")
+    };
+    let entry = m.addr(text) + entry;
+    eprintln!(
+        "mapped at {:#x} (linked at {:#x}); entry {entry:#x}",
+        m.base, m.linked_base
+    );
+    start(entry, args);
+}
+
+#[cfg(target_arch = "aarch64")]
+fn start(entry: u64, args: &[String]) {
+    use std::ffi::CString;
+    let owned: Vec<CString> = args
+        .iter()
+        .map(|a| CString::new(a.as_str()).unwrap())
+        .collect();
+    let mut argv: Vec<*const libc::c_char> = owned.iter().map(|c| c.as_ptr()).collect();
+    argv.push(std::ptr::null());
+    let envp: [*const libc::c_char; 1] = [std::ptr::null()];
+    let apple: [*const libc::c_char; 1] = [std::ptr::null()];
+    let argc = owned.len() as i32;
+    let (argv, envp, apple) = (
+        argv.as_ptr() as u64,
+        envp.as_ptr() as u64,
+        apple.as_ptr() as u64,
+    );
+    // A big stack, as the main thread has on macOS (8 MB).
+    let t = std::thread::Builder::new()
+        .stack_size(64 << 20)
+        .spawn(move || {
+            let main: extern "C" fn(i32, u64, u64, u64) -> i32 =
+                unsafe { std::mem::transmute(entry as usize) };
+            main(argc, argv, envp, apple)
+        })
+        .unwrap();
+    let code = t.join().unwrap_or(101);
+    std::process::exit(code);
+}
+
+#[cfg(not(target_arch = "aarch64"))]
+fn start(_entry: u64, _args: &[String]) {
+    eprintln!("mapped; running needs an arm64 machine (or qemu-aarch64)");
 }

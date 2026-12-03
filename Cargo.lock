@@ -109,6 +109,7 @@ name = "aerie-loader"
 version = "0.0.0"
 dependencies = [
  "aerie-auth",
+ "libc",
  "tokio",
 ]
 
