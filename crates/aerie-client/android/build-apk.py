@@ -45,6 +45,33 @@ def run(*args, **kwargs):
     subprocess.run([str(a) for a in args], check=True, **kwargs)
 
 
+def start_cache(out):
+    """The hosted server's start-up cache to ship in the APK (assets/cache/), so the first world
+    hosted on the phone does not build the registries from the game files (minutes on a phone).
+
+    AERIE_APK_CACHE: a folder that already holds one (`aerie-server check --assets ZIP
+    --cache-dir DIR` makes it). AERIE_APK_ASSETS: an Assets.zip to make it from here, with the
+    server built for this machine. The phone uses it only for the same game files (by content)
+    and the same registry code as this build; otherwise it builds them as before. Neither set:
+    no cache in the APK."""
+    folder = os.environ.get("AERIE_APK_CACHE")
+    assets = os.environ.get("AERIE_APK_ASSETS")
+    if not folder and not assets:
+        return []
+    if not folder:
+        folder = out / "start-cache"
+        # `check` builds the registries and the asset list into the cache and exits; it may
+        # still report registries the client would refuse, which does not matter here.
+        subprocess.run(["cargo", "run", "--release", "-p", "aerie-server", "--", "check",
+                        "--assets", assets, "--cache-dir", str(folder)], cwd=ROOT)
+    files = sorted(p for p in Path(folder).iterdir()
+                   if p.is_file() and p.name.startswith(("registries-", "assets-")))
+    if not any(p.name.startswith("registries-") for p in files):
+        sys.exit(f"build-apk: no start-up cache in {folder}")
+    print(f"start-up cache: {', '.join(p.name for p in files)}", flush=True)
+    return files
+
+
 def build_dex(build_tools, android_jar, out):
     """javac (Java 8 level, against the platform's android.jar) then d8: out/dex/classes.dex."""
     sources = sorted((HERE / "java").rglob("*.java"))
@@ -121,9 +148,12 @@ def main():
         "--debug-mode", *sorted(compiled.glob("*.flat")))
     unsigned = out / "unsigned.apk"
     shutil.copyfile(base, unsigned)
+    cache = start_cache(out)
     with zipfile.ZipFile(unsigned, "a") as apk:
         apk.write(dex, "classes.dex", compress_type=zipfile.ZIP_DEFLATED)
         apk.write(lib, f"lib/{ABI}/{LIBRARY}", compress_type=zipfile.ZIP_DEFLATED)
+        for f in cache:
+            apk.write(f, f"assets/cache/{f.name}", compress_type=zipfile.ZIP_DEFLATED)
     aligned = out / "aligned.apk"
     run(build_tools / "zipalign", "-f", "-P", "16", "4", unsigned, aligned)
     apk = out / "aerie-client.apk"
