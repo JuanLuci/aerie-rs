@@ -152,6 +152,14 @@ impl Session {
             .as_ref()
             .and_then(|_| open_assets(cfg, &data_dir(cfg)));
         let mut play = Play::new(out, icons, ui_pack, feet);
+        // The official client's interface, when the setup kept it (or
+        // AERIE_CLIENT_DATA names one): its documents under `@client/`.
+        let client = crate::setup::client_data(&data_dir(cfg));
+        if let Some(c) = &client {
+            log::info!("the official interface from {}", c.display());
+        }
+        play.ui =
+            std::mem::replace(&mut play.ui, crate::uidoc::Library::new(None)).with_client(client);
         play.name = profile_name.clone();
         // `--at`: the body starts there, before the server says anything.
         play.placed = cfg.at.is_some();
@@ -1840,7 +1848,9 @@ pub fn screenshot(cfg: &Config) -> Result<()> {
     // `--screen ui:Pages/X.ui`: one of the game's interface documents.
     if let Some(doc) = cfg.screen.as_ref().and_then(|n| n.strip_prefix("ui:")) {
         let size = (shot.size.0 as f32, shot.size.1 as f32);
-        let lib = crate::uidoc::Library::new(open_assets(cfg, &data));
+        // `ui:@client/InGame/Hud/Hotbar.ui`: one of the official client's own.
+        let lib = crate::uidoc::Library::new(open_assets(cfg, &data))
+            .with_client(crate::setup::client_data(&data));
         let mut page = crate::uidoc::page::Page::default();
         page.demo(&lib, doc);
         let mut ui: crate::ui::Ui<()> = crate::ui::Ui::new(size, false);

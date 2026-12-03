@@ -25,11 +25,29 @@ use eval::DocCtx;
 /// Where the interface documents are in the assets.
 pub const ROOT: &str = "Common/UI/Custom/";
 
-/// Documents, translations and pictures, read once from the assets.
+/// Documents and pictures of the official client's own interface (its
+/// `Data/Game/Interface/` folder, see `setup::client_data`) are named with
+/// this in front: `@client/InGame/Hud/Hotbar.ui`. What they import and the
+/// pictures they name stay in that folder.
+pub const CLIENT: &str = "@client/";
+
+/// Documents, translations and pictures, read once from the assets (and
+/// from the official client's interface folder, when there is one).
 pub struct Library {
     pack: Option<Pack>,
+    /// The official client's `Data` folder.
+    client: Option<std::path::PathBuf>,
     docs: RefCell<HashMap<String, Option<Rc<DocCtx>>>>,
     lang: HashMap<String, String>,
+}
+
+/// Reads a file the library names: `@client/…` from the client's
+/// interface folder, anything else from the assets.
+fn read_file(pack: Option<&Pack>, client: Option<&std::path::Path>, key: &str) -> Option<Vec<u8>> {
+    match key.strip_prefix(CLIENT) {
+        Some(rest) => std::fs::read(client?.join("Game/Interface").join(rest)).ok(),
+        None => pack?.read(key).ok(),
+    }
 }
 
 impl Library {
@@ -37,14 +55,29 @@ impl Library {
         let lang = pack.as_ref().map(read_lang).unwrap_or_default();
         Self {
             pack,
+            client: None,
             docs: RefCell::new(HashMap::new()),
             lang,
         }
     }
 
+    /// The official client's `Data` folder as a second source (its
+    /// documents and pictures under [`CLIENT`]).
+    pub fn with_client(mut self, data: Option<std::path::PathBuf>) -> Self {
+        self.client = data;
+        self
+    }
+
+    /// Whether the official client's interface is there to draw from.
+    pub fn has_client(&self) -> bool {
+        self.client
+            .as_ref()
+            .is_some_and(|c| c.join("Game/Interface").is_dir())
+    }
+
     /// The document at `path` (under [`ROOT`], `a/../b` resolved).
     pub fn doc(&self, path: &str) -> Option<Rc<DocCtx>> {
-        let path = normalize(path);
+        let path = norm(path);
         if let Some(d) = self.docs.borrow().get(&path) {
             return d.clone();
         }
@@ -56,7 +89,12 @@ impl Library {
     }
 
     fn load(&self, path: &str) -> Option<Rc<DocCtx>> {
-        let bytes = self.pack.as_ref()?.read(&format!("{ROOT}{path}")).ok()?;
+        let key = if path.starts_with(CLIENT) {
+            path.to_owned()
+        } else {
+            format!("{ROOT}{path}")
+        };
+        let bytes = read_file(self.pack.as_ref(), self.client.as_deref(), &key)?;
         let src = String::from_utf8_lossy(&bytes);
         self.compile(path, &src)
     }
@@ -99,7 +137,7 @@ impl Library {
 
     /// The picture at `path` in the sheet the UI pass samples.
     pub fn picture(&self, path: &str) -> Option<Pic> {
-        picture(self.pack.as_ref()?, path)
+        picture(self.pack.as_ref(), self.client.as_deref(), path)
     }
 }
 
@@ -176,6 +214,15 @@ pub fn fill(t: &str, params: &[(String, String)]) -> String {
         i = j + 1;
     }
     out
+}
+
+/// [`normalize`], keeping a [`CLIENT`] path in the client's folder (its
+/// `..` never climbs out of it).
+pub fn norm(path: &str) -> String {
+    match path.strip_prefix(CLIENT) {
+        Some(rest) => format!("{CLIENT}{}", normalize(rest)),
+        None => normalize(path),
+    }
 }
 
 /// `a/b/../c` as `a/c`.
@@ -288,10 +335,12 @@ pub fn with_sheet<R>(f: impl FnOnce(u64, &[u8]) -> R) -> R {
 
 /// Reads `path` (under [`ROOT`]; its `@2x` file when there is one) into the
 /// sheet once.
-fn picture(pack: &Pack, path: &str) -> Option<Pic> {
-    // A leading `/` names a file from the top of the assets.
+fn picture(pack: Option<&Pack>, client: Option<&std::path::Path>, path: &str) -> Option<Pic> {
+    // A leading `/` names a file from the top of the assets; `@client/`
+    // one of the client's own.
     let (root, path) = match path.strip_prefix('/') {
         Some(p) => ("", normalize(p)),
+        None if path.starts_with(CLIENT) => ("", norm(path)),
         None => (ROOT, normalize(path)),
     };
     let key = format!("{root}{path}");
@@ -304,7 +353,7 @@ fn picture(pack: &Pack, path: &str) -> Option<Pic> {
         (format!("{root}{path}"), 1.0),
     ]
     .into_iter()
-    .find_map(|(p, d)| pack.read(&p).ok().map(|b| (b, d)));
+    .find_map(|(p, d)| read_file(pack, client, &p).map(|b| (b, d)));
     let pic = found.and_then(|(bytes, density)| {
         let img = image::load_from_memory(&bytes).ok()?.to_rgba8();
         // A screen-sized picture (the damage flash, the low-health
@@ -407,5 +456,65 @@ mod tests {
         assert_eq!((a.w, a.h), (5.0, 2.0));
         assert!(b.a[0] > a.a[0] || b.a[1] > a.a[1]);
         assert!(a.a[0] >= SHEET_U && a.b[0] <= SHEET_U + 1.0);
+    }
+}
+
+#[cfg(test)]
+mod client_tests {
+    use super::*;
+
+    /// A client `Data` folder in a fresh temporary directory, holding a
+    /// common document and a HUD document that imports it.
+    fn client_folder() -> std::path::PathBuf {
+        let n = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!("aerie-client-data-{n}"));
+        let ui = dir.join("Game/Interface");
+        std::fs::create_dir_all(ui.join("InGame/Hud")).unwrap();
+        std::fs::write(
+            ui.join("Common.ui"),
+            "@Plate = Group { Anchor: (Width: 10); };",
+        )
+        .unwrap();
+        std::fs::write(
+            ui.join("InGame/Hud/Hotbar.ui"),
+            "$C = \"../../Common.ui\";\nGroup #Hotbar { $C.@Plate #Slot { } }",
+        )
+        .unwrap();
+        dir
+    }
+
+    #[test]
+    fn the_clients_documents_come_from_its_folder_with_their_imports() {
+        let dir = client_folder();
+        let lib = Library::new(None).with_client(Some(dir.clone()));
+        assert!(lib.has_client());
+        let d = lib
+            .doc("@client/InGame/Hud/Hotbar.ui")
+            .expect("the HUD document");
+        assert_eq!(d.path, "@client/InGame/Hud/Hotbar.ui");
+        assert!(
+            d.imports.contains_key("C"),
+            "Common.ui imported from the client's folder"
+        );
+        // Without the folder, nothing.
+        assert!(
+            Library::new(None)
+                .doc("@client/InGame/Hud/Hotbar.ui")
+                .is_none()
+        );
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn a_client_path_never_climbs_out_of_its_folder() {
+        assert_eq!(
+            norm("@client/InGame/Hud/../../Common.ui"),
+            "@client/Common.ui"
+        );
+        assert_eq!(norm("@client/../../x.ui"), "@client/x.ui");
+        assert_eq!(norm("Pages/../Common.ui"), "Common.ui");
     }
 }
