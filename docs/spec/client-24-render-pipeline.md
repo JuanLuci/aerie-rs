@@ -488,6 +488,16 @@ no cloud shadows, plain water.
   frame by blending, faded under fog. Without the G-buffer the official
   exponent (by sky light and albedo) is a fixed 1.5, and foliage is not
   skipped. Off with `AERIE_NO_SSAO` or the low-cost look.
+- Step 3: cloud shadows (the clouds' alpha projected top-down, scale
+  1/384, strength 0.25). Caustics on the refracted bottom in the water
+  shader: ours are drawn procedurally (edges between moving cells, two
+  layers, the smaller × 1.5 × 0.5, fading over 64 blocks, × the water's
+  sun light) since the official texture is not in the assets.
+- Step 4: two cascades (24 and 80 blocks), drawn in turn one a frame,
+  each read with the place it was last drawn from.
+- Step 5: water (`water.rs`): the solid scene copied at half resolution
+  before the fluids, refraction, depth tint from the occlusion's packed
+  distance, Fresnel sky, glint, shoreline. No SSR yet.
 
 ### 8.2 Build order for wgpu on phones
 

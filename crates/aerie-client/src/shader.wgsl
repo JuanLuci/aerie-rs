@@ -894,6 +894,46 @@ fn behind_dist(px: vec2<f32>) -> f32 {
     return ao_dist(textureLoad(water_dist, q, 0));
 }
 
+/// One layer of the caustics pattern: bright along the edges between
+/// moving cells (ours; the official reads a texture).
+fn caustic_cells(p: vec2<f32>, t: f32) -> f32 {
+    let cell = floor(p);
+    let f = fract(p);
+    var f1 = 8.0;
+    var f2 = 8.0;
+    for (var y = -1; y <= 1; y++) {
+        for (var x = -1; x <= 1; x++) {
+            let o = vec2<f32>(f32(x), f32(y));
+            let c = cell + o;
+            let h = fract(sin(vec2<f32>(dot(c, vec2<f32>(127.1, 311.7)), dot(c, vec2<f32>(269.5, 183.3)))) * 43758.547);
+            let d2 = o + 0.5 + 0.4 * sin(vec2<f32>(t) + 6.2831 * h) - f;
+            let d = dot(d2, d2);
+            if (d < f1) {
+                f2 = f1;
+                f1 = d;
+            } else if (d < f2) {
+                f2 = d;
+            }
+        }
+    }
+    return 1.0 - smoothstep(0.0, 0.22, sqrt(f2) - sqrt(f1));
+}
+
+/// The caustics' strength at a point under water (spec client-24 5.3):
+/// two layers drifting apart (also by height), the smaller of the two
+/// × 1.5, times the intensity.
+fn caustics(at: vec3<f32>, tm: f32) -> f32 {
+    let base = at.xz * CAUSTICS_SCALE;
+    let off = vec2<f32>(at.y * 0.02, -at.y * 0.01) - vec2<f32>(tm * 0.03);
+    let a = caustic_cells(base + off, tm * 0.7);
+    let b = caustic_cells(base - off + vec2<f32>(0.37, 0.61), tm * 0.9);
+    return min(a, b) * 1.5 * CAUSTICS_INTENSITY;
+}
+
+/// Caustics cells per block, and how much they add.
+const CAUSTICS_SCALE: f32 = 0.6;
+const CAUSTICS_INTENSITY: f32 = 0.5;
+
 fn schlick(cos_a: f32) -> f32 {
     // Refractive index 1.5: R0 = 0.04.
     return 0.04 + 0.96 * pow(1.0 - clamp(cos_a, 0.0, 1.0), 5.0);
@@ -936,7 +976,14 @@ fn water(i: VOut, c: vec3<f32>, world: vec3<f32>, n: vec3<f32>) -> vec3<f32> {
     } else {
         ruv = uv;
     }
-    let refracted = to_gamma(textureSampleLevel(water_scene, water_samp, ruv, 0.0).rgb);
+    var refracted = to_gamma(textureSampleLevel(water_scene, water_samp, ruv, 0.0).rgb);
+    // Caustics on the bottom seen from above, within 64 blocks, where the
+    // sun reaches the water.
+    if (above && dist < 64.0) {
+        let bottom = world + (i.rel / max(dist, 0.0001)) * max(depth, 0.0);
+        let k = caustics(bottom, tm) * (1.0 - dist / 64.0) * i.light.a;
+        refracted += refracted * k * 1.35;
+    }
     // Deeper water: darker, less red, more of the water's own colour.
     let deep = clamp(depth * 0.075, 0.0, 1.0);
     var under = c * mix(1.0, 0.75, deep);
