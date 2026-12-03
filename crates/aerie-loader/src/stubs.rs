@@ -3,21 +3,18 @@
 //! exactly which missing import was reached first. Data imports get a
 //! zeroed block.
 
-use std::sync::OnceLock;
+use std::sync::RwLock;
 
 /// Bytes per stub (keeps each stub's literal 8-byte aligned).
 const STUB: usize = 32;
 
-static NAMES: OnceLock<Vec<String>> = OnceLock::new();
+/// Every image's import names, one after another: stub sets number their
+/// imports from where theirs start.
+static NAMES: RwLock<Vec<String>> = RwLock::new(Vec::new());
 
-/// With tracing on: where each import really goes (0: nowhere yet).
-static TARGETS: OnceLock<Vec<u64>> = OnceLock::new();
-
-/// Sends every call to an import through its stub, which logs the name
-/// and goes on to `targets[k]` (an import with no target still stops).
-pub fn trace(targets: Vec<u64>) {
-    let _ = TARGETS.set(targets);
-}
+/// With tracing on: where each import really goes (0: nowhere yet), in the
+/// same numbering.
+static TARGETS: RwLock<Vec<u64>> = RwLock::new(Vec::new());
 
 /// Whether an import is data (a variable, a constant, a class) rather than
 /// a function, by the naming conventions of Apple's libraries.
@@ -46,6 +43,8 @@ pub fn is_data(name: &str) -> bool {
 /// memory; the address of stub `k` is `base + k * STUB`.
 pub struct Stubs {
     pub base: u64,
+    /// The number of this set's first import across all sets.
+    pub first: usize,
 }
 
 impl Stubs {
@@ -66,12 +65,20 @@ impl Stubs {
             return Err(std::io::Error::last_os_error());
         }
         let common = trap_common();
+        let first = {
+            let mut all = NAMES.write().unwrap();
+            let first = all.len();
+            all.extend(names.iter().cloned());
+            TARGETS.write().unwrap().resize(all.len(), 0);
+            first
+        };
         for k in 0..names.len() {
+            let g = (first + k) as u32;
             let words: [u32; 4] = [
-                0xd280_0010 | ((k as u32) & 0xffff) << 5, // movz x16, #k
-                0x5800_0071,                              // ldr x17, [pc, #12]
-                0xd61f_0220,                              // br x17
-                0xd503_201f,                              // nop
+                0xd280_0010 | (g & 0xffff) << 5, // movz x16, #g
+                0x5800_0071,                     // ldr x17, [pc, #12]
+                0xd61f_0220,                     // br x17
+                0xd503_201f,                     // nop
             ];
             unsafe {
                 let at = (p as *mut u8).add(k * STUB);
@@ -85,8 +92,17 @@ impl Stubs {
             return Err(std::io::Error::last_os_error());
         }
         crate::map::clear_icache(p as u64, len as u64);
-        let _ = NAMES.set(names);
-        Ok(Stubs { base: p as u64 })
+        Ok(Stubs {
+            base: p as u64,
+            first,
+        })
+    }
+
+    /// Sends every call to this set's imports through their stubs, which
+    /// log the name and go on to `targets[k]` (no target: still stops).
+    pub fn trace(&self, targets: &[u64]) {
+        let mut t = TARGETS.write().unwrap();
+        t[self.first..self.first + targets.len()].copy_from_slice(targets);
     }
 
     pub fn addr(&self, k: usize) -> u64 {
@@ -102,9 +118,11 @@ pub fn data_block() -> u64 {
 #[unsafe(no_mangle)]
 extern "C" fn aerie_missing(k: u64) -> ! {
     let name = NAMES
-        .get()
-        .and_then(|n| n.get(k as usize))
-        .map_or("?", |s| s.as_str());
+        .read()
+        .unwrap()
+        .get(k as usize)
+        .cloned()
+        .unwrap_or_else(|| "?".into());
     eprintln!(
         "aerie-loader: the client called {name} (import {k}), which has no implementation yet"
     );
@@ -115,16 +133,20 @@ extern "C" fn aerie_missing(k: u64) -> ! {
 #[unsafe(no_mangle)]
 extern "C" fn aerie_stub_reached(k: u64, caller: u64) -> u64 {
     let target = TARGETS
-        .get()
-        .and_then(|t| t.get(k as usize).copied())
+        .read()
+        .unwrap()
+        .get(k as usize)
+        .copied()
         .unwrap_or(0);
     if target == 0 {
         aerie_missing(k);
     }
     let name = NAMES
-        .get()
-        .and_then(|n| n.get(k as usize))
-        .map_or("?", |s| s.as_str());
+        .read()
+        .unwrap()
+        .get(k as usize)
+        .cloned()
+        .unwrap_or_else(|| "?".into());
     let tid = unsafe { libc::gettid() };
     eprintln!("[{tid}] {name} from {caller:#x}");
     target

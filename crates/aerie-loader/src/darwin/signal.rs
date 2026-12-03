@@ -161,13 +161,30 @@ extern "C" fn bridge(hsig: c_int, info: *mut h::siginfo_t, uc: *mut c_void) {
         return;
     }
     let flags = FLAGS[d as usize].load(Ordering::Relaxed) as c_int;
-    if std::env::var_os("AERIE_TRACE").is_some() {
+    if std::env::var_os("AERIE_TRACE").is_some() || std::env::var_os("AERIE_SIGNALS").is_some() {
         let huc = unsafe { &*(uc as *const h::ucontext_t) };
         let mc = &huc.uc_mcontext;
         eprintln!(
-            "  signal {d} at pc {:#x} (fault address {:#x}, lr {:#x})",
-            mc.pc, mc.fault_address, mc.regs[30]
+            "  signal {d} at pc {} (fault address {:#x}, lr {})",
+            super::sys::describe(mc.pc),
+            mc.fault_address,
+            super::sys::describe(mc.regs[30])
         );
+        // The frame-pointer chain, for a fault (not GC's thread signals).
+        if d == 10 || d == 11 || d == 4 {
+            let mut fp = mc.regs[29];
+            for _ in 0..16 {
+                if fp == 0 || fp % 8 != 0 {
+                    break;
+                }
+                let (next, ret) = unsafe { (*(fp as *const u64), *((fp + 8) as *const u64)) };
+                eprintln!("    <- {}", super::sys::describe(ret));
+                if next <= fp {
+                    break;
+                }
+                fp = next;
+            }
+        }
     }
     if flags & D_SA_SIGINFO == 0 {
         let f: extern "C" fn(c_int) = unsafe { std::mem::transmute(handler as usize) };

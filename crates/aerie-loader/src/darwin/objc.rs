@@ -14,21 +14,27 @@ use std::ffi::{CStr, CString, c_char};
 use std::sync::{Mutex, OnceLock};
 
 #[derive(Debug)]
-enum Kind {
+pub(crate) enum Kind {
     Class(String),
     Str(CString),
     Num(i64),
-    Array(Vec<u64>),
+    Float(f64),
+    Bool(bool),
+    Array(Mutex<Vec<u64>>),
+    Dict(Mutex<Vec<(u64, u64)>>),
+    Data(Vec<u8>),
     Url(String),
+    /// Anything else: the payload means nothing.
+    Opaque,
     Locale,
     ProcessInfo,
     FileManager,
 }
 
 #[repr(C)]
-struct Obj {
-    isa: u64,
-    kind: Kind,
+pub(crate) struct Obj {
+    pub isa: u64,
+    pub kind: Kind,
 }
 
 fn leak(isa: u64, kind: Kind) -> u64 {
@@ -41,13 +47,13 @@ fn known() -> &'static Mutex<HashSet<u64>> {
     K.get_or_init(|| Mutex::new(HashSet::new()))
 }
 
-fn object(isa: u64, kind: Kind) -> u64 {
+pub(crate) fn object(isa: u64, kind: Kind) -> u64 {
     let o = leak(isa, kind);
     known().lock().unwrap().insert(o);
     o
 }
 
-fn get(o: u64) -> Option<&'static Obj> {
+pub(crate) fn get(o: u64) -> Option<&'static Obj> {
     if o == 0 || !known().lock().unwrap().contains(&o) {
         return None;
     }
@@ -65,7 +71,7 @@ pub fn class(name: &str) -> u64 {
         .or_insert_with(|| object(0, Kind::Class(name.to_owned())))
 }
 
-fn class_name(o: u64) -> String {
+pub(crate) fn class_name(o: u64) -> String {
     match get(o) {
         Some(Obj {
             kind: Kind::Class(n),
@@ -82,7 +88,7 @@ fn class_name(o: u64) -> String {
     }
 }
 
-fn string(s: &str) -> u64 {
+pub(crate) fn string(s: &str) -> u64 {
     object(
         class("NSString"),
         Kind::Str(CString::new(s.replace('\0', "")).unwrap()),
@@ -139,6 +145,13 @@ extern "C" fn same(o: u64) -> u64 {
 }
 
 extern "C" fn nothing() {}
+
+extern "C" fn objc_alloc(cls: u64) -> u64 {
+    if cls == 0 {
+        return 0;
+    }
+    object(cls, Kind::Opaque)
+}
 
 extern "C" fn pool_push() -> u64 {
     1
@@ -197,6 +210,29 @@ extern "C" fn aerie_objc_dispatch(r: &mut Regs) -> u64 {
         return 0;
     }
     let obj = get(me);
+    // A constant string from an image (CFSTR / @"..."): read in place.
+    if obj.is_none() {
+        if let Some((p, n)) = super::cf::const_str(me) {
+            return match sel.as_str() {
+                "UTF8String" | "cString" => {
+                    // A NUL-terminated copy (the image's bytes may lack one).
+                    let copy = string(&super::cf::text(me).unwrap_or_default());
+                    match get(copy).map(|o| &o.kind) {
+                        Some(Kind::Str(s)) => s.as_ptr() as u64,
+                        _ => 0,
+                    }
+                }
+                "length" => String::from_utf8_lossy(unsafe { std::slice::from_raw_parts(p, n) })
+                    .encode_utf16()
+                    .count() as u64,
+                "retain" | "release" | "autorelease" | "copy" => me,
+                _ => {
+                    logged_once("NSConstantString", &sel);
+                    0
+                }
+            };
+        }
+    }
     let cls = class_name(me);
     if std::env::var_os("AERIE_TRACE").is_some() {
         eprintln!("  objc [{cls} {sel}]");
@@ -212,7 +248,7 @@ extern "C" fn aerie_objc_dispatch(r: &mut Regs) -> u64 {
     static FILES: OnceLock<u64> = OnceLock::new();
     static LOCALE: OnceLock<u64> = OnceLock::new();
     match (obj.map(|o| &o.kind), sel.as_str()) {
-        (Some(Kind::Class(c)), "alloc" | "new") => object(class(c), Kind::Num(0)),
+        (Some(Kind::Class(c)), "alloc" | "new") => object(class(c), Kind::Opaque),
         (Some(Kind::Class(_)), "processInfo") => singleton(&PROCESS, || {
             object(class("NSProcessInfo"), Kind::ProcessInfo)
         }),
@@ -253,6 +289,15 @@ extern "C" fn aerie_objc_dispatch(r: &mut Regs) -> u64 {
             }
             r.x8
         }
+        (Some(Kind::ProcessInfo), "environment") => {
+            static ENV: OnceLock<u64> = OnceLock::new();
+            *ENV.get_or_init(|| {
+                let pairs = std::env::vars()
+                    .map(|(k, v)| (string(&k), string(&v)))
+                    .collect();
+                object(class("NSDictionary"), Kind::Dict(Mutex::new(pairs)))
+            })
+        }
         (Some(Kind::ProcessInfo), "processorCount" | "activeProcessorCount") => {
             std::thread::available_parallelism().map_or(1, |n| n.get() as u64)
         }
@@ -262,7 +307,7 @@ extern "C" fn aerie_objc_dispatch(r: &mut Regs) -> u64 {
         (Some(Kind::ProcessInfo), "isLowPowerModeEnabled" | "thermalState") => 0,
         (Some(Kind::ProcessInfo), "processIdentifier") => std::process::id() as u64,
         (Some(Kind::ProcessInfo), "beginActivityWithOptions:reason:") => {
-            object(class("NSObject"), Kind::Num(0))
+            object(class("NSObject"), Kind::Opaque)
         }
         (
             Some(Kind::ProcessInfo),
@@ -279,12 +324,16 @@ extern "C" fn aerie_objc_dispatch(r: &mut Regs) -> u64 {
                     vec![object(class("NSURL"), Kind::Url(p))]
                 })
                 .unwrap_or_default();
-            object(class("NSArray"), Kind::Array(urls))
+            object(class("NSArray"), Kind::Array(Mutex::new(urls)))
         }
-        (Some(Kind::Array(v)), "lastObject") => v.last().copied().unwrap_or(0),
-        (Some(Kind::Array(v)), "firstObject") => v.first().copied().unwrap_or(0),
-        (Some(Kind::Array(v)), "count") => v.len() as u64,
-        (Some(Kind::Array(v)), "objectAtIndex:") => v.get(r.x[2] as usize).copied().unwrap_or(0),
+        (Some(Kind::Array(v)), "lastObject") => v.lock().unwrap().last().copied().unwrap_or(0),
+        (Some(Kind::Array(v)), "firstObject") => v.lock().unwrap().first().copied().unwrap_or(0),
+        (Some(Kind::Array(v)), "count") => v.lock().unwrap().len() as u64,
+        (Some(Kind::Array(v)), "objectAtIndex:") => {
+            v.lock().unwrap().get(r.x[2] as usize).copied().unwrap_or(0)
+        }
+        (Some(Kind::Dict(v)), "count") => v.lock().unwrap().len() as u64,
+        (Some(Kind::Dict(_)), "objectForKey:") => super::cf::dict_get(me, r.x[2]),
         (Some(Kind::Url(p)), "path") => string(p),
         (Some(Kind::Url(p)), "absoluteString") => string(&format!("file://{p}")),
         (Some(Kind::Locale), "localeIdentifier") => string("en_US"),
@@ -366,6 +415,7 @@ pub fn resolve(name: &str) -> Option<u64> {
         | "objc_autoreleaseReturnValue" => crate::addr!(same),
         "objc_autoreleasePoolPush" => crate::addr!(pool_push),
         "objc_autoreleasePoolPop" => crate::addr!(nothing),
+        "objc_alloc" | "objc_alloc_init" | "objc_opt_new" => crate::addr!(objc_alloc),
         _ => None,
     }
 }
@@ -381,7 +431,8 @@ mod tests {
     #[test]
     fn messages_reach_foundation() {
         unsafe {
-            let send0: extern "C" fn(u64, u64) -> u64 = std::mem::transmute(aerie_objc_msgSend as *const ());
+            let send0: extern "C" fn(u64, u64) -> u64 =
+                std::mem::transmute(aerie_objc_msgSend as *const ());
             let fm = send0(class("NSFileManager"), sel(c"defaultManager"));
             let send2: extern "C" fn(u64, u64, u64, u64) -> u64 =
                 std::mem::transmute(aerie_objc_msgSend as *const ());

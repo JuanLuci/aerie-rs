@@ -8,8 +8,10 @@
 use std::ffi::CString;
 
 pub mod cc;
+pub mod cf;
 pub mod errno;
 pub mod fs;
+pub mod image;
 pub mod net;
 pub mod objc;
 pub mod pthread;
@@ -88,6 +90,11 @@ const SAME: &[&str] = &[
     // process
     "getenv",
     "getpid",
+    "atanf",
+    "exp2f",
+    "puts",
+    "rand",
+    "srand",
     "closedir",
     "gethostname",
     "getgroups",
@@ -103,7 +110,6 @@ const SAME: &[&str] = &[
     "abort",
     "exit",
     "_exit",
-    "getpagesize",
     "sched_yield",
     "getpriority",
     "setpriority",
@@ -176,7 +182,6 @@ const SAME: &[&str] = &[
     "pthread_attr_destroy",
     // loading
     "dlerror",
-    "dlclose",
     // networking (the structures that differ are shimmed)
     "shutdown",
     "close",
@@ -210,6 +215,7 @@ fn shim(name: &str) -> Option<u64> {
         .or_else(|| fs::resolve(name))
         .or_else(|| net::resolve(name))
         .or_else(|| objc::resolve(name))
+        .or_else(|| cf::resolve(name))
         .or_else(|| time::resolve(name))
         .or_else(|| pthread::resolve(name))
         .or_else(|| sys::resolve(name))

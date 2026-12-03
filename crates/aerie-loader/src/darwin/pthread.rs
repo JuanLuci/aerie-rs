@@ -249,6 +249,17 @@ extern "C" fn pthread_rwlock_unlock(l: *mut h::pthread_rwlock_t) -> c_int {
     code(unsafe { h::pthread_rwlock_unlock(l) })
 }
 
+/// For libc++'s std::mutex, whose objects hold a pthread mutex.
+pub fn lock(m: *mut c_void) {
+    pthread_mutex_lock(m as *mut h::pthread_mutex_t);
+}
+pub fn unlock(m: *mut c_void) {
+    pthread_mutex_unlock(m as *mut h::pthread_mutex_t);
+}
+pub fn try_lock(m: *mut c_void) -> bool {
+    pthread_mutex_trylock(m as *mut h::pthread_mutex_t) == 0
+}
+
 fn statics(n: &str) -> Option<u64> {
     match n {
         "pthread_mutex_lock" => crate::addr!(pthread_mutex_lock),

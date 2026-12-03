@@ -37,17 +37,22 @@ pub fn map(
     let linked_base = img.base();
     let span = round_up(img.span());
     // The preferred place first (no relocation of what a hint misses),
-    // anywhere otherwise.
+    // anywhere otherwise. A library linked at 0 has no preference (and
+    // under qemu, address 0 can actually be granted).
     let base = unsafe {
         let want = linked_base as *mut libc::c_void;
-        let mut p = libc::mmap(
-            want,
-            span as usize,
-            libc::PROT_READ | libc::PROT_WRITE,
-            libc::MAP_PRIVATE | libc::MAP_ANONYMOUS | libc::MAP_FIXED_NOREPLACE,
-            -1,
-            0,
-        );
+        let mut p = if linked_base == 0 {
+            libc::MAP_FAILED
+        } else {
+            libc::mmap(
+                want,
+                span as usize,
+                libc::PROT_READ | libc::PROT_WRITE,
+                libc::MAP_PRIVATE | libc::MAP_ANONYMOUS | libc::MAP_FIXED_NOREPLACE,
+                -1,
+                0,
+            )
+        };
         if p == libc::MAP_FAILED {
             p = libc::mmap(
                 std::ptr::null_mut(),

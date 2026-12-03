@@ -332,7 +332,13 @@ extern "C" fn mmap(
     if flags & 0x1000 != 0 {
         f |= h::MAP_ANONYMOUS;
     }
-    let p = unsafe { h::mmap(addr, len, prot, f, fd, off) };
+    // Anonymous mappings the caller lets the system place come back aligned
+    // to the 16 KiB page the client is told about.
+    let p = if addr.is_null() && f & h::MAP_ANONYMOUS != 0 && f & h::MAP_FIXED == 0 {
+        super::sys::map_aligned(len, prot, f)
+    } else {
+        unsafe { h::mmap(addr, len, prot, f, fd, off) }
+    };
     if p == h::MAP_FAILED {
         if std::env::var_os("AERIE_TRACE").is_some() {
             eprintln!(

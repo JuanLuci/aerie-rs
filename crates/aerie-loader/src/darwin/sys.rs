@@ -28,6 +28,35 @@ pub struct Loaded {
 static IMAGES: RwLock<Vec<Loaded>> = RwLock::new(Vec::new());
 static ADD_IMAGE: Mutex<Vec<u64>> = Mutex::new(Vec::new());
 
+/// `addr` as `image+offset` when a loaded image holds it.
+pub fn describe(addr: u64) -> String {
+    for i in IMAGES.read().unwrap().iter() {
+        let base = i.header;
+        if addr >= base && addr < base + i.span {
+            let path = i.path.to_string_lossy();
+            let leaf = path.rsplit('/').next().unwrap_or(&path).to_owned();
+            return format!("{leaf}+{:#x}", addr - base);
+        }
+    }
+    // A host library's code.
+    let mut info: h::Dl_info = unsafe { std::mem::zeroed() };
+    if unsafe { h::dladdr(addr as *const c_void, &mut info) } != 0 && !info.dli_fname.is_null() {
+        let lib = unsafe { CStr::from_ptr(info.dli_fname) }.to_string_lossy();
+        let leaf = lib.rsplit('/').next().unwrap_or(&lib).to_owned();
+        let sym = if info.dli_sname.is_null() {
+            String::new()
+        } else {
+            format!(
+                " ({}+{:#x})",
+                unsafe { CStr::from_ptr(info.dli_sname) }.to_string_lossy(),
+                addr - info.dli_saddr as u64
+            )
+        };
+        return format!("{leaf}+{:#x}{sym}", addr - info.dli_fbase as u64);
+    }
+    format!("{addr:#x}")
+}
+
 pub fn register(img: Loaded) {
     IMAGES.write().unwrap().push(img);
 }
@@ -155,10 +184,25 @@ extern "C" fn dlopen(path: *const c_char, mode: c_int) -> u64 {
     }
     let c = CString::new(host.clone()).unwrap_or_default();
     let handle = unsafe { h::dlopen(c.as_ptr(), hmode) };
-    if handle.is_null() {
-        eprintln!("aerie-loader: the client asked for {p}; no {host} here");
+    if !handle.is_null() {
+        return handle as u64;
     }
-    handle as u64
+    // No native build: the bundled Mach-O itself, loaded here (once).
+    if p.ends_with(".dylib") && std::path::Path::new(&p).is_file() {
+        if let Some(i) = IMAGES
+            .read()
+            .unwrap()
+            .iter()
+            .find(|i| i.path.to_bytes() == p.as_bytes())
+        {
+            return i.header;
+        }
+        if let Some(h) = super::image::open_library(&p) {
+            return h;
+        }
+    }
+    eprintln!("aerie-loader: the client asked for {p}; no {host} here");
+    0
 }
 
 extern "C" fn dlsym(handle: u64, name: *const c_char) -> u64 {
@@ -169,6 +213,16 @@ extern "C" fn dlsym(handle: u64, name: *const c_char) -> u64 {
     let pseudo = handle == SELF_HANDLE
         || handle == SYSTEM_HANDLE
         || (handle as i64) < 0 && (handle as i64) >= -5;
+    // A Mach-O image this loader mapped: its own exports.
+    if let Some(found) = IMAGES
+        .read()
+        .unwrap()
+        .iter()
+        .find(|i| i.header == handle)
+        .map(|i| i.exports.get(&darwin).copied())
+    {
+        return found.unwrap_or(0);
+    }
     if pseudo {
         if let Some(a) = IMAGES
             .read()
@@ -181,9 +235,82 @@ extern "C" fn dlsym(handle: u64, name: *const c_char) -> u64 {
         if let Some(a) = super::resolve(&darwin) {
             return a;
         }
+        // OpenGL.framework: the host's GL entry points.
+        if n.starts_with("gl") || n.starts_with("CGL") {
+            if let Some(a) = super::image::gl_symbol(&darwin) {
+                return a;
+            }
+        }
         return 0;
     }
-    unsafe { h::dlsym(handle as *mut c_void, name) as u64 }
+    let a = unsafe { h::dlsym(handle as *mut c_void, name) as u64 };
+    if n == "SDL_GL_SwapWindow" && a != 0 && std::env::var_os("AERIE_SHOT").is_some() {
+        let _ = REAL_SWAP.set(a);
+        return swap_and_shoot as *const () as u64;
+    }
+    a
+}
+
+static REAL_SWAP: OnceLock<u64> = OnceLock::new();
+
+/// `$AERIE_SHOT` (a directory): every 30th frame is saved there as a PPM
+/// before it is presented, to see what the client draws with no screen.
+extern "C" fn swap_and_shoot(window: *mut c_void) -> bool {
+    static FRAME: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let f = FRAME.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    if f % 30 == 0 {
+        shoot(f);
+    }
+    let real: extern "C" fn(*mut c_void) -> bool =
+        unsafe { std::mem::transmute(*REAL_SWAP.get().unwrap() as usize) };
+    real(window)
+}
+
+fn shoot(frame: u64) {
+    type GetIv = extern "C" fn(u32, *mut i32);
+    type Read = extern "C" fn(i32, i32, i32, i32, u32, u32, *mut c_void);
+    type Bind = extern "C" fn(u32, u32);
+    let (Some(get), Some(read), Some(bind)) = (
+        super::image::gl_symbol("_glGetIntegerv"),
+        super::image::gl_symbol("_glReadPixels"),
+        super::image::gl_symbol("_glBindFramebuffer"),
+    ) else {
+        return;
+    };
+    let get: GetIv = unsafe { std::mem::transmute(get as usize) };
+    let read: Read = unsafe { std::mem::transmute(read as usize) };
+    let bind: Bind = unsafe { std::mem::transmute(bind as usize) };
+    let mut vp = [0i32; 4];
+    let mut fb = 0i32;
+    get(0x0BA2, vp.as_mut_ptr()); // GL_VIEWPORT
+    get(0x8CA6, &mut fb); // GL_DRAW_FRAMEBUFFER_BINDING
+    let (w, hgt) = (vp[2].max(1), vp[3].max(1));
+    let mut px = vec![0u8; (w * hgt * 3) as usize];
+    bind(0x8CA8, 0); // GL_READ_FRAMEBUFFER: the default one
+    if let Some(ps) = super::image::gl_symbol("_glPixelStorei") {
+        let ps: Bind = unsafe { std::mem::transmute(ps as usize) };
+        ps(0x0D05, 1); // GL_PACK_ALIGNMENT
+    }
+    read(0, 0, w, hgt, 0x1907, 0x1401, px.as_mut_ptr() as *mut c_void); // RGB, UNSIGNED_BYTE
+    bind(0x8CA8, fb as u32);
+    let dir = std::env::var("AERIE_SHOT").unwrap_or_default();
+    let mut out = format!("P6\n{w} {hgt}\n255\n").into_bytes();
+    for row in (0..hgt as usize).rev() {
+        let r = row * w as usize * 3;
+        out.extend_from_slice(&px[r..r + w as usize * 3]);
+    }
+    let _ = std::fs::write(format!("{dir}/frame-{frame:05}.ppm"), out);
+}
+
+/// Handles this layer made up, and images it mapped, stay loaded.
+extern "C" fn dlclose(handle: u64) -> c_int {
+    let ours = handle == SELF_HANDLE
+        || handle == SYSTEM_HANDLE
+        || IMAGES.read().unwrap().iter().any(|i| i.header == handle);
+    if ours {
+        return 0;
+    }
+    unsafe { h::dlclose(handle as *mut c_void) }
 }
 
 extern "C" fn nsget_executable_path(buf: *mut c_char, size: *mut u32) -> c_int {
@@ -323,19 +450,53 @@ extern "C" fn sysconf(name: c_int) -> i64 {
         3 => h::_SC_CLK_TCK,
         4 => h::_SC_NGROUPS_MAX,
         5 => h::_SC_OPEN_MAX,
-        29 => h::_SC_PAGESIZE,
+        29 => return PAGE as i64,
         57 => h::_SC_NPROCESSORS_CONF,
         58 => h::_SC_NPROCESSORS_ONLN,
         70 => h::_SC_GETGR_R_SIZE_MAX,
         71 => h::_SC_GETPW_R_SIZE_MAX,
         72 => h::_SC_HOST_NAME_MAX,
-        200 => h::_SC_PHYS_PAGES,
+        200 => {
+            let bytes = unsafe { h::sysconf(h::_SC_PHYS_PAGES) * h::sysconf(h::_SC_PAGESIZE) };
+            return bytes / PAGE as i64;
+        }
         _ => {
             errno::set(22);
             return -1;
         }
     };
     unsafe { h::sysconf(n) }
+}
+
+/// The page size the client is told: Darwin arm64's 16 KiB. NativeAOT's
+/// thunk pool finds a thunk's data from its address by rounding down to
+/// this size, so every region it is handed is aligned to it too.
+pub(crate) const PAGE: usize = 0x4000;
+
+extern "C" fn getpagesize() -> c_int {
+    PAGE as c_int
+}
+
+/// An anonymous mapping of `len` bytes aligned to [`PAGE`], or MAP_FAILED.
+pub(crate) fn map_aligned(len: usize, prot: c_int, flags: c_int) -> *mut c_void {
+    unsafe {
+        let span = len + PAGE;
+        let p = h::mmap(std::ptr::null_mut(), span, prot, flags, -1, 0);
+        if p == h::MAP_FAILED {
+            return p;
+        }
+        let start = p as usize;
+        let aligned = (start + PAGE - 1) & !(PAGE - 1);
+        if aligned > start {
+            h::munmap(p, aligned - start);
+        }
+        let end = start + span;
+        let tail = aligned + len.next_multiple_of(4096);
+        if end > tail {
+            h::munmap(tail as *mut c_void, end - tail);
+        }
+        aligned as *mut c_void
+    }
 }
 
 fn rlimit_resource(d: c_int) -> Option<c_int> {
@@ -464,7 +625,7 @@ fn by_name_known(name: &str) -> Option<Value> {
         "hw.memsize" | "hw.memsize_usable" => {
             Value::Long(unsafe { h::sysconf(h::_SC_PHYS_PAGES) * h::sysconf(h::_SC_PAGESIZE) })
         }
-        "hw.pagesize" | "vm.pagesize" => Value::Long(unsafe { h::sysconf(h::_SC_PAGESIZE) }),
+        "hw.pagesize" | "vm.pagesize" => Value::Long(PAGE as i64),
         "hw.cachelinesize" => Value::Long(64),
         "hw.l1dcachesize" | "hw.perflevel0.l1dcachesize" => Value::Long(64 << 10),
         "hw.l2cachesize" | "hw.perflevel0.l2cachesize" => Value::Long(1 << 20),
@@ -788,16 +949,20 @@ extern "C" fn mach_error(s: *const c_char, code: c_int) {
 /// `vm_allocate(task, &addr, size, flags)`: anywhere (flag 1) or at `addr`.
 extern "C" fn vm_allocate(_task: u32, addr: *mut u64, size: u64, flags: c_int) -> c_int {
     unsafe {
-        let want = if flags & 1 != 0 {
-            std::ptr::null_mut()
+        let rw = h::PROT_READ | h::PROT_WRITE;
+        let f = h::MAP_PRIVATE | h::MAP_ANONYMOUS;
+        let p = if flags & 1 != 0 {
+            map_aligned(size as usize, rw, f)
         } else {
-            *addr as *mut c_void
+            h::mmap(
+                *addr as *mut c_void,
+                size as usize,
+                rw,
+                f | h::MAP_FIXED_NOREPLACE,
+                -1,
+                0,
+            )
         };
-        let mut f = h::MAP_PRIVATE | h::MAP_ANONYMOUS;
-        if flags & 1 == 0 {
-            f |= h::MAP_FIXED_NOREPLACE;
-        }
-        let p = h::mmap(want, size as usize, h::PROT_READ | h::PROT_WRITE, f, -1, 0);
         if p == h::MAP_FAILED {
             return KERN_NO_SPACE;
         }
@@ -865,8 +1030,108 @@ extern "C" fn ssl_create_context() -> u64 {
     0
 }
 
-extern "C" fn vm_remap() -> c_int {
-    KERN_NO_SPACE
+/// mach_absolute_time counts nanoseconds here: the timebase is 1/1.
+extern "C" fn mach_absolute_time() -> u64 {
+    let mut t = h::timespec {
+        tv_sec: 0,
+        tv_nsec: 0,
+    };
+    unsafe { h::clock_gettime(h::CLOCK_MONOTONIC, &mut t) };
+    t.tv_sec as u64 * 1_000_000_000 + t.tv_nsec as u64
+}
+
+extern "C" fn mach_timebase_info(info: *mut u32) -> c_int {
+    unsafe {
+        *info = 1;
+        *info.add(1) = 1;
+    }
+    KERN_SUCCESS
+}
+
+#[repr(C)]
+struct SinCos {
+    sin: f32,
+    cos: f32,
+}
+
+/// Both at once, returned in s0 and s1.
+extern "C" fn sincosf_stret(x: f32) -> SinCos {
+    SinCos {
+        sin: x.sin(),
+        cos: x.cos(),
+    }
+}
+
+extern "C" fn exp10f(x: f32) -> f32 {
+    10f32.powf(x)
+}
+
+/// Lazy binding's helper: never reached, since every import is bound
+/// when an image is loaded.
+extern "C" fn dyld_stub_binder() {
+    eprintln!("aerie-loader: dyld_stub_binder reached; a lazy import was not bound");
+    std::process::abort();
+}
+
+/// Maps `size` bytes of `src` at `*target` (or anywhere, with
+/// VM_FLAGS_ANYWHERE). NativeAOT uses it to make more copies of its thunk
+/// code pages; a copy reads the same as Apple's shared mapping of
+/// read-only code. VM_FLAGS_OVERWRITE (0x4000) may replace what is there.
+#[allow(clippy::too_many_arguments)]
+extern "C" fn vm_remap(
+    _task: u32,
+    target: *mut u64,
+    size: u64,
+    _mask: u64,
+    flags: c_int,
+    _src_task: u32,
+    src: u64,
+    _copy: bool,
+    cur: *mut c_int,
+    max: *mut c_int,
+    _inherit: u32,
+) -> c_int {
+    let anywhere = flags & 1 != 0;
+    let mut f = h::MAP_PRIVATE | h::MAP_ANONYMOUS;
+    let want = if anywhere {
+        std::ptr::null_mut()
+    } else {
+        f |= if flags & 0x4000 != 0 {
+            h::MAP_FIXED
+        } else {
+            h::MAP_FIXED_NOREPLACE
+        };
+        unsafe { *target as *mut c_void }
+    };
+    let len = size as usize;
+    unsafe {
+        let rw = h::PROT_READ | h::PROT_WRITE;
+        let p = if anywhere {
+            map_aligned(len, rw, f)
+        } else {
+            h::mmap(want, len, rw, f, -1, 0)
+        };
+        if p == h::MAP_FAILED {
+            return KERN_NO_SPACE;
+        }
+        // The source may be code that is not readable as data everywhere;
+        // here it always is (images are mapped readable).
+        std::ptr::copy_nonoverlapping(src as *const u8, p as *mut u8, len);
+        if h::mprotect(p, len, h::PROT_READ | h::PROT_EXEC) != 0 {
+            h::munmap(p, len);
+            return KERN_NO_SPACE;
+        }
+        crate::map::clear_icache(p as u64, size);
+        *target = p as u64;
+        // VM_PROT_READ | VM_PROT_EXECUTE.
+        if !cur.is_null() {
+            *cur = 5;
+        }
+        if !max.is_null() {
+            *max = 5;
+        }
+    }
+    KERN_SUCCESS
 }
 
 // ---- dispatch, blocks, odds and ends -------------------------------------
@@ -885,6 +1150,11 @@ extern "C" fn dispatch_once_f(pred: *mut i64, ctx: *mut c_void, f: extern "C" fn
             std::ptr::write_volatile(pred, !0);
         }
     }
+}
+
+fn main_queue() -> u64 {
+    static Q: OnceLock<u64> = OnceLock::new();
+    *Q.get_or_init(|| super::data(&[0; 16]))
 }
 
 extern "C" fn dispatch_queue_create(_label: *const c_char, _attr: *const c_void) -> u64 {
@@ -997,6 +1267,15 @@ fn data_import(name: &str) -> Option<u64> {
         "__DefaultRuneLocale" => *RUNES.get_or_init(rune_locale),
         // A port name for the task itself.
         "_mach_task_self_" => super::data(&[0x103]),
+        // The main queue: an object of its own, which dispatch calls here
+        // recognise by address.
+        "__dispatch_main_q" => main_queue(),
+        // Block classes: blocks made by the image point at these; nothing
+        // here reads them.
+        "__NSConcreteStackBlock" | "__NSConcreteGlobalBlock" | "__NSConcreteMallocBlock" => {
+            super::data(&[0; 4])
+        }
+        "dyld_stub_binder" => crate::addr!(dyld_stub_binder)?,
         _ => return None,
     })
 }
@@ -1024,6 +1303,8 @@ pub fn resolve(name: &str) -> Option<u64> {
         "__maskrune" => crate::addr!(maskrune),
         "__tolower" => super::host_symbol("tolower"),
         "sysconf" => crate::addr!(sysconf),
+        "getpagesize" => crate::addr!(getpagesize),
+        "dlclose" => crate::addr!(dlclose),
         "getrlimit" => crate::addr!(getrlimit),
         "setrlimit" => crate::addr!(setrlimit),
         "uname" => crate::addr!(uname),
@@ -1041,6 +1322,10 @@ pub fn resolve(name: &str) -> Option<u64> {
         "vm_deallocate" => crate::addr!(vm_deallocate),
         "vm_remap" => crate::addr!(vm_remap),
         "task_threads" => crate::addr!(task_threads),
+        "mach_absolute_time" => crate::addr!(mach_absolute_time),
+        "mach_timebase_info" => crate::addr!(mach_timebase_info),
+        "__sincosf_stret" => crate::addr!(sincosf_stret),
+        "__exp10f" => crate::addr!(exp10f),
         "SSLCreateContext" => crate::addr!(ssl_create_context),
         "dispatch_once_f" => crate::addr!(dispatch_once_f),
         "dispatch_queue_create" => crate::addr!(dispatch_queue_create),

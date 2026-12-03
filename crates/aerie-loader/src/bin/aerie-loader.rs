@@ -37,7 +37,7 @@ fn main() {
                 }
             }
         }
-        "run" => run(&img, &fx, &args[2..]),
+        "run" => run(Box::leak(data.to_vec().into_boxed_slice()), &args[2..]),
         _ => fail("unknown command"),
     }
 }
@@ -102,105 +102,22 @@ fn inspect(img: &Image, fx: &Fixups) {
     }
 }
 
-/// What the loader itself answers for import `name` (arm64 hosts only).
 #[cfg(target_arch = "aarch64")]
-fn answer(name: &str) -> Option<u64> {
-    aerie_loader::darwin::resolve(name)
+fn run(data: &'static [u8], args: &[String]) {
+    let path = std::fs::canonicalize(&args[0])
+        .map(|p| p.display().to_string())
+        .unwrap_or_else(|_| args[0].clone());
+    let main = aerie_loader::darwin::image::load(data, &path, true).unwrap_or_else(|e| fail(&e));
+    let Some(entry) = main.entry else {
+        fail("no entry point")
+    };
+    eprintln!("{} initializers; entry {entry:#x}", main.inits.len());
+    start(entry, main.inits, args);
 }
 
 #[cfg(not(target_arch = "aarch64"))]
-fn answer(_name: &str) -> Option<u64> {
-    None
-}
-
-fn run(img: &Image, fx: &Fixups, args: &[String]) {
-    use aerie_loader::stubs::{self, Stubs};
-    let names: Vec<String> = fx.imports.iter().map(|i| i.name.clone()).collect();
-    let st = Stubs::new(names.clone()).unwrap_or_else(|e| fail(&format!("stubs: {e}")));
-    let mut answered = 0;
-    let tracing = std::env::var_os("AERIE_TRACE").is_some();
-    let mut targets = vec![0u64; names.len()];
-    let m = aerie_loader::map::map(img, fx, |k| {
-        if let Some(a) = answer(&names[k]) {
-            answered += 1;
-            // Calls that must keep every register are not traced.
-            let keeps_all = matches!(names[k].as_str(), "__tlv_bootstrap" | "___chkstk_darwin");
-            if tracing && !keeps_all && !stubs::is_data(&names[k]) {
-                targets[k] = a;
-                return Ok(st.addr(k));
-            }
-            return Ok(a);
-        }
-        Ok(if stubs::is_data(&names[k]) {
-            stubs::data_block()
-        } else {
-            st.addr(k)
-        })
-    })
-    .unwrap_or_else(|e| fail(&e.0));
-    eprintln!("{answered} of {} imports answered", names.len());
-    if std::env::var_os("AERIE_MISSING").is_some() {
-        let mut missing: Vec<&str> = names
-            .iter()
-            .filter(|n| answer(n).is_none())
-            .map(String::as_str)
-            .collect();
-        missing.sort();
-        eprintln!("unanswered: {}", missing.join(" "));
-    }
-    if tracing {
-        stubs::trace(targets);
-    }
-    let text = img.segment("__TEXT").map_or(img.base(), |s| s.vmaddr);
-    let Some(entry) = img.entry else {
-        fail("no entry point")
-    };
-    let entry = m.addr(text) + entry;
-    eprintln!(
-        "mapped at {:#x} (linked at {:#x}); entry {entry:#x}",
-        m.base, m.linked_base
-    );
-    #[cfg(target_arch = "aarch64")]
-    {
-        use aerie_loader::darwin::{sys, tlv};
-        tlv::setup(img, &m);
-        let path = std::fs::canonicalize(&args[0])
-            .map(|p| p.display().to_string())
-            .unwrap_or_else(|_| args[0].clone());
-        sys::set_executable(&path);
-        let exports = aerie_loader::opcodes::image_exports(img)
-            .unwrap_or_default()
-            .into_iter()
-            .filter_map(|(n, e)| match e {
-                aerie_loader::opcodes::Export::Here(off) => Some((n, m.base + off)),
-                _ => None,
-            })
-            .collect();
-        sys::register(sys::Loaded {
-            path: std::ffi::CString::new(path).unwrap_or_default(),
-            header: m.addr(text),
-            slide: m.base.wrapping_sub(m.linked_base),
-            span: m.span,
-            sections: img
-                .segments
-                .iter()
-                .flat_map(|s| {
-                    s.sections
-                        .iter()
-                        .map(move |c| (s.name.clone(), c.name.clone(), c.addr, c.size))
-                })
-                .map(|(sg, sc, a, sz)| (sg, sc, m.addr(a), sz))
-                .collect(),
-            exports,
-        });
-    }
-    if std::env::var_os("AERIE_QEMU").is_some() {
-        let n = aerie_loader::map::qemu_rcpc_workaround(img, &m);
-        eprintln!("qemu: {n} LDAPUR/STLUR rewritten as LDUR/STUR");
-    }
-    let inits = aerie_loader::map::initializers(img, &m);
-    eprintln!("{} initializers", inits.len());
-    start(entry, inits, args);
+fn run(_data: &'static [u8], _args: &[String]) {
+    eprintln!("running needs an arm64 machine (or qemu-aarch64)");
 }
 
 /// `AERIE_WATCHDOG=N`: every N seconds each thread says where it is (a
@@ -315,9 +232,4 @@ fn start(entry: u64, inits: Vec<u64>, args: &[String]) {
         .unwrap();
     let code = t.join().unwrap_or(101);
     std::process::exit(code);
-}
-
-#[cfg(not(target_arch = "aarch64"))]
-fn start(_entry: u64, _inits: Vec<u64>, _args: &[String]) {
-    eprintln!("mapped; running needs an arm64 machine (or qemu-aarch64)");
 }
