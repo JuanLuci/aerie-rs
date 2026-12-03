@@ -470,11 +470,28 @@ impl Particles {
     }
 
     /// Moves what hangs on `tag` to `at` (what flies keeps flying).
+    /// Live particles of a moved emitter follow it, lagging by its
+    /// spawner's trail multiplier (a held torch's flames stay mostly on it).
     pub fn move_tag(&mut self, tag: u64, at: Vec3) {
-        for e in self.emitters.iter_mut().flatten() {
+        let mut moved = Vec::new();
+        for (k, e) in self.emitters.iter_mut().enumerate() {
+            let Some(e) = e else { continue };
             if e.tag == tag {
-                e.origin += at - e.anchor;
+                let d = at - e.anchor;
+                e.origin += d;
                 e.anchor = at;
+                let follow = 1.0 - e.def.trail.clamp(0.0, 1.0);
+                if follow > 0.0 && d != Vec3::ZERO {
+                    moved.push((k as u32, d * follow));
+                }
+            }
+        }
+        if moved.is_empty() {
+            return;
+        }
+        for p in &mut self.particles {
+            if let Some((_, d)) = moved.iter().find(|(k, _)| *k == p.emitter) {
+                p.pos += *d;
             }
         }
     }
@@ -1085,6 +1102,7 @@ mod tests {
                 linear: [0.0, -9.0, 0.0],
                 ..Default::default()
             }],
+            trail: 0.0,
         }
     }
 
@@ -1115,6 +1133,21 @@ mod tests {
             }),
         );
         p
+    }
+
+    #[test]
+    fn particles_follow_a_moved_emitter_by_its_trail() {
+        let mut def = spawner(true, Some(4.0), 0.0);
+        def.trail = 0.25;
+        let mut p = with("fx", def);
+        assert!(p.spawn_attached("fx", Place::at(Vec3::ZERO), 9));
+        p.update(1.0 / 60.0, Vec3::ZERO, &|_, _, _| false);
+        let before: Vec<Vec3> = p.particles.iter().map(|q| q.pos).collect();
+        assert_eq!(before.len(), 4);
+        p.move_tag(9, Vec3::new(4.0, 0.0, 0.0));
+        for (q, b) in p.particles.iter().zip(&before) {
+            assert!((q.pos - *b - Vec3::new(3.0, 0.0, 0.0)).length() < 1e-5);
+        }
     }
 
     #[test]

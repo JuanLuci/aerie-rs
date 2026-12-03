@@ -57,6 +57,13 @@ colour, a scale and a rotation given by whoever spawned it.
   sword's `Handle` node runs along the blade: X 1 puts the fire on it).
   Each runs while the item is in the hand, carried with it, scaled with
   the item's drawn size, and stops when it is put away.
+- When an effect hanging on something moves, the particles already out
+  move with it, lagging by the spawner's `TrailSpawnerPositionMultiplier`
+  share of the move (0, the default: carried along; a torch's flames:
+  0.2, so they trail a little behind a moving hand; 1: left where they
+  were let go). Our reading of the name: the official use of the
+  multiplier was not traced, only its loading.
+  `TrailSpawnerRotationMultiplier` (the same for turns) is not used yet.
 
 ## Drawing a particle
 

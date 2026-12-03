@@ -166,6 +166,9 @@ pub struct SpawnerDef {
     pub blend: Blend,
     pub particle_life: Span,
     pub attractors: Vec<Attractor>,
+    /// How much its live particles lag behind their emitter's moves (0:
+    /// they move with it, 1: they stay where they were let go).
+    pub trail: f32,
 }
 
 fn color3(c: &proto::Color) -> [f32; 3] {
@@ -301,6 +304,7 @@ impl SpawnerDef {
                 .as_ref()
                 .map_or(Span::one(1.0), Span::of),
             attractors: s.attractors.iter().flatten().map(Attractor::of).collect(),
+            trail: s.trail_spawner_position_multiplier,
         })
     }
 }
