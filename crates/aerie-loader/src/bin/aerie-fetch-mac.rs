@@ -41,15 +41,26 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
     let oauth = OAuth::launcher(http.clone());
     let tokens = login(&oauth).await?;
     let version = game::launcher_version(&http).await;
-    let (status, body) = game::launcher_patches(
-        &http,
-        &tokens,
-        OS,
-        ARCH,
-        game::DEFAULT_PATCHLINE,
-        version.as_deref(),
-    )
-    .await?;
+    // Cloudflare answers 429 (error 1015) for a while after many requests
+    // from one address: wait it out instead of asking again at once.
+    let mut wait = 60u64;
+    let (status, body) = loop {
+        let (status, body) = game::launcher_patches(
+            &http,
+            &tokens,
+            OS,
+            ARCH,
+            game::DEFAULT_PATCHLINE,
+            version.as_deref(),
+        )
+        .await?;
+        if status != 429 || wait > 960 {
+            break (status, body);
+        }
+        println!("The service asks to slow down (429); trying again in {} min...", wait / 60);
+        tokio::time::sleep(std::time::Duration::from_secs(wait)).await;
+        wait *= 2;
+    };
     let short = |s: &str| s.chars().take(1500).collect::<String>();
     if !(200..300).contains(&status) {
         return Err(format!("the patch list answered {status}: {}", short(&body)).into());
