@@ -195,6 +195,17 @@ pub async fn run(args: Vec<String>, stop: impl std::future::Future<Output = ()>)
 
     let (server_config, cert_der) = tls::server_config()?;
     let checking = args.first().map(String::as_str) == Some("check");
+    // The world generator is read from here on, beside the registries and
+    // the rest (`terrain::Real::start` takes it), when the terrain will be
+    // the game's.
+    if !checking && !args.iter().any(|a| a == "--flat" || a == "--stand-in-terrain") {
+        if let Some(zip) = arg(&args, "--assets")
+            .map(PathBuf::from)
+            .or_else(aerie_assets::pack::Pack::default_path)
+        {
+            crate::terrain::prefetch(zip, seed_arg(&args));
+        }
+    }
     let account = if checking {
         None
     } else {
@@ -504,9 +515,7 @@ pub async fn run(args: Vec<String>, stop: impl std::future::Future<Output = ()>)
         permissions::Access::load(&path, commands::virtual_groups()).map_err(anyhow::Error::msg)?
     };
     // The world seed (`--seed`): the terrain's, and the weather draws'.
-    let seed: u64 = arg(&args, "--seed")
-        .and_then(|s| s.parse().ok())
-        .unwrap_or(0xae1e);
+    let seed = seed_arg(&args);
     let settings = Arc::new(login::Settings {
         name: conf.name.clone(),
         motd: conf.motd.clone(),
@@ -795,6 +804,13 @@ pub async fn stop_signal() {
 type Built = cache::Registries;
 
 /// `build_registries`, or its result from the start-up cache.
+/// The world seed (`--seed`).
+fn seed_arg(args: &[String]) -> u64 {
+    arg(args, "--seed")
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(0xae1e)
+}
+
 fn build_registries_cached(
     assets: Option<String>,
     capture: Option<&[(u32, Vec<u8>)]>,

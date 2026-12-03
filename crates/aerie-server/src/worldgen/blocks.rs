@@ -221,11 +221,11 @@ impl Mask {
         }
         let p = Prop::read(seed, n)?;
         let t = n.req("Threshold")?;
-        Ok(match &t.v {
+        Ok(match &*t.v {
             Value::Array(a) if a.len() == 1 && !a[0].is_array() && !a[0].is_object() => {
                 Mask::Below(p, json_f64(&a[0])?)
             }
-            Value::Array(_) => Mask::Within(p, Threshold::read(Some(&t.v), true)?),
+            Value::Array(_) => Mask::Within(p, Threshold::read(Some(&*t.v), true)?),
             Value::Null => Mask::Always,
             v => Mask::Below(p, json_f64(v)?),
         })
@@ -310,15 +310,15 @@ impl Stack {
                 _ => bail!("bad block array entry {v}"),
             }
         };
-        let list: Vec<Value> = match &n.v {
+        let list: Vec<Value> = match &*n.v {
             Value::String(_) => {
                 return Ok(Stack {
-                    entries: vec![entry(seed, &n.v)?],
+                    entries: vec![entry(seed, &*n.v)?],
                 });
             }
             Value::Object(_) if !n.has("Entries") => {
                 return Ok(Stack {
-                    entries: vec![entry(seed.append_str("-0"), &n.v)?],
+                    entries: vec![entry(seed.append_str("-0"), &*n.v)?],
                 });
             }
             Value::Array(a) => a.clone(),
@@ -394,10 +394,10 @@ impl Layer {
             vec![read_entry(seed, n)?]
         } else {
             let mut out = Vec::new();
-            for (i, e) in n.req("Entries")?.array()?.iter().enumerate() {
+            for (i, e) in n.req("Entries")?.items()?.iter().enumerate() {
                 out.push(read_entry(
                     seed.append_str(&format!("-{i}")),
-                    &Node::new(n.src, e)?,
+                    e,
                 )?);
             }
             out
@@ -434,7 +434,7 @@ impl Cover {
         let types = parse_cells(&n.req("Type")?.v)?;
         let offsets: Vec<i32> = match n.get("Offset")? {
             None => vec![0; types.len()],
-            Some(o) => match &o.v {
+            Some(o) => match &*o.v {
                 Value::Null => vec![0; types.len()],
                 Value::Array(a) => a.iter().map(json_i32).collect::<Result<_>>()?,
                 v => vec![json_i32(v)?; types.len()],
@@ -458,7 +458,7 @@ impl Cover {
         let parents = match n.get("Parent")? {
             None => None,
             Some(p) => Some(
-                parse_cells(&p.v)?
+                parse_cells(&*p.v)?
                     .iter()
                     .map(|c| (c.block, c.fluid))
                     .collect(),
@@ -540,27 +540,27 @@ impl BiomeBlocks {
         let filling = parse_block(layers.req("Default")?.as_str()?)?;
         let mut statics = Vec::new();
         if let Some(a) = layers.get("Static")? {
-            for (i, l) in a.array()?.iter().enumerate() {
+            for (i, l) in a.items()?.iter().enumerate() {
                 statics.push(Layer::read(
                     lseed.append_str(&format!("-{i}")),
-                    &Node::new(biome.src, l)?,
+                    l,
                     false,
                 )?);
             }
         }
         let mut dynamics = Vec::new();
         if let Some(a) = layers.get("Dynamic")? {
-            for (i, l) in a.array()?.iter().enumerate() {
+            for (i, l) in a.items()?.iter().enumerate() {
                 dynamics.push(Layer::read(
                     lseed.append_str(&format!("-{i}")),
-                    &Node::new(biome.src, l)?,
+                    l,
                     true,
                 )?);
             }
         }
         let mut covers = Vec::new();
         if let Some(c) = biome.get("Covers")? {
-            match &c.v {
+            match &*c.v {
                 Value::Array(a) => {
                     for (i, e) in a.iter().enumerate() {
                         covers.push(Cover::read(
@@ -627,8 +627,7 @@ fn read_water(seed: SeedPath, n: Option<&Node>) -> Result<Vec<Water>> {
     }
     let mut out = Vec::new();
     if let Some(a) = n.get("Entries")? {
-        for (i, e) in a.array()?.iter().enumerate() {
-            let e = Node::new(n.src, e)?;
+        for (i, e) in a.items()?.into_iter().enumerate() {
             let s = seed.append_str(&format!("-{i}")).append_str(".Entry");
             let cell = if e.has("Fluid") {
                 Cell {

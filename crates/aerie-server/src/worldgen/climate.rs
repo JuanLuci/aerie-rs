@@ -63,7 +63,7 @@ fn read_colors(n: &Node, parent: Option<&Colors>) -> Result<Colors> {
 }
 
 fn read_type(n: &Node, parent: Option<&ClimateType>) -> Result<ClimateType> {
-    let n = Node::new(n.src, &n.v)?;
+    let n = Node::new(n.src, &*n.v)?;
     let name = n.req("Name")?.as_str()?.to_string();
     let color = read_colors(&n, parent.map(|p| &p.color))?;
     let island = match n.get("Island")? {
@@ -72,8 +72,7 @@ fn read_type(n: &Node, parent: Option<&ClimateType>) -> Result<ClimateType> {
     };
     let mut points = Vec::new();
     if let Some(ps) = n.get("Points")? {
-        for p in ps.array()? {
-            let p = Node::new(n.src, &p)?;
+        for p in ps.items()? {
             points.push((
                 p.f64_or("Temperature", 0.5)?,
                 p.f64_or("Intensity", 0.5)?,
@@ -90,8 +89,8 @@ fn read_type(n: &Node, parent: Option<&ClimateType>) -> Result<ClimateType> {
     };
     let mut children = Vec::new();
     if let Some(cs) = n.get("Children")? {
-        for c in cs.array()? {
-            children.push(read_type(&Node::new(n.src, &c)?, Some(&me))?);
+        for c in cs.items()? {
+            children.push(read_type(&c, Some(&me))?);
         }
     }
     Ok(ClimateType { children, ..me })
@@ -434,8 +433,8 @@ impl Climate {
         };
         let mut parents = Vec::new();
         if let Some(cs) = c.get("Climates")? {
-            for t in cs.array()? {
-                parents.push(read_type(&Node::new(n.src, &t)?, None)?);
+            for t in cs.items()? {
+                parents.push(read_type(&t, None)?);
             }
         }
         let chart = Chart::new(
@@ -446,8 +445,7 @@ impl Climate {
         );
         let mut uniques = Vec::new();
         if let Some(us) = n.get("UniqueZones")? {
-            for u in us.array()? {
-                let u = Node::new(n.src, &u)?;
+            for u in us.items()? {
                 let rule = u.req("Rule")?;
                 let aim = |k: &str| -> Result<Aim> {
                     match rule.get(k)? {

@@ -200,15 +200,15 @@ pub enum Curve {
 
 impl Curve {
     pub fn read(seed: SeedPath, n: &Node) -> Result<Curve> {
-        let n = Node::new(n.src, &n.v)?;
+        let n = Node::new(n.src, &*n.v)?;
         let seed = seed.append(SALT_THRESHOLD);
         if n.has("Thresholds") {
             let seed = seed.append(SALT_NOISE_THRESHOLD);
             let mut curves = Vec::new();
-            for (i, c) in n.req("Thresholds")?.array()?.iter().enumerate() {
+            for (i, c) in n.req("Thresholds")?.items()?.iter().enumerate() {
                 curves.push(Curve::read(
                     seed.append_str(&format!("-{i}")),
-                    &Node::new(n.src, c)?,
+                    c,
                 )?);
             }
             let keys: Vec<f32> = n

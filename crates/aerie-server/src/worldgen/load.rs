@@ -268,19 +268,114 @@ impl SeedPath {
 #[derive(Clone)]
 pub struct Node<'a> {
     pub src: &'a Source,
-    pub v: Value,
+    pub v: Shared,
+}
+
+/// A value inside a shared tree: the tree (a parsed file, or a copy made
+/// for a loose value) is held, and the value is found in it. Children and
+/// file references are taken without copying anything, where reading
+/// owned values copied every subtree once per level above it (and every
+/// referenced file in full each time it was named).
+#[derive(Clone)]
+pub struct Shared {
+    root: Arc<Value>,
+    at: *const Value,
+}
+
+// SAFETY: `at` points into `*root`, which `root` keeps alive and nothing
+// mutates (the tree is only ever read), so the pointer is valid for as long
+// as this handle exists and may be shared like `&Value`.
+unsafe impl Send for Shared {}
+unsafe impl Sync for Shared {}
+
+impl Shared {
+    fn whole(root: Arc<Value>) -> Self {
+        let at = Arc::as_ptr(&root);
+        Self { root, at }
+    }
+
+    /// `v`, which must be inside this tree.
+    fn inside(&self, v: &Value) -> Self {
+        Self {
+            root: self.root.clone(),
+            at: v,
+        }
+    }
+}
+
+impl std::ops::Deref for Shared {
+    type Target = Value;
+    fn deref(&self) -> &Value {
+        // SAFETY: see the `Send`/`Sync` note above.
+        unsafe { &*self.at }
+    }
+}
+
+impl std::fmt::Display for Shared {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        (**self).fmt(f)
+    }
 }
 
 static NULL: Value = Value::Null;
 
 impl<'a> Node<'a> {
     /// The node for `v`, standing for the file it names if it is a
-    /// reference.
+    /// reference. A loose value (not a reference) is copied once; values
+    /// inside a node are better taken with [`Node::get`] or [`Node::child`].
     pub fn new(src: &'a Source, v: &Value) -> Result<Self> {
+        if let Some(Value::String(f)) = v.as_object().and_then(|o| o.get("File")) {
+            return Ok(Self {
+                src,
+                v: Shared::whole(src.reference(f)?),
+            });
+        }
         Ok(Self {
             src,
-            v: src.resolve(v)?,
+            v: Shared::whole(Arc::new(v.clone())),
         })
+    }
+
+    /// The whole file at `path` (relative to the world folder), uncopied.
+    pub fn file(src: &'a Source, path: &str) -> Result<Self> {
+        Ok(Self {
+            src,
+            v: Shared::whole(src.json(path)?),
+        })
+    }
+
+    /// The node for `v`, a value inside this node's tree (an element of
+    /// [`Node::items`] or of its object), following a reference.
+    fn child(&self, v: &Value) -> Result<Node<'a>> {
+        if let Some(Value::String(f)) = v.as_object().and_then(|o| o.get("File")) {
+            return Ok(Node {
+                src: self.src,
+                v: Shared::whole(self.src.reference(f)?),
+            });
+        }
+        Ok(Node {
+            src: self.src,
+            v: self.v.inside(v),
+        })
+    }
+
+    /// The elements of an array node, each following a reference.
+    pub fn items(&self) -> Result<Vec<Node<'a>>> {
+        match &*self.v {
+            Value::Array(a) => a.iter().map(|e| self.child(e)).collect(),
+            v => bail!("expected an array, got {v}"),
+        }
+    }
+
+    /// The entries of an object node, each value following a reference.
+    pub fn entries(&self) -> Result<Vec<(&str, Node<'a>)>> {
+        match &*self.v {
+            Value::Object(o) => o
+                .iter()
+                .map(|(k, e)| Ok((k.as_str(), self.child(e)?)))
+                .collect(),
+            v => bail!("expected an object, got {v}"),
+        }
     }
 
     pub fn obj(&self) -> Option<&Map<String, Value>> {
@@ -300,7 +395,7 @@ impl<'a> Node<'a> {
     pub fn get(&self, k: &str) -> Result<Option<Node<'a>>> {
         match self.obj().and_then(|o| o.get(k)) {
             None => Ok(None),
-            Some(v) => Ok(Some(Node::new(self.src, v)?)),
+            Some(v) => Ok(Some(self.child(v)?)),
         }
     }
 
@@ -338,7 +433,7 @@ impl<'a> Node<'a> {
     }
 
     pub fn as_str(&self) -> Result<&str> {
-        match &self.v {
+        match &*self.v {
             Value::String(s) => Ok(s),
             Value::Number(_) | Value::Bool(_) => bail!("expected a string, got {}", self.v),
             _ => bail!("expected a string, got {}", self.v),
@@ -346,7 +441,7 @@ impl<'a> Node<'a> {
     }
 
     pub fn array(&self) -> Result<Vec<Value>> {
-        match &self.v {
+        match &*self.v {
             Value::Array(a) => Ok(a.clone()),
             _ => bail!("expected an array, got {}", self.v),
         }

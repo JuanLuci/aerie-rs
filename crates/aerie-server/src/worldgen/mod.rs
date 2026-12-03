@@ -54,11 +54,26 @@ impl World {
                 "the world generator tables are missing: run tools/gen.py (or tools/worldgen_tables.py)"
             );
         }
-        let src = load::Source::open(assets)?;
-        blocks::set_fluid_levels(&finish::read_fluid_levels(assets)?);
-        let wg = Generator::read(&src)?;
+        // The prefab index and the fluid levels are read on threads of their
+        // own while the generator's definitions are: they share nothing but
+        // the zip (each opens its own), and neither names a block or fluid
+        // (so the ids the generator gives them keep their order).
+        let (wg, prefabs) = std::thread::scope(|s| -> Result<_> {
+            let prefabs = s.spawn(|| prefabs::Store::open(assets));
+            let levels = s.spawn(|| finish::read_fluid_levels(assets));
+            let src = load::Source::open(assets)?;
+            let levels = levels
+                .join()
+                .map_err(|_| anyhow::anyhow!("reading the fluid levels panicked"))??;
+            blocks::set_fluid_levels(&levels);
+            let wg = Generator::read(&src)?;
+            let prefabs = prefabs
+                .join()
+                .map_err(|_| anyhow::anyhow!("reading the prefab index panicked"))??;
+            Ok((wg, prefabs))
+        })?;
         let seeded = wg.seeded(seed as i32);
-        let prefabs = std::sync::Arc::new(prefabs::Store::open(assets)?);
+        let prefabs = std::sync::Arc::new(prefabs);
         Ok(World {
             wg: std::sync::Arc::new(wg),
             seeded: std::sync::Arc::new(seeded),
