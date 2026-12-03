@@ -11,6 +11,11 @@ use crate::{Error, OAUTH_BASE, Result, check};
 pub const SERVER_CLIENT_ID: &str = "hytale-server";
 pub const SERVER_SCOPES: &str = "openid offline auth:server";
 
+/// OAuth client id and scopes of the game's launcher: the login that may
+/// list and download client builds (the server's login is refused there).
+pub const LAUNCHER_CLIENT_ID: &str = "hytale-launcher";
+pub const LAUNCHER_SCOPES: &str = "openid offline auth:launcher";
+
 #[derive(Clone, Debug, Deserialize)]
 pub struct DeviceCode {
     pub device_code: String,
@@ -89,6 +94,46 @@ impl OAuth {
             client_id: SERVER_CLIENT_ID,
             scopes: SERVER_SCOPES,
         }
+    }
+
+    /// The launcher's login (browser sign-in, see `crate::launcher`).
+    pub fn launcher(http: reqwest::Client) -> Self {
+        Self {
+            http,
+            base: OAUTH_BASE.to_owned(),
+            client_id: LAUNCHER_CLIENT_ID,
+            scopes: LAUNCHER_SCOPES,
+        }
+    }
+
+    pub fn client_id(&self) -> &'static str {
+        self.client_id
+    }
+
+    pub fn scopes(&self) -> &'static str {
+        self.scopes
+    }
+
+    pub fn base(&self) -> &str {
+        &self.base
+    }
+
+    /// Trades an authorization code (with its PKCE verifier) for tokens.
+    pub async fn exchange(&self, code: &str, verifier: &str, redirect: &str) -> Result<Tokens> {
+        let r = self
+            .http
+            .post(format!("{}/token", self.base))
+            .form(&[
+                ("grant_type", "authorization_code"),
+                ("client_id", self.client_id),
+                ("code", code),
+                ("code_verifier", verifier),
+                ("redirect_uri", redirect),
+            ])
+            .send()
+            .await?;
+        let a: TokenAnswer = check("code exchange", r).await?.json().await?;
+        Tokens::from_answer(a, None).ok_or(Error::LoginRefused("no access token".into()))
     }
 
     /// The same flow against another service address (tests use a local one).

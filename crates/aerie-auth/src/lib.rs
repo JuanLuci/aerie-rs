@@ -9,6 +9,7 @@
 pub mod account;
 pub mod game;
 pub mod jwt;
+pub mod launcher;
 pub mod oauth;
 pub mod pwr;
 

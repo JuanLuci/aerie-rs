@@ -13,21 +13,9 @@ use std::path::{Path, PathBuf};
 use aerie_auth::game;
 use aerie_auth::oauth::OAuth;
 
-/// The names the patch host may use for the macOS arm64 build.
-const PLATFORMS: [(&str, &str); 12] = [
-    ("darwin", "arm64"),
-    ("macos", "arm64"),
-    ("osx", "arm64"),
-    ("mac", "arm64"),
-    ("darwin", "aarch64"),
-    ("macos", "aarch64"),
-    ("osx", "aarch64"),
-    ("darwin", "universal"),
-    ("macos", "universal"),
-    ("darwin", "amd64"),
-    ("macos", "amd64"),
-    ("osx", "amd64"),
-];
+/// The platform names of the macOS Apple Silicon build.
+const OS: &str = "darwin";
+const ARCH: &str = "arm64";
 
 #[tokio::main]
 async fn main() {
@@ -49,33 +37,27 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
     let out = PathBuf::from(std::env::args().nth(1).unwrap_or("hytale-macos".into()));
     std::fs::create_dir_all(&out)?;
     let http = aerie_auth::http();
-    let oauth = OAuth::server(http.clone());
+    // Builds are listed only to the launcher's login, not the server's.
+    let oauth = OAuth::launcher(http.clone());
     let tokens = login(&oauth).await?;
-    // What the service says, for Windows (known to work) and each guess.
-    let short = |s: &str| s.chars().take(300).collect::<String>();
-    match game::patches_answer(&http, &tokens, "windows", "amd64", game::DEFAULT_PATCHLINE).await {
-        Ok((st, body)) => println!("windows/amd64 -> {st}: {}", short(&body)),
-        Err(e) => println!("windows/amd64 -> {e}"),
+    let version = game::launcher_version(&http).await;
+    let (status, body) = game::launcher_patches(
+        &http,
+        &tokens,
+        OS,
+        ARCH,
+        game::DEFAULT_PATCHLINE,
+        version.as_deref(),
+    )
+    .await?;
+    let short = |s: &str| s.chars().take(1500).collect::<String>();
+    if !(200..300).contains(&status) {
+        return Err(format!("the patch list answered {status}: {}", short(&body)).into());
     }
-    for (os, arch) in PLATFORMS {
-        match game::patches_answer(&http, &tokens, os, arch, game::DEFAULT_PATCHLINE).await {
-            Ok((st, body)) => println!("{os}/{arch} -> {st}: {}", short(&body)),
-            Err(e) => println!("{os}/{arch} -> {e}"),
-        }
-    }
-    println!();
-    let mut found = None;
-    for (os, arch) in PLATFORMS {
-        match game::client_patch_on(&http, &tokens, os, arch, game::DEFAULT_PATCHLINE).await {
-            Ok(p) => {
-                println!("macOS build {} found as {os}/{arch}", p.0);
-                found = Some(p);
-                break;
-            }
-            Err(e) => println!("not as {os}/{arch}: {e}"),
-        }
-    }
-    let (build, url) = found.ok_or("the patch host has no macOS arm64 build for this account")?;
+    let listed: serde_json::Value = serde_json::from_str(&body)?;
+    let (build, url) = game::fresh_install(&listed)
+        .ok_or_else(|| format!("no full macOS build in the patch list: {}", short(&body)))?;
+    println!("macOS build {build} found.");
     let patch = out.join(format!("macos-{build}.pwr"));
     if !patch.exists() {
         println!("Downloading (about 2 GB)...");
@@ -142,8 +124,8 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
 fn login_file() -> PathBuf {
     std::env::current_exe()
         .ok()
-        .and_then(|p| p.parent().map(|d| d.join("aerie-login.json")))
-        .unwrap_or_else(|| PathBuf::from("aerie-login.json"))
+        .and_then(|p| p.parent().map(|d| d.join("aerie-launcher-login.json")))
+        .unwrap_or_else(|| PathBuf::from("aerie-launcher-login.json"))
 }
 
 /// The saved login (renewed when it has expired), else a new one.
@@ -165,20 +147,30 @@ async fn login(oauth: &OAuth) -> Result<aerie_auth::oauth::Tokens, Box<dyn std::
             Err(e) => println!("The saved login no longer works ({e}); logging in again."),
         }
     }
-    let code = oauth.start().await?;
-    let link = code
-        .verification_uri_complete
-        .clone()
-        .unwrap_or_else(|| code.verification_uri.clone());
+    let pending = aerie_auth::launcher::start(oauth).await?;
     println!(
-        "Log in to your Hytale account:\n\n  {link}\n\n  code: {}\n",
-        code.user_code
+        "Log in to your Hytale account in the browser (opening it now).\nIf it does not open, copy this link into it:\n\n  {}\n",
+        pending.link
     );
+    open_browser(&pending.link);
     println!("Waiting for the login...");
-    let tokens = oauth.wait(&code).await?;
+    let tokens = pending.finish(oauth).await?;
     println!("Logged in (saved in {}).", path.display());
     std::fs::write(&path, serde_json::to_vec(&tokens)?)?;
     Ok(tokens)
+}
+
+/// Opens `link` in the default browser (best effort).
+fn open_browser(link: &str) {
+    #[cfg(windows)]
+    let r = std::process::Command::new("rundll32")
+        .args(["url.dll,FileProtocolHandler", link])
+        .spawn();
+    #[cfg(target_os = "macos")]
+    let r = std::process::Command::new("open").arg(link).spawn();
+    #[cfg(not(any(windows, target_os = "macos")))]
+    let r = std::process::Command::new("xdg-open").arg(link).spawn();
+    let _ = r;
 }
 
 /// The program, its libraries and small metadata; not the game's data.

@@ -163,6 +163,53 @@ pub async fn patches_answer(
     Ok((status, r.text().await.unwrap_or_default()))
 }
 
+/// The launcher's published version (its patch requests name it).
+pub async fn launcher_version(http: &reqwest::Client) -> Option<String> {
+    let r = http
+        .get("https://launcher.hytale.com/version/release/launcher.json?client_id=hytale-launcher")
+        .send()
+        .await
+        .ok()?;
+    let v: serde_json::Value = r.json().await.ok()?;
+    fn find(v: &serde_json::Value) -> Option<String> {
+        match v {
+            serde_json::Value::Object(o) => o
+                .get("version")
+                .and_then(|x| x.as_str().map(str::to_owned).or_else(|| x.as_u64().map(|n| n.to_string())))
+                .or_else(|| o.values().find_map(find)),
+            serde_json::Value::Array(a) => a.iter().find_map(find),
+            _ => None,
+        }
+    }
+    find(&v)
+}
+
+/// The account service's patch list for platform `os`/`arch` as the
+/// launcher asks for it (a launcher login, its headers): the status and the
+/// raw answer, whose patch links are signed.
+pub async fn launcher_patches(
+    http: &reqwest::Client,
+    oauth: &Tokens,
+    os: &str,
+    arch: &str,
+    channel: &str,
+    launcher_version: Option<&str>,
+) -> Result<(u16, String)> {
+    let mut q = http
+        .get(format!("{ACCOUNT_DATA}/patches/{os}/{arch}/{channel}/0"))
+        .bearer_auth(&oauth.access_token)
+        .header("Accept", "application/json");
+    if let Some(v) = launcher_version {
+        q = q
+            .header("User-Agent", format!("hytale-launcher/{v}"))
+            .header("x-hytale-launcher-version", v)
+            .header("x-hytale-launcher-branch", "release");
+    }
+    let r = q.send().await?;
+    let status = r.status().as_u16();
+    Ok((status, r.text().await.unwrap_or_default()))
+}
+
 async fn listed_patches(
     http: &reqwest::Client,
     oauth: &Tokens,
