@@ -48,6 +48,9 @@ impl<'a> Runner<'a> {
         self.s.step(dt, size);
         self.s.publish_pose();
         self.s.mesh_for(Duration::from_millis(4));
+        // What a window's frame builds for drawing (entities, the arms, what
+        // hangs on them), without drawing it.
+        self.s.upload(self.g, self.r);
         // Laid out as in a window: the HUD's buttons are where taps find them.
         let _ = self.s.ui(size);
         // The frame graph counts the work, as a window's frame would.

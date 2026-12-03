@@ -81,6 +81,8 @@ pub struct Session {
     pub particles: crate::particles::Particles,
     /// The effects placed blocks run (torch flames).
     pub block_fx: crate::blockfx::BlockFxs,
+    /// The effects of blocks held (a torch's flame in a hand).
+    pub held_fx: crate::blockfx::HeldFxs,
     pub audio: crate::audio::Audio,
     pub entities: crate::entities::Entities,
     /// The third-person camera's distance behind the shoulder (eased out)
@@ -192,6 +194,7 @@ impl Session {
             playing: cfg.shot.is_none() || !cfg.steps.is_empty(),
             particles: crate::particles::Particles::new(fx_pack),
             block_fx: Default::default(),
+            held_fx: Default::default(),
             audio: crate::audio::Audio::new(sound_pack),
             entities: crate::entities::Entities::named(profile_name.clone()),
             cam_back: std::cell::Cell::new((0.0, None)),
@@ -1089,6 +1092,8 @@ impl Session {
         let (fp, new) = self.first_person_quads();
         self.atlas_changed |= new;
         r.set_first_person(&g.device, &g.queue, &fp);
+        let held = std::mem::take(&mut self.entities.held_fx);
+        self.held_fx.update(held, &self.blocks, &mut self.particles);
         prof.mark("first person");
         let (pv, new, at) = self.preview_quads();
         self.atlas_changed |= new;

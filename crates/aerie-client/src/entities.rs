@@ -254,8 +254,18 @@ pub struct ItemLook {
     pub anims: Option<String>,
 }
 
+/// The tag of what the own player holds in first person (entities' are
+/// their ids).
+pub const FIRST_PERSON: u64 = 1 << 40;
+
 #[derive(Default)]
 pub struct Entities {
+    /// Blocks held this frame, for their particle effects (a torch's
+    /// flame): whose (an entity's id, or `FIRST_PERSON`), the block, and
+    /// where `block_item` drew it. Taken by the caller each frame.
+    pub held_fx: Vec<(u64, u16, Mat4)>,
+    /// Whose held items are being drawn (none: not recorded).
+    drawing: Option<u64>,
     pub list: HashMap<i32, Ent>,
     /// The player's own entity (not drawn: the camera is in it).
     pub own: i32,
@@ -740,7 +750,9 @@ impl Entities {
             if let Some(h) = own_held {
                 held = h.to_vec();
             }
+            self.drawing = Some(id as u32 as u64);
             changed |= self.draw_model(blocks, e, look, &held, out);
+            self.drawing = None;
             if let Some(l) = dressed_look {
                 self.dressed_looks.insert(id, l);
             }
@@ -1076,7 +1088,13 @@ impl Entities {
                     _ => 0.5,
                 };
                 let s = size / rig_scale;
-                block_item(blocks, b, at * Mat4::from_scale(Vec3::splat(s)), out);
+                let item = at * Mat4::from_scale(Vec3::splat(s));
+                if let Some(who) = self.drawing
+                    && blocks.info.get(&b).is_some_and(|i| !i.fx.is_empty())
+                {
+                    self.held_fx.push((who, b, item));
+                }
+                block_item(blocks, b, item, out);
                 false
             }
             _ => false,
@@ -1243,7 +1261,9 @@ impl Entities {
             emit(&att, &ap, place, (spot, scale), out);
         }
         if let Some(h) = held {
+            self.drawing = Some(FIRST_PERSON);
             changed |= self.draw_held(blocks, &rig, &pose, place, look.rig_scale(), h, out);
+            self.drawing = None;
         }
         changed
     }
@@ -1351,6 +1371,31 @@ fn emit(
     }
 }
 
+/// Where point `p` of block `b`'s model (model space, blocks) is when
+/// `block_item` draws it by `place`.
+pub fn block_item_point(blocks: &Blocks, b: u16, place: Mat4, p: Vec3) -> Option<Vec3> {
+    let info = blocks.info.get(&b)?;
+    let m = match &info.model {
+        Some(m) if info.cube.is_empty() => m,
+        _ => return Some(place.transform_point3(p - Vec3::new(0.0, 0.5, 0.0))),
+    };
+    Some(place.transform_point3(p * m.scale - item_centre(m)))
+}
+
+/// The middle of what a block's model fills (a loaf lies low in its cell,
+/// a torch stands up through it), scaled.
+fn item_centre(m: &crate::blocks::ModelLook) -> Vec3 {
+    let (lo, hi) = m.shape.quads.iter().flat_map(|q| q.pos).fold(
+        (Vec3::splat(f32::MAX), Vec3::splat(f32::MIN)),
+        |(lo, hi), p| (lo.min(p * m.scale), hi.max(p * m.scale)),
+    );
+    if lo.x <= hi.x {
+        (lo + hi) * 0.5
+    } else {
+        Vec3::new(0.0, 0.5, 0.0)
+    }
+}
+
 /// A block of type `b` as a unit cube centred on `place`'s origin.
 /// A block as an item (held, dropped): its cube, or else its model (a
 /// torch, a lantern), centred on `place`'s origin, a block across.
@@ -1367,17 +1412,7 @@ pub fn block_item(blocks: &Blocks, b: u16, place: Mat4, out: &mut Vec<Vertex>) {
         return;
     };
     let tile = crate::blocks::TILE as f32;
-    // Centred on what the model fills (a loaf lies low in its cell, a
-    // torch stands up through it).
-    let (lo, hi) = m.shape.quads.iter().flat_map(|q| q.pos).fold(
-        (Vec3::splat(f32::MAX), Vec3::splat(f32::MIN)),
-        |(lo, hi), p| (lo.min(p * m.scale), hi.max(p * m.scale)),
-    );
-    let centre = if lo.x <= hi.x {
-        (lo + hi) * 0.5
-    } else {
-        Vec3::new(0.0, 0.5, 0.0)
-    };
+    let centre = item_centre(m);
     for q in &m.shape.quads {
         let n = place.transform_vector3(q.normal).normalize_or_zero();
         let l = if q.shaded {

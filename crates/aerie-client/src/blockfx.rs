@@ -165,3 +165,80 @@ fn runs_fx(ids: &[u16], fillers: Option<&Vec<u16>>, blocks: &Blocks) -> Vec<(u32
     }
     out
 }
+
+/// The particle effects of blocks held (a torch in the hand): started when
+/// one shows in a hand, carried with it every frame, stopped when it is
+/// put away.
+#[derive(Default)]
+pub struct HeldFxs {
+    /// Whose hand holds a block running effects, and which block.
+    running: HashMap<u64, u16>,
+}
+
+/// The tag of effect `k` of what `who` holds (never 0, apart from the
+/// blocks' tags).
+fn held_tag(who: u64, k: usize) -> u64 {
+    1 << 62 | who << 4 | k as u64 & 15
+}
+
+impl HeldFxs {
+    /// `now`: the blocks held this frame (whose, the block, where
+    /// `block_item` drew it).
+    pub fn update(
+        &mut self,
+        now: Vec<(u64, u16, glam::Mat4)>,
+        blocks: &Blocks,
+        fx: &mut Particles,
+    ) {
+        let mut seen: HashMap<u64, u16> = HashMap::new();
+        for (who, b, place) in now {
+            if seen.contains_key(&who) {
+                continue;
+            }
+            let Some(info) = blocks.info.get(&b) else {
+                continue;
+            };
+            let was = self.running.get(&who).copied();
+            if was.is_some_and(|w| w != b) {
+                stop(fx, who);
+                self.running.remove(&who);
+            }
+            let size = place.x_axis.truncate().length();
+            let model_scale = info.model.as_ref().map_or(1.0, |m| m.scale);
+            let mut started = false;
+            for (k, f) in info.fx.iter().enumerate() {
+                let p = f.at + f.offset / model_scale;
+                let Some(at) = crate::entities::block_item_point(blocks, b, place, p) else {
+                    continue;
+                };
+                if self.running.contains_key(&who) {
+                    fx.move_tag(held_tag(who, k), at);
+                } else {
+                    let place = Place {
+                        scale: f.scale * size,
+                        tint: f.tint,
+                        ..Place::at(at)
+                    };
+                    started |= fx.spawn_attached(&f.system, place, held_tag(who, k));
+                }
+            }
+            if started || self.running.contains_key(&who) {
+                self.running.insert(who, b);
+                seen.insert(who, b);
+            }
+        }
+        self.running.retain(|who, _| {
+            let keep = seen.contains_key(who);
+            if !keep {
+                stop(fx, *who);
+            }
+            keep
+        });
+    }
+}
+
+fn stop(fx: &mut Particles, who: u64) {
+    for k in 0..16 {
+        fx.stop_tag(held_tag(who, k));
+    }
+}
