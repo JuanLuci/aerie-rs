@@ -50,32 +50,56 @@ struct Globals {
     // Mood fog: height falloff, global density (0: none), density at the
     // viewer.
     mood_fog: vec4<f32>,
+    // World to the far shadow cascade (`shadow_vp` is the near one).
+    shadow_vp1: mat4x4<f32>,
 };
 
 @group(3) @binding(0) var shadow_map: texture_depth_2d;
 @group(3) @binding(1) var shadow_samp: sampler_comparison;
+@group(3) @binding(2) var shadow_map1: texture_depth_2d;
 
-// How much of the sun reaches `world` (1 lit, 0 in shadow): four taps of
-// the sun's shadow map; full light outside it.
+// Four taps of a shadow map around `uv` at depth `z`, 0..1 lit.
+fn shadow_taps(near: bool, uv: vec2<f32>, z: f32) -> f32 {
+    let t = g.shadow.y;
+    var s = 0.0;
+    if (near) {
+        s += textureSampleCompareLevel(shadow_map, shadow_samp, uv + vec2<f32>(-0.5, -0.5) * t, z);
+        s += textureSampleCompareLevel(shadow_map, shadow_samp, uv + vec2<f32>(0.5, -0.5) * t, z);
+        s += textureSampleCompareLevel(shadow_map, shadow_samp, uv + vec2<f32>(-0.5, 0.5) * t, z);
+        s += textureSampleCompareLevel(shadow_map, shadow_samp, uv + vec2<f32>(0.5, 0.5) * t, z);
+    } else {
+        s += textureSampleCompareLevel(shadow_map1, shadow_samp, uv + vec2<f32>(-0.5, -0.5) * t, z);
+        s += textureSampleCompareLevel(shadow_map1, shadow_samp, uv + vec2<f32>(0.5, -0.5) * t, z);
+        s += textureSampleCompareLevel(shadow_map1, shadow_samp, uv + vec2<f32>(-0.5, 0.5) * t, z);
+        s += textureSampleCompareLevel(shadow_map1, shadow_samp, uv + vec2<f32>(0.5, 0.5) * t, z);
+    }
+    return s * 0.25;
+}
+
+fn shadow_place(vp: mat4x4<f32>, world: vec3<f32>) -> vec3<f32> {
+    let c = vp * vec4<f32>(world, 1.0);
+    let p = c.xyz / c.w;
+    return vec3<f32>(p.x * 0.5 + 0.5, 0.5 - p.y * 0.5, p.z);
+}
+
+// How much of the sun reaches `world` (1 lit, 0 in shadow), from two
+// cascades (client-24 3.2): the near one where it holds the place (a
+// little inside its edge, to hide the seam), else the far one, softened
+// towards its edge; full light outside both.
 fn sun_shadow(world: vec3<f32>) -> f32 {
     if (g.shadow.x < 0.5) {
         return 1.0;
     }
-    let c = g.shadow_vp * vec4<f32>(world, 1.0);
-    let p = c.xyz / c.w;
-    let uv = vec2<f32>(p.x * 0.5 + 0.5, 0.5 - p.y * 0.5);
-    if (any(uv < vec2<f32>(0.0)) || any(uv > vec2<f32>(1.0)) || p.z > 1.0 || p.z < 0.0) {
+    let a = shadow_place(g.shadow_vp, world);
+    if (all(a.xy > vec2<f32>(0.02)) && all(a.xy < vec2<f32>(0.98)) && a.z < 1.0 && a.z > 0.0) {
+        return shadow_taps(true, a.xy, a.z);
+    }
+    let b = shadow_place(g.shadow_vp1, world);
+    if (any(b.xy < vec2<f32>(0.0)) || any(b.xy > vec2<f32>(1.0)) || b.z > 1.0 || b.z < 0.0) {
         return 1.0;
     }
-    let t = g.shadow.y;
-    var s = 0.0;
-    s += textureSampleCompareLevel(shadow_map, shadow_samp, uv + vec2<f32>(-0.5, -0.5) * t, p.z);
-    s += textureSampleCompareLevel(shadow_map, shadow_samp, uv + vec2<f32>(0.5, -0.5) * t, p.z);
-    s += textureSampleCompareLevel(shadow_map, shadow_samp, uv + vec2<f32>(-0.5, 0.5) * t, p.z);
-    s += textureSampleCompareLevel(shadow_map, shadow_samp, uv + vec2<f32>(0.5, 0.5) * t, p.z);
-    // Softened towards the map's edge.
-    let edge = clamp((0.5 - max(abs(uv.x - 0.5), abs(uv.y - 0.5))) * 20.0, 0.0, 1.0);
-    return mix(1.0, s * 0.25, edge);
+    let edge = clamp((0.5 - max(abs(b.x - 0.5), abs(b.y - 0.5))) * 20.0, 0.0, 1.0);
+    return mix(1.0, shadow_taps(false, b.xy, b.z), edge);
 }
 
 @group(0) @binding(0) var<uniform> g: Globals;
@@ -216,9 +240,16 @@ fn vs_shadow(
 ) -> VOut {
     let p = sway(pos, color.a);
     var o = terrain_vertex(p, uv, color, light);
-    o.clip = g.shadow_vp * vec4<f32>(p, 1.0);
+    if (cascade.x > 0.5) {
+        o.clip = g.shadow_vp1 * vec4<f32>(p, 1.0);
+    } else {
+        o.clip = g.shadow_vp * vec4<f32>(p, 1.0);
+    }
     return o;
 }
+
+// Which cascade the shadow pass draws (0 near, 1 far).
+@group(1) @binding(10) var<uniform> cascade: vec4<f32>;
 
 @fragment
 fn fs_shadow(i: VOut) {

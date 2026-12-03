@@ -336,6 +336,8 @@ struct Globals {
     // The mood fog: height falloff, global density (0: none), its density
     // at the viewer, unused.
     mood_fog: [f32; 4],
+    // World to the far shadow cascade (`shadow_vp` is the near one).
+    shadow_vp1: [[f32; 4]; 4],
 }
 
 /// The most point lights drawn (the nearest to the eye).
@@ -356,6 +358,9 @@ const FP_FOV: f32 = 90.0;
 /// The sun's shadow map: one square covering this far around the eye
 /// (each way), in blocks, and its size in texels.
 const SHADOW_REACH: f32 = 80.0;
+/// The near cascade's reach (each way): the same texels over a smaller
+/// square, for sharp shadows close by (spec client-24 3.2).
+const SHADOW_NEAR_REACH: f32 = 24.0;
 const SHADOW_SIZE: u32 = if cfg!(target_os = "android") {
     1024
 } else {
@@ -489,7 +494,8 @@ pub struct Renderer {
     own_shadow: QuadStream,
     /// Frames drawn, and where the last shadow map was drawn from.
     shadow_tick: u32,
-    last_shadow_vp: Option<Mat4>,
+    /// Where each cascade was last drawn from.
+    last_shadow_vp: [Option<Mat4>; 2],
     preview_at: Option<([u32; 4], Mat4)>,
     preview_depth: Option<(wgpu::TextureView, (u32, u32))>,
     ui_pipeline: wgpu::RenderPipeline,
@@ -527,7 +533,8 @@ pub struct Renderer {
     sky_pipeline: wgpu::RenderPipeline,
     /// The sun's shadow map: its depth view, the group the terrain reads
     /// it through, and the depth-only pipelines that draw it.
-    shadow_view: wgpu::TextureView,
+    shadow_views: [wgpu::TextureView; 2],
+    cascade_binds: [wgpu::BindGroup; 2],
     shadow_bind: wgpu::BindGroup,
     shadow_pipeline: wgpu::RenderPipeline,
     shadow_cutout_pipeline: wgpu::RenderPipeline,
@@ -773,21 +780,28 @@ impl Renderer {
         // and pulled a little toward the eye, so a flat plant lying on the
         // ground (moss, petals) does not flicker against it.
         // The sun's shadow map, read by the terrain through group 3.
-        let shadow_tex = device.create_texture(&wgpu::TextureDescriptor {
-            label: Some("sun shadow"),
-            size: wgpu::Extent3d {
-                width: SHADOW_SIZE,
-                height: SHADOW_SIZE,
-                depth_or_array_layers: 1,
-            },
-            mip_level_count: 1,
-            sample_count: 1,
-            dimension: wgpu::TextureDimension::D2,
-            format: DEPTH_FORMAT,
-            usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING,
-            view_formats: &[],
-        });
-        let shadow_view = shadow_tex.create_view(&Default::default());
+        let shadow_map = |label| {
+            device.create_texture(&wgpu::TextureDescriptor {
+                label: Some(label),
+                size: wgpu::Extent3d {
+                    width: SHADOW_SIZE,
+                    height: SHADOW_SIZE,
+                    depth_or_array_layers: 1,
+                },
+                mip_level_count: 1,
+                sample_count: 1,
+                dimension: wgpu::TextureDimension::D2,
+                format: DEPTH_FORMAT,
+                usage: wgpu::TextureUsages::RENDER_ATTACHMENT
+                    | wgpu::TextureUsages::TEXTURE_BINDING,
+                view_formats: &[],
+            })
+        };
+        // Two cascades: near and far, each its own map.
+        let shadow_views = [
+            shadow_map("sun shadow near").create_view(&Default::default()),
+            shadow_map("sun shadow far").create_view(&Default::default()),
+        ];
         let shadow_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("sun shadow"),
             entries: &[
@@ -807,6 +821,16 @@ impl Renderer {
                     ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Comparison),
                     count: None,
                 },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 2,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Texture {
+                        sample_type: wgpu::TextureSampleType::Depth,
+                        view_dimension: wgpu::TextureViewDimension::D2,
+                        multisampled: false,
+                    },
+                    count: None,
+                },
             ],
         });
         let shadow_sampler = device.create_sampler(&wgpu::SamplerDescriptor {
@@ -822,13 +846,55 @@ impl Renderer {
             entries: &[
                 wgpu::BindGroupEntry {
                     binding: 0,
-                    resource: wgpu::BindingResource::TextureView(&shadow_view),
+                    resource: wgpu::BindingResource::TextureView(&shadow_views[0]),
                 },
                 wgpu::BindGroupEntry {
                     binding: 1,
                     resource: wgpu::BindingResource::Sampler(&shadow_sampler),
                 },
+                wgpu::BindGroupEntry {
+                    binding: 2,
+                    resource: wgpu::BindingResource::TextureView(&shadow_views[1]),
+                },
             ],
+        });
+        // Which cascade a shadow draw is for (group 1 of the shadow
+        // pipelines): 0 or 1, in a buffer each.
+        let cascade_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("shadow cascade"),
+            entries: &[wgpu::BindGroupLayoutEntry {
+                binding: 10,
+                visibility: wgpu::ShaderStages::VERTEX,
+                ty: wgpu::BindingType::Buffer {
+                    ty: wgpu::BufferBindingType::Uniform,
+                    has_dynamic_offset: false,
+                    min_binding_size: None,
+                },
+                count: None,
+            }],
+        });
+        let cascade_binds = [0.0f32, 1.0].map(|k| {
+            let buf = wgpu::util::DeviceExt::create_buffer_init(
+                device,
+                &wgpu::util::BufferInitDescriptor {
+                    label: Some("shadow cascade"),
+                    contents: bytemuck::cast_slice(&[k, 0.0, 0.0, 0.0]),
+                    usage: wgpu::BufferUsages::UNIFORM,
+                },
+            );
+            device.create_bind_group(&wgpu::BindGroupDescriptor {
+                label: Some("shadow cascade"),
+                layout: &cascade_layout,
+                entries: &[wgpu::BindGroupEntry {
+                    binding: 10,
+                    resource: buf.as_entire_binding(),
+                }],
+            })
+        });
+        let pl_shadow = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("sun shadow"),
+            bind_group_layouts: &[Some(&layout), Some(&cascade_layout)],
+            immediate_size: 0,
         });
         // The sky's pictures (group 2): the sky, and the clouds' shadows on
         // the ground (`cloud_shadow`).
@@ -848,7 +914,7 @@ impl Renderer {
         let shadow = |label, fs: Option<&'static str>| {
             device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
                 label: Some(label),
-                layout: Some(&pl),
+                layout: Some(&pl_shadow),
                 vertex: wgpu::VertexState {
                     module: &module,
                     entry_point: Some("vs_shadow"),
@@ -1164,7 +1230,7 @@ impl Renderer {
             preview_pipeline,
             own_shadow: QuadStream::default(),
             shadow_tick: 0,
-            last_shadow_vp: None,
+            last_shadow_vp: [None; 2],
             preview_at: None,
             preview_depth: None,
             ui_pipeline,
@@ -1192,7 +1258,8 @@ impl Renderer {
             sky_pipeline,
             sky_tex,
             sky_look: SkyLook::default(),
-            shadow_view,
+            shadow_views,
+            cascade_binds,
             shadow_bind,
             shadow_pipeline,
             shadow_cutout_pipeline,
@@ -1610,32 +1677,38 @@ impl Renderer {
             Vec3::Y
         };
         let light_view = Mat4::look_to_rh(Vec3::ZERO, -to_sun, up);
-        let texel = 2.0 * SHADOW_REACH / SHADOW_SIZE as f32;
-        let c = light_view.transform_point3(eye);
-        let snapped = Vec3::new(
-            (c.x / texel).round() * texel,
-            (c.y / texel).round() * texel,
-            c.z,
-        );
-        let shadow_vp = Mat4::orthographic_rh(
-            snapped.x - SHADOW_REACH,
-            snapped.x + SHADOW_REACH,
-            snapped.y - SHADOW_REACH,
-            snapped.y + SHADOW_REACH,
-            -snapped.z - 300.0,
-            -snapped.z + 300.0,
-        ) * light_view;
-        // The shadow map is drawn every other frame; between, the last one
-        // is read with the place it was drawn from (a frame behind: the
+        let cascade_vp = |reach: f32| {
+            let texel = 2.0 * reach / SHADOW_SIZE as f32;
+            let c = light_view.transform_point3(eye);
+            let snapped = Vec3::new(
+                (c.x / texel).round() * texel,
+                (c.y / texel).round() * texel,
+                c.z,
+            );
+            Mat4::orthographic_rh(
+                snapped.x - reach,
+                snapped.x + reach,
+                snapped.y - reach,
+                snapped.y + reach,
+                -snapped.z - 300.0,
+                -snapped.z + 300.0,
+            ) * light_view
+        };
+        // The cascades are drawn in turn, one a frame; between, each is
+        // read with the place it was last drawn from (a frame behind: the
         // sun and the creatures move little in one).
         self.shadow_tick = self.shadow_tick.wrapping_add(1);
-        let draw_shadow = self.shadow_tick % 2 == 0 || self.last_shadow_vp.is_none();
-        let shadow_vp = if draw_shadow {
-            self.last_shadow_vp = Some(shadow_vp);
-            shadow_vp
-        } else {
-            self.last_shadow_vp.unwrap_or(shadow_vp)
-        };
+        let mut drawing = (self.shadow_tick % 2) as usize;
+        if self.last_shadow_vp[0].is_none() {
+            drawing = 0;
+        } else if self.last_shadow_vp[1].is_none() {
+            drawing = 1;
+        }
+        let reaches = [SHADOW_NEAR_REACH, SHADOW_REACH];
+        let fresh = cascade_vp(reaches[drawing]);
+        self.last_shadow_vp[drawing] = Some(fresh);
+        let shadow_vps =
+            [0, 1].map(|k| self.last_shadow_vp[k].unwrap_or_else(|| cascade_vp(reaches[k])));
         // The point lights nearest the eye.
         let mut near_lights = self.lights.clone();
         near_lights.sort_by(|a, b| {
@@ -1677,7 +1750,8 @@ impl Renderer {
             cloud_offsets: self.sky_look.cloud_offsets,
             moon_color: self.sky_look.moon_color,
             sun_color: v4(l.sun_color, 1.0),
-            shadow_vp: shadow_vp.to_cols_array_2d(),
+            shadow_vp: shadow_vps[0].to_cols_array_2d(),
+            shadow_vp1: shadow_vps[1].to_cols_array_2d(),
             fp_vp: (Mat4::perspective_rh(FP_FOV.to_radians(), aspect, 0.01, 10.0) * view)
                 .to_cols_array_2d(),
             lights,
@@ -1815,7 +1889,6 @@ impl Renderer {
         let mut enc = device.create_command_encoder(&Default::default());
         // The sun's shadow map, from the sections near the eye.
         if shadows_on()
-            && draw_shadow
             && atlas_ready
             && let Some(bind) = &self.bind
         {
@@ -1823,7 +1896,7 @@ impl Renderer {
                 label: Some("sun shadow"),
                 color_attachments: &[],
                 depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
-                    view: &self.shadow_view,
+                    view: &self.shadow_views[drawing],
                     depth_ops: Some(wgpu::Operations {
                         load: wgpu::LoadOp::Clear(1.0),
                         store: wgpu::StoreOp::Store,
@@ -1835,7 +1908,8 @@ impl Renderer {
                 multiview_mask: None,
             });
             pass.set_bind_group(0, bind, &[]);
-            let reach = SHADOW_REACH * 1.5 + 32.0;
+            pass.set_bind_group(1, &self.cascade_binds[drawing], &[]);
+            let reach = reaches[drawing] * 1.5 + 32.0;
             let near: Vec<&GpuMesh> = self
                 .meshes
                 .values()
