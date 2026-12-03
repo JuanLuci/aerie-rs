@@ -1,0 +1,259 @@
+//! The Darwin system interface the macOS client was built against,
+//! answered on Linux and Android (bionic). Each import is either the host's
+//! own function (same arguments, same meaning), a shim that translates
+//! (constants, structure layouts, variadic arguments, which Apple's arm64
+//! ABI passes on the stack), or data. Anything else keeps its trap stub, so
+//! a run stops at the first import nobody has answered yet.
+
+use std::ffi::CString;
+
+pub mod errno;
+pub mod fs;
+pub mod pthread;
+pub mod signal;
+pub mod sys;
+pub mod time;
+pub mod tlv;
+pub mod va;
+
+/// A Darwin symbol name as the host spells it: no leading underscore, no
+/// `$NOCANCEL`-style variant suffix.
+pub fn host_name(name: &str) -> &str {
+    let n = name.strip_prefix('_').unwrap_or(name);
+    n.split('$').next().unwrap_or(n)
+}
+
+/// Host functions whose arguments, results and meaning are the same on
+/// both systems (errno aside: `___error` translates it when it is read).
+const SAME: &[&str] = &[
+    // memory and strings
+    "memchr",
+    "memcmp",
+    "memcpy",
+    "memmove",
+    "memset",
+    "strcat",
+    "strchr",
+    "strcmp",
+    "strcpy",
+    "strdup",
+    "strlen",
+    "strncat",
+    "strncmp",
+    "strncpy",
+    "strrchr",
+    "strstr",
+    "strcasecmp",
+    "strtok_r",
+    "strtol",
+    "strtoll",
+    "strtoull",
+    "bsearch",
+    "qsort",
+    "tolower",
+    // allocation
+    "malloc",
+    "calloc",
+    "realloc",
+    "free",
+    "aligned_alloc",
+    // math
+    "acosf",
+    "asin",
+    "asinf",
+    "atan2",
+    "atan2f",
+    "cbrt",
+    "cbrtf",
+    "cos",
+    "cosf",
+    "expf",
+    "fmod",
+    "fmodf",
+    "log",
+    "log10f",
+    "log2",
+    "log2f",
+    "logf",
+    "pow",
+    "powf",
+    "sin",
+    "sinf",
+    "tan",
+    "tanf",
+    "tanh",
+    // process
+    "getenv",
+    "getpid",
+    "getegid",
+    "geteuid",
+    "getsid",
+    "setsid",
+    "setuid",
+    "setgid",
+    "__cxa_atexit",
+    "abort",
+    "exit",
+    "_exit",
+    "getpagesize",
+    "sched_yield",
+    "getpriority",
+    "setpriority",
+    "getrusage",
+    "fork",
+    "execv",
+    "execve",
+    "waitpid",
+    // files (flags and structures that differ are shimmed elsewhere)
+    "close",
+    "read",
+    "write",
+    "pread",
+    "pwrite",
+    "preadv",
+    "pwritev",
+    "lseek",
+    "dup2",
+    "pipe",
+    "isatty",
+    "ftruncate",
+    "chdir",
+    "getcwd",
+    "rmdir",
+    "unlink",
+    "rename",
+    "link",
+    "readlink",
+    "mkdir",
+    "access",
+    "sync",
+    "flock",
+    "fsync",
+    "msync",
+    "madvise",
+    "munmap",
+    "mprotect",
+    "mkstemps",
+    "realpath",
+    "futimens",
+    "utimensat",
+    "tcgetattr",
+    "tcsetattr",
+    // stdio (FILE* are the host's)
+    "fopen",
+    "fclose",
+    "fflush",
+    "fputs",
+    "fread",
+    "fwrite",
+    "fseek",
+    "ftell",
+    "rewind",
+    "getline",
+    // time
+    "time",
+    "gettimeofday",
+    "nanosleep",
+    "gmtime_r",
+    "timegm",
+    "strftime",
+    // threads (Darwin's structures are at least as large as bionic's)
+    "pthread_self",
+    "pthread_equal",
+    "pthread_mutexattr_init",
+    "pthread_mutexattr_destroy",
+    "pthread_condattr_init",
+    "pthread_condattr_destroy",
+    "pthread_attr_init",
+    "pthread_attr_destroy",
+    // loading
+    "dlerror",
+    "dlclose",
+    // networking (the structures that differ are shimmed)
+    "socket",
+    "shutdown",
+    "close",
+    "read",
+    "write",
+    "freeaddrinfo",
+    "gai_strerror",
+    "if_nametoindex",
+    "if_indextoname",
+    "freeifaddrs",
+    "poll",
+    "recv",
+    "send",
+];
+
+/// Where import `name` is answered, if anywhere yet.
+pub fn resolve(name: &str) -> Option<u64> {
+    if let Some(a) = shim(name) {
+        return Some(a);
+    }
+    let host = host_name(name);
+    if SAME.contains(&host) {
+        return host_symbol(host);
+    }
+    None
+}
+
+/// The shims and data, by Darwin name.
+fn shim(name: &str) -> Option<u64> {
+    errno::resolve(name)
+        .or_else(|| tlv::resolve(name))
+        .or_else(|| signal::resolve(name))
+        .or_else(|| va::resolve(name))
+        .or_else(|| fs::resolve(name))
+        .or_else(|| time::resolve(name))
+        .or_else(|| pthread::resolve(name))
+        .or_else(|| sys::resolve(name))
+}
+
+/// A host library function's address (libc, or libm for the math).
+pub fn host_symbol(name: &str) -> Option<u64> {
+    static LIBM: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    let c = CString::new(name).ok()?;
+    let p = unsafe { libc::dlsym(libc::RTLD_DEFAULT, c.as_ptr()) };
+    if !p.is_null() {
+        return Some(p as u64);
+    }
+    let libm = *LIBM.get_or_init(|| unsafe {
+        let h = libc::dlopen(c"libm.so.6".as_ptr(), libc::RTLD_NOW);
+        if h.is_null() {
+            libc::dlopen(c"libm.so".as_ptr(), libc::RTLD_NOW) as usize
+        } else {
+            h as usize
+        }
+    });
+    if libm == 0 {
+        return None;
+    }
+    let p = unsafe { libc::dlsym(libm as *mut libc::c_void, c.as_ptr()) };
+    (!p.is_null()).then_some(p as u64)
+}
+
+/// A function's address as an import value.
+#[macro_export]
+macro_rules! addr {
+    ($f:expr) => {
+        Some($f as *const () as usize as u64)
+    };
+}
+
+/// A leaked block holding `words` (data imports).
+pub fn data(words: &[u64]) -> u64 {
+    let mut v = words.to_vec();
+    v.resize(v.len().max(64), 0);
+    Box::leak(v.into_boxed_slice()).as_ptr() as u64
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn every_same_function_is_on_the_host() {
+        let missing: Vec<_> = SAME.iter().filter(|n| host_symbol(n).is_none()).collect();
+        assert!(missing.is_empty(), "not exported by the host: {missing:?}");
+    }
+}

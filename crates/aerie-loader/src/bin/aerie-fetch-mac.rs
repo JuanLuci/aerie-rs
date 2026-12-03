@@ -57,7 +57,10 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
         if status != 429 || wait > 960 {
             break (status, body);
         }
-        println!("The service asks to slow down (429); trying again in {} min...", wait / 60);
+        println!(
+            "The service asks to slow down (429); trying again in {} min...",
+            wait / 60
+        );
         tokio::time::sleep(std::time::Duration::from_secs(wait)).await;
         wait *= 2;
     };

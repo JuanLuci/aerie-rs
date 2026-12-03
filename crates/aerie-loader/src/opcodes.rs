@@ -105,13 +105,7 @@ pub fn read(img: &Image) -> Result<Fixups> {
         return Ok(out);
     };
     let base = img.base();
-    let blob = |b: Blob| -> Result<&[u8]> {
-        if b.size == 0 {
-            Ok(&[])
-        } else {
-            img.blob(b)
-        }
-    };
+    let blob = |b: Blob| -> Result<&[u8]> { if b.size == 0 { Ok(&[]) } else { img.blob(b) } };
     // Rebases.
     let mut s = Stream {
         b: blob(info.rebase)?,
@@ -173,23 +167,24 @@ pub fn read(img: &Image) -> Result<Fixups> {
         };
         let (mut ordinal, mut name, mut weak, mut addend, mut addr) =
             (0i32, String::new(), false, 0i64, 0u64);
-        let mut bind = |at: u64, ordinal: i32, name: &str, weak: bool, addend: i64, out: &mut Fixups| {
-            let next = out.imports.len() as u32;
-            let k = *index.entry((ordinal, name.to_owned())).or_insert_with(|| {
-                out.imports.push(Import {
-                    ordinal,
-                    name: name.to_owned(),
-                    weak,
-                    addend: 0,
+        let mut bind =
+            |at: u64, ordinal: i32, name: &str, weak: bool, addend: i64, out: &mut Fixups| {
+                let next = out.imports.len() as u32;
+                let k = *index.entry((ordinal, name.to_owned())).or_insert_with(|| {
+                    out.imports.push(Import {
+                        ordinal,
+                        name: name.to_owned(),
+                        weak,
+                        addend: 0,
+                    });
+                    next
                 });
-                next
-            });
-            out.fixups.push(Fixup::Bind {
-                at,
-                import: k,
-                addend,
-            });
-        };
+                out.fixups.push(Fixup::Bind {
+                    at,
+                    import: k,
+                    addend,
+                });
+            };
         while !s.done() {
             let op = s.byte()?;
             let imm = (op & 0x0f) as u64;
@@ -199,7 +194,13 @@ pub fn read(img: &Image) -> Result<Fixups> {
                 0x00 => break,
                 0x10 => ordinal = imm as i32,
                 0x20 => ordinal = s.uleb()? as i32,
-                0x30 => ordinal = if imm == 0 { 0 } else { (imm as u8 | 0xf0) as i8 as i32 },
+                0x30 => {
+                    ordinal = if imm == 0 {
+                        0
+                    } else {
+                        (imm as u8 | 0xf0) as i8 as i32
+                    }
+                }
                 0x40 => {
                     weak = imm & 1 != 0;
                     name = s.cstr()?;

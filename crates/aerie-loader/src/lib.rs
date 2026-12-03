@@ -3,10 +3,12 @@
 //! starts it. Nothing of the game ships with this; the player's own copy
 //! is loaded.
 
+#[cfg(all(unix, target_arch = "aarch64"))]
+pub mod darwin;
 pub mod fixups;
 pub mod macho;
-pub mod opcodes;
 #[cfg(unix)]
 pub mod map;
+pub mod opcodes;
 #[cfg(unix)]
 pub mod stubs;

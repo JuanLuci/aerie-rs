@@ -10,6 +10,15 @@ const STUB: usize = 32;
 
 static NAMES: OnceLock<Vec<String>> = OnceLock::new();
 
+/// With tracing on: where each import really goes (0: nowhere yet).
+static TARGETS: OnceLock<Vec<u64>> = OnceLock::new();
+
+/// Sends every call to an import through its stub, which logs the name
+/// and goes on to `targets[k]` (an import with no target still stops).
+pub fn trace(targets: Vec<u64>) {
+    let _ = TARGETS.set(targets);
+}
+
 /// Whether an import is data (a variable, a constant, a class) rather than
 /// a function, by the naming conventions of Apple's libraries.
 pub fn is_data(name: &str) -> bool {
@@ -102,12 +111,58 @@ extern "C" fn aerie_missing(k: u64) -> ! {
     std::process::exit(3)
 }
 
+/// A stub was reached: with tracing, log it and return where to go on.
+#[unsafe(no_mangle)]
+extern "C" fn aerie_stub_reached(k: u64, caller: u64) -> u64 {
+    let target = TARGETS
+        .get()
+        .and_then(|t| t.get(k as usize).copied())
+        .unwrap_or(0);
+    if target == 0 {
+        aerie_missing(k);
+    }
+    let name = NAMES
+        .get()
+        .and_then(|n| n.get(k as usize))
+        .map_or("?", |s| s.as_str());
+    let tid = unsafe { libc::gettid() };
+    eprintln!("[{tid}] {name} from {caller:#x}");
+    target
+}
+
+// Keeps the argument registers (x0-x8, q0-q7) and the stack as they were,
+// so the call goes on exactly as the client made it.
 #[cfg(target_arch = "aarch64")]
 std::arch::global_asm!(
     ".global aerie_trap_common",
     "aerie_trap_common:",
+    "sub sp, sp, #224",
+    "stp x0, x1, [sp, #0]",
+    "stp x2, x3, [sp, #16]",
+    "stp x4, x5, [sp, #32]",
+    "stp x6, x7, [sp, #48]",
+    "stp x8, x30, [sp, #64]",
+    "stp x29, x18, [sp, #80]",
+    "stp q0, q1, [sp, #96]",
+    "stp q2, q3, [sp, #128]",
+    "stp q4, q5, [sp, #160]",
+    "stp q6, q7, [sp, #192]",
     "mov x0, x16",
-    "b aerie_missing",
+    "mov x1, x30",
+    "bl aerie_stub_reached",
+    "mov x17, x0",
+    "ldp q6, q7, [sp, #192]",
+    "ldp q4, q5, [sp, #160]",
+    "ldp q2, q3, [sp, #128]",
+    "ldp q0, q1, [sp, #96]",
+    "ldp x29, x18, [sp, #80]",
+    "ldp x8, x30, [sp, #64]",
+    "ldp x6, x7, [sp, #48]",
+    "ldp x4, x5, [sp, #32]",
+    "ldp x2, x3, [sp, #16]",
+    "ldp x0, x1, [sp, #0]",
+    "add sp, sp, #224",
+    "br x17",
 );
 
 #[cfg(target_arch = "aarch64")]
@@ -115,7 +170,7 @@ fn trap_common() -> u64 {
     unsafe extern "C" {
         fn aerie_trap_common();
     }
-    aerie_trap_common as usize as u64
+    aerie_trap_common as *const () as usize as u64
 }
 
 #[cfg(not(target_arch = "aarch64"))]

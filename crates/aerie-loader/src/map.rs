@@ -153,3 +153,73 @@ pub fn clear_icache(start: u64, len: u64) {
     #[cfg(not(target_arch = "aarch64"))]
     let _ = (start, len);
 }
+
+/// The image's initializers, in order, as dyld runs them before `main`:
+/// offsets from the image's start (`__init_offsets`) or pointers, already
+/// fixed (`__mod_init_func`).
+pub fn initializers(img: &Image, m: &Mapped) -> Vec<u64> {
+    const S_MOD_INIT_FUNC_POINTERS: u32 = 0x9;
+    const S_INIT_FUNC_OFFSETS: u32 = 0x16;
+    let mut out = Vec::new();
+    for s in img.segments.iter().flat_map(|s| s.sections.iter()) {
+        let at = m.addr(s.addr);
+        match s.flags & 0xff {
+            S_INIT_FUNC_OFFSETS => {
+                for k in 0..s.size / 4 {
+                    let off = unsafe { ((at + 4 * k) as *const u32).read_unaligned() } as u64;
+                    out.push(m.base + off);
+                }
+            }
+            S_MOD_INIT_FUNC_POINTERS => {
+                for k in 0..s.size / 8 {
+                    out.push(unsafe { ((at + 8 * k) as *const u64).read_unaligned() });
+                }
+            }
+            _ => {}
+        }
+    }
+    out
+}
+
+/// For development under qemu 8.2, whose `LDAPUR` with a negative offset
+/// reads the wrong place: rewrites every `LDAPUR*`/`STLUR*` in the image's
+/// code sections as the plain unscaled `LDUR*`/`STUR*`. On an x86 host,
+/// qemu gives plain loads acquire ordering anyway, so nothing else changes.
+/// Never used on a phone. Returns how many instructions were rewritten.
+pub fn qemu_rcpc_workaround(img: &Image, m: &Mapped) -> usize {
+    let mut n = 0;
+    for s in img.segments.iter().flat_map(|s| s.sections.iter()) {
+        // Code sections only (pure instructions or some instructions).
+        if s.flags & 0x8000_0400 == 0 {
+            continue;
+        }
+        let at = m.addr(s.addr);
+        let words = (s.size / 4) as usize;
+        unsafe {
+            if libc::mprotect(
+                (at & !0x3fff) as *mut libc::c_void,
+                ((at + s.size + 0x3fff) & !0x3fff) as usize - (at & !0x3fff) as usize,
+                libc::PROT_READ | libc::PROT_WRITE,
+            ) != 0
+            {
+                continue;
+            }
+            for k in 0..words {
+                let p = (at + 4 * k as u64) as *mut u32;
+                let w = p.read();
+                // size 011001 opc 0 imm9 00 Rn Rt -> size 111000 opc 0 imm9 00 Rn Rt
+                if w & 0x3f20_0c00 == 0x1900_0000 {
+                    p.write((w & !0x3f00_0000) | 0x3800_0000);
+                    n += 1;
+                }
+            }
+            libc::mprotect(
+                (at & !0x3fff) as *mut libc::c_void,
+                ((at + s.size + 0x3fff) & !0x3fff) as usize - (at & !0x3fff) as usize,
+                libc::PROT_READ | libc::PROT_EXEC,
+            );
+        }
+        clear_icache(at, s.size);
+    }
+    n
+}
