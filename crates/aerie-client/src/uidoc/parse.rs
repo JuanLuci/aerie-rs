@@ -387,7 +387,20 @@ impl P {
                 continue;
             }
             let Some(Tok::Ident(k)) = self.next() else {
-                bail!("expected a field name in a tuple");
+                let after = match v.last() {
+                    Some(Entry::Field(k, _)) => format!(" after field {k}"),
+                    Some(Entry::Spread(_)) => " after a spread".to_owned(),
+                    None => " at its start".to_owned(),
+                };
+                let at = self.i.saturating_sub(1);
+                let near: Vec<String> = self.t[at..(at + 4).min(self.t.len())]
+                    .iter()
+                    .map(|t| format!("{t:?}"))
+                    .collect();
+                bail!(
+                    "expected a field name in a tuple{after}, found {}",
+                    near.join(" ")
+                );
             };
             self.expect(':')?;
             v.push(Entry::Field(k, self.expr()?));
@@ -433,6 +446,15 @@ pub fn parse(src: &str) -> Result<Doc> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_tuple_entry_that_is_not_a_field_says_what_it_found() {
+        let e = parse("@A = ( Size: 2, 5 );").unwrap_err().to_string();
+        assert!(
+            e.contains("after field Size") && e.contains("Num(5.0)"),
+            "{e}"
+        );
+    }
 
     #[test]
     fn the_official_huds_syntax_parses() {
