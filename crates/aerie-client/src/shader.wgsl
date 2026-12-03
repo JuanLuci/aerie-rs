@@ -394,7 +394,25 @@ fn lit(i: VOut, t: vec4<f32>, shadow: f32, n: vec3<f32>) -> vec3<f32> {
     let light = baked + moving_light(i.rel + g.cam.xyz);
     let k = dot(n, g.sun_dir.xyz) * 0.5 + 0.5;
     let amb = mix(g.amb_back.rgb, g.amb_front.rgb, k) * g.amb_front.w * sky;
-    return albedo * (light + amb) * shadow_factor(shadow, sky, i.rel);
+    let clouds = 1.0 - cloud_shadow(i.rel + g.cam.xyz, sky);
+    return albedo * (light + amb) * clouds * shadow_factor(shadow, sky, i.rel);
+}
+
+// Cloud shadows on the ground (client-24 5.3): the first cloud layer's
+// picture laid flat over the world, drifting with the clouds; its cover
+// times the strength times the sky light is taken off the light. The
+// size and strength are ours (the official values are set at run time
+// and were not found).
+const CLOUD_SHADOW_SCALE: f32 = 1.0 / 384.0;
+const CLOUD_SHADOW_STRENGTH: f32 = 0.25;
+
+fn cloud_shadow(world: vec3<f32>, sky: f32) -> f32 {
+    if (g.sky_flags.x < 0.5) {
+        return 0.0;
+    }
+    let uv = world.xz * CLOUD_SHADOW_SCALE + vec2<f32>(g.cloud_offsets.x);
+    let cover = textureSampleLevel(cloud0, sky_samp, uv, 0.0).a;
+    return cover * CLOUD_SHADOW_STRENGTH * sky;
 }
 
 // The unit normal of the face being drawn, towards the eye, from screen

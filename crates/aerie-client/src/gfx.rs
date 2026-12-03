@@ -830,9 +830,17 @@ impl Renderer {
                 },
             ],
         });
+        // The sky's pictures (group 2): the sky, and the clouds' shadows on
+        // the ground (`cloud_shadow`).
+        let sky_tex = crate::sky::SkyTextures::new(device);
         let pl_terrain = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
             label: Some("terrain"),
-            bind_group_layouts: &[Some(&layout), None, None, Some(&shadow_layout)],
+            bind_group_layouts: &[
+                Some(&layout),
+                None,
+                Some(&sky_tex.layout),
+                Some(&shadow_layout),
+            ],
             immediate_size: 0,
         });
         // Depth only, from the sun: solid faces, and cutouts with their
@@ -994,7 +1002,6 @@ impl Renderer {
         );
         // The sky: one triangle over the frame, behind everything (depth 1,
         // no test, no write).
-        let sky_tex = crate::sky::SkyTextures::new(device);
         let sky_pl = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
             label: Some("sky"),
             bind_group_layouts: &[Some(&layout), None, Some(&sky_tex.layout)],
@@ -1961,6 +1968,7 @@ impl Renderer {
         let bind_scene = |pass: &mut wgpu::RenderPass<'_>| {
             if let Some(bind) = &self.bind {
                 pass.set_bind_group(0, bind, &[]);
+                pass.set_bind_group(2, &self.sky_tex.bind, &[]);
                 pass.set_bind_group(3, &self.shadow_bind, &[]);
             }
         };
@@ -2177,6 +2185,7 @@ impl Renderer {
         pass.set_viewport(x as f32, y as f32, w as f32, h as f32, 0.0, 1.0);
         pass.set_scissor_rect(x, y, w, h);
         pass.set_bind_group(0, bind, &[]);
+        pass.set_bind_group(2, &self.sky_tex.bind, &[]);
         pass.set_bind_group(3, &self.shadow_bind, &[]);
         self.preview.draw(&mut pass, &self.preview_pipeline);
     }
