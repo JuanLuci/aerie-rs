@@ -86,6 +86,37 @@ impl Pack {
         Ok(v)
     }
 
+    /// A content identity of the archive, independent of where the file
+    /// lives or when it was written: a 128-bit fold over every entry's name,
+    /// CRC-32 and uncompressed size, in the central directory's order. Two
+    /// installs of the same `Assets.zip` share it, so a cache built from one
+    /// (or shipped with the app) serves the other, and a re-download that
+    /// only changes the file's timestamp keeps the cache warm.
+    pub fn content_digest(&self) -> [u8; 16] {
+        // Two interleaved FNV-1a lanes; cheap, no crypto dependency, and the
+        // start-up cache key folds the stable `CODE_HASH`/version in besides.
+        let (mut lo, mut hi): (u64, u64) = (0xcbf2_9ce4_8422_2325, 0x8422_2325_cbf2_9ce4);
+        let mut fold = |b: &[u8], h: &mut u64| {
+            for &x in b {
+                *h = (*h ^ x as u64).wrapping_mul(0x100_0000_01b3);
+            }
+        };
+        let mut zip = self.zip.clone();
+        for i in 0..zip.len() {
+            // Metadata only (name, CRC, size from the central directory); the
+            // entry's bytes are never decompressed.
+            let Ok(f) = zip.by_index(i) else { continue };
+            fold(f.name().as_bytes(), &mut lo);
+            fold(&f.crc32().to_le_bytes(), &mut hi);
+            fold(&f.size().to_le_bytes(), &mut lo);
+            hi = hi.rotate_left(13) ^ lo;
+        }
+        let mut out = [0u8; 16];
+        out[..8].copy_from_slice(&lo.to_le_bytes());
+        out[8..].copy_from_slice(&hi.to_le_bytes());
+        out
+    }
+
     /// Gives an entry's bytes to `f` a piece at a time, without holding the
     /// whole file (some are megabytes).
     pub fn read_chunks(&self, name: &str, mut f: impl FnMut(&[u8])) -> Result<()> {
