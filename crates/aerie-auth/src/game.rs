@@ -90,6 +90,131 @@ pub async fn manifest(http: &reqwest::Client, oauth: &Tokens, patchline: &str) -
         .await?)
 }
 
+/// Where the client build is published: patch files of the open `wharf`
+/// format (see `crate::pwr`), one per step between two builds, under
+/// `{os}/{arch}/{channel}/{from}/{to}.pwr`; build 0 is "nothing installed".
+pub const CLIENT_PATCHES: &str = "https://game-patches.hytale.com/patches";
+
+/// The platform asked for. Every platform's build should carry the same `Data`
+/// folder (interface documents, fonts, translations), which is all Aerie
+/// keeps from it.
+pub const CLIENT_OS: &str = "windows";
+pub const CLIENT_ARCH: &str = "amd64";
+
+/// The fresh-install patch of build `to`.
+pub fn client_patch_url(channel: &str, to: u64) -> String {
+    format!("{CLIENT_PATCHES}/{CLIENT_OS}/{CLIENT_ARCH}/{channel}/0/{to}.pwr")
+}
+
+/// The newest client build of `channel` and the link to its fresh-install
+/// patch. The account service is asked first for the channel's patch set;
+/// when it gives no patch link, the newest build is found by asking the
+/// patch host which fresh-install patches exist (they are numbered from 1).
+pub async fn client_patch(
+    http: &reqwest::Client,
+    oauth: &Tokens,
+    channel: &str,
+) -> Result<(u64, String)> {
+    match listed_patches(http, oauth, channel).await {
+        Ok(Some(found)) => return Ok(found),
+        Ok(None) => info!("the account service lists no client patch; asking the patch host"),
+        Err(e) => {
+            info!("no client patch list from the account service ({e}); asking the patch host")
+        }
+    }
+    let build = newest_build(|n| exists(http, client_patch_url(channel, n))).await?;
+    Ok((build, client_patch_url(channel, build)))
+}
+
+async fn listed_patches(
+    http: &reqwest::Client,
+    oauth: &Tokens,
+    channel: &str,
+) -> Result<Option<(u64, String)>> {
+    let r = http
+        .get(format!(
+            "{ACCOUNT_DATA}/patches/{CLIENT_OS}/{CLIENT_ARCH}/{channel}/0"
+        ))
+        .bearer_auth(&oauth.access_token)
+        .header("Accept", "application/json")
+        .send()
+        .await?;
+    let v: serde_json::Value = check("client patches", r).await?.json().await?;
+    Ok(fresh_install(&v))
+}
+
+/// The fresh-install patch (from build 0) of the highest build among the
+/// links in an answer, whatever its exact shape.
+pub fn fresh_install(v: &serde_json::Value) -> Option<(u64, String)> {
+    fn walk(v: &serde_json::Value, out: &mut Vec<String>) {
+        match v {
+            serde_json::Value::String(s) => out.push(s.clone()),
+            serde_json::Value::Array(a) => a.iter().for_each(|x| walk(x, out)),
+            serde_json::Value::Object(o) => o.values().for_each(|x| walk(x, out)),
+            _ => {}
+        }
+    }
+    let mut links = Vec::new();
+    walk(v, &mut links);
+    links
+        .into_iter()
+        .filter_map(|link| {
+            let path = link.split('?').next()?.to_owned();
+            let mut parts = path.rsplit('/');
+            let to = parts.next()?.strip_suffix(".pwr")?.parse::<u64>().ok()?;
+            (parts.next()? == "0").then_some((to, link))
+        })
+        .max_by_key(|(to, _)| *to)
+}
+
+/// Whether a link answers (only its first byte is asked for).
+async fn exists(http: &reqwest::Client, url: String) -> Result<bool> {
+    let r = http.get(&url).header("Range", "bytes=0-0").send().await?;
+    match r.status().as_u16() {
+        200..=299 => Ok(true),
+        404 | 410 => Ok(false),
+        // Some hosts refuse a missing file instead of saying it is missing;
+        // a refused build 1 is reported (the host refused everything).
+        403 => Ok(false),
+        status => Err(Error::Status {
+            what: "client patch",
+            status,
+            body: String::new(),
+        }),
+    }
+}
+
+/// The highest `n` for which `has(n)` is true, given that every build up to
+/// it exists: doubles until a missing one, then halves the gap.
+pub async fn newest_build<F, Fut>(mut has: F) -> Result<u64>
+where
+    F: FnMut(u64) -> Fut,
+    Fut: std::future::Future<Output = Result<bool>>,
+{
+    if !has(1).await? {
+        return Err(Error::BadPackage(
+            "the patch host has no client build for this channel".into(),
+        ));
+    }
+    let (mut good, mut bad) = (1u64, 2u64);
+    while has(bad).await? {
+        good = bad;
+        bad *= 2;
+        if bad > 1 << 20 {
+            return Err(Error::BadPackage("no end to the client builds".into()));
+        }
+    }
+    while bad - good > 1 {
+        let mid = good + (bad - good) / 2;
+        if has(mid).await? {
+            good = mid;
+        } else {
+            bad = mid;
+        }
+    }
+    Ok(good)
+}
+
 /// A client for large downloads: no limit on the whole transfer (the
 /// package is gigabytes), only on connecting and on a stalled read.
 pub fn download_client() -> reqwest::Client {
@@ -298,6 +423,39 @@ pub async fn sha256_file(path: &Path) -> Result<String> {
 
 #[cfg(test)]
 mod tests {
+
+    #[test]
+    fn picks_the_newest_fresh_install() {
+        let v = serde_json::json!({"steps": [
+            {"from": 0, "to": 3, "url": "https://h/p/windows/amd64/release/0/3.pwr?sig=x"},
+            {"from": 3, "to": 4, "url": "https://h/p/windows/amd64/release/3/4.pwr"},
+            {"url": "https://h/p/windows/amd64/release/0/12.pwr"},
+        ]});
+        let (to, link) = fresh_install(&v).unwrap();
+        assert_eq!(to, 12);
+        assert!(link.ends_with("/0/12.pwr"));
+        assert!(fresh_install(&serde_json::json!({"x": "nothing"})).is_none());
+    }
+
+    #[test]
+    fn finds_the_newest_build() {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .unwrap();
+        for last in [1u64, 2, 3, 7, 8, 39, 1000] {
+            let mut asked = 0;
+            let got = rt
+                .block_on(newest_build(|n| {
+                    asked += 1;
+                    async move { Ok(n <= last) }
+                }))
+                .unwrap();
+            assert_eq!(got, last);
+            assert!(asked < 30);
+        }
+        assert!(rt.block_on(newest_build(|_| async { Ok(false) })).is_err());
+    }
+
     use super::*;
 
     #[test]

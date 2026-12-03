@@ -1,6 +1,9 @@
 //! Getting ready to play: sign in with the game account, download the game
-//! package and keep the one file the client needs, `Assets.zip`. It runs on
-//! its own thread and reports through a channel; nothing here is drawn.
+//! and keep the files the client needs: `Assets.zip`, and the official
+//! client build's interface data (its `Data` folder: interface documents,
+//! fonts, translations), which the client reads at run time and never
+//! ships. It runs on its own thread and reports through a channel; nothing
+//! here is drawn.
 //! The login and the download are `aerie-auth`'s (the same as
 //! `aerie-server fetch-game`); only the steps around them are new.
 
@@ -98,6 +101,52 @@ pub fn assets_file(dir: &Path) -> PathBuf {
     dir.join("Assets.zip")
 }
 
+/// The interface data kept from the client build: its `Data/Game` and
+/// `Data/Shared` folders, as `Game` and `Shared`.
+pub fn client_data_dir(dir: &Path) -> PathBuf {
+    dir.join("ClientData")
+}
+
+/// Written last into `client_data_dir`, with the build number.
+const CLIENT_DONE: &str = ".complete";
+
+/// The official interface data to use, if there is one: the `Data` folder
+/// of an installed official client named by `AERIE_CLIENT_DATA` (a
+/// desktop), or the complete copy the setup kept.
+pub fn client_data(dir: &Path) -> Option<PathBuf> {
+    if let Some(p) = std::env::var_os("AERIE_CLIENT_DATA").map(PathBuf::from) {
+        if p.join("Game").is_dir() {
+            return Some(p);
+        }
+        log::warn!("AERIE_CLIENT_DATA={} has no Game folder", p.display());
+    }
+    let kept = client_data_dir(dir);
+    kept.join(CLIENT_DONE).is_file().then_some(kept)
+}
+
+/// Where a file of the client build is kept under `out`, if it is: the
+/// files under a `Data/Game/` or `Data/Shared/` folder, wherever that
+/// folder sits in the build (the platforms lay the build out differently).
+pub fn client_place(path: &str, out: &Path) -> Option<PathBuf> {
+    let at = if path.starts_with("Data/") {
+        0
+    } else {
+        path.find("/Data/")? + 1
+    };
+    let rest = &path[at + "Data/".len()..];
+    if !(rest.starts_with("Game/") || rest.starts_with("Shared/")) {
+        return None;
+    }
+    let mut dest = out.to_path_buf();
+    for part in rest.split('/') {
+        if part.is_empty() || part == "." || part == ".." || part.contains('\\') {
+            return None;
+        }
+        dest.push(part);
+    }
+    Some(dest)
+}
+
 /// Starts the worker for the app folder `dir`.
 pub fn start(dir: PathBuf) -> mpsc::Receiver<Setup> {
     let (tx, rx) = mpsc::channel();
@@ -141,6 +190,26 @@ async fn run(dir: &Path, tx: &mpsc::Sender<Setup>) -> Result<PathBuf> {
     let manifest = patient(tx, || game::manifest(&http, tokens, &name)).await?;
     log::info!("game version {} on channel {name}", manifest.version);
 
+    if client_data(dir).is_none() {
+        let want_assets = !usable(&assets_file(dir));
+        match fetch_client(&http, tokens, &name, dir, tx, want_assets).await {
+            Ok(()) => {}
+            Err(e) => {
+                log::warn!(
+                    "no official interface data ({}); the client uses its own screens",
+                    scrub(&format!("{e:#}"))
+                );
+                say(Setup::Status(
+                    "The official interface could not be downloaded; using Aerie's own screens."
+                        .into(),
+                ));
+            }
+        }
+    }
+    if usable(&assets_file(dir)) {
+        return Ok(assets_file(dir));
+    }
+
     let package = dir.join(format!("package-{}.zip", manifest.version));
     if !package.exists() {
         let dl = game::download_client();
@@ -171,6 +240,143 @@ async fn run(dir: &Path, tx: &mpsc::Sender<Setup>) -> Result<PathBuf> {
     tokio::task::spawn_blocking(move || extract_assets(&zip, &out)).await??;
     std::fs::remove_file(&package)?;
     Ok(assets_file(dir))
+}
+
+fn usable(assets: &Path) -> bool {
+    assets.is_file() && aerie_assets::pack::Pack::open(assets).is_ok()
+}
+
+/// Downloads the client build's fresh-install patch of `channel` and keeps
+/// its interface data in `client_data_dir`, and its `Assets.zip` too when
+/// `want_assets` (then the game package is not needed at all). The patch
+/// file is resumed after a cut and deleted once unpacked.
+async fn fetch_client(
+    http: &reqwest::Client,
+    tokens: &aerie_auth::oauth::Tokens,
+    channel: &str,
+    dir: &Path,
+    tx: &mpsc::Sender<Setup>,
+    want_assets: bool,
+) -> Result<()> {
+    let _ = tx.send(Setup::Status("Looking for the game's interface...".into()));
+    let (build, url) = patient(tx, || game::client_patch(http, tokens, channel)).await?;
+    log::info!("client build {build} on channel {channel}");
+    let patch = dir.join(format!("client-{build}.pwr"));
+    if !patch.exists() {
+        let dl = game::download_client();
+        let mut sent = Instant::now() - Duration::from_secs(1);
+        let mut progress = |done: u64, total: Option<u64>| {
+            if sent.elapsed() >= Duration::from_millis(200) || Some(done) == total {
+                sent = Instant::now();
+                let _ = tx.send(Setup::Progress { done, total });
+            }
+        };
+        let mut lost = || {
+            let _ = tx.send(Setup::Retrying);
+        };
+        game::download_with(
+            &dl,
+            || std::future::ready(Ok(url.clone())),
+            None,
+            &patch,
+            &mut progress,
+            &mut lost,
+            game::Patience::default(),
+        )
+        .await?;
+    }
+    let _ = tx.send(Setup::Unpacking);
+    let dir = dir.to_path_buf();
+    tokio::task::spawn_blocking(move || unpack_client(&patch, &dir, build, want_assets)).await?
+}
+
+/// Unpacks the client build patch: interface data into a new folder that
+/// replaces `client_data_dir` once complete, and `Assets.zip` if wanted.
+pub fn unpack_client(patch: &Path, dir: &Path, build: u64, want_assets: bool) -> Result<()> {
+    let fresh = dir.join("ClientData.new");
+    let _ = std::fs::remove_dir_all(&fresh);
+    let assets_new = dir.join("Assets.zip.client");
+    let mut kept = 0usize;
+    let mut assets_seen = false;
+    aerie_auth::pwr::unpack(
+        patch,
+        |e| {
+            if want_assets
+                && !assets_seen
+                && (e.path == "Assets.zip" || e.path.ends_with("/Assets.zip"))
+            {
+                assets_seen = true;
+                return Some(assets_new.clone());
+            }
+            let dest = client_place(&e.path, &fresh)?;
+            kept += 1;
+            Some(dest)
+        },
+        |_, _| {},
+    )
+    .with_context(|| format!("unpacking {}", patch.display()))?;
+    if kept == 0 || !fresh.join("Game").is_dir() {
+        let _ = std::fs::remove_dir_all(&fresh);
+        bail!("the client build has no Data/Game folder");
+    }
+    std::fs::write(fresh.join(CLIENT_DONE), build.to_string())?;
+    let old = client_data_dir(dir);
+    let _ = std::fs::remove_dir_all(&old);
+    std::fs::rename(&fresh, &old)?;
+    log::info!("kept {kept} interface files of client build {build}");
+    if assets_seen {
+        if usable(&assets_new) {
+            std::fs::rename(&assets_new, assets_file(dir))?;
+        } else {
+            log::warn!("the Assets.zip in the client build is not usable");
+            let _ = std::fs::remove_file(&assets_new);
+        }
+    }
+    std::fs::remove_file(patch)?;
+    Ok(())
+}
+
+/// For an install made before the setup kept the interface data: fetches it
+/// in the background with the saved sign-in (it never asks for a new one).
+/// Reports like `start`; `Ready` once kept, `Failed` when it cannot.
+pub fn start_client_data(dir: PathBuf) -> mpsc::Receiver<Setup> {
+    let (tx, rx) = mpsc::channel();
+    std::thread::spawn(move || {
+        let result = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .map_err(anyhow::Error::from)
+            .and_then(|rt| {
+                rt.block_on(async {
+                    let http = aerie_auth::http();
+                    let mut saved = Saved::load(&account_file(&dir))
+                        .await?
+                        .ok_or_else(|| anyhow!("not signed in"))?;
+                    if saved.tokens.expires_soon() {
+                        saved.tokens = OAuth::server(http.clone()).refresh(&saved.tokens).await?;
+                        save_private(&saved, &account_file(&dir)).await?;
+                    }
+                    let lines = game::patchlines(&http, &saved.tokens).await?;
+                    let name = lines
+                        .iter()
+                        .find(|l| l.name == DEFAULT_PATCHLINE)
+                        .or(lines.first())
+                        .map(|l| l.name.clone())
+                        .ok_or_else(|| anyhow!("no release channel"))?;
+                    fetch_client(&http, &saved.tokens, &name, &dir, &tx, false).await
+                })
+            });
+        let last = match result {
+            Ok(()) => Setup::Ready,
+            Err(e) => {
+                let why = scrub(&format!("{e:#}"));
+                log::warn!("no official interface data: {why}");
+                Setup::Failed(why)
+            }
+        };
+        let _ = tx.send(last);
+    });
+    rx
 }
 
 /// The saved login, renewed; or a new one, with the code shown to the person.
@@ -330,6 +536,56 @@ mod tests {
         std::fs::write(&package, zip_of(&[("Assets.zip", b"not a zip")])).unwrap();
         assert!(extract_assets(&package, &assets_file(&dir)).is_err());
         assert!(!assets_file(&dir).exists());
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn keeps_only_the_interface_data() {
+        let out = Path::new("/x");
+        let at = |p: &str| client_place(p, out);
+        assert_eq!(
+            at("Client/Data/Game/Interface/Hud.ui"),
+            Some(out.join("Game/Interface/Hud.ui"))
+        );
+        assert_eq!(
+            at("Client/Hytale.app/Contents/Resources/Data/Shared/UI/a.png"),
+            Some(out.join("Shared/UI/a.png"))
+        );
+        assert_eq!(
+            at("Data/Shared/Language/en.lang"),
+            Some(out.join("Shared/Language/en.lang"))
+        );
+        assert_eq!(at("Client/Data/Editor/e.txt"), None);
+        assert_eq!(at("Assets.zip"), None);
+        assert_eq!(at("Client/MyData/Game/x"), None);
+        assert_eq!(at("Client/Data/Game/../../etc/passwd"), None);
+    }
+
+    #[test]
+    fn unpacks_the_client_build() {
+        let dir = temp("client-build");
+        let patch = dir.join("client-7.pwr");
+        let fixture =
+            Path::new(env!("CARGO_MANIFEST_DIR")).join("../aerie-auth/tests/data/zstd.pwr");
+        std::fs::copy(&fixture, &patch).unwrap();
+        // A broken Assets.zip in the build is not kept.
+        unpack_client(&patch, &dir, 7, true).unwrap();
+        let kept = client_data(&dir).unwrap();
+        assert_eq!(kept, client_data_dir(&dir));
+        assert_eq!(
+            std::fs::read_to_string(kept.join("Game/Interface/Hud/Hud.ui")).unwrap(),
+            "<ui hud/>\n"
+        );
+        assert_eq!(
+            std::fs::metadata(kept.join("Shared/UI/big.bin"))
+                .unwrap()
+                .len(),
+            5_000_000
+        );
+        assert!(!kept.join("Editor").exists());
+        assert!(!assets_file(&dir).exists());
+        assert!(!dir.join("Assets.zip.client").exists());
+        assert!(!patch.exists());
         std::fs::remove_dir_all(&dir).unwrap();
     }
 }

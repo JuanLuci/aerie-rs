@@ -10,6 +10,7 @@ pub mod account;
 pub mod game;
 pub mod jwt;
 pub mod oauth;
+pub mod pwr;
 
 use base64::Engine;
 use sha2::{Digest, Sha256};

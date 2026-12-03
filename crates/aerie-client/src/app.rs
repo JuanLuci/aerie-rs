@@ -1950,7 +1950,7 @@ pub fn run_window(cfg: Config, event_loop: EventLoop<()>) -> Result<()> {
     {
         drop(bedrock::start(data.clone()));
     }
-    let (mut session, mut setup_rx) = (None, None);
+    let (mut session, mut setup_rx, mut ui_rx) = (None, None, None);
     if cfg.direct {
         session = Some(Session::start(&cfg, open_assets(&cfg, &data))?);
     } else if asset_candidates(&cfg, &data)
@@ -1958,6 +1958,9 @@ pub fn run_window(cfg: Config, event_loop: EventLoop<()>) -> Result<()> {
         .any(|p| Pack::open(p).is_ok())
     {
         menu.screen = Screen::Server;
+        if setup::client_data(&data).is_none() && setup::account_file(&data).is_file() {
+            ui_rx = Some(setup::start_client_data(data.clone()));
+        }
     } else {
         menu.apply(Setup::Status("Starting...".into()));
         setup_rx = Some(setup::start(data.clone()));
@@ -1995,6 +1998,8 @@ pub fn run_window(cfg: Config, event_loop: EventLoop<()>) -> Result<()> {
         session,
         menu,
         setup_rx,
+        ui_rx,
+        ui_progress: 0,
         cursor: (0.0, 0.0),
         frames: 0,
         fps_at: Instant::now(),
@@ -2037,6 +2042,11 @@ struct App {
     session: Option<Session>,
     menu: Menu,
     setup_rx: Option<mpsc::Receiver<Setup>>,
+    /// The background download of the official interface data, for an
+    /// install made before the setup kept it.
+    ui_rx: Option<mpsc::Receiver<Setup>>,
+    /// The last tenth of that download logged.
+    ui_progress: u64,
     cursor: (f32, f32),
     frames: u32,
     fps_at: Instant,
@@ -2324,6 +2334,35 @@ impl App {
         }
     }
 
+    /// Takes in what the background interface download says (only logged:
+    /// the game is playable without it).
+    fn watch_ui_download(&mut self) {
+        while let Some(e) = self.ui_rx.as_ref().and_then(|rx| rx.try_recv().ok()) {
+            match e {
+                Setup::Progress {
+                    done,
+                    total: Some(total),
+                } if total > 0 => {
+                    let tenth = done * 10 / total;
+                    if tenth > self.ui_progress {
+                        self.ui_progress = tenth;
+                        log::info!("official interface download: {}%", tenth * 10);
+                    }
+                }
+                Setup::Ready => {
+                    log::info!("official interface data kept");
+                    self.ui_rx = None;
+                    return;
+                }
+                Setup::Failed(_) => {
+                    self.ui_rx = None;
+                    return;
+                }
+                _ => {}
+            }
+        }
+    }
+
     fn frame(&mut self, event_loop: &ActiveEventLoop) {
         let cpu_start = Instant::now();
         // The sign-in and the download run on their own thread and go on
@@ -2332,6 +2371,7 @@ impl App {
         while let Some(e) = self.setup_rx.as_ref().and_then(|rx| rx.try_recv().ok()) {
             self.menu.apply(e);
         }
+        self.watch_ui_download();
         self.watch_host();
         let (Some(window), Some(g)) = (self.window.clone(), self.gfx.as_mut()) else {
             return;

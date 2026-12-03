@@ -56,6 +56,51 @@ describes, refreshed first when it is about to expire.
   (refusing paths that leave `DIR`), and deletes the package unless asked to
   keep it. `--list` shows each channel and its current version.
 
+## The client build (interface data)
+
+The game's own client is published separately from the server package, by
+the launcher's patch host, as patch files of the open `wharf` format
+(`.pwr`, from itch.io's tooling, MIT licensed). The client reads its
+interface from loose files in a `Data` folder of its build: `Game/Interface`
+(the in-game `.ui` documents and their pictures), `Shared` (common
+interface pictures, fonts, translations), plus an `Editor` folder.
+
+- **Where.** `https://game-patches.hytale.com/patches/<os>/<arch>/<channel>/<from>/<to>.pwr`,
+  one patch per step between two builds; build 0 is "nothing installed", so
+  `0/<n>.pwr` installs build `n` from nothing. This layout comes from
+  public error reports of the launcher; how the launcher learns the newest
+  build was not found, so Aerie asks the account service for
+  `/patches/<os>/<arch>/<channel>/0` (bearer token) and takes the
+  highest fresh-install link in the answer, whatever its shape, and else
+  finds the newest build itself: it asks the patch host for the first
+  byte of `0/1.pwr`, `0/2.pwr`, `0/4.pwr`... until one is missing, then
+  halves the gap (about 2 log2 n requests).
+- **Format** (`aerie-auth`, `pwr.rs`). Little-endian magic `0x0FEF5F00`;
+  then length-prefixed (varint) protocol buffer messages: a header
+  holding the compression of the rest (none, brotli, gzip or zstd); then,
+  compressed, the old build's file list, the new build's file list (files
+  with path, mode, size; directories; symbolic links; total size), and for
+  each new file a sync header (kind, file index) followed by operations
+  (copy blocks of an old file, fresh data of at most 4 MiB, or done). A
+  fresh install only has fresh data; Aerie supports only that, and checks
+  each file's size against the list. It is tested against patches made by
+  the format's reference tool, in each compression.
+- **What Aerie keeps.** The setup downloads the fresh-install patch of
+  the `windows`/`amd64` build (the `Data` content is expected to be the same on every platform; not checked yet),
+  resuming like the package, and keeps only the files under `Data/Game/`
+  and `Data/Shared/`, wherever `Data` sits in the build, in the app folder
+  as `ClientData/Game` and `ClientData/Shared` (about 250 MB for 0.7.7),
+  written to `ClientData.new` and moved into place once complete. When the
+  app has no usable `Assets.zip` yet and the build has one, it is kept too
+  and the server package is not downloaded at all. The patch file is then
+  deleted. Any failure here is not fatal: the client keeps its own
+  screens.
+- An install made before this fetches the interface data in the
+  background with its saved sign-in. On a desktop, `AERIE_CLIENT_DATA`
+  may name the `Data` folder of an installed official client instead.
+- None of these files is part of Aerie; they are the player's own copy,
+  read at run time.
+
 ## Not done yet
 
 - The package is unpacked next to itself, so for a moment the disk holds
