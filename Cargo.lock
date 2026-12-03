@@ -105,6 +105,10 @@ name = "aerie-game"
 version = "0.0.0"
 
 [[package]]
+name = "aerie-loader"
+version = "0.0.0"
+
+[[package]]
 name = "aerie-protocol"
 version = "0.0.0"
 dependencies = [
