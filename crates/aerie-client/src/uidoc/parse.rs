@@ -293,11 +293,13 @@ impl P {
         Ok(e)
     }
 
+    /// A sum of products: `*` and `/` bind tighter than `+` and `-`
+    /// (`@Size * @PerRow + @Gap` and `@Gap + @Size * 2` both as meant).
     fn expr(&mut self) -> Result<Expr> {
-        let mut a = self.term()?;
+        let mut a = self.product()?;
         loop {
             let op = match self.peek() {
-                Some(Tok::Sym(c @ ('+' | '*' | '-'))) => *c,
+                Some(Tok::Sym(c @ ('+' | '-'))) => *c,
                 // `a -9` lexes as a negative number: still a subtraction.
                 Some(Tok::Num(n)) if *n < 0.0 && !matches!(a, Expr::Tuple(_)) => {
                     let n = *n;
@@ -307,6 +309,17 @@ impl P {
                 }
                 _ => break,
             };
+            self.i += 1;
+            let b = self.product()?;
+            a = Expr::Op(Box::new(a), op, Box::new(b));
+        }
+        Ok(a)
+    }
+
+    fn product(&mut self) -> Result<Expr> {
+        let mut a = self.term()?;
+        while let Some(Tok::Sym(c @ ('*' | '/'))) = self.peek() {
+            let op = *c;
             self.i += 1;
             let b = self.term()?;
             a = Expr::Op(Box::new(a), op, Box::new(b));

@@ -116,8 +116,13 @@ impl Library {
             } else {
                 format!("{dir}/{file}")
             };
-            if let Some(d) = self.doc(&p) {
-                imports.insert(name.clone(), d);
+            match self.doc(&p) {
+                Some(d) => {
+                    imports.insert(name.clone(), d);
+                }
+                None => {
+                    log::warn!("interface document {path}: ${name} = \"{file}\" not found ({p})")
+                }
             }
         }
         Some(DocCtx::new(path.to_owned(), doc, imports))
