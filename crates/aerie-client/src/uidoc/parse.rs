@@ -435,6 +435,27 @@ mod tests {
     use super::*;
 
     #[test]
+    fn the_official_huds_syntax_parses() {
+        // Forms the official client's HUD documents use: a sound tuple with
+        // a negative volume, a leading minus before an imported constant,
+        // a style built by its type's name, a tuple spreading an imported
+        // one, products of imported constants.
+        let cases = [
+            "@HotbarUp = ( SoundPath: \"../../Sounds/Hotbar_Up.ogg\", Volume: -14 );",
+            "$InGame = \"../Common.ui\"; @X = -28 - $InGame.@DefaultItemSlotSize;",
+            "@G = ItemGridStyle( SlotSize: @DefaultItemSlotSize, SlotSpacing: 2 );",
+            "$InGame = \"../Common.ui\"; @S = ( ...$InGame.@DefaultItemGridStyle, SlotBackground: \"../Pages/Inventory/SpecialSlot.png\" );",
+            "$InGame = \"../Common.ui\"; @W = $InGame.@DefaultItemSlotSize * $InGame.@DefaultItemSlotsPerRow + $InGame.@DefaultItemGridPadding * 2;",
+            "Group { Anchor: (Bottom: @A + @B, Width: @W); Background: \"HotbarDivider.png\"; }",
+        ];
+        for c in cases {
+            if let Err(e) = parse(c) {
+                panic!("{c}: {e:#}");
+            }
+        }
+    }
+
+    #[test]
     fn a_page_with_a_template_and_a_child_override() {
         let d = parse(
             r#"$C = "../Common.ui";
