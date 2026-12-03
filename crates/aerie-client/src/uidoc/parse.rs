@@ -28,6 +28,8 @@ pub enum Expr {
     Elem(Box<Elem>),
     /// `a + b`, `a - b`, `a * b`.
     Op(Box<Expr>, char, Box<Expr>),
+    /// `[a, b, …]`: a list of values (the menu music's tracks).
+    List(Vec<Expr>),
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -355,6 +357,19 @@ impl P {
                     name: n,
                 }
             }
+            Some(Tok::Sym('[')) => {
+                let mut items = Vec::new();
+                while !self.eat(']') {
+                    if self.peek().is_none() {
+                        bail!("a list is not closed");
+                    }
+                    if self.eat(',') {
+                        continue;
+                    }
+                    items.push(self.expr()?);
+                }
+                Expr::List(items)
+            }
             // A tuple (`(Width: 10)`, `()`, `(...@Style, …)`), or brackets
             // around a sum (`@Size + (2 * @Padding)`).
             Some(Tok::Sym('(')) => {
@@ -469,6 +484,10 @@ mod tests {
         let e = parse("@A = ( Size: 2, 5 );").unwrap_err().to_string();
         // Brackets around a sum are not a tuple.
         assert!(parse("@H = 74 + (2 * $C.@Pad); @W = (3 + 4) * 2;").is_ok());
+        // A list of tuples.
+        assert!(
+            parse("@M = [ (SoundPath: \"a.ogg\", Volume: -12), (SoundPath: \"b.ogg\") ];").is_ok()
+        );
         assert!(
             e.contains("after field Size") && e.contains("Num(5.0)"),
             "{e}"

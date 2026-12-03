@@ -22,6 +22,8 @@ pub enum Val {
     Tuple(Vec<(String, Val)>),
     /// An element (a template), with where it was written.
     Elem(Rc<Elem>, Rc<Ctx>),
+    /// `[a, b, …]`.
+    List(Vec<Val>),
     None,
 }
 
@@ -182,6 +184,7 @@ pub fn eval(e: &Expr, ctx: &Rc<Ctx>) -> Val {
             Val::Tuple(out)
         }
         Expr::Elem(el) => Val::Elem(Rc::new((**el).clone()), ctx.clone()),
+        Expr::List(items) => Val::List(items.iter().map(|e| eval(e, ctx)).collect()),
         Expr::Op(a, op, b) => match (eval(a, ctx), eval(b, ctx)) {
             (Val::Num(x), Val::Num(y)) => Val::Num(match op {
                 '+' => x + y,
