@@ -15,9 +15,11 @@ pub mod image;
 pub mod net;
 pub mod objc;
 pub mod pthread;
+pub mod sec;
 pub mod signal;
 pub mod sys;
 pub mod time;
+pub mod tls;
 pub mod tlv;
 pub mod va;
 
@@ -216,6 +218,8 @@ fn shim(name: &str) -> Option<u64> {
         .or_else(|| net::resolve(name))
         .or_else(|| objc::resolve(name))
         .or_else(|| cf::resolve(name))
+        .or_else(|| sec::resolve(name))
+        .or_else(|| tls::resolve(name))
         .or_else(|| time::resolve(name))
         .or_else(|| pthread::resolve(name))
         .or_else(|| sys::resolve(name))

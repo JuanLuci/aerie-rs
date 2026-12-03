@@ -1021,15 +1021,6 @@ fn process_barrier() {
     }
 }
 
-/// TLS through SecureTransport is not done yet: a context cannot be made,
-/// so the client's HTTPS requests fail as if offline.
-extern "C" fn ssl_create_context() -> u64 {
-    if std::env::var_os("AERIE_TRACE").is_some() {
-        eprintln!("aerie-loader: TLS asked for; not done yet");
-    }
-    0
-}
-
 /// mach_absolute_time counts nanoseconds here: the timebase is 1/1.
 extern "C" fn mach_absolute_time() -> u64 {
     let mut t = h::timespec {
@@ -1326,7 +1317,6 @@ pub fn resolve(name: &str) -> Option<u64> {
         "mach_timebase_info" => crate::addr!(mach_timebase_info),
         "__sincosf_stret" => crate::addr!(sincosf_stret),
         "__exp10f" => crate::addr!(exp10f),
-        "SSLCreateContext" => crate::addr!(ssl_create_context),
         "dispatch_once_f" => crate::addr!(dispatch_once_f),
         "dispatch_queue_create" => crate::addr!(dispatch_queue_create),
         "dispatch_release" => crate::addr!(dispatch_release),

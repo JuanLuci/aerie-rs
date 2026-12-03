@@ -105,6 +105,7 @@ extern "C" fn cf_get_type_id(o: u64) -> u64 {
         Some(Kind::Bool(_)) => BOOLEAN_ID,
         Some(Kind::Num(_) | Kind::Float(_)) => NUMBER_ID,
         Some(Kind::Url(_)) => URL_ID,
+        Some(Kind::Sec(i)) => i.type_id(),
         _ => OTHER_ID,
     }
 }
@@ -239,7 +240,28 @@ extern "C" fn number_get_value(o: u64, ty: u32, out: *mut c_void) -> bool {
     true
 }
 
-fn boolean(v: bool) -> u64 {
+// ---- dates: seconds since 2001-01-01 ---------------------------------------
+
+extern "C" fn date_create(_a: u64, t: f64) -> u64 {
+    object(class("NSDate"), Kind::Float(t))
+}
+
+extern "C" fn date_get_absolute_time(o: u64) -> f64 {
+    match get(o).map(|x| &x.kind) {
+        Some(Kind::Float(t)) => *t,
+        _ => 0.0,
+    }
+}
+
+extern "C" fn absolute_time_get_current() -> f64 {
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs_f64();
+    now - 978_307_200.0
+}
+
+pub(crate) fn boolean(v: bool) -> u64 {
     static T: OnceLock<u64> = OnceLock::new();
     static F: OnceLock<u64> = OnceLock::new();
     let slot = if v { &T } else { &F };
@@ -252,7 +274,7 @@ extern "C" fn boolean_get_value(o: u64) -> bool {
 
 // ---- data -----------------------------------------------------------------
 
-extern "C" fn data_create(_a: u64, b: *const u8, n: isize) -> u64 {
+pub(crate) extern "C" fn data_create(_a: u64, b: *const u8, n: isize) -> u64 {
     let v = if b.is_null() || n <= 0 {
         Vec::new()
     } else {
@@ -285,7 +307,7 @@ fn array(items: Vec<u64>) -> u64 {
     object(class("NSArray"), Kind::Array(Mutex::new(items)))
 }
 
-extern "C" fn array_create(_a: u64, values: *const u64, n: isize, _cb: u64) -> u64 {
+pub(crate) extern "C" fn array_create(_a: u64, values: *const u64, n: isize, _cb: u64) -> u64 {
     let items = if values.is_null() || n <= 0 {
         Vec::new()
     } else {
@@ -298,14 +320,14 @@ extern "C" fn array_create_mutable(_a: u64, _cap: isize, _cb: u64) -> u64 {
     array(Vec::new())
 }
 
-extern "C" fn array_get_count(o: u64) -> isize {
+pub(crate) extern "C" fn array_get_count(o: u64) -> isize {
     match get(o).map(|x| &x.kind) {
         Some(Kind::Array(v)) => v.lock().unwrap().len() as isize,
         _ => 0,
     }
 }
 
-extern "C" fn array_get_value_at_index(o: u64, i: isize) -> u64 {
+pub(crate) extern "C" fn array_get_value_at_index(o: u64, i: isize) -> u64 {
     match get(o).map(|x| &x.kind) {
         Some(Kind::Array(v)) => v.lock().unwrap().get(i as usize).copied().unwrap_or(0),
         _ => 0,
@@ -320,7 +342,12 @@ extern "C" fn array_append_value(o: u64, v: u64) {
 
 // ---- dictionaries ---------------------------------------------------------
 
-extern "C" fn dictionary_create_mutable(_a: u64, _cap: isize, _kcb: u64, _vcb: u64) -> u64 {
+pub(crate) extern "C" fn dictionary_create_mutable(
+    _a: u64,
+    _cap: isize,
+    _kcb: u64,
+    _vcb: u64,
+) -> u64 {
     object(
         class("NSMutableDictionary"),
         Kind::Dict(Mutex::new(Vec::new())),
@@ -353,7 +380,7 @@ extern "C" fn dictionary_add_value(o: u64, k: u64, v: u64) {
     dict_put(o, k, v, false);
 }
 
-extern "C" fn dictionary_set_value(o: u64, k: u64, v: u64) {
+pub(crate) extern "C" fn dictionary_set_value(o: u64, k: u64, v: u64) {
     dict_put(o, k, v, true);
 }
 
@@ -424,7 +451,7 @@ extern "C" fn ns_class_from_string(s: u64) -> u64 {
 
 /// A variable holding `value` (a data import like `kCFBooleanTrue`, whose
 /// address the image takes and reads the object from).
-fn variable(value: u64) -> u64 {
+pub(crate) fn variable(value: u64) -> u64 {
     super::data(&[value])
 }
 
@@ -488,6 +515,9 @@ pub fn resolve(name: &str) -> Option<u64> {
             crate::addr!(string_create_external_representation)
         }
         "CFNumberCreate" => crate::addr!(number_create),
+        "CFDateCreate" => crate::addr!(date_create),
+        "CFDateGetAbsoluteTime" => crate::addr!(date_get_absolute_time),
+        "CFAbsoluteTimeGetCurrent" => crate::addr!(absolute_time_get_current),
         "CFNumberGetValue" => crate::addr!(number_get_value),
         "CFBooleanGetValue" => crate::addr!(boolean_get_value),
         "CFDataCreate" => crate::addr!(data_create),

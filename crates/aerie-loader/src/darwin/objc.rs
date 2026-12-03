@@ -29,6 +29,8 @@ pub(crate) enum Kind {
     Locale,
     ProcessInfo,
     FileManager,
+    /// Security.framework's objects.
+    Sec(super::sec::Item),
 }
 
 #[repr(C)]
