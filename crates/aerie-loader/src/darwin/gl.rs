@@ -2049,7 +2049,7 @@ fn floatify(src: &str) -> String {
 }
 
 fn floatify_one(src: &str, globals: &HashMap<String, Fam>) -> String {
-    let mut toks = lex(src);
+    let toks = lex(src);
     let syms = {
         // Locals (declared in this region) override the global seed.
         let mut s = globals.clone();
@@ -2058,6 +2058,49 @@ fn floatify_one(src: &str, globals: &HashMap<String, Fam>) -> String {
         }
         s
     };
+    // Object-like `#define`s are plain GLSL expressions the compiler expands at
+    // every use, so they need the same int→float/uint treatment as code. Run
+    // the passes over each macro body here (function-like macros are left
+    // alone — their parameters have no known type).
+    let mut toks = toks;
+    for t in toks.iter_mut() {
+        if t.0 != Tk::Pp {
+            continue;
+        }
+        if let Some((head, body)) = split_define_body(&t.1) {
+            if !body.trim().is_empty() {
+                t.1 = format!("{head}{}", run_passes(lex(&body), syms.clone()));
+            }
+        }
+    }
+    run_passes(toks, syms)
+}
+
+/// Splits an object-like `#define NAME body` line into (`"#define NAME "`,
+/// `body`). Returns `None` for anything that is not an object-like define.
+fn split_define_body(line: &str) -> Option<(String, String)> {
+    let trimmed = line.trim_start();
+    let rest = trimmed.strip_prefix('#')?.trim_start();
+    let rest = rest.strip_prefix("define")?;
+    if !rest.starts_with(char::is_whitespace) {
+        return None;
+    }
+    let rest = rest.trim_start();
+    let name_len = rest
+        .find(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
+        .unwrap_or(rest.len());
+    if name_len == 0 {
+        return None;
+    }
+    let after = &rest[name_len..];
+    if after.starts_with('(') {
+        return None; // function-like macro
+    }
+    let body_start = line.len() - after.len();
+    Some((line[..body_start].to_string(), line[body_start..].to_string()))
+}
+
+fn run_passes(mut toks: Vec<(Tk, String)>, syms: HashMap<String, Fam>) -> String {
     let sig: Vec<usize> = (0..toks.len())
         .filter(|&k| !matches!(toks[k].0, Tk::Ws | Tk::Comment | Tk::Pp))
         .collect();
@@ -2363,14 +2406,83 @@ fn floatify_one(src: &str, globals: &HashMap<String, Fam>) -> String {
         }
     }
 
-    // Apply the wraps to the token text.
+    // Apply the float wraps to the token text.
     wraps_all.sort();
     wraps_all.dedup();
     for (s, e) in wraps_all {
         toks[sig[s]].1.insert_str(0, "float(");
         toks[sig[e]].1.push(')');
     }
+
+    // GLSL ES has no int→uint widening either: an integer literal that meets a
+    // definitely-uint value across an operator (or initialises a uint) needs a
+    // `u` suffix — `uint h = 10;` → `10u`, `uDims.x == 1` → `1u`. Only fires
+    // when the opposite operand resolves to the uint family, so it never turns
+    // a genuine int literal unsigned. Disjoint from the float work above (a
+    // uint-context literal is never mixed with a float, and floated literals
+    // are no longer `Tk::Int`).
+    let uint_suffix: Vec<usize> = sig
+        .iter()
+        .enumerate()
+        .filter(|&(p, &k)| {
+            let t = &toks[k];
+            if t.0 != Tk::Int || sub_depth[p] > 0 {
+                return false;
+            }
+            if t.1.starts_with("0x") || t.1.starts_with("0X") || t.1.contains(['u', 'U', '.']) {
+                return false;
+            }
+            // sibling across a binary/comparison/assignment operator is uint?
+            let left_u = p >= 2
+                && uint_ctx_op(&toks[sig[p - 1]].1)
+                && operand_left(&toks, &sig, p - 2, &syms, &extra) == Some(Fam::U);
+            let right_u = p + 2 < sig.len()
+                && uint_ctx_op(&toks[sig[p + 1]].1)
+                && operand_right(&toks, &sig, p + 2, &syms, &extra) == Some(Fam::U);
+            left_u || right_u
+        })
+        .map(|(_, &k)| k)
+        .collect();
+    for k in uint_suffix {
+        toks[k].1.push('u');
+    }
+
     toks.into_iter().map(|(_, s)| s).collect()
+}
+
+/// Operators across which an integer literal shares a type with its neighbour
+/// (arithmetic, comparison, bitwise/shift and assignment), used to decide when
+/// a literal must take a `u` suffix to match a uint operand.
+fn uint_ctx_op(s: &str) -> bool {
+    matches!(
+        s,
+        "+" | "-"
+            | "*"
+            | "/"
+            | "%"
+            | "<<"
+            | ">>"
+            | "&"
+            | "|"
+            | "^"
+            | "=="
+            | "!="
+            | "<"
+            | ">"
+            | "<="
+            | ">="
+            | "="
+            | "+="
+            | "-="
+            | "*="
+            | "/="
+            | "%="
+            | "&="
+            | "|="
+            | "^="
+            | "<<="
+            | ">>="
+    )
 }
 
 #[cfg(test)]
@@ -2483,6 +2595,30 @@ float af(vec2 p) {\n    return p.x * 2.0;\n}\n";
         let o = floatify(src);
         assert!(o.contains("clamp(int(x * 3.0), 0, m.x - 1)"), "{o}"); // 0 and 1 stay int
         assert!(o.contains("true ? m.x : int(x)"), "{o}"); // arms stay int
+    }
+
+    #[test]
+    fn floatify_suffixes_uint_literals() {
+        let src = "void f() {\n    uint h = 10;\n    uvec2 d = uvec2(1u);\n\
+    uint m = (1 << h) - 1;\n    bool b = d.x == 1;\n    int i = 2;\n    int j = i + 1;\n}\n";
+        let o = floatify(src);
+        assert!(o.contains("uint h = 10u;"), "{o}"); // assigned to uint
+        assert!(o.contains("(1u << h)"), "{o}"); // shift against uint var
+        assert!(o.contains("d.x == 1u"), "{o}"); // compared to uint member
+        assert!(o.contains("int i = 2;"), "{o}"); // plain int untouched
+        assert!(o.contains("int j = i + 1;"), "{o}"); // int arithmetic untouched
+    }
+
+    #[test]
+    fn floatify_translates_object_macro_bodies() {
+        let src = "#define NSAMPLES 8\n#define STEP (1.0 / NSAMPLES)\n\
+uniform uvec2 uDims;\n#define FULL (uDims.x == 1)\n\
+#define SCALE(x) ((x) * 2)\nvoid f() {}\n";
+        let o = floatify(src);
+        assert!(o.contains("#define STEP (1.0 / float(NSAMPLES))"), "{o}");
+        assert!(o.contains("#define FULL (uDims.x == 1u)"), "{o}");
+        assert!(o.contains("#define NSAMPLES 8\n"), "{o}"); // plain int macro kept
+        assert!(o.contains("#define SCALE(x) ((x) * 2)"), "{o}"); // function-like left alone
     }
 
     #[test]

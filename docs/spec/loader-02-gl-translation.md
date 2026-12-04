@@ -77,10 +77,13 @@ it pays, the same lookup hook can point at Vulkan instead.
 
 The rewrite is deliberately a token transform, not a parser: it reaches
 the GL-ES-shaped subset these shaders already use without a full GLSL
-front end. The long tail that a token transform cannot reach (a few
-`int`→`uint` literal suffixes, integer-returning calls met by a float, a
-swizzle on a subscripted base, user-function parameter types) is left for
-either a small per-case rule or, if it grows, a real parse of declarations.
+front end — including per-function scoping, built-in int variables, uint
+literal suffixing, and translating object-like `#define` bodies. The long
+tail it cannot reach without more structure (an integer-returning call met
+by a float, an int expression assigned to a `uint`, a swizzle on a
+subscripted base, a user function's parameter types, an unsized array) is
+left for either a small per-case rule or, if it grows, a real parse of
+declarations.
 
 ## Status
 
@@ -91,8 +94,8 @@ past token-signature validation, since a real login's keys are not present
 on a dev box — the flag is test-only and never set on a device). The
 offline harness `translated_shaders_compile_under_gles` (gated by
 `AERIE_GLES_CHECK=<dump dir>`) runs every dumped stage through `to_es` and
-compiles it against Mesa's real GLES driver under qemu: **138 of 145
-stages compile**. The seven that remain each need one of the long-tail
+compiles it against Mesa's real GLES driver under qemu: **140 of 145
+stages compile**. The five that remain each need one of the long-tail
 rules noted above.
 
 The test *client* build still draws with desktop GL through
