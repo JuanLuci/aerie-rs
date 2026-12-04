@@ -112,3 +112,33 @@ The test *client* build still draws with desktop GL through
 uses in its place. The native libraries the client loads alongside GL
 already build for Android (`native/build.sh` with
 `aarch64-linux-android.cmake`).
+
+### End-to-end run
+
+With `AERIE_GLES=1` the client runs through the real GLES layer (Mesa under
+qemu) to the main menu: every program compiles and links, and no GL error
+is left in a `AERIE_GL_DEBUG=1` run that is not noted below. Running it
+offscreen turned up things the per-shader harness could not:
+
+- **Stack-argument ABI.** Apple's arm64 ABI packs a 32-bit stack argument
+  into a 4-byte slot; AAPCS64 (the host's Mesa) gives each its own 8-byte
+  slot. The first eight integer arguments are in registers either way, so
+  only a GL call with more than eight arguments and two adjacent 32-bit ones
+  on the stack mismarshals — the host was reading the low half of the
+  `pixels` pointer as `type`. The three such calls the client makes
+  (`glBlitFramebuffer`, `glTexSubImage3D`, `glCompressedTexSubImage3D`) are
+  shimmed to read the packed slots back; the other over-eight-argument calls
+  have an 8-byte pointer as their only or first stack argument and are fine.
+- **Surfaceless capture.** The offscreen context (`EGL_PLATFORM=surfaceless`,
+  SDL's offscreen driver) has no default framebuffer, so `AERIE_SHOT` backs
+  FBO 0 with a pbuffer on the render thread to read the presented frame.
+- **Desktop-only formats and queries.** `GL_DEPTH_COMPONENT32` →
+  `GL_DEPTH_COMPONENT24`; `glGetIntegerv(GL_DOUBLEBUFFER)` answered; the
+  default framebuffer's `GL_BACK_LEFT` attachment mapped to `GL_BACK`.
+
+Still open: `GL_RGB10` and the `GL_UNSIGNED_INT_10_10_10_2` type have no
+clean ES equivalent (a considered mapping, not a guess); `glGenerateMipmap`
+on a depth texture is a harmless client no-op ES rejects. The menu itself
+renders black offline because every backend call is refused without a real
+login (`AERIE_SKIP_SIG` only bypasses the local signature check, not the
+services), so there is no profile, live config or gameplay config to draw.
