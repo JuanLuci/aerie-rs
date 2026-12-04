@@ -9330,6 +9330,7 @@ impl Hub {
     /// One world tick (30 a second): support checks of the blocks marked
     /// before it, then the block and height changes of the tick go out.
     pub fn tick(&self) {
+        const SLOW_TICK: std::time::Duration = std::time::Duration::from_millis(100);
         let now = std::time::Instant::now();
         self.run_commands();
         let dt = match self.last_tick.lock().unwrap().replace(now) {
@@ -9338,57 +9339,86 @@ impl Hub {
         };
         // `/time dilation` scales the whole tick.
         let dt = dt * self.time_scale();
+        // Where a slow tick's time went (spec 13): logged when one runs
+        // far over budget, as a player feels it (late breaks and sounds).
+        let mut steps: Vec<(&'static str, std::time::Duration)> = Vec::new();
+        macro_rules! timed {
+            ($name:expr, $e:expr) => {{
+                let t = std::time::Instant::now();
+                let r = $e;
+                steps.push(($name, t.elapsed()));
+                r
+            }};
+        }
+        let locking = std::time::Instant::now();
         self.world_step(|hub, g, ground, out| {
-            hub.time_step(g, dt, out);
-            hub.weather_step(g, ground, dt, out);
-            hub.worn_armor_step(g);
-            hub.send_player_updates(g, ground, out);
+            steps.push(("locks", locking.elapsed()));
+            timed!("time_step", hub.time_step(g, dt, out));
+            timed!("weather_step", hub.weather_step(g, ground, dt, out));
+            timed!("worn_armor_step", hub.worn_armor_step(g));
+            timed!("send_player_updates", hub.send_player_updates(g, ground, out));
             g.in_tick = true;
             // Effects tick before the chains that may add new ones; their
             // updates go out after.
-            hub.effects_step(g, dt);
+            timed!("effects_step", hub.effects_step(g, dt));
             // Projectiles fly before the chains, so a hit's chain runs
             // the tick it lands; one launched this tick flies at once.
-            hub.projectiles_step(g, ground, dt, out);
-            hub.chains_step(g, ground, dt, out);
-            hub.npc_chains_step(g, ground, dt, out);
-            hub.hurt_step(g, dt, out);
-            hub.environment_step(g, ground, dt, out);
-            hub.effects_updates(g);
+            timed!("projectiles_step", hub.projectiles_step(g, ground, dt, out));
+            timed!("chains_step", hub.chains_step(g, ground, dt, out));
+            timed!("npc_chains_step", hub.npc_chains_step(g, ground, dt, out));
+            timed!("hurt_step", hub.hurt_step(g, dt, out));
+            timed!("environment_step", hub.environment_step(g, ground, dt, out));
+            timed!("effects_updates", hub.effects_updates(g));
             let todo = std::mem::take(&mut g.ticking);
             // The marked cells that hold a fluid flow (spec 45); support
             // checks look at the same marks.
-            hub.fluid_step(g, ground, &todo, out);
+            timed!("fluid_step", hub.fluid_step(g, ground, &todo, out));
             for (sec, index) in todo {
-                hub.check_support(g, ground, block_of(sec, index), out);
+                timed!("check_support", hub.check_support(g, ground, block_of(sec, index), out));
             }
             // Before the flush: a bench's new block state goes out with
             // this tick's block changes, ahead of its window.
-            hub.processing_step(g, ground, dt, out);
+            timed!("processing_step", hub.processing_step(g, ground, dt, out));
             // Random block ticks, crops and soil (spec 50).
-            hub.living_step(g, ground, out);
-            hub.falling_step(g, ground, dt, out);
+            timed!("living_step", hub.living_step(g, ground, out));
+            timed!("falling_step", hub.falling_step(g, ground, dt, out));
             // The queues too: a bench's block state they change goes out
             // with the tick's block changes.
-            hub.crafting_step(g, ground, dt, out);
-            hub.flush(g, ground, out);
-            hub.health_step(g, dt, out);
-            hub.stats_step(g, dt);
-            hub.nameplate_step(g);
-            hub.movement_step(g);
-            hub.items_step(g, ground, dt, out);
-            hub.send_player_updates(g, ground, out);
-            hub.playerlist_step(g, dt, out);
+            timed!("crafting_step", hub.crafting_step(g, ground, dt, out));
+            timed!("flush", hub.flush(g, ground, out));
+            timed!("health_step", hub.health_step(g, dt, out));
+            timed!("stats_step", hub.stats_step(g, dt));
+            timed!("nameplate_step", hub.nameplate_step(g));
+            timed!("movement_step", hub.movement_step(g));
+            timed!("items_step", hub.items_step(g, ground, dt, out));
+            timed!("send_player_updates", hub.send_player_updates(g, ground, out));
+            timed!("playerlist_step", hub.playerlist_step(g, dt, out));
             g.in_tick = false;
             g.tick += 1;
             if g.tick % 150 == 0 {
-                hub.save_players(g);
-                hub.save_columns(g);
-                hub.save_creatures(g, false);
-                hub.save_markers(g);
+                timed!("save_players", hub.save_players(g));
+                timed!("save_columns", hub.save_columns(g));
+                timed!("save_creatures", hub.save_creatures(g, false));
+                timed!("save_markers", hub.save_markers(g));
             }
         });
+        let t = std::time::Instant::now();
         self.death_drops();
+        steps.push(("death_drops", t.elapsed()));
+        let took = now.elapsed();
+        if took >= SLOW_TICK {
+            steps.sort_by(|a, b| b.1.cmp(&a.1));
+            let top: Vec<String> = steps
+                .iter()
+                .take(4)
+                .map(|(n, d)| format!("{n} {:.1} ms", d.as_secs_f64() * 1000.0))
+                .collect();
+            tracing::warn!(
+                "slow tick: {:.0} ms ({})",
+                took.as_secs_f64() * 1000.0,
+                top.join(", ")
+            );
+        }
     }
 
     /// Every player's effects run one tick (spec 19): their stat changes,
@@ -9486,7 +9516,7 @@ impl Hub {
             else {
                 continue;
             };
-            manager.tick(
+            manager.tick_for(
                 &self.chains,
                 &mut ChainHost {
                     hub: self,
