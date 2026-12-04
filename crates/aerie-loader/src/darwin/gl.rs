@@ -864,29 +864,162 @@ extern "C" fn link_program(prog: u32) {
     }
 }
 
-/// The numbers of a GLSL constant: `1.0`, `-2`, `true`, `vec3(1.0, 0.5, 0)`
-/// (one value for every component, or one for all).
+/// The numbers of a GLSL constant: `1.0`, `-2`, `true`,
+/// `vec3(1.0, 0.5, 0)`, and the constant arithmetic the client writes in an
+/// initializer (`1.0 / (1.80 * 64.0)`, `vec4(0.2, 2.0, 0.95, 500.0 * 0.95)`)
+/// — one value for every component, or one for all.
 fn numbers(value: &str, n: usize) -> Option<Vec<f64>> {
     let v = value.trim();
-    let inner = match v.find('(') {
-        Some(i) if v.ends_with(')') => &v[i + 1..v.len() - 1],
-        _ => v,
-    };
-    let parts: Vec<f64> = inner
-        .split(',')
-        .map(|p| {
-            let p = p.trim().trim_end_matches(['f', 'F', 'u', 'U']);
-            match p {
-                "true" => Some(1.0),
-                "false" => Some(0.0),
-                p => p.parse::<f64>().ok(),
-            }
-        })
-        .collect::<Option<_>>()?;
+    // A constructor wrapper (`vec4(...)`/`float(...)`) only, not a `(` that
+    // belongs to the expression itself (`1.0 / (a * b)`).
+    let inner = strip_ctor(v).unwrap_or(v);
+    let parts: Vec<f64> =
+        split_top(inner).iter().map(|p| eval_const(p.trim())).collect::<Option<_>>()?;
     match parts.len() {
         1 => Some(vec![parts[0]; n]),
         k if k == n => Some(parts),
         _ => None,
+    }
+}
+
+/// The body of a constructor call `ident( ... )` that is the whole value,
+/// e.g. `vec4(1.0, 2.0, 3.0, 4.0)` → `1.0, 2.0, 3.0, 4.0`.
+fn strip_ctor(v: &str) -> Option<&str> {
+    let open = v.find('(')?;
+    let head = v[..open].trim();
+    if head.is_empty() || !head.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_') {
+        return None;
+    }
+    let body = v.strip_suffix(')')?.get(open + 1..)?;
+    balanced(body).then_some(body)
+}
+
+fn balanced(s: &str) -> bool {
+    let mut d = 0i32;
+    for b in s.bytes() {
+        match b {
+            b'(' => d += 1,
+            b')' => {
+                d -= 1;
+                if d < 0 {
+                    return false;
+                }
+            }
+            _ => {}
+        }
+    }
+    d == 0
+}
+
+/// Split on commas at the top paren level (vec components).
+fn split_top(s: &str) -> Vec<&str> {
+    let (mut out, mut d, mut start) = (Vec::new(), 0i32, 0usize);
+    for (i, b) in s.bytes().enumerate() {
+        match b {
+            b'(' => d += 1,
+            b')' => d -= 1,
+            b',' if d == 0 => {
+                out.push(&s[start..i]);
+                start = i + 1;
+            }
+            _ => {}
+        }
+    }
+    out.push(&s[start..]);
+    out
+}
+
+/// Evaluate one scalar GLSL constant expression: numeric literals (with the
+/// `f`/`u` suffixes GLSL allows), `true`/`false`, `+ - * /`, unary sign and
+/// parentheses. `None` for anything else (a named constant, a call), which
+/// leaves the uniform at its linked default.
+fn eval_const(s: &str) -> Option<f64> {
+    let b = s.as_bytes();
+    let mut p = 0usize;
+    let v = eval_add(b, &mut p)?;
+    skip_ws(b, &mut p);
+    (p == b.len()).then_some(v)
+}
+
+fn skip_ws(b: &[u8], p: &mut usize) {
+    while b.get(*p).is_some_and(|c| c.is_ascii_whitespace()) {
+        *p += 1;
+    }
+}
+
+fn eval_add(b: &[u8], p: &mut usize) -> Option<f64> {
+    let mut v = eval_mul(b, p)?;
+    loop {
+        skip_ws(b, p);
+        match b.get(*p) {
+            Some(b'+') => {
+                *p += 1;
+                v += eval_mul(b, p)?;
+            }
+            Some(b'-') => {
+                *p += 1;
+                v -= eval_mul(b, p)?;
+            }
+            _ => return Some(v),
+        }
+    }
+}
+
+fn eval_mul(b: &[u8], p: &mut usize) -> Option<f64> {
+    let mut v = eval_unary(b, p)?;
+    loop {
+        skip_ws(b, p);
+        match b.get(*p) {
+            Some(b'*') => {
+                *p += 1;
+                v *= eval_unary(b, p)?;
+            }
+            Some(b'/') => {
+                *p += 1;
+                v /= eval_unary(b, p)?;
+            }
+            _ => return Some(v),
+        }
+    }
+}
+
+fn eval_unary(b: &[u8], p: &mut usize) -> Option<f64> {
+    skip_ws(b, p);
+    match b.get(*p) {
+        Some(b'-') => {
+            *p += 1;
+            Some(-eval_unary(b, p)?)
+        }
+        Some(b'+') => {
+            *p += 1;
+            eval_unary(b, p)
+        }
+        _ => eval_atom(b, p),
+    }
+}
+
+fn eval_atom(b: &[u8], p: &mut usize) -> Option<f64> {
+    skip_ws(b, p);
+    if b.get(*p) == Some(&b'(') {
+        *p += 1;
+        let v = eval_add(b, p)?;
+        skip_ws(b, p);
+        if b.get(*p) != Some(&b')') {
+            return None;
+        }
+        *p += 1;
+        return Some(v);
+    }
+    let start = *p;
+    while b.get(*p).is_some_and(|&c| c.is_ascii_alphanumeric() || c == b'_' || c == b'.') {
+        *p += 1;
+    }
+    let tok = std::str::from_utf8(&b[start..*p]).ok()?;
+    match tok {
+        "true" => Some(1.0),
+        "false" => Some(0.0),
+        "" => None,
+        t => t.trim_end_matches(['f', 'F', 'u', 'U']).parse::<f64>().ok(),
     }
 }
 
@@ -3014,6 +3147,33 @@ uniform uvec2 uDims;\n#define FULL (uDims.x == 1)\n\
     fn extension_lines_that_stay_come_before_the_precisions() {
         let (es, _) = to_es("#version 410 core\n#extension GL_EXT_foo : enable\nvoid main() {}\n");
         assert!(es.find("#extension GL_EXT_foo").unwrap() < es.find("precision").unwrap());
+    }
+
+    #[test]
+    fn numbers_reads_plain_literals_and_constructors() {
+        assert_eq!(numbers("1.0", 1), Some(vec![1.0]));
+        assert_eq!(numbers("-2", 1), Some(vec![-2.0]));
+        assert_eq!(numbers("true", 1), Some(vec![1.0]));
+        assert_eq!(numbers("vec3(1.0, 0.5, 0)", 3), Some(vec![1.0, 0.5, 0.0]));
+        // one value fills every component
+        assert_eq!(numbers("vec4(0.0)", 4), Some(vec![0.0, 0.0, 0.0, 0.0]));
+    }
+
+    #[test]
+    fn numbers_evaluates_constant_arithmetic() {
+        // a scalar whose '(' belongs to the expression, not a constructor
+        let v = numbers("1.0 / (1.80 * 64.0)", 1).unwrap();
+        assert!((v[0] - 1.0 / (1.80 * 64.0)).abs() < 1e-12, "{v:?}");
+        // a per-component expression inside a constructor
+        let v = numbers("vec4(0.2, 2.0, 0.95, 500.0 * 0.95)", 4).unwrap();
+        assert_eq!(v, vec![0.2, 2.0, 0.95, 500.0 * 0.95]);
+    }
+
+    #[test]
+    fn numbers_declines_named_constants() {
+        // a named constant is not a literal: leave the uniform at its default
+        assert_eq!(numbers("SOME_CONST", 1), None);
+        assert_eq!(numbers("vec2(1.0, X)", 2), None);
     }
 
     // ---- a real GLES compile of every translated shader -------------------
