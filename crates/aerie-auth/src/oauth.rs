@@ -106,6 +106,14 @@ impl OAuth {
         }
     }
 
+    /// The login a saved account was made with (see `account::Saved::client`).
+    pub fn for_client(http: reqwest::Client, client: Option<&str>) -> Self {
+        match client {
+            Some(LAUNCHER_CLIENT_ID) => Self::launcher(http),
+            _ => Self::server(http),
+        }
+    }
+
     pub fn client_id(&self) -> &'static str {
         self.client_id
     }

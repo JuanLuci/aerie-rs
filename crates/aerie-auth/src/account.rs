@@ -153,6 +153,11 @@ pub async fn auth_token(
 pub struct Saved {
     pub tokens: Tokens,
     pub profile: Profile,
+    /// The OAuth client the login was made with (`hytale-launcher` for the
+    /// browser sign-in, `hytale-server` for a code); a refresh token only
+    /// renews with its own client. Absent in older files: the server's.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub client: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub session: Option<GameSession>,
 }

@@ -1736,6 +1736,7 @@ fn demo_menu(name: &str, size: (f32, f32)) -> Result<Menu> {
             link: "https://oauth.example.invalid/device".into(),
             open_link: "https://oauth.example.invalid/device?user_code=ABCD-1234".into(),
             minutes: 15,
+            browser: Some("https://oauth.example.invalid/auth".into()),
         })
     };
     match name {
@@ -2135,6 +2136,7 @@ pub fn run_window(cfg: Config, event_loop: EventLoop<()>) -> Result<()> {
         session,
         menu,
         setup_rx,
+        browser_opened: false,
         ui_rx,
         ui_progress: 0,
         cursor: (0.0, 0.0),
@@ -2179,6 +2181,9 @@ struct App {
     session: Option<Session>,
     menu: Menu,
     setup_rx: Option<mpsc::Receiver<Setup>>,
+    /// The browser sign-in page was opened for this sign-in (once: the
+    /// person may come back to the app without finishing it).
+    browser_opened: bool,
     /// The background download of the official interface data, for an
     /// install made before the setup kept it.
     ui_rx: Option<mpsc::Receiver<Setup>>,
@@ -2250,10 +2255,26 @@ impl App {
         }
     }
 
+    /// Takes in what the setup worker says: the menu shows it, and the
+    /// browser sign-in page opens by itself the first time it is offered.
+    fn take_setup(&mut self, e: Setup) {
+        if let Setup::Code {
+            browser: Some(link),
+            ..
+        } = &e
+            && !std::mem::replace(&mut self.browser_opened, true)
+            && self.cfg.shot.is_none()
+        {
+            self.act(Action::OpenLink(link.clone()));
+        }
+        self.menu.apply(e);
+    }
+
     /// What the menus asked for.
     fn act(&mut self, a: Action) {
         match a {
             Action::Retry => {
+                self.browser_opened = false;
                 self.menu.restart();
                 self.setup_rx = Some(setup::start(self.data.clone()));
             }
@@ -2506,7 +2527,7 @@ impl App {
         // while the app is in the background; what they say is taken in
         // here, whether or not there is a window to draw it in.
         while let Some(e) = self.setup_rx.as_ref().and_then(|rx| rx.try_recv().ok()) {
-            self.menu.apply(e);
+            self.take_setup(e);
         }
         self.watch_ui_download();
         self.watch_host();
@@ -2913,7 +2934,7 @@ impl ApplicationHandler for App {
     fn about_to_wait(&mut self, _: &ActiveEventLoop) {
         if self.window.is_none() {
             while let Some(e) = self.setup_rx.as_ref().and_then(|rx| rx.try_recv().ok()) {
-                self.menu.apply(e);
+                self.take_setup(e);
             }
         }
         self.sync_platform();

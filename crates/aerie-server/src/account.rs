@@ -60,7 +60,7 @@ async fn open_session(
     path: &Path,
     saved: &mut Saved,
 ) -> Result<GameSession> {
-    let oauth = OAuth::server(http.clone());
+    let oauth = OAuth::for_client(http.clone(), saved.client.as_deref());
     if saved.tokens.expires_soon() {
         saved.tokens = retry("refreshing the login", || oauth.refresh(&saved.tokens))
             .await
@@ -148,7 +148,7 @@ impl ServerAccount {
                 since_login += wait;
                 let Some(me) = weak.upgrade() else { return };
                 if since_login >= LOGIN_REFRESH {
-                    let oauth = OAuth::server(me.http.clone());
+                    let oauth = OAuth::for_client(me.http.clone(), saved.client.as_deref());
                     match oauth.refresh(&saved.tokens).await {
                         Ok(t) => {
                             saved.tokens = t;
@@ -227,6 +227,7 @@ pub async fn login_command(path: &Path, profile_name: Option<String>) -> Result<
     Saved {
         tokens,
         profile: profile.clone(),
+        client: Some(aerie_auth::oauth::SERVER_CLIENT_ID.to_owned()),
         session: None,
     }
     .save(path)
