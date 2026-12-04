@@ -323,6 +323,14 @@ fn back_default_fbo_inner() {
             return;
         }
         eprintln!("aerie-loader: gl: AERIE_SHOT — FBO 0 backed by a {w}x{h} pbuffer");
+        // Diagnostic: paint FBO 0 magenta once. If captured frames stay
+        // magenta the client never draws to FBO 0 (it presents elsewhere);
+        // if they go black it targets FBO 0 but draws nothing visible.
+        if std::env::var_os("AERIE_SHOT_PROBE").is_some() {
+            real!("glClearColor": fn(f32, f32, f32, f32))(1.0, 0.0, 1.0, 1.0);
+            real!("glClear": fn(u32))(0x4000); // GL_COLOR_BUFFER_BIT
+            eprintln!("aerie-loader: gl: AERIE_SHOT_PROBE — cleared FBO 0 magenta");
+        }
     }
 }
 
