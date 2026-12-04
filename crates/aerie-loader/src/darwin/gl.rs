@@ -84,9 +84,14 @@ pub fn lookup(name: &str) -> u64 {
     if a != 0 || !es() {
         return a;
     }
-    // An Apple or EXT name for what ES has in core.
+    // An Apple or EXT name for what ES has in core — through this layer's
+    // shim first (e.g. glBlitFramebufferEXT must reach the arg-packing fix),
+    // then straight to the host.
     for suffix in ["APPLE", "EXT", "ARB"] {
         if let Some(core) = name.strip_suffix(suffix) {
+            if let Some(a) = shim(core) {
+                return a;
+            }
             let a = host(core);
             if a != 0 {
                 return a;
@@ -128,6 +133,10 @@ fn shim(name: &str) -> Option<u64> {
         "glVertexAttribI2i" => addr!(vertex_attrib_i2i),
         "glTexImage1D" => addr!(tex_image_1d),
         "glTexImage2DMultisample" => addr!(tex_image_2d_multisample),
+        // >8-argument calls whose packed 32-bit stack args need re-reading.
+        "glBlitFramebuffer" => addr!(blit_framebuffer),
+        "glTexSubImage3D" => addr!(tex_sub_image_3d),
+        "glCompressedTexSubImage3D" => addr!(compressed_tex_sub_image_3d),
         "glGetBufferSubData" => addr!(get_buffer_sub_data),
         "glGetTexImage" => addr!(get_tex_image),
         "glClearTexImage" => addr!(clear_tex_image),
@@ -653,6 +662,78 @@ extern "C" fn clear_tex_sub_image(
     data: *const c_void,
 ) {
     clear_texture(tex, level, Some([x, y, z, w, h, d]), fmt, ty, data);
+}
+
+// --- Apple arm64 stack-argument packing -----------------------------------
+//
+// Apple's arm64 ABI packs a function's stack arguments tightly — a 32-bit
+// argument takes a 4-byte slot — where AAPCS64 (the host's Mesa) gives every
+// stack argument its own 8-byte slot. The first eight integer arguments are
+// in x0–x7 either way, so only a function with more than eight arguments and
+// two adjacent 32-bit ones on the stack mismarshals: Mesa reads the second
+// from the wrong offset (it was seeing the low half of the `pixels` pointer
+// as `type`). These are the GL calls where that happens; each reads the two
+// packed 32-bit slots back out of one host-ABI 8-byte slot.
+
+/// `glBlitFramebuffer(... , mask, filter)` — `mask`|`filter` share a slot.
+#[allow(clippy::too_many_arguments)]
+extern "C" fn blit_framebuffer(
+    sx0: i32,
+    sy0: i32,
+    sx1: i32,
+    sy1: i32,
+    dx0: i32,
+    dy0: i32,
+    dx1: i32,
+    dy1: i32,
+    mask_filter: u64,
+) {
+    let (mask, filter) = (mask_filter as u32, (mask_filter >> 32) as u32);
+    real!("glBlitFramebuffer": fn(i32, i32, i32, i32, i32, i32, i32, i32, u32, u32))(
+        sx0, sy0, sx1, sy1, dx0, dy0, dx1, dy1, mask, filter,
+    );
+}
+
+/// `glTexSubImage3D(... , format, type, pixels)` — `format`|`type` share a
+/// slot; `pixels` is 8-byte aligned and lands at the same offset in both ABIs.
+#[allow(clippy::too_many_arguments)]
+extern "C" fn tex_sub_image_3d(
+    target: u32,
+    level: i32,
+    xoff: i32,
+    yoff: i32,
+    zoff: i32,
+    width: i32,
+    height: i32,
+    depth: i32,
+    format_type: u64,
+    pixels: *const c_void,
+) {
+    let (format, ty) = (format_type as u32, (format_type >> 32) as u32);
+    real!("glTexSubImage3D": fn(u32, i32, i32, i32, i32, i32, i32, i32, u32, u32, *const c_void))(
+        target, level, xoff, yoff, zoff, width, height, depth, format, ty, pixels,
+    );
+}
+
+/// `glCompressedTexSubImage3D(... , format, imageSize, data)` — `format`|
+/// `imageSize` share a slot; `data` is 8-byte aligned.
+#[allow(clippy::too_many_arguments)]
+extern "C" fn compressed_tex_sub_image_3d(
+    target: u32,
+    level: i32,
+    xoff: i32,
+    yoff: i32,
+    zoff: i32,
+    width: i32,
+    height: i32,
+    depth: i32,
+    format_size: u64,
+    data: *const c_void,
+) {
+    let (format, image_size) = (format_size as u32, (format_size >> 32) as i32);
+    real!("glCompressedTexSubImage3D": fn(u32, i32, i32, i32, i32, i32, i32, i32, u32, i32, *const c_void))(
+        target, level, xoff, yoff, zoff, width, height, depth, format, image_size, data,
+    );
 }
 
 // --- timer queries: ES has none in core; they report no time ---------------
