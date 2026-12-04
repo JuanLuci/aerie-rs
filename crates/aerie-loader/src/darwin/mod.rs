@@ -11,6 +11,7 @@ pub mod cc;
 pub mod cf;
 pub mod errno;
 pub mod fs;
+pub mod gl;
 pub mod image;
 pub mod net;
 pub mod objc;

@@ -50,6 +50,9 @@ fn gl_library() -> *mut c_void {
     *LIB.get_or_init(|| {
         let names = match std::env::var("AERIE_GL_LIB") {
             Ok(n) => vec![n],
+            Err(_) if super::gl::es() => {
+                vec!["libGLESv2.so".to_owned(), "libGLESv2.so.2".to_owned()]
+            }
             Err(_) => vec!["libOpenGL.so.0".to_owned(), "libGL.so.1".to_owned()],
         };
         for n in names {
@@ -64,14 +67,21 @@ fn gl_library() -> *mut c_void {
     }) as *mut c_void
 }
 
+/// GL function `name` (Darwin spelling) as the client gets it: through the
+/// translation layer (`gl`).
 pub(crate) fn gl_symbol(name: &str) -> Option<u64> {
+    let a = super::gl::lookup(super::host_name(name));
+    (a != 0).then_some(a)
+}
+
+/// The host GL library's own `name` (host spelling), 0 when it has none.
+pub(crate) fn host_gl(name: &str) -> u64 {
     let lib = gl_library();
     if lib.is_null() {
-        return None;
+        return 0;
     }
-    let c = CString::new(super::host_name(name)).ok()?;
-    let a = unsafe { libc::dlsym(lib, c.as_ptr()) };
-    (!a.is_null()).then_some(a as u64)
+    let Ok(c) = CString::new(name) else { return 0 };
+    unsafe { libc::dlsym(lib, c.as_ptr()) as u64 }
 }
 
 // libc++'s std::mutex holds a pthread mutex that code built against macOS

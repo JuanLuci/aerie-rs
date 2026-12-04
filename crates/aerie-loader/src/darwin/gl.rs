@@ -1,0 +1,1125 @@
+//! The client's OpenGL on a phone (spec loader-02): the macOS client asks
+//! for a desktop OpenGL 4.1 core context and compiles `#version 410 core`
+//! shaders; Android has only OpenGL ES. With ES on (always on Android,
+//! `AERIE_GLES=1` elsewhere) SDL is asked for an ES 3.2 context instead,
+//! every GL name the client looks up comes through [`lookup`], and the
+//! handful of desktop calls ES lacks get a shim here. The rest pass
+//! straight to the host's GLES library.
+//!
+//! Shaders are rewritten as they are handed to `glShaderSource`
+//! ([`to_es`]): the version line, default precisions, desktop extension
+//! lines, `noperspective`, and uniform initializers (GLSL ES has none; their
+//! values are set on the program after it links).
+//!
+//! `AERIE_GL_DUMP=<dir>` saves each shader as the client gave it (and as
+//! translated) under its hash; `AERIE_GL_DEBUG=1` logs the driver's debug
+//! messages (errors with what caused them).
+
+use std::collections::{HashMap, HashSet};
+use std::ffi::{CStr, CString, c_char, c_void};
+use std::sync::{Mutex, OnceLock};
+
+/// Whether the client draws on OpenGL ES.
+pub fn es() -> bool {
+    static ES: OnceLock<bool> = OnceLock::new();
+    *ES.get_or_init(|| {
+        cfg!(target_os = "android") || std::env::var_os("AERIE_GLES").is_some_and(|v| v != "0")
+    })
+}
+
+fn dump_dir() -> Option<&'static str> {
+    static DIR: OnceLock<Option<String>> = OnceLock::new();
+    DIR.get_or_init(|| std::env::var("AERIE_GL_DUMP").ok().filter(|d| !d.is_empty()))
+        .as_deref()
+}
+
+/// SDL's own `SDL_GL_GetProcAddress` (the context's lookup), once the client
+/// has asked for it.
+static SDL_PROC: OnceLock<u64> = OnceLock::new();
+
+/// The host's address of GL function `name` (no leading underscore).
+fn host(name: &str) -> u64 {
+    let Ok(c) = CString::new(name) else { return 0 };
+    if let Some(&p) = SDL_PROC.get() {
+        let f: extern "C" fn(*const c_char) -> u64 = unsafe { std::mem::transmute(p as usize) };
+        let a = f(c.as_ptr());
+        if a != 0 {
+            return a;
+        }
+    }
+    super::image::host_gl(name)
+}
+
+/// A host GL function as a typed pointer, looked up once.
+macro_rules! real {
+    ($name:literal: fn($($t:ty),*) $(-> $r:ty)?) => {{
+        static P: OnceLock<usize> = OnceLock::new();
+        let p = *P.get_or_init(|| {
+            let a = host($name) as usize;
+            if a == 0 {
+                eprintln!("aerie-loader: the host GL has no {}", $name);
+            }
+            a
+        });
+        assert!(p != 0, "no host {}", $name);
+        unsafe { std::mem::transmute::<usize, extern "C" fn($($t),*) $(-> $r)?>(p) }
+    }};
+}
+
+/// Logs `what` the first time only.
+fn once(what: &str) {
+    static SEEN: Mutex<Option<HashSet<String>>> = Mutex::new(None);
+    let mut s = SEEN.lock().unwrap();
+    if s.get_or_insert_with(HashSet::new).insert(what.to_owned()) {
+        eprintln!("aerie-loader: gl: {what}");
+    }
+}
+
+/// The address the client gets for GL function `name` (no underscore).
+pub fn lookup(name: &str) -> u64 {
+    if let Some(a) = shim(name) {
+        return a;
+    }
+    let a = host(name);
+    if a != 0 || !es() {
+        return a;
+    }
+    // An Apple or EXT name for what ES has in core.
+    for suffix in ["APPLE", "EXT", "ARB"] {
+        if let Some(core) = name.strip_suffix(suffix) {
+            let a = host(core);
+            if a != 0 {
+                return a;
+            }
+        }
+    }
+    0
+}
+
+fn shim(name: &str) -> Option<u64> {
+    use crate::addr;
+    if (es() || dump_dir().is_some()) && name == "glShaderSource" {
+        return addr!(shader_source);
+    }
+    // Recording the stage is needed to name dumps and (in ES) to track
+    // programs, so hook it when dumping too.
+    if (es() || dump_dir().is_some()) && name == "glCreateShader" {
+        return addr!(create_shader);
+    }
+    if !es() {
+        return None;
+    }
+    match name {
+        "glCreateShader" => addr!(create_shader),
+        "glAttachShader" => addr!(attach_shader),
+        "glLinkProgram" => addr!(link_program),
+        "glGetString" => addr!(get_string),
+        "glGetIntegerv" => addr!(get_integerv),
+        "glEnable" => addr!(enable),
+        "glDisable" => addr!(disable),
+        "glIsEnabled" => addr!(is_enabled),
+        "glDrawBuffer" => addr!(draw_buffer),
+        "glClearDepth" => addr!(clear_depth),
+        "glPolygonMode" => addr!(polygon_mode),
+        "glPointSize" => addr!(point_size),
+        "glPushGroupMarkerEXT" => addr!(push_group_marker),
+        "glPopGroupMarkerEXT" => addr!(pop_group_marker),
+        "glVertexAttrib2f" => addr!(vertex_attrib_2f),
+        "glVertexAttribI2i" => addr!(vertex_attrib_i2i),
+        "glTexImage1D" => addr!(tex_image_1d),
+        "glTexImage2DMultisample" => addr!(tex_image_2d_multisample),
+        "glGetBufferSubData" => addr!(get_buffer_sub_data),
+        "glGetTexImage" => addr!(get_tex_image),
+        "glClearTexImage" => addr!(clear_tex_image),
+        "glClearTexSubImage" => addr!(clear_tex_sub_image),
+        "glBeginQuery" => addr!(begin_query),
+        "glEndQuery" => addr!(end_query),
+        "glQueryCounter" => addr!(query_counter),
+        "glGetQueryObjectui64v" => addr!(get_query_object_ui64v),
+        "glGetQueryObjectuiv" => addr!(get_query_objectuiv),
+        "glGetQueryObjecti64v" => addr!(get_query_object_ui64v),
+        _ => None,
+    }
+}
+
+// --- SDL: an ES context, and GL names through this layer ------------------
+
+const SDL_GL_CONTEXT_MAJOR_VERSION: i32 = 17;
+const SDL_GL_CONTEXT_MINOR_VERSION: i32 = 18;
+const SDL_GL_CONTEXT_FLAGS: i32 = 19;
+const SDL_GL_CONTEXT_PROFILE_MASK: i32 = 20;
+const SDL_GL_CONTEXT_PROFILE_ES: i32 = 0x4;
+const SDL_GL_CONTEXT_FORWARD_COMPATIBLE_FLAG: i32 = 0x2;
+
+static SDL_SET_ATTRIBUTE: OnceLock<u64> = OnceLock::new();
+static SDL_CREATE_CONTEXT: OnceLock<u64> = OnceLock::new();
+
+/// The client looked up SDL function `name` (found at `a`): the address it
+/// gets instead, when this layer stands in between.
+pub fn sdl_hook(name: &str, a: u64) -> Option<u64> {
+    if a == 0 {
+        return None;
+    }
+    match name {
+        "SDL_GL_GetProcAddress" => {
+            let _ = SDL_PROC.set(a);
+            crate::addr!(sdl_get_proc_address)
+        }
+        "SDL_GL_SetAttribute" if es() => {
+            let _ = SDL_SET_ATTRIBUTE.set(a);
+            crate::addr!(sdl_set_attribute)
+        }
+        "SDL_GL_CreateContext" if es() || debug() => {
+            let _ = SDL_CREATE_CONTEXT.set(a);
+            crate::addr!(sdl_create_context)
+        }
+        _ => None,
+    }
+}
+
+extern "C" fn sdl_get_proc_address(name: *const c_char) -> u64 {
+    if name.is_null() {
+        return 0;
+    }
+    let n = unsafe { CStr::from_ptr(name) }.to_string_lossy();
+    let a = lookup(&n);
+    if a == 0 {
+        once(&format!("no {n}"));
+    }
+    a
+}
+
+extern "C" fn sdl_set_attribute(attr: i32, value: i32) -> bool {
+    let real: extern "C" fn(i32, i32) -> bool =
+        unsafe { std::mem::transmute(*SDL_SET_ATTRIBUTE.get().unwrap() as usize) };
+    let value = match attr {
+        SDL_GL_CONTEXT_MAJOR_VERSION => 3,
+        SDL_GL_CONTEXT_MINOR_VERSION => 2,
+        SDL_GL_CONTEXT_FLAGS => value & !SDL_GL_CONTEXT_FORWARD_COMPATIBLE_FLAG,
+        SDL_GL_CONTEXT_PROFILE_MASK => SDL_GL_CONTEXT_PROFILE_ES,
+        _ => value,
+    };
+    real(attr, value)
+}
+
+fn debug() -> bool {
+    std::env::var_os("AERIE_GL_DEBUG").is_some_and(|v| v != "0")
+}
+
+extern "C" fn sdl_create_context(window: *mut c_void) -> *mut c_void {
+    let real: extern "C" fn(*mut c_void) -> *mut c_void =
+        unsafe { std::mem::transmute(*SDL_CREATE_CONTEXT.get().unwrap() as usize) };
+    if es() {
+        // ES 3.2, whatever the client asked for last.
+        if let Some(&p) = SDL_SET_ATTRIBUTE.get() {
+            let set: extern "C" fn(i32, i32) -> bool = unsafe { std::mem::transmute(p as usize) };
+            set(SDL_GL_CONTEXT_PROFILE_MASK, SDL_GL_CONTEXT_PROFILE_ES);
+            set(SDL_GL_CONTEXT_MAJOR_VERSION, 3);
+            set(SDL_GL_CONTEXT_MINOR_VERSION, 2);
+        }
+    }
+    let ctx = real(window);
+    if ctx.is_null() {
+        eprintln!("aerie-loader: gl: no context (ES {})", es());
+        return ctx;
+    }
+    if debug() {
+        install_debug();
+    }
+    ctx
+}
+
+extern "C" fn debug_message(
+    _source: u32,
+    ty: u32,
+    _id: u32,
+    severity: u32,
+    len: i32,
+    msg: *const c_char,
+    _user: *const c_void,
+) {
+    // Notifications (0x826B) are chatter.
+    if severity == 0x826B {
+        return;
+    }
+    let text = if len > 0 {
+        String::from_utf8_lossy(unsafe { std::slice::from_raw_parts(msg as *const u8, len as usize) })
+            .into_owned()
+    } else {
+        unsafe { CStr::from_ptr(msg) }.to_string_lossy().into_owned()
+    };
+    let kind = if ty == 0x824C { "error" } else { "note" };
+    once(&format!("{kind}: {}", text.trim_end()));
+}
+
+fn install_debug() {
+    let cb = real!("glDebugMessageCallback": fn(usize, *const c_void));
+    cb(debug_message as *const () as usize, std::ptr::null());
+    let enable = real!("glEnable": fn(u32));
+    enable(0x92E0); // GL_DEBUG_OUTPUT
+    enable(0x8242); // GL_DEBUG_OUTPUT_SYNCHRONOUS
+    eprintln!("aerie-loader: gl: debug messages on");
+}
+
+// --- strings and limits the client reads ----------------------------------
+
+extern "C" fn get_string(name: u32) -> *const u8 {
+    match name {
+        0x1F02 => c"4.1 Aerie (OpenGL ES 3.2)".as_ptr() as *const u8, // GL_VERSION
+        0x8B8C => c"4.10".as_ptr() as *const u8,                       // GL_SHADING_LANGUAGE_VERSION
+        _ => real!("glGetString": fn(u32) -> *const u8)(name),
+    }
+}
+
+extern "C" fn get_integerv(pname: u32, out: *mut i32) {
+    match pname {
+        0x821B if !out.is_null() => unsafe { *out = 4 }, // GL_MAJOR_VERSION
+        0x821C if !out.is_null() => unsafe { *out = 1 }, // GL_MINOR_VERSION
+        0x826E if !out.is_null() => unsafe { *out = 0 }, // GL_CONTEXT_PROFILE_MASK
+        _ => real!("glGetIntegerv": fn(u32, *mut i32))(pname, out),
+    }
+}
+
+// --- capabilities ES does not have -------------------------------------------
+
+/// A desktop capability as ES knows it: `None` when ES has no such switch
+/// (it is always on, or there is nothing to turn on).
+fn cap(c: u32) -> Option<u32> {
+    match c {
+        0x8642 => None,          // GL_PROGRAM_POINT_SIZE: always on
+        0x884F => None,          // GL_TEXTURE_CUBE_MAP_SEAMLESS: always on
+        0x809D => None,          // GL_MULTISAMPLE: by the surface
+        0x8DB9 => None,          // GL_FRAMEBUFFER_SRGB: by the format
+        0x0B20 | 0x0B41 => None, // line and polygon smoothing
+        0x8861 => None,          // GL_POINT_SPRITE
+        0x864F => None,          // GL_DEPTH_CLAMP
+        0x3000..=0x3007 => None, // GL_CLIP_DISTANCEi
+        0x8F9D => Some(0x8D69),  // GL_PRIMITIVE_RESTART: the fixed index
+        c => Some(c),
+    }
+}
+
+extern "C" fn enable(c: u32) {
+    match cap(c) {
+        Some(c) => real!("glEnable": fn(u32))(c),
+        None => once(&format!("glEnable({c:#x}) has no ES switch; left as is")),
+    }
+}
+
+extern "C" fn disable(c: u32) {
+    if let Some(c) = cap(c) {
+        real!("glDisable": fn(u32))(c);
+    }
+}
+
+extern "C" fn is_enabled(c: u32) -> u8 {
+    match cap(c) {
+        Some(c) => real!("glIsEnabled": fn(u32) -> u8)(c),
+        None => 1,
+    }
+}
+
+// --- calls with a desktop shape ------------------------------------------------
+
+extern "C" fn draw_buffer(mode: u32) {
+    // ES wants attachment i at place i.
+    let mut bufs = [0u32; 8];
+    let n = match mode {
+        0x8CE0..=0x8CE7 => {
+            let i = (mode - 0x8CE0) as usize;
+            bufs[i] = mode;
+            i + 1
+        }
+        m => {
+            bufs[0] = m;
+            1
+        }
+    };
+    real!("glDrawBuffers": fn(i32, *const u32))(n as i32, bufs.as_ptr());
+}
+
+extern "C" fn clear_depth(d: f64) {
+    real!("glClearDepthf": fn(f32))(d as f32);
+}
+
+extern "C" fn polygon_mode(_face: u32, mode: u32) {
+    if mode != 0x1B02 {
+        once(&format!("glPolygonMode({mode:#x}): ES fills only"));
+    }
+}
+
+extern "C" fn point_size(_size: f32) {}
+extern "C" fn push_group_marker(_len: i32, _marker: *const c_char) {}
+extern "C" fn pop_group_marker() {}
+
+extern "C" fn vertex_attrib_2f(i: u32, x: f32, y: f32) {
+    real!("glVertexAttrib4f": fn(u32, f32, f32, f32, f32))(i, x, y, 0.0, 1.0);
+}
+
+extern "C" fn vertex_attrib_i2i(i: u32, x: i32, y: i32) {
+    real!("glVertexAttribI4i": fn(u32, i32, i32, i32, i32))(i, x, y, 0, 1);
+}
+
+#[allow(clippy::too_many_arguments)]
+extern "C" fn tex_image_1d(
+    _target: u32,
+    _level: i32,
+    _ifmt: i32,
+    _w: i32,
+    _border: i32,
+    _fmt: u32,
+    _ty: u32,
+    _data: *const c_void,
+) {
+    once("glTexImage1D: ES has no 1D textures; skipped");
+}
+
+/// A sized internal format for an unsized one (immutable storage wants it).
+fn sized(ifmt: u32) -> u32 {
+    match ifmt {
+        0x1908 => 0x8058, // GL_RGBA -> GL_RGBA8
+        0x1907 => 0x8051, // GL_RGB -> GL_RGB8
+        0x1903 => 0x8229, // GL_RED -> GL_R8
+        0x8227 => 0x822B, // GL_RG -> GL_RG8
+        0x1902 => 0x81A6, // GL_DEPTH_COMPONENT -> 24
+        0x84F9 => 0x88F0, // GL_DEPTH_STENCIL -> DEPTH24_STENCIL8
+        0x81A7 => 0x8CAC, // GL_DEPTH_COMPONENT32 -> 32F
+        f => f,
+    }
+}
+
+extern "C" fn tex_image_2d_multisample(
+    target: u32,
+    samples: i32,
+    ifmt: u32,
+    w: i32,
+    h: i32,
+    fixed: u8,
+) {
+    real!("glTexStorage2DMultisample": fn(u32, i32, u32, i32, i32, u8))(
+        target,
+        samples,
+        sized(ifmt),
+        w,
+        h,
+        fixed,
+    );
+}
+
+// --- read-backs and clears ES lacks --------------------------------------------
+
+extern "C" fn get_buffer_sub_data(target: u32, offset: isize, size: isize, data: *mut c_void) {
+    if size <= 0 || data.is_null() {
+        return;
+    }
+    let map = real!("glMapBufferRange": fn(u32, isize, isize, u32) -> *const c_void);
+    let p = map(target, offset, size, 0x1); // GL_MAP_READ_BIT
+    if p.is_null() {
+        once("glGetBufferSubData: the buffer did not map");
+        return;
+    }
+    unsafe { std::ptr::copy_nonoverlapping(p as *const u8, data as *mut u8, size as usize) };
+    real!("glUnmapBuffer": fn(u32) -> u8)(target);
+}
+
+/// A framebuffer of this layer's own, made once.
+fn scratch_fbo() -> u32 {
+    static FBO: OnceLock<u32> = OnceLock::new();
+    *FBO.get_or_init(|| {
+        let mut f = 0u32;
+        real!("glGenFramebuffers": fn(i32, *mut u32))(1, &mut f);
+        f
+    })
+}
+
+fn get_int(pname: u32) -> i32 {
+    let mut v = 0i32;
+    real!("glGetIntegerv": fn(u32, *mut i32))(pname, &mut v);
+    v
+}
+
+/// The texture bound to `target` (2D and 2D array).
+fn bound_texture(target: u32) -> u32 {
+    get_int(match target {
+        0x8C1A => 0x8C1D, // GL_TEXTURE_2D_ARRAY
+        0x806F => 0x806A, // GL_TEXTURE_3D
+        _ => 0x8069,      // GL_TEXTURE_2D
+    }) as u32
+}
+
+/// Runs `f` with `tex` (level `level`, layer `layer` of an array) as the
+/// scratch framebuffer's colour or depth attachment, then puts the
+/// framebuffer bindings back.
+fn with_attached(tex: u32, level: i32, layer: Option<i32>, depth: bool, f: impl FnOnce()) {
+    let (read, draw) = (get_int(0x8CAA) as u32, get_int(0x8CA6) as u32);
+    let bind = real!("glBindFramebuffer": fn(u32, u32));
+    bind(0x8D40, scratch_fbo()); // GL_FRAMEBUFFER
+    let at = if depth { 0x8D00 } else { 0x8CE0 }; // DEPTH / COLOR0
+    match layer {
+        Some(l) => real!("glFramebufferTextureLayer": fn(u32, u32, u32, i32, i32))(
+            0x8D40, at, tex, level, l,
+        ),
+        None => real!("glFramebufferTexture2D": fn(u32, u32, u32, u32, i32))(
+            0x8D40, at, 0x0DE1, tex, level,
+        ),
+    }
+    f();
+    real!("glFramebufferTexture2D": fn(u32, u32, u32, u32, i32))(0x8D40, at, 0x0DE1, 0, 0);
+    bind(0x8CA8, read);
+    bind(0x8CA9, draw);
+}
+
+extern "C" fn get_tex_image(target: u32, level: i32, fmt: u32, ty: u32, pixels: *mut c_void) {
+    let mut w = 0;
+    let mut h = 0;
+    let param = real!("glGetTexLevelParameteriv": fn(u32, i32, u32, *mut i32));
+    param(target, level, 0x1000, &mut w); // GL_TEXTURE_WIDTH
+    param(target, level, 0x1001, &mut h); // GL_TEXTURE_HEIGHT
+    if target != 0x0DE1 {
+        once(&format!("glGetTexImage({target:#x}): only 2D textures read back"));
+        return;
+    }
+    let tex = bound_texture(target);
+    with_attached(tex, level, None, fmt == 0x1902, || {
+        real!("glReadPixels": fn(i32, i32, i32, i32, u32, u32, *mut c_void))(
+            0, 0, w, h, fmt, ty, pixels,
+        );
+    });
+}
+
+/// Clears `tex` to the value at `data` (zero when null), in `x,y,w,h` of
+/// each layer from `z` for `d` layers.
+#[allow(clippy::too_many_arguments)]
+fn clear_texture(
+    tex: u32,
+    level: i32,
+    region: Option<[i32; 6]>,
+    fmt: u32,
+    ty: u32,
+    data: *const c_void,
+) {
+    let depth = fmt == 0x1902 || fmt == 0x84F9;
+    let integer = matches!(fmt, 0x8D94..=0x8D9A | 0x8228);
+    let mut f = [0f32; 4];
+    let mut i = [0i32; 4];
+    if !data.is_null() {
+        let n = match fmt {
+            0x1903 | 0x8D94 | 0x1902 => 1, // RED, RED_INTEGER, DEPTH
+            0x8227 | 0x8228 => 2,          // RG, RG_INTEGER
+            0x1907 | 0x8D98 => 3,          // RGB, RGB_INTEGER
+            _ => 4,
+        };
+        for k in 0..n {
+            unsafe {
+                match ty {
+                    0x1406 => f[k] = *(data as *const f32).add(k), // FLOAT
+                    0x1401 => f[k] = *(data as *const u8).add(k) as f32 / 255.0, // UNSIGNED_BYTE
+                    0x1404 | 0x1405 => i[k] = *(data as *const i32).add(k), // INT, UNSIGNED_INT
+                    _ => once(&format!("glClearTexImage: type {ty:#x} cleared to zero")),
+                }
+            }
+        }
+    }
+    let layers = match region {
+        Some(r) => (r[2], r[5].max(1)),
+        None => (0, 1),
+    };
+    let array = get_int(0x8C1D) as u32 == tex && tex != 0;
+    for l in layers.0..layers.0 + layers.1 {
+        let layer = array.then_some(l);
+        with_attached(tex, level, layer, depth, || {
+            let scissor = real!("glScissor": fn(i32, i32, i32, i32));
+            let had = real!("glIsEnabled": fn(u32) -> u8)(0x0C11);
+            if let Some(r) = region {
+                real!("glEnable": fn(u32))(0x0C11); // GL_SCISSOR_TEST
+                scissor(r[0], r[1], r[3], r[4]);
+            }
+            if depth {
+                real!("glClearBufferfv": fn(u32, i32, *const f32))(0x1801, 0, f.as_ptr());
+            } else if integer {
+                real!("glClearBufferiv": fn(u32, i32, *const i32))(0x1800, 0, i.as_ptr());
+            } else {
+                real!("glClearBufferfv": fn(u32, i32, *const f32))(0x1800, 0, f.as_ptr());
+            }
+            if region.is_some() && had == 0 {
+                real!("glDisable": fn(u32))(0x0C11);
+            }
+        });
+    }
+}
+
+extern "C" fn clear_tex_image(tex: u32, level: i32, fmt: u32, ty: u32, data: *const c_void) {
+    clear_texture(tex, level, None, fmt, ty, data);
+}
+
+#[allow(clippy::too_many_arguments)]
+extern "C" fn clear_tex_sub_image(
+    tex: u32,
+    level: i32,
+    x: i32,
+    y: i32,
+    z: i32,
+    w: i32,
+    h: i32,
+    d: i32,
+    fmt: u32,
+    ty: u32,
+    data: *const c_void,
+) {
+    clear_texture(tex, level, Some([x, y, z, w, h, d]), fmt, ty, data);
+}
+
+// --- timer queries: ES has none in core; they report no time ---------------
+
+const TIME_ELAPSED: u32 = 0x88BF;
+
+extern "C" fn begin_query(target: u32, id: u32) {
+    if target == TIME_ELAPSED {
+        TIMERS.lock().unwrap().insert(id);
+        return;
+    }
+    real!("glBeginQuery": fn(u32, u32))(target, id);
+}
+
+extern "C" fn end_query(target: u32) {
+    if target != TIME_ELAPSED {
+        real!("glEndQuery": fn(u32))(target);
+    }
+}
+
+extern "C" fn query_counter(id: u32, _target: u32) {
+    TIMERS.lock().unwrap().insert(id);
+}
+
+extern "C" fn get_query_object_ui64v(_id: u32, _pname: u32, out: *mut u64) {
+    if !out.is_null() {
+        unsafe { *out = 0 };
+    }
+}
+
+extern "C" fn get_query_objectuiv(id: u32, pname: u32, out: *mut u32) {
+    if TIMERS.lock().unwrap().contains(&id) {
+        if !out.is_null() {
+            // GL_QUERY_RESULT_AVAILABLE: ready; the result: no time.
+            unsafe { *out = u32::from(pname == 0x8867) };
+        }
+        return;
+    }
+    real!("glGetQueryObjectuiv": fn(u32, u32, *mut u32))(id, pname, out);
+}
+
+static TIMERS: std::sync::LazyLock<Mutex<HashSet<u32>>> =
+    std::sync::LazyLock::new(|| Mutex::new(HashSet::new()));
+
+// --- shaders ------------------------------------------------------------------
+
+/// What this layer keeps about shaders and programs.
+#[derive(Default)]
+struct Programs {
+    /// Each shader's uniform initializers, taken out of its source.
+    defaults: HashMap<u32, Vec<UniformInit>>,
+    /// The shaders attached to each program.
+    attached: HashMap<u32, Vec<u32>>,
+    /// Each shader's stage (`glCreateShader`'s type).
+    stage: HashMap<u32, u32>,
+}
+
+static PROGRAMS: std::sync::LazyLock<Mutex<Programs>> =
+    std::sync::LazyLock::new(|| Mutex::new(Programs::default()));
+
+/// A uniform's initial value, from `uniform TYPE NAME = VALUE;`.
+#[derive(Clone, Debug, PartialEq)]
+pub struct UniformInit {
+    pub ty: String,
+    pub name: String,
+    pub value: String,
+}
+
+extern "C" fn create_shader(ty: u32) -> u32 {
+    let s = real!("glCreateShader": fn(u32) -> u32)(ty);
+    PROGRAMS.lock().unwrap().stage.insert(s, ty);
+    s
+}
+
+extern "C" fn attach_shader(prog: u32, shader: u32) {
+    real!("glAttachShader": fn(u32, u32))(prog, shader);
+    PROGRAMS
+        .lock()
+        .unwrap()
+        .attached
+        .entry(prog)
+        .or_default()
+        .push(shader);
+}
+
+extern "C" fn shader_source(shader: u32, count: i32, strings: *const *const c_char, lens: *const i32) {
+    let mut src = String::new();
+    for k in 0..count.max(0) as usize {
+        let p = unsafe { *strings.add(k) };
+        if p.is_null() {
+            continue;
+        }
+        let part = if lens.is_null() || unsafe { *lens.add(k) } < 0 {
+            unsafe { CStr::from_ptr(p) }.to_bytes().to_vec()
+        } else {
+            unsafe { std::slice::from_raw_parts(p as *const u8, *lens.add(k) as usize) }.to_vec()
+        };
+        src.push_str(&String::from_utf8_lossy(&part));
+    }
+    let (out, defaults) = if es() { to_es(&src) } else { (src.clone(), Vec::new()) };
+    if let Some(dir) = dump_dir() {
+        let h = fnv(src.as_bytes());
+        let stage = match PROGRAMS.lock().unwrap().stage.get(&shader).copied() {
+            Some(0x8B31) => "vert",
+            Some(0x8B30) => "frag",
+            Some(0x8DD9) => "geom",
+            Some(0x8E88) => "tesc",
+            Some(0x8E87) => "tese",
+            Some(0x91B9) => "comp",
+            _ => "unk",
+        };
+        let _ = std::fs::create_dir_all(dir);
+        let _ = std::fs::write(format!("{dir}/{stage}-{h:016x}.glsl"), &src);
+        if es() {
+            let _ = std::fs::write(format!("{dir}/{stage}-{h:016x}.es.glsl"), &out);
+        }
+    }
+    if es() {
+        PROGRAMS.lock().unwrap().defaults.insert(shader, defaults);
+    }
+    let c = CString::new(out.replace('\0', "")).unwrap();
+    let p = c.as_ptr();
+    real!("glShaderSource": fn(u32, i32, *const *const c_char, *const i32))(
+        shader,
+        1,
+        &p,
+        std::ptr::null(),
+    );
+}
+
+fn fnv(b: &[u8]) -> u64 {
+    let mut h = 0xcbf2_9ce4_8422_2325u64;
+    for &x in b {
+        h = (h ^ x as u64).wrapping_mul(0x100_0000_01b3);
+    }
+    h
+}
+
+extern "C" fn link_program(prog: u32) {
+    real!("glLinkProgram": fn(u32))(prog);
+    let defaults: Vec<UniformInit> = {
+        let p = PROGRAMS.lock().unwrap();
+        p.attached
+            .get(&prog)
+            .into_iter()
+            .flatten()
+            .filter_map(|s| p.defaults.get(s))
+            .flatten()
+            .cloned()
+            .collect()
+    };
+    if defaults.is_empty() {
+        return;
+    }
+    let mut ok = 0;
+    real!("glGetProgramiv": fn(u32, u32, *mut i32))(prog, 0x8B82, &mut ok); // GL_LINK_STATUS
+    if ok == 0 {
+        return;
+    }
+    let loc_of = real!("glGetUniformLocation": fn(u32, *const c_char) -> i32);
+    for d in defaults {
+        let Ok(name) = CString::new(d.name.as_str()) else { continue };
+        let loc = loc_of(prog, name.as_ptr());
+        if loc < 0 {
+            continue;
+        }
+        if !set_uniform(prog, loc, &d) {
+            once(&format!("uniform {} {} = {}: not set", d.ty, d.name, d.value));
+        }
+    }
+}
+
+/// The numbers of a GLSL constant: `1.0`, `-2`, `true`, `vec3(1.0, 0.5, 0)`
+/// (one value for every component, or one for all).
+fn numbers(value: &str, n: usize) -> Option<Vec<f64>> {
+    let v = value.trim();
+    let inner = match v.find('(') {
+        Some(i) if v.ends_with(')') => &v[i + 1..v.len() - 1],
+        _ => v,
+    };
+    let parts: Vec<f64> = inner
+        .split(',')
+        .map(|p| {
+            let p = p.trim().trim_end_matches(['f', 'F', 'u', 'U']);
+            match p {
+                "true" => Some(1.0),
+                "false" => Some(0.0),
+                p => p.parse::<f64>().ok(),
+            }
+        })
+        .collect::<Option<_>>()?;
+    match parts.len() {
+        1 => Some(vec![parts[0]; n]),
+        k if k == n => Some(parts),
+        _ => None,
+    }
+}
+
+fn set_uniform(prog: u32, loc: i32, d: &UniformInit) -> bool {
+    let (n, int) = match d.ty.as_str() {
+        "float" => (1, false),
+        "vec2" => (2, false),
+        "vec3" => (3, false),
+        "vec4" => (4, false),
+        "int" | "bool" | "uint" => (1, true),
+        "ivec2" | "bvec2" | "uvec2" => (2, true),
+        "ivec3" | "bvec3" | "uvec3" => (3, true),
+        "ivec4" | "bvec4" | "uvec4" => (4, true),
+        _ => return false,
+    };
+    let Some(v) = numbers(&d.value, n) else { return false };
+    if int {
+        let v: Vec<i32> = v.iter().map(|x| *x as i32).collect();
+        match n {
+            1 => real!("glProgramUniform1iv": fn(u32, i32, i32, *const i32))(prog, loc, 1, v.as_ptr()),
+            2 => real!("glProgramUniform2iv": fn(u32, i32, i32, *const i32))(prog, loc, 1, v.as_ptr()),
+            3 => real!("glProgramUniform3iv": fn(u32, i32, i32, *const i32))(prog, loc, 1, v.as_ptr()),
+            _ => real!("glProgramUniform4iv": fn(u32, i32, i32, *const i32))(prog, loc, 1, v.as_ptr()),
+        }
+    } else {
+        let v: Vec<f32> = v.iter().map(|x| *x as f32).collect();
+        match n {
+            1 => real!("glProgramUniform1fv": fn(u32, i32, i32, *const f32))(prog, loc, 1, v.as_ptr()),
+            2 => real!("glProgramUniform2fv": fn(u32, i32, i32, *const f32))(prog, loc, 1, v.as_ptr()),
+            3 => real!("glProgramUniform3fv": fn(u32, i32, i32, *const f32))(prog, loc, 1, v.as_ptr()),
+            _ => real!("glProgramUniform4fv": fn(u32, i32, i32, *const f32))(prog, loc, 1, v.as_ptr()),
+        }
+    }
+    true
+}
+
+/// Default precisions: ES requires one for floats and for every opaque
+/// type a shader declares.
+const PRECISIONS: &str = "precision highp float;\nprecision highp int;\n\
+precision highp sampler2D;\nprecision highp sampler3D;\nprecision highp samplerCube;\n\
+precision highp sampler2DArray;\nprecision highp sampler2DShadow;\n\
+precision highp samplerCubeShadow;\nprecision highp sampler2DArrayShadow;\n\
+precision highp samplerBuffer;\nprecision highp sampler2DMS;\nprecision highp samplerCubeArray;\n\
+precision highp isampler2D;\nprecision highp isampler3D;\nprecision highp isamplerCube;\n\
+precision highp isampler2DArray;\nprecision highp isamplerBuffer;\n\
+precision highp usampler2D;\nprecision highp usampler3D;\nprecision highp usamplerCube;\n\
+precision highp usampler2DArray;\nprecision highp usamplerBuffer;\n\
+precision highp image2D;\nprecision highp iimage2D;\nprecision highp uimage2D;\n\
+precision highp image2DArray;\nprecision highp iimage2DArray;\nprecision highp uimage2DArray;\n\
+precision highp image3D;\nprecision highp imageBuffer;\nprecision highp iimageBuffer;\n\
+precision highp uimageBuffer;\n";
+
+/// A `#version 410 core` shader as GLSL ES 3.20, and the uniform
+/// initializers taken out of it.
+pub fn to_es(src: &str) -> (String, Vec<UniformInit>) {
+    let mut out = String::with_capacity(src.len() + PRECISIONS.len() + 64);
+    let mut defaults = Vec::new();
+    let mut versioned = false;
+    for line in src.lines() {
+        let t = line.trim_start();
+        if t.starts_with("#version") {
+            out.push_str("#version 320 es\n");
+            versioned = true;
+            continue;
+        }
+        // Desktop extensions: what they add is core in ES 3.2 or guarded.
+        if t.starts_with("#extension") && (t.contains("GL_ARB_") || t.contains("GL_NV_")) {
+            out.push('\n');
+            continue;
+        }
+        let line = line.replace("noperspective ", "");
+        match uniform_default(&line) {
+            Some((kept, d)) => {
+                out.push_str(&kept);
+                defaults.push(d);
+            }
+            None => out.push_str(&line),
+        }
+        out.push('\n');
+    }
+    if !versioned {
+        out.insert_str(0, "#version 320 es\n");
+    }
+    // Precisions go after the version line and any extension lines (they
+    // are statements, which extension lines may not follow).
+    let mut at = 0;
+    let mut pos = 0;
+    for l in out.split_inclusive('\n') {
+        pos += l.len();
+        let t = l.trim_start();
+        if t.starts_with("#version") || t.starts_with("#extension") {
+            at = pos;
+        }
+    }
+    out.insert_str(at, PRECISIONS);
+    (out, defaults)
+}
+
+/// `uniform TYPE NAME = VALUE;` as `uniform TYPE NAME;` and its value.
+fn uniform_default(line: &str) -> Option<(String, UniformInit)> {
+    let t = line.trim_start();
+    let rest = t.strip_prefix("uniform ")?;
+    let eq = rest.find('=')?;
+    let semi = rest.rfind(';')?;
+    if semi < eq {
+        return None;
+    }
+    let decl: Vec<&str> = rest[..eq].split_whitespace().collect();
+    // [precision] TYPE NAME
+    let (ty, name) = match decl.as_slice() {
+        [ty, name] => (*ty, *name),
+        [_, ty, name] => (*ty, *name),
+        _ => return None,
+    };
+    if name.contains('[') {
+        return None;
+    }
+    let indent = &line[..line.len() - t.len()];
+    let kept = format!("{indent}uniform {} {name};{}", rest[..eq].trim_end().trim_end_matches(name).trim_end(), &rest[semi + 1..]);
+    Some((
+        kept,
+        UniformInit {
+            ty: ty.to_owned(),
+            name: name.to_owned(),
+            value: rest[eq + 1..semi].trim().to_owned(),
+        },
+    ))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_desktop_shader_becomes_es() {
+        let src = "#version 410 core\n#extension GL_ARB_shading_language_packing : enable\n\
+uniform sampler2D uTexture;\nuniform float uOpacity = 1.0;\n  uniform vec3 uTint = vec3(1.0, 0.5, 0.0); // tint\n\
+noperspective out vec2 uv;\nvoid main() {}\n";
+        let (es, d) = to_es(src);
+        assert!(es.starts_with("#version 320 es\n"));
+        assert!(!es.contains("GL_ARB_"));
+        assert!(!es.contains("noperspective"));
+        assert!(es.contains("uniform float uOpacity;\n"));
+        assert!(es.contains("  uniform vec3 uTint; // tint\n"));
+        let p = es.find("precision highp float;").unwrap();
+        assert!(p > es.find("#version").unwrap() && p < es.find("uniform").unwrap());
+        assert_eq!(
+            d,
+            vec![
+                UniformInit { ty: "float".into(), name: "uOpacity".into(), value: "1.0".into() },
+                UniformInit { ty: "vec3".into(), name: "uTint".into(), value: "vec3(1.0, 0.5, 0.0)".into() },
+            ]
+        );
+    }
+
+    #[test]
+    fn constants_read_as_numbers() {
+        assert_eq!(numbers("1.0", 1), Some(vec![1.0]));
+        assert_eq!(numbers("vec3(1.0, 0.5, 0)", 3), Some(vec![1.0, 0.5, 0.0]));
+        assert_eq!(numbers("vec4(0.25)", 4), Some(vec![0.25; 4]));
+        assert_eq!(numbers("true", 1), Some(vec![1.0]));
+        assert_eq!(numbers("2u", 1), Some(vec![2.0]));
+        assert_eq!(numbers("someConst", 1), None);
+    }
+
+    #[test]
+    fn extension_lines_that_stay_come_before_the_precisions() {
+        let (es, _) = to_es("#version 410 core\n#extension GL_EXT_foo : enable\nvoid main() {}\n");
+        assert!(es.find("#extension GL_EXT_foo").unwrap() < es.find("precision").unwrap());
+    }
+
+    // ---- a real GLES compile of every translated shader -------------------
+    //
+    // `AERIE_GLES_CHECK=<dir>` points at a shader dump (from
+    // `AERIE_GL_DUMP`). This makes a surfaceless GLES 3.2 context (Mesa
+    // under qemu), runs each `<stage>-<hash>.glsl` through [`to_es`] and
+    // compiles it, and fails with the ones the driver rejects and why. With
+    // the var unset it is a no-op, so the normal `cargo test` stays offline.
+
+    use std::ffi::{c_char, c_int, c_void};
+
+    fn sym(lib: *mut c_void, name: &str) -> *mut c_void {
+        let c = std::ffi::CString::new(name).unwrap();
+        unsafe { libc::dlsym(lib, c.as_ptr()) }
+    }
+
+    #[test]
+    fn translated_shaders_compile_under_gles() {
+        let Ok(dir) = std::env::var("AERIE_GLES_CHECK") else {
+            return;
+        };
+
+        // EGL + GLES, loaded at run time (no link-time dependency).
+        let egl = unsafe {
+            libc::dlopen(c"libEGL.so.1".as_ptr(), libc::RTLD_NOW | libc::RTLD_GLOBAL)
+        };
+        let gles = unsafe {
+            libc::dlopen(c"libGLESv2.so.2".as_ptr(), libc::RTLD_NOW | libc::RTLD_GLOBAL)
+        };
+        assert!(!egl.is_null() && !gles.is_null(), "no libEGL/libGLESv2");
+
+        type GetDisplay = extern "C" fn(*mut c_void) -> *mut c_void;
+        type Initialize = extern "C" fn(*mut c_void, *mut c_int, *mut c_int) -> u32;
+        type BindApi = extern "C" fn(u32) -> u32;
+        type ChooseConfig =
+            extern "C" fn(*mut c_void, *const c_int, *mut *mut c_void, c_int, *mut c_int) -> u32;
+        type CreateContext =
+            extern "C" fn(*mut c_void, *mut c_void, *mut c_void, *const c_int) -> *mut c_void;
+        type MakeCurrent =
+            extern "C" fn(*mut c_void, *mut c_void, *mut c_void, *mut c_void) -> u32;
+        type GetError = extern "C" fn() -> c_int;
+
+        let get_display: GetDisplay = unsafe { std::mem::transmute(sym(egl, "eglGetDisplay")) };
+        let initialize: Initialize = unsafe { std::mem::transmute(sym(egl, "eglInitialize")) };
+        let bind_api: BindApi = unsafe { std::mem::transmute(sym(egl, "eglBindAPI")) };
+        let choose: ChooseConfig = unsafe { std::mem::transmute(sym(egl, "eglChooseConfig")) };
+        let create_ctx: CreateContext =
+            unsafe { std::mem::transmute(sym(egl, "eglCreateContext")) };
+        let make_current: MakeCurrent = unsafe { std::mem::transmute(sym(egl, "eglMakeCurrent")) };
+        let egl_error: GetError = unsafe { std::mem::transmute(sym(egl, "eglGetError")) };
+
+        const EGL_OPENGL_ES_API: u32 = 0x30A0;
+        const EGL_RENDERABLE_TYPE: c_int = 0x3040;
+        const EGL_OPENGL_ES3_BIT: c_int = 0x0040;
+        const EGL_SURFACE_TYPE: c_int = 0x3033;
+        const EGL_PBUFFER_BIT: c_int = 0x0001;
+        const EGL_NONE: c_int = 0x3038;
+        const EGL_CONTEXT_MAJOR_VERSION: c_int = 0x3098;
+        const EGL_CONTEXT_MINOR_VERSION: c_int = 0x30FB;
+
+        let dpy = get_display(std::ptr::null_mut()); // EGL_DEFAULT_DISPLAY
+        assert!(!dpy.is_null(), "eglGetDisplay failed");
+        let (mut major, mut minor) = (0, 0);
+        assert!(initialize(dpy, &mut major, &mut minor) != 0, "eglInitialize failed");
+        assert!(bind_api(EGL_OPENGL_ES_API) != 0);
+
+        let cfg_attribs = [
+            EGL_RENDERABLE_TYPE,
+            EGL_OPENGL_ES3_BIT,
+            EGL_SURFACE_TYPE,
+            EGL_PBUFFER_BIT,
+            EGL_NONE,
+        ];
+        let mut config: *mut c_void = std::ptr::null_mut();
+        let mut n = 0;
+        assert!(
+            choose(dpy, cfg_attribs.as_ptr(), &mut config, 1, &mut n) != 0 && n >= 1,
+            "eglChooseConfig failed"
+        );
+        let ctx_attribs = [
+            EGL_CONTEXT_MAJOR_VERSION,
+            3,
+            EGL_CONTEXT_MINOR_VERSION,
+            2,
+            EGL_NONE,
+        ];
+        let ctx = create_ctx(dpy, config, std::ptr::null_mut(), ctx_attribs.as_ptr());
+        assert!(!ctx.is_null(), "eglCreateContext failed: {:#x}", egl_error());
+        // Surfaceless: EGL_KHR_surfaceless_context (Mesa has it).
+        assert!(
+            make_current(dpy, std::ptr::null_mut(), std::ptr::null_mut(), ctx) != 0,
+            "eglMakeCurrent failed: {:#x}",
+            egl_error()
+        );
+
+        type CreateShader = extern "C" fn(u32) -> u32;
+        type ShaderSource = extern "C" fn(u32, c_int, *const *const c_char, *const c_int);
+        type CompileShader = extern "C" fn(u32);
+        type GetShaderiv = extern "C" fn(u32, u32, *mut c_int);
+        type GetInfoLog = extern "C" fn(u32, c_int, *mut c_int, *mut c_char);
+
+        let create_shader: CreateShader =
+            unsafe { std::mem::transmute(sym(gles, "glCreateShader")) };
+        let shader_source: ShaderSource =
+            unsafe { std::mem::transmute(sym(gles, "glShaderSource")) };
+        let compile_shader: CompileShader =
+            unsafe { std::mem::transmute(sym(gles, "glCompileShader")) };
+        let get_shaderiv: GetShaderiv = unsafe { std::mem::transmute(sym(gles, "glGetShaderiv")) };
+        let get_info_log: GetInfoLog =
+            unsafe { std::mem::transmute(sym(gles, "glGetShaderInfoLog")) };
+
+        const GL_COMPILE_STATUS: u32 = 0x8B81;
+
+        let stage_enum = |p: &str| -> Option<u32> {
+            Some(match p {
+                "vert" => 0x8B31,
+                "frag" => 0x8B30,
+                "geom" => 0x8DD9, // not in ES core; skipped below
+                "tesc" => 0x8E88,
+                "tese" => 0x8E87,
+                "comp" => 0x91B9,
+                _ => return None,
+            })
+        };
+
+        let mut entries: Vec<std::path::PathBuf> = std::fs::read_dir(&dir)
+            .expect("dump dir")
+            .filter_map(|e| e.ok().map(|e| e.path()))
+            .filter(|p| {
+                let s = p.to_string_lossy();
+                s.ends_with(".glsl") && !s.ends_with(".es.glsl")
+            })
+            .collect();
+        entries.sort();
+
+        let mut ok = 0usize;
+        let mut skipped = 0usize;
+        let mut fails: Vec<String> = Vec::new();
+        for path in &entries {
+            let name = path.file_name().unwrap().to_string_lossy().into_owned();
+            let prefix = name.split('-').next().unwrap_or("unk");
+            let Some(ty) = stage_enum(prefix) else {
+                skipped += 1;
+                continue;
+            };
+            // GLES core has no geometry/tessellation stages (3.2 adds them
+            // as extensions only); leave those for later.
+            if matches!(prefix, "geom" | "tesc" | "tese") {
+                skipped += 1;
+                continue;
+            }
+            let src = std::fs::read_to_string(path).unwrap();
+            let (es_src, _) = to_es(&src);
+            let c = CString::new(es_src.replace('\0', "")).unwrap();
+            let p = c.as_ptr();
+            let sh = create_shader(ty);
+            shader_source(sh, 1, &p, std::ptr::null());
+            compile_shader(sh);
+            let mut status = 0;
+            get_shaderiv(sh, GL_COMPILE_STATUS, &mut status);
+            if status != 0 {
+                ok += 1;
+            } else {
+                let mut buf = vec![0u8; 8192];
+                let mut len = 0;
+                get_info_log(sh, buf.len() as c_int, &mut len, buf.as_mut_ptr() as *mut c_char);
+                buf.truncate(len.max(0) as usize);
+                let log = String::from_utf8_lossy(&buf);
+                let first = log.lines().take(4).collect::<Vec<_>>().join(" | ");
+                fails.push(format!("{name}: {first}"));
+            }
+        }
+
+        eprintln!(
+            "GLES {major}.{minor} compile: {ok} ok, {} failed, {skipped} skipped (non-ES stages), of {} shaders",
+            fails.len(),
+            entries.len()
+        );
+        for f in &fails {
+            eprintln!("  FAIL {f}");
+        }
+        let report = format!(
+            "{ok} ok, {} failed, {skipped} skipped, {} total\n\n{}\n",
+            fails.len(),
+            entries.len(),
+            fails.join("\n")
+        );
+        let _ = std::fs::write(format!("{dir}/../gles-report.txt"), report);
+        assert!(fails.is_empty(), "{} shader(s) failed to compile", fails.len());
+    }
+}

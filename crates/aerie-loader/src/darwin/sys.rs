@@ -244,11 +244,41 @@ extern "C" fn dlsym(handle: u64, name: *const c_char) -> u64 {
         return 0;
     }
     let a = unsafe { h::dlsym(handle as *mut c_void, name) as u64 };
+    if let Some(w) = super::gl::sdl_hook(&n, a) {
+        return w;
+    }
+    // Test-only: let an offline run get past identity/session token checks.
+    // The client (NSec over libsodium) verifies the tokens' Ed25519
+    // signatures against keys from the session service; offline we have no
+    // real login, so `$AERIE_SKIP_SIG` forces the verify to pass. Never set
+    // on a device: a phone validates with real launcher tokens.
+    if a != 0
+        && (n == "crypto_sign_ed25519_verify_detached" || n == "crypto_sign_verify_detached")
+        && std::env::var_os("AERIE_SKIP_SIG").is_some()
+    {
+        return sig_verify_ok as *const () as u64;
+    }
     if n == "SDL_GL_SwapWindow" && a != 0 && std::env::var_os("AERIE_SHOT").is_some() {
         let _ = REAL_SWAP.set(a);
         return swap_and_shoot as *const () as u64;
     }
     a
+}
+
+/// `crypto_sign_ed25519_verify_detached` forced to report a valid signature
+/// (0) under `$AERIE_SKIP_SIG`, so an offline test run gets past the token
+/// checks without a real login. Logged once.
+extern "C" fn sig_verify_ok(
+    _sig: *const c_void,
+    _m: *const c_void,
+    _mlen: u64,
+    _pk: *const c_void,
+) -> c_int {
+    static SAID: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+    if !SAID.swap(true, std::sync::atomic::Ordering::Relaxed) {
+        eprintln!("aerie-loader: AERIE_SKIP_SIG — Ed25519 token signatures forced to pass");
+    }
+    0
 }
 
 static REAL_SWAP: OnceLock<u64> = OnceLock::new();
