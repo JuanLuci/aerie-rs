@@ -288,7 +288,10 @@ static REAL_SWAP: OnceLock<u64> = OnceLock::new();
 extern "C" fn swap_and_shoot(window: *mut c_void) -> bool {
     static FRAME: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     let f = FRAME.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-    if f % 30 == 0 {
+    // The client swaps few times offscreen (the menu renders on demand, not
+    // in a tight loop), so capture every one of the first frames — not every
+    // 30th — or the only frame saved is the blank first swap during start-up.
+    if f < 60 || f % 30 == 0 {
         shoot(f);
     }
     let real: extern "C" fn(*mut c_void) -> bool =
