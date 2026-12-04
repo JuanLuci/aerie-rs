@@ -323,6 +323,11 @@ fn shoot(frame: u64) {
     }
     read(0, 0, w, hgt, 0x1907, 0x1401, px.as_mut_ptr() as *mut c_void); // RGB, UNSIGNED_BYTE
     bind(0x8CA8, fb as u32);
+    let nonzero = px.iter().filter(|&&b| b != 0).count();
+    eprintln!(
+        "aerie-loader: shot frame {frame} {w}x{hgt} (draw-fbo {fb}) nonzero {nonzero}/{}",
+        px.len()
+    );
     let dir = std::env::var("AERIE_SHOT").unwrap_or_default();
     let mut out = format!("P6\n{w} {hgt}\n255\n").into_bytes();
     for row in (0..hgt as usize).rev() {

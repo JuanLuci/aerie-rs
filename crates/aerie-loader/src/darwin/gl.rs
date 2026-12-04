@@ -226,7 +226,85 @@ extern "C" fn sdl_create_context(window: *mut c_void) -> *mut c_void {
     if debug() {
         install_debug();
     }
+    if es() && std::env::var_os("AERIE_SHOT").is_some() {
+        back_default_fbo();
+    }
     ctx
+}
+
+/// The pbuffer size for `AERIE_SHOT` (overridable with `AERIE_SHOT_SIZE=WxH`).
+fn shot_size() -> (i32, i32) {
+    std::env::var("AERIE_SHOT_SIZE")
+        .ok()
+        .and_then(|s| {
+            let (a, b) = s.split_once(['x', 'X'])?;
+            Some((a.trim().parse().ok()?, b.trim().parse().ok()?))
+        })
+        .unwrap_or((1920, 1080))
+}
+
+/// Offscreen dev runs make a surfaceless context (`EGL_PLATFORM=surfaceless`,
+/// SDL's offscreen video driver), so FBO 0 has no backing: the client's
+/// presented frame — and `AERIE_SHOT`'s read of FBO 0 — land nowhere. Give
+/// the current context a pbuffer as its default surface so the frame can be
+/// read back. On device there is a real window surface and this is not called.
+fn back_default_fbo() {
+    const EGL_CONFIG_ID: i32 = 0x3028;
+    const EGL_WIDTH: i32 = 0x3057;
+    const EGL_HEIGHT: i32 = 0x3056;
+    const EGL_NONE: i32 = 0x3038;
+    let (w, h) = shot_size();
+    unsafe {
+        let egl = libc::dlopen(c"libEGL.so.1".as_ptr(), libc::RTLD_NOW | libc::RTLD_GLOBAL);
+        if egl.is_null() {
+            once("AERIE_SHOT: no libEGL to back FBO 0");
+            return;
+        }
+        let s = |n: &CStr| libc::dlsym(egl, n.as_ptr());
+        let cur_dpy: extern "C" fn() -> *mut c_void =
+            std::mem::transmute(s(c"eglGetCurrentDisplay"));
+        let cur_ctx: extern "C" fn() -> *mut c_void =
+            std::mem::transmute(s(c"eglGetCurrentContext"));
+        let query: extern "C" fn(*mut c_void, *mut c_void, i32, *mut i32) -> u32 =
+            std::mem::transmute(s(c"eglQueryContext"));
+        let choose: extern "C" fn(*mut c_void, *const i32, *mut *mut c_void, i32, *mut i32) -> u32 =
+            std::mem::transmute(s(c"eglChooseConfig"));
+        let create_pbuf: extern "C" fn(*mut c_void, *mut c_void, *const i32) -> *mut c_void =
+            std::mem::transmute(s(c"eglCreatePbufferSurface"));
+        let make_cur: extern "C" fn(*mut c_void, *mut c_void, *mut c_void, *mut c_void) -> u32 =
+            std::mem::transmute(s(c"eglMakeCurrent"));
+        let get_err: extern "C" fn() -> i32 = std::mem::transmute(s(c"eglGetError"));
+
+        let dpy = cur_dpy();
+        let ctx = cur_ctx();
+        if dpy.is_null() || ctx.is_null() {
+            once("AERIE_SHOT: no current EGL context to back");
+            return;
+        }
+        let mut id = 0i32;
+        if query(dpy, ctx, EGL_CONFIG_ID, &mut id) == 0 {
+            once("AERIE_SHOT: eglQueryContext(CONFIG_ID) failed");
+            return;
+        }
+        let want = [EGL_CONFIG_ID, id, EGL_NONE];
+        let mut config: *mut c_void = std::ptr::null_mut();
+        let mut n = 0i32;
+        if choose(dpy, want.as_ptr(), &mut config, 1, &mut n) == 0 || n < 1 {
+            once("AERIE_SHOT: no EGL config for the context");
+            return;
+        }
+        let attribs = [EGL_WIDTH, w, EGL_HEIGHT, h, EGL_NONE];
+        let pbuf = create_pbuf(dpy, config, attribs.as_ptr());
+        if pbuf.is_null() {
+            once(&format!("AERIE_SHOT: eglCreatePbufferSurface failed ({:#x})", get_err()));
+            return;
+        }
+        if make_cur(dpy, pbuf, pbuf, ctx) == 0 {
+            once(&format!("AERIE_SHOT: eglMakeCurrent(pbuffer) failed ({:#x})", get_err()));
+            return;
+        }
+        eprintln!("aerie-loader: gl: AERIE_SHOT — FBO 0 backed by a {w}x{h} pbuffer");
+    }
 }
 
 extern "C" fn debug_message(
