@@ -132,7 +132,9 @@ fn shim(name: &str) -> Option<u64> {
         "glVertexAttrib2f" => addr!(vertex_attrib_2f),
         "glVertexAttribI2i" => addr!(vertex_attrib_i2i),
         "glTexImage1D" => addr!(tex_image_1d),
+        "glTexImage2D" => addr!(tex_image_2d),
         "glTexImage2DMultisample" => addr!(tex_image_2d_multisample),
+        "glGetFramebufferAttachmentParameteriv" => addr!(get_framebuffer_attachment_parameteriv),
         // >8-argument calls whose packed 32-bit stack args need re-reading.
         "glBlitFramebuffer" => addr!(blit_framebuffer),
         "glTexSubImage3D" => addr!(tex_sub_image_3d),
@@ -371,8 +373,43 @@ extern "C" fn get_integerv(pname: u32, out: *mut i32) {
         0x821B if !out.is_null() => unsafe { *out = 4 }, // GL_MAJOR_VERSION
         0x821C if !out.is_null() => unsafe { *out = 1 }, // GL_MINOR_VERSION
         0x826E if !out.is_null() => unsafe { *out = 0 }, // GL_CONTEXT_PROFILE_MASK
+        0x0C32 if !out.is_null() => unsafe { *out = 1 }, // GL_DOUBLEBUFFER: ES has no query, say yes
         _ => real!("glGetIntegerv": fn(u32, *mut i32))(pname, out),
     }
+}
+
+extern "C" fn get_framebuffer_attachment_parameteriv(
+    target: u32,
+    attachment: u32,
+    pname: u32,
+    out: *mut i32,
+) {
+    // The default framebuffer's colour is GL_BACK_LEFT on desktop, GL_BACK
+    // on ES.
+    let attachment = if attachment == 0x0402 { 0x0405 } else { attachment };
+    real!("glGetFramebufferAttachmentParameteriv": fn(u32, u32, u32, *mut i32))(
+        target, attachment, pname, out,
+    );
+}
+
+/// `glTexImage2D` is passed through, but ES has no 32-bit integer depth
+/// format; map `GL_DEPTH_COMPONENT32` to the 24-bit one it does have.
+#[allow(clippy::too_many_arguments)]
+extern "C" fn tex_image_2d(
+    target: u32,
+    level: i32,
+    internalformat: i32,
+    width: i32,
+    height: i32,
+    border: i32,
+    format: u32,
+    ty: u32,
+    pixels: *const c_void,
+) {
+    let internalformat = if internalformat == 0x81A7 { 0x81A6 } else { internalformat }; // 32 -> 24
+    real!("glTexImage2D": fn(u32, i32, i32, i32, i32, i32, u32, u32, *const c_void))(
+        target, level, internalformat, width, height, border, format, ty, pixels,
+    );
 }
 
 // --- capabilities ES does not have -------------------------------------------
