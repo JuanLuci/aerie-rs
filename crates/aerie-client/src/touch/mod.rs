@@ -271,6 +271,7 @@ impl TouchControls {
             return [0.0; 2];
         }
         let aspect = self.size[0] / self.size[1];
+        let holds = self.settings.hold_to_break;
         let Some((role, previous)) = self.fingers.get_mut(&id) else {
             return [0.0; 2];
         };
@@ -281,10 +282,15 @@ impl TouchControls {
                 dragged,
                 committed,
             } => {
-                if !*dragged && since.elapsed() >= HOLD_DELAY {
+                if holds && !*dragged && since.elapsed() >= HOLD_DELAY {
                     *committed = true;
                 }
                 *dragged |= ((point[0] - start[0]) * aspect).hypot(point[1] - start[1]) > DRAG_SLOP;
+                // Turning the camera ends a hold: what is under a moving
+                // thumb is never broken.
+                if *dragged {
+                    *committed = false;
+                }
                 *dragged
             }
             _ => false,
@@ -413,6 +419,7 @@ impl TouchControls {
         s.ability = pending.ability;
         s.tap = pending.tap;
         s.double_tap = pending.double_tap;
+        let holds = self.settings.hold_to_break;
         for (role, point) in self.fingers.values_mut() {
             if let Role::Look {
                 since,
@@ -421,7 +428,7 @@ impl TouchControls {
                 ..
             } = role
             {
-                if !*dragged && since.elapsed() >= HOLD_DELAY {
+                if holds && !*dragged && since.elapsed() >= HOLD_DELAY {
                     *committed = true;
                 }
                 if *committed {

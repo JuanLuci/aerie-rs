@@ -74,7 +74,11 @@ impl Bobbing {
                     s.target_intensity = 0.0;
                 }
             } else {
-                let c = self.profiles.get(&(kind as i32)).cloned().unwrap_or_default();
+                let c = self
+                    .profiles
+                    .get(&(kind as i32))
+                    .cloned()
+                    .unwrap_or_default();
                 self.shake = Some(Shake::new(c, 1.0, self.seed));
             }
         }
@@ -118,7 +122,11 @@ fn config(c: &proto::CameraShakeConfig) -> ShakeConfig {
         continuous: c.continuous,
         ease_in: (c.ease_in.time, c.ease_in.r#type.0 as u8),
         ease_out: (c.ease_out.time, c.ease_out.r#type.0 as u8),
-        offset: [noises(&c.offset.x), noises(&c.offset.y), noises(&c.offset.z)],
+        offset: [
+            noises(&c.offset.x),
+            noises(&c.offset.y),
+            noises(&c.offset.z),
+        ],
         rotation: [
             noises(&c.rotation.pitch),
             noises(&c.rotation.yaw),
@@ -151,7 +159,10 @@ mod tests {
         c.offset.x = vec![n];
         proto::UpdateViewBobbing {
             r#type: proto::UpdateType::INIT,
-            profiles: vec![(proto::MovementType::RUNNING, proto::ViewBobbing { first_person: c })],
+            profiles: vec![(
+                proto::MovementType::RUNNING,
+                proto::ViewBobbing { first_person: c },
+            )],
         }
     }
 

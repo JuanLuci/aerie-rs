@@ -781,15 +781,20 @@ fn describe(id: i32, t: &proto::BlockType) -> (BlockInfo, Option<Wanted>) {
 /// A block's particle effects placed on its model (`rig`, when read):
 /// each at its target node's centre in the model's rest pose, else at the
 /// model's origin (a cube's centre without a model).
-fn fx_of(list: &[proto::ModelParticle], rig: Option<&crate::rig::Rig>, model: bool) -> Vec<BlockFx> {
+fn fx_of(
+    list: &[proto::ModelParticle],
+    rig: Option<&crate::rig::Rig>,
+    model: bool,
+) -> Vec<BlockFx> {
     let pose = rig.map(|r| crate::rig::pose(r, &[]));
     list.iter()
         .filter_map(|p| {
             let system = p.system_id.clone()?;
             let at = match (rig, &pose, &p.target_node_name) {
-                (Some(r), Some(pose), Some(n)) => r.by_name.get(n).map(|&i| {
-                    pose.world[i].transform_point3(r.nodes[i].offset / model::UNIT)
-                }),
+                (Some(r), Some(pose), Some(n)) => r
+                    .by_name
+                    .get(n)
+                    .map(|&i| pose.world[i].transform_point3(r.nodes[i].offset / model::UNIT)),
                 _ => None,
             };
             let at = at.unwrap_or(if model {

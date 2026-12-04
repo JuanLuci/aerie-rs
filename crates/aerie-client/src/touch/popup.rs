@@ -35,6 +35,8 @@ pub enum Hit {
     Mode(Mode),
     Pacing(Pacing),
     Effects(Effects),
+    /// Holding a finger on the world breaks under it, or not.
+    HoldToBreak(bool),
     Close,
     /// The card itself: the tap is taken, nothing happens.
     Card,
@@ -51,6 +53,7 @@ pub struct Choices<'a> {
     pub pacing: Pacing,
     pub offered: &'a [Pacing],
     pub effects: Effects,
+    pub hold_to_break: bool,
 }
 
 #[derive(Default)]
@@ -203,6 +206,7 @@ fn settings(ui: &mut Ui<Hit>, w: f32, h: f32, cw: f32, now: Choices) {
         mode,
         pacing,
         effects,
+        hold_to_break,
         ..
     } = now;
     let pacings = if now.offered.len() > 1 {
@@ -214,7 +218,7 @@ fn settings(ui: &mut Ui<Hit>, w: f32, h: f32, cw: f32, now: Choices) {
     let title = Style::new(Face::SemiBold, size::HEADING, ui.c.ink);
     let label = Style::new(Face::Regular, size::CAPTION, ui.c.muted);
     let row = ui.line_h(label) + space::XS + control::BUTTON + space::L;
-    let n = if pacings.is_empty() { 3 } else { 4 };
+    let n = if pacings.is_empty() { 4 } else { 5 };
     let height =
         |rows: usize| pad + ui.line_h(title) + space::L + rows as f32 * row + control::BUTTON + pad;
     // Too tall for the screen (a phone on its side): two columns.
@@ -236,7 +240,13 @@ fn settings(ui: &mut Ui<Hit>, w: f32, h: f32, cw: f32, now: Choices) {
     for i in 0..n {
         let x = r.x + pad + (i / per_col) as f32 * (col_w + pad);
         let mut y = first + (i % per_col) as f32 * row;
-        let heading = ["Buttons", "Movement", "Effects", "Frame pacing"][i];
+        let heading = [
+            "Buttons",
+            "Movement",
+            "Effects",
+            "Hold to break",
+            "Frame pacing",
+        ][i];
         ui.text(x, y, label, heading);
         y += ui.line_h(label) + space::XS;
         match i {
@@ -284,6 +294,14 @@ fn settings(ui: &mut Ui<Hit>, w: f32, h: f32, cw: f32, now: Choices) {
                     look(effects == Effects::Light),
                 ),
             ),
+            3 => pair(
+                ui,
+                x,
+                y,
+                col_w,
+                ("Off", Hit::HoldToBreak(false), look(!hold_to_break)),
+                ("On", Hit::HoldToBreak(true), look(hold_to_break)),
+            ),
             _ => {
                 let gap = space::M;
                 let k = pacings.len() as f32;
@@ -329,6 +347,7 @@ mod tests {
             pacing: Pacing::Fifo,
             offered: &Pacing::ALL,
             effects: Effects::Full,
+            hold_to_break: false,
         };
         let ui = o.draw(now, Ui::new(size, true));
         let (_, hits) = ui.finish();
@@ -381,6 +400,8 @@ mod tests {
                 Hit::Pacing(Pacing::Immediate),
                 Hit::Effects(Effects::Full),
                 Hit::Effects(Effects::Light),
+                Hit::HoldToBreak(false),
+                Hit::HoldToBreak(true),
                 Hit::Close,
             ] {
                 let (x, y) = centre_of(&o, hit);

@@ -409,6 +409,10 @@ impl Controls {
                 self.touch.settings.effects = e;
                 self.save();
             }
+            Hit::HoldToBreak(on) => {
+                self.touch.settings.hold_to_break = on;
+                self.save();
+            }
             Hit::Close => self.overlay.panel = None,
             Hit::Outside if panel == Some(Panel::Settings) => self.overlay.panel = None,
             Hit::Outside | Hit::Card => {}
@@ -493,6 +497,7 @@ impl Controls {
             pacing: s.pacing,
             offered: &self.pacings,
             effects: s.effects,
+            hold_to_break: s.hold_to_break,
         };
         let ui = self.overlay.draw(now, ui);
         let (verts, hits) = ui.finish();

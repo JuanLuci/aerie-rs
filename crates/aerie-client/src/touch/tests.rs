@@ -129,13 +129,23 @@ fn taps_double_taps_and_holds() {
     t.update(5, [0.9, 0.1], true, false);
     t.update(5, [0.9, 0.1], false, true);
     assert_eq!(t.poll().double_tap, None);
-    // Held: a hold, no tap, and it stays one while it turns.
+    // Held still, with holding to break off (the default): no hold, and
+    // no tap when it lifts.
+    t.update(8, [0.5, 0.5], true, false);
+    age(&mut t, 8, 400);
+    assert_eq!(t.poll().hold, None);
+    t.update(8, [0.5, 0.5], false, true);
+    let p = t.poll();
+    assert_eq!((p.hold, p.tap), (None, None));
+    // On: a hold, no tap; turning the camera ends it (a resting look
+    // thumb broke blocks out of sight while it turned).
+    t.settings.hold_to_break = true;
     t.update(6, [0.5, 0.5], true, false);
     assert_eq!(t.poll().hold, None);
     age(&mut t, 6, 400);
     assert_eq!(t.poll().hold, Some([0.5, 0.5]));
     assert_ne!(t.update(6, [0.6, 0.5], false, false), [0.0; 2]);
-    assert_eq!(t.poll().hold, Some([0.6, 0.5]));
+    assert_eq!(t.poll().hold, None);
     t.update(6, [0.6, 0.5], false, true);
     let p = t.poll();
     assert_eq!((p.hold, p.tap), (None, None));

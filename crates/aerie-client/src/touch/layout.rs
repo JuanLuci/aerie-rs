@@ -164,6 +164,10 @@ pub struct Settings {
     pub pacing: Pacing,
     /// How much of the world look is drawn.
     pub effects: Effects,
+    /// Holding a finger still on the world breaks what is under it (off:
+    /// the Break button breaks; a look thumb that rests a moment broke
+    /// blocks out of sight).
+    pub hold_to_break: bool,
 }
 
 /// The world look's costly parts: all of them, or none of the bloom, the
@@ -221,6 +225,7 @@ impl Default for Settings {
             button_art: ButtonArt::Ask,
             pacing: Pacing::Fifo,
             effects: Effects::Full,
+            hold_to_break: false,
         }
     }
 }
