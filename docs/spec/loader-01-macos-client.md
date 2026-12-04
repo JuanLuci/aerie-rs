@@ -147,9 +147,10 @@ game's real keys, so the client only passes it with tokens from a real
 login (the Aerie launcher mints them on the device). Everything before it
 runs.
 
-Still to do: the GL → GLES 3.2 translation for Android (the test uses
-desktop GL through `$AERIE_GL_LIB`); `waitid$NOCANCEL` for the crash
-reporter; the parts of Network.framework and GSS the client has not needed
-yet. `AERIE_SIGNALS=1` names each frame of a fault as `image+offset`;
+The GL → GLES 3.2 translation (loader-02) now runs the client through a
+real GLES driver to the main menu; with `AERIE_GLES=1` the test uses it in
+place of desktop GL. Still to do: `waitid$NOCANCEL` for the crash reporter;
+the parts of Network.framework and GSS the client has not needed yet.
+`AERIE_SIGNALS=1` names each frame of a fault as `image+offset`;
 `AERIE_SHOT=<dir>` saves presented frames; `AERIE_MISSING=1` lists any
 unanswered import.
