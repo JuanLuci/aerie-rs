@@ -817,10 +817,11 @@ precision highp uimageBuffer;\n";
 /// A `#version 410 core` shader as GLSL ES 3.20, and the uniform
 /// initializers taken out of it.
 pub fn to_es(src: &str) -> (String, Vec<UniformInit>) {
-    // Desktop GLSL promotes an int to a float where the two are mixed; GLSL
-    // ES does not, so the literals the client relies on that for are made
-    // floats up front (`clamp(x, 0, 1)`, `v * 2`, `float d = 0;`, …).
-    let src = floatify(src);
+    // GLES forbids non-constant global initializers; move them to macros
+    // first, then make desktop GLSL's implicit int→float mixing explicit
+    // (`clamp(x, 0, 1)`, `v * 2`, `float d = 0;`, …), which GLES also lacks.
+    let src = hoist_nonconst_globals(src);
+    let src = floatify(&src);
     let src = src.as_str();
     let mut out = String::with_capacity(src.len() + PRECISIONS.len() + 64);
     let mut defaults = Vec::new();
@@ -902,6 +903,156 @@ fn uniform_default(line: &str) -> Option<(String, UniformInit)> {
             value: rest[eq + 1..semi].trim().to_owned(),
         },
     ))
+}
+
+// ---- non-constant global initializers -------------------------------------
+
+/// GLES requires a global (file-scope) variable's initializer to be a
+/// constant expression; the client has globals computed from uniforms
+/// (`float ViewportRatio = InvViewportSize.x / InvViewportSize.y;`). Turn an
+/// un-mutated, unqualified initialized global into an object-like macro, so
+/// its uses expand to the expression. Mutated globals and `const`/`uniform`/
+/// `in`/`out` declarations are left as they are.
+fn hoist_nonconst_globals(src: &str) -> String {
+    let toks = lex(src);
+    let sig: Vec<usize> = (0..toks.len())
+        .filter(|&k| !matches!(toks[k].0, Tk::Ws | Tk::Comment | Tk::Pp))
+        .collect();
+
+    // brace depth before each significant token
+    let mut brace = vec![0i32; sig.len()];
+    {
+        let mut d = 0i32;
+        for (p, &k) in sig.iter().enumerate() {
+            match toks[k].1.as_str() {
+                "{" => {
+                    brace[p] = d;
+                    d += 1;
+                }
+                "}" => {
+                    d -= 1;
+                    brace[p] = d;
+                }
+                _ => brace[p] = d,
+            }
+        }
+    }
+
+    // names used as an lvalue (assignment / inc / dec), with counts
+    let mut lvalue: HashMap<&str, u32> = HashMap::new();
+    for (p, &k) in sig.iter().enumerate() {
+        if toks[k].0 != Tk::Ident {
+            continue;
+        }
+        let next = sig.get(p + 1).map(|&n| toks[n].1.as_str());
+        let prev = if p > 0 { Some(toks[sig[p - 1]].1.as_str()) } else { None };
+        let assigned = matches!(
+            next,
+            Some("=" | "+=" | "-=" | "*=" | "/=" | "%=" | "&=" | "|=" | "^=" | "++" | "--")
+        ) || matches!(prev, Some("++" | "--"));
+        if assigned {
+            *lvalue.entry(toks[k].1.as_str()).or_insert(0) += 1;
+        }
+    }
+
+    const QUALS: &[&str] = &[
+        "const", "uniform", "in", "out", "varying", "attribute", "flat", "layout", "centroid",
+        "smooth", "noperspective", "patch", "sample", "buffer", "shared", "coherent", "volatile",
+        "restrict", "readonly", "writeonly",
+    ];
+
+    // statement starts at depth 0: after ';' '}' '{' or the very start
+    let mut hoist: Vec<(usize, usize, String, String)> = Vec::new(); // (start_sig, semi_sig, name, expr)
+    let mut p = 0;
+    while p < sig.len() {
+        let at_start = p == 0 || matches!(toks[sig[p - 1]].1.as_str(), ";" | "{" | "}");
+        if !at_start || brace[p] != 0 {
+            p += 1;
+            continue;
+        }
+        // collect leading idents up to '='
+        let mut q = p;
+        let mut idents = Vec::new();
+        let mut ok = true;
+        while q < sig.len() {
+            let t = &toks[sig[q]];
+            if t.0 == Tk::Ident {
+                idents.push(q);
+                q += 1;
+            } else if t.1 == "=" {
+                break;
+            } else {
+                ok = false;
+                break;
+            }
+        }
+        if !ok || idents.len() < 2 || q >= sig.len() || toks[sig[q]].1 != "=" {
+            p += 1;
+            continue;
+        }
+        let name_pos = *idents.last().unwrap();
+        let type_pos = idents[idents.len() - 2];
+        let name = toks[sig[name_pos]].1.clone();
+        let ty = toks[sig[type_pos]].1.as_str();
+        let has_qual = idents.iter().any(|&i| QUALS.contains(&toks[sig[i]].1.as_str()));
+        let is_type = is_float_type(ty) || is_int_type(ty);
+        if has_qual || !is_type || lvalue.get(name.as_str()).copied().unwrap_or(0) != 1 {
+            p += 1;
+            continue;
+        }
+        // find the ';' ending this statement at depth 0
+        let mut r = q + 1;
+        let mut depth = 0i32;
+        let mut semi = None;
+        while r < sig.len() {
+            match toks[sig[r]].1.as_str() {
+                "(" | "[" | "{" => depth += 1,
+                ")" | "]" | "}" if depth > 0 => depth -= 1,
+                ";" if depth == 0 => {
+                    semi = Some(r);
+                    break;
+                }
+                _ => {}
+            }
+            r += 1;
+        }
+        let Some(semi) = semi else {
+            p += 1;
+            continue;
+        };
+        // reconstruct the initializer expression on one line
+        let mut expr = String::new();
+        for &k in &sig[q + 1..semi] {
+            if !expr.is_empty() {
+                expr.push(' ');
+            }
+            expr.push_str(toks[k].1.trim());
+        }
+        hoist.push((p, semi, name, expr));
+        p = semi + 1;
+    }
+
+    if hoist.is_empty() {
+        return src.to_owned();
+    }
+
+    // rebuild: replace each hoisted statement's tokens with a #define line
+    let start_tok: HashMap<usize, (usize, String, String)> = hoist
+        .iter()
+        .map(|(s, e, n, x)| (sig[*s], (sig[*e], n.clone(), x.clone())))
+        .collect();
+    let mut out = String::with_capacity(src.len());
+    let mut i = 0;
+    while i < toks.len() {
+        if let Some((end_tok, name, expr)) = start_tok.get(&i) {
+            out.push_str(&format!("#define {name} ({expr})\n"));
+            i = *end_tok + 1;
+            continue;
+        }
+        out.push_str(&toks[i].1);
+        i += 1;
+    }
+    out
 }
 
 // ---- int → float literal promotion ---------------------------------------
@@ -1481,6 +1632,83 @@ fn group_has_float(toks: &[(Tk, String)], sig: &[usize], open: usize, close: usi
     (open + 1..close).any(|p| floatish_at(toks, sig, p, syms, extra))
 }
 
+/// Whether the tokens strictly between a `(`/`)` pair hold an integer value.
+fn group_has_int(toks: &[(Tk, String)], sig: &[usize], open: usize, close: usize, syms: &HashMap<String, Fam>) -> bool {
+    (open + 1..close).any(|p| {
+        let t = &toks[sig[p]];
+        t.0 == Tk::Int || (t.0 == Tk::Ident && matches!(syms.get(&t.1), Some(Fam::I) | Some(Fam::U)))
+    })
+}
+
+/// If the operand ending at `end` is a grouping `(...)` that is wholly
+/// integer (so it can be safely wrapped), return its `(open, close)` span.
+fn int_group_left(toks: &[(Tk, String)], sig: &[usize], end: usize, syms: &HashMap<String, Fam>, extra: &HashSet<usize>) -> Option<(usize, usize)> {
+    if toks[sig[end]].1 != ")" {
+        return None;
+    }
+    let mut depth = 0i32;
+    let mut pos = end;
+    loop {
+        match toks[sig[pos]].1.as_str() {
+            ")" => depth += 1,
+            "(" => {
+                depth -= 1;
+                if depth == 0 {
+                    break;
+                }
+            }
+            _ => {}
+        }
+        if pos == 0 {
+            return None;
+        }
+        pos -= 1;
+    }
+    // must be a grouping paren (not a call)
+    if pos >= 1 && toks[sig[pos - 1]].0 == Tk::Ident {
+        return None;
+    }
+    if group_has_int(toks, sig, pos, end, syms) && !group_has_float(toks, sig, pos, end, syms, extra) {
+        Some((pos, end))
+    } else {
+        None
+    }
+}
+
+/// As [`int_group_left`] but for an operand that begins at `start`.
+fn int_group_right(toks: &[(Tk, String)], sig: &[usize], start: usize, syms: &HashMap<String, Fam>, extra: &HashSet<usize>) -> Option<(usize, usize)> {
+    let mut s = start;
+    while s < sig.len() && matches!(toks[sig[s]].1.as_str(), "-" | "+" | "!") {
+        s += 1;
+    }
+    if s >= sig.len() || toks[sig[s]].1 != "(" {
+        return None;
+    }
+    let mut depth = 0i32;
+    let mut close = s;
+    while close < sig.len() {
+        match toks[sig[close]].1.as_str() {
+            "(" => depth += 1,
+            ")" => {
+                depth -= 1;
+                if depth == 0 {
+                    break;
+                }
+            }
+            _ => {}
+        }
+        close += 1;
+    }
+    if close >= sig.len() {
+        return None;
+    }
+    if group_has_int(toks, sig, s, close, syms) && !group_has_float(toks, sig, s, close, syms, extra) {
+        Some((s, close))
+    } else {
+        None
+    }
+}
+
 /// If the value ending at significant position `end` is a plain int-typed
 /// variable primary (an identifier, with any `.swizzle`/`[idx]` postfix, but
 /// not a call), returns `(start, end)` of that primary in sig indices.
@@ -1876,7 +2104,9 @@ fn floatify(src: &str) -> String {
             let right_float =
                 q + 1 < sig.len() && operand_right(&toks, &sig, q + 1, &syms, &extra) == Some(Fam::F);
             if left_float && q + 1 < sig.len() {
-                if let Some(span) = int_primary_right(&toks, &sig, q + 1, &syms, &extra) {
+                let span = int_primary_right(&toks, &sig, q + 1, &syms, &extra)
+                    .or_else(|| int_group_right(&toks, &sig, q + 1, &syms, &extra));
+                if let Some(span) = span {
                     // For an assignment the right side is the whole RHS, not
                     // just a primary (`c = isSharp ? … `), so only wrap when
                     // the primary is the entire RHS.
@@ -1888,7 +2118,9 @@ fn floatify(src: &str) -> String {
                 }
             }
             if right_float && q >= 1 && !assign {
-                if let Some(span) = int_primary_left(&toks, &sig, q - 1, &syms, &extra) {
+                let span = int_primary_left(&toks, &sig, q - 1, &syms, &extra)
+                    .or_else(|| int_group_left(&toks, &sig, q - 1, &syms, &extra));
+                if let Some(span) = span {
                     round.push(span);
                 }
             }
