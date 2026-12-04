@@ -817,6 +817,11 @@ precision highp uimageBuffer;\n";
 /// A `#version 410 core` shader as GLSL ES 3.20, and the uniform
 /// initializers taken out of it.
 pub fn to_es(src: &str) -> (String, Vec<UniformInit>) {
+    // Desktop GLSL promotes an int to a float where the two are mixed; GLSL
+    // ES does not, so the literals the client relies on that for are made
+    // floats up front (`clamp(x, 0, 1)`, `v * 2`, `float d = 0;`, …).
+    let src = floatify(src);
+    let src = src.as_str();
     let mut out = String::with_capacity(src.len() + PRECISIONS.len() + 64);
     let mut defaults = Vec::new();
     let mut versioned = false;
@@ -829,6 +834,14 @@ pub fn to_es(src: &str) -> (String, Vec<UniformInit>) {
         }
         // Desktop extensions: what they add is core in ES 3.2 or guarded.
         if t.starts_with("#extension") && (t.contains("GL_ARB_") || t.contains("GL_NV_")) {
+            out.push('\n');
+            continue;
+        }
+        // `layout(origin_upper_left) in vec4 gl_FragCoord;` redeclares a
+        // built-in with a desktop-only qualifier; ES has neither the
+        // qualifier nor the redeclaration, and its gl_FragCoord origin is
+        // already as wanted. Drop the line.
+        if t.contains("gl_FragCoord") && t.contains("layout(") && t.contains("origin_upper_left") {
             out.push('\n');
             continue;
         }
@@ -891,6 +904,862 @@ fn uniform_default(line: &str) -> Option<(String, UniformInit)> {
     ))
 }
 
+// ---- int → float literal promotion ---------------------------------------
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Tk {
+    Ws,
+    Comment,
+    Pp,
+    Ident,
+    Int,
+    Float,
+    Punct,
+}
+
+/// Family of a value: float-like, int-like, or not known.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Fam {
+    F,
+    I,
+    U,
+}
+
+fn is_float_type(w: &str) -> bool {
+    matches!(w, "float" | "double")
+        || w.starts_with("vec")
+        || w.starts_with("dvec")
+        || w.starts_with("mat")
+}
+
+fn is_int_type(w: &str) -> bool {
+    matches!(w, "int" | "uint" | "bool")
+        || w.starts_with("ivec")
+        || w.starts_with("uvec")
+        || w.starts_with("bvec")
+        || w.contains("sampler")
+        || w.contains("image")
+}
+
+/// Builtin functions whose result is float-family (so a call to one reads as
+/// a float operand).
+fn float_builtin(name: &str) -> bool {
+    matches!(
+        name,
+        "sin" | "cos"
+            | "tan"
+            | "asin"
+            | "acos"
+            | "atan"
+            | "sinh"
+            | "cosh"
+            | "tanh"
+            | "radians"
+            | "degrees"
+            | "exp"
+            | "log"
+            | "exp2"
+            | "log2"
+            | "sqrt"
+            | "inversesqrt"
+            | "pow"
+            | "abs"
+            | "sign"
+            | "floor"
+            | "trunc"
+            | "round"
+            | "roundEven"
+            | "ceil"
+            | "fract"
+            | "mod"
+            | "min"
+            | "max"
+            | "clamp"
+            | "mix"
+            | "step"
+            | "smoothstep"
+            | "length"
+            | "distance"
+            | "dot"
+            | "cross"
+            | "normalize"
+            | "faceforward"
+            | "reflect"
+            | "refract"
+            | "texture"
+            | "textureLod"
+            | "textureProj"
+            | "textureGrad"
+            | "textureProjLod"
+            | "textureOffset"
+            | "textureLodOffset"
+            | "texelFetch"
+            | "float"
+            | "vec2"
+            | "vec3"
+            | "vec4"
+            | "mat2"
+            | "mat3"
+            | "mat4"
+    )
+}
+
+/// Builtins whose result is always float-family (unlike `min`/`max`/`clamp`/
+/// `abs`/`sign`, which return their argument type).
+fn returns_float(name: &str) -> bool {
+    float_builtin(name) && !matches!(name, "abs" | "sign" | "min" | "max" | "clamp")
+}
+
+/// Built-in variables that carry a float value.
+fn gl_float_ident(name: &str) -> bool {
+    matches!(
+        name,
+        "gl_FragCoord" | "gl_Position" | "gl_PointCoord" | "gl_FragDepth" | "gl_PointSize"
+    )
+}
+
+/// Does the significant token at `p` begin/contribute a float value? Used to
+/// tell whether a literal is mixed with a float.
+fn floatish_at(toks: &[(Tk, String)], sig: &[usize], p: usize, syms: &HashMap<String, Fam>, extra: &HashSet<usize>) -> bool {
+    if extra.contains(&sig[p]) {
+        return true;
+    }
+    let t = &toks[sig[p]];
+    match t.0 {
+        Tk::Float => true,
+        Tk::Ident => {
+            // a call to a float-returning builtin, or a float-typed name/var
+            if p + 1 < sig.len() && toks[sig[p + 1]].1 == "(" {
+                return returns_float(&t.1);
+            }
+            syms.get(&t.1) == Some(&Fam::F) || gl_float_ident(&t.1)
+        }
+        _ => false,
+    }
+}
+
+/// Builtin arguments that are integers however float the call is, so their
+/// literals must stay int: `(function, 0-based arg index)`.
+fn int_arg(name: &str, arg: usize) -> bool {
+    matches!(
+        (name, arg),
+        ("texelFetch", 1 | 2)
+            | ("texelFetchOffset", 1 | 2)
+            | ("textureSize", 1)
+            | ("textureLodOffset", 3)
+            | ("textureOffset", 2 | 3)
+            | ("textureGather", 2)
+    )
+}
+
+fn lex(src: &str) -> Vec<(Tk, String)> {
+    let b = src.as_bytes();
+    let mut i = 0;
+    let mut out: Vec<(Tk, String)> = Vec::new();
+    let mut line_start = true;
+    while i < b.len() {
+        let c = b[i];
+        if c == b'#' && line_start {
+            // Whole preprocessor line, honouring `\` continuations.
+            let s = i;
+            while i < b.len() {
+                if b[i] == b'\n' {
+                    let mut back = i;
+                    while back > s && (b[back - 1] == b' ' || b[back - 1] == b'\t') {
+                        back -= 1;
+                    }
+                    if back > s && b[back - 1] == b'\\' {
+                        i += 1;
+                        continue;
+                    }
+                    break;
+                }
+                i += 1;
+            }
+            out.push((Tk::Pp, src[s..i].to_owned()));
+            continue;
+        }
+        if c == b'/' && i + 1 < b.len() && b[i + 1] == b'/' {
+            let s = i;
+            while i < b.len() && b[i] != b'\n' {
+                i += 1;
+            }
+            out.push((Tk::Comment, src[s..i].to_owned()));
+            continue;
+        }
+        if c == b'/' && i + 1 < b.len() && b[i + 1] == b'*' {
+            let s = i;
+            i += 2;
+            while i + 1 < b.len() && !(b[i] == b'*' && b[i + 1] == b'/') {
+                i += 1;
+            }
+            i = (i + 2).min(b.len());
+            out.push((Tk::Comment, src[s..i].to_owned()));
+            continue;
+        }
+        if c == b' ' || c == b'\t' || c == b'\r' || c == b'\n' {
+            let s = i;
+            while i < b.len() && matches!(b[i], b' ' | b'\t' | b'\r' | b'\n') {
+                if b[i] == b'\n' {
+                    line_start = true;
+                }
+                i += 1;
+            }
+            out.push((Tk::Ws, src[s..i].to_owned()));
+            continue;
+        }
+        line_start = false;
+        if c.is_ascii_alphabetic() || c == b'_' {
+            let s = i;
+            while i < b.len() && (b[i].is_ascii_alphanumeric() || b[i] == b'_') {
+                i += 1;
+            }
+            out.push((Tk::Ident, src[s..i].to_owned()));
+            continue;
+        }
+        if c.is_ascii_digit() || (c == b'.' && i + 1 < b.len() && b[i + 1].is_ascii_digit()) {
+            let s = i;
+            let hex = c == b'0' && i + 1 < b.len() && (b[i + 1] | 0x20) == b'x';
+            if hex {
+                i += 2;
+                while i < b.len() && (b[i].is_ascii_hexdigit() || matches!(b[i] | 0x20, b'u')) {
+                    i += 1;
+                }
+                out.push((Tk::Int, src[s..i].to_owned()));
+                continue;
+            }
+            let mut is_float = false;
+            while i < b.len() {
+                let d = b[i];
+                if d.is_ascii_digit() {
+                    i += 1;
+                } else if d == b'.' {
+                    is_float = true;
+                    i += 1;
+                } else if (d | 0x20) == b'e'
+                    && i + 1 < b.len()
+                    && (b[i + 1].is_ascii_digit() || matches!(b[i + 1], b'+' | b'-'))
+                {
+                    is_float = true;
+                    i += 2;
+                } else {
+                    break;
+                }
+            }
+            // suffixes
+            while i < b.len() && matches!(b[i] | 0x20, b'f' | b'l' | b'u') {
+                if matches!(b[i] | 0x20, b'f') {
+                    is_float = true;
+                }
+                i += 1;
+            }
+            out.push((if is_float { Tk::Float } else { Tk::Int }, src[s..i].to_owned()));
+            continue;
+        }
+        // Punctuation: longest operators first.
+        const OPS: &[&str] = &[
+            "<<=", ">>=", "<=", ">=", "==", "!=", "&&", "||", "+=", "-=", "*=", "/=", "%=", "&=",
+            "|=", "^=", "++", "--", "<<", ">>",
+        ];
+        let rest = &src[i..];
+        let op = OPS.iter().find(|o| rest.starts_with(**o));
+        let len = op.map_or(1, |o| o.len());
+        out.push((Tk::Punct, src[i..i + len].to_owned()));
+        i += len;
+    }
+    out
+}
+
+/// Names declared with a float- or int-family type (variables, parameters,
+/// function return types and numeric `#define`s), from a scan of `TYPE name`
+/// pairs. A name declared both float and int in different scopes is dropped
+/// as ambiguous — there is no scoping here, so the safe choice is to touch
+/// it nowhere.
+fn symbol_families(toks: &[(Tk, String)]) -> HashMap<String, Fam> {
+    let mut map: HashMap<String, Fam> = HashMap::new();
+    let mut ambiguous: HashSet<String> = HashSet::new();
+    let mut put = |name: &str, fam: Fam| {
+        if ambiguous.contains(name) {
+            return;
+        }
+        if let Some(&prev) = map.get(name) {
+            if (prev == Fam::F) != (fam == Fam::F) {
+                ambiguous.insert(name.to_owned());
+                map.remove(name);
+            }
+        } else {
+            map.insert(name.to_owned(), fam);
+        }
+    };
+
+    // Numeric object-like `#define`s read as their literal's family.
+    for (kind, text) in toks.iter() {
+        if *kind != Tk::Pp {
+            continue;
+        }
+        let parts: Vec<&str> = text.trim_start_matches('#').split_whitespace().collect();
+        if parts.len() >= 3 && parts[0] == "define" && !parts[1].contains('(') {
+            let v = parts[2];
+            let is_num = v
+                .trim_end_matches(['f', 'F', 'u', 'U', 'l', 'L'])
+                .chars()
+                .next()
+                .is_some_and(|c| c.is_ascii_digit() || c == '.')
+                && v.chars().all(|c| c.is_ascii_alphanumeric() || c == '.' || c == '+' || c == '-');
+            if is_num {
+                let fam = if v.contains(['.', 'e', 'E', 'f', 'F']) { Fam::F } else { Fam::I };
+                put(parts[1], fam);
+            }
+        }
+    }
+
+    let sig: Vec<usize> = (0..toks.len())
+        .filter(|&k| !matches!(toks[k].0, Tk::Ws | Tk::Comment | Tk::Pp))
+        .collect();
+    for (wi, w) in sig.windows(2).enumerate() {
+        let (a, b) = (w[0], w[1]);
+        if toks[a].0 != Tk::Ident || toks[b].0 != Tk::Ident {
+            continue;
+        }
+        let ty = toks[a].1.as_str();
+        // Samplers/images are opaque — not int operands, never cast.
+        if ty.contains("sampler") || ty.contains("image") {
+            continue;
+        }
+        let fam = if is_float_type(ty) {
+            Fam::F
+        } else if ty == "uint" || ty.starts_with("uvec") {
+            Fam::U
+        } else if is_int_type(ty) {
+            Fam::I
+        } else {
+            continue;
+        };
+        put(&toks[b].1, fam);
+        // Comma-separated declarators share the type: `float a, b, c;`. Stop
+        // at `, TYPE name`, which is a new (differently typed) declarator.
+        let mut k = wi + 2;
+        while k + 1 < sig.len() {
+            let sep = &toks[sig[k]].1;
+            let nxt = &toks[sig[k + 1]];
+            if sep == "," && nxt.0 == Tk::Ident && !is_float_type(&nxt.1) && !is_int_type(&nxt.1) {
+                put(&nxt.1, fam);
+                k += 2;
+            } else {
+                break;
+            }
+        }
+    }
+    map
+}
+
+fn is_binop(s: &str) -> bool {
+    matches!(
+        s,
+        "*" | "/"
+            | "+"
+            | "-"
+            | "<"
+            | ">"
+            | "<="
+            | ">="
+            | "=="
+            | "!="
+            | "="
+            | "+="
+            | "-="
+            | "*="
+            | "/="
+            | "?"
+    )
+}
+
+/// The family of the operand that ends at significant token `end` (walking
+/// left over a value: an identifier, a call `…)`, a subscript `…]`, a
+/// literal, or a swizzle).
+fn operand_left(toks: &[(Tk, String)], sig: &[usize], mut pos: usize, syms: &HashMap<String, Fam>, extra: &HashSet<usize>) -> Option<Fam> {
+    if extra.contains(&sig[pos]) {
+        return Some(Fam::F);
+    }
+    let t = &toks[sig[pos]];
+    match t.0 {
+        Tk::Float => Some(Fam::F),
+        Tk::Int => Some(Fam::I),
+        Tk::Ident => {
+            // swizzle: `base . this`
+            if pos >= 2 && toks[sig[pos - 1]].1 == "." && toks[sig[pos - 2]].0 == Tk::Ident {
+                let base = &toks[sig[pos - 2]].1;
+                if gl_float_ident(base) {
+                    return Some(Fam::F);
+                }
+                return syms.get(base).copied();
+            }
+            if gl_float_ident(&t.1) {
+                return Some(Fam::F);
+            }
+            syms.get(&t.1).copied()
+        }
+        Tk::Punct if t.1 == ")" => {
+            // find matching '(' and the name before it
+            let mut depth = 0;
+            while pos < sig.len() {
+                let s = &toks[sig[pos]].1;
+                if s == ")" {
+                    depth += 1;
+                } else if s == "(" {
+                    depth -= 1;
+                    if depth == 0 {
+                        break;
+                    }
+                }
+                if pos == 0 {
+                    return None;
+                }
+                pos -= 1;
+            }
+            if pos >= 1 && toks[sig[pos - 1]].0 == Tk::Ident {
+                let name = &toks[sig[pos - 1]].1;
+                if returns_float(name) {
+                    return Some(Fam::F);
+                }
+                return syms.get(name).copied();
+            }
+            None
+        }
+        Tk::Punct if t.1 == "]" => {
+            // skip chained subscripts to the base ident
+            let mut depth = 0;
+            while pos < sig.len() {
+                let s = &toks[sig[pos]].1;
+                if s == "]" {
+                    depth += 1;
+                } else if s == "[" {
+                    depth -= 1;
+                }
+                if depth == 0 && toks[sig[pos]].1 == "[" {
+                    // step left of '['; if another ']' chain continues
+                    if pos == 0 {
+                        return None;
+                    }
+                    if toks[sig[pos - 1]].1 == "]" {
+                        pos -= 1;
+                        depth = 0;
+                        continue;
+                    }
+                    if toks[sig[pos - 1]].0 == Tk::Ident {
+                        return syms.get(&toks[sig[pos - 1]].1).copied();
+                    }
+                    return None;
+                }
+                if pos == 0 {
+                    return None;
+                }
+                pos -= 1;
+            }
+            None
+        }
+        _ => None,
+    }
+}
+
+/// The family of the operand that begins at significant token `start`.
+fn operand_right(toks: &[(Tk, String)], sig: &[usize], mut pos: usize, syms: &HashMap<String, Fam>, extra: &HashSet<usize>) -> Option<Fam> {
+    // skip a leading unary sign
+    while pos < sig.len() && matches!(toks[sig[pos]].1.as_str(), "-" | "+" | "!") {
+        pos += 1;
+    }
+    if pos >= sig.len() {
+        return None;
+    }
+    if extra.contains(&sig[pos]) {
+        return Some(Fam::F);
+    }
+    let t = &toks[sig[pos]];
+    match t.0 {
+        Tk::Float => Some(Fam::F),
+        Tk::Int => Some(Fam::I),
+        Tk::Ident => {
+            if pos + 1 < sig.len() && toks[sig[pos + 1]].1 == "(" {
+                if returns_float(&t.1) {
+                    return Some(Fam::F);
+                }
+                return syms.get(&t.1).copied();
+            }
+            if gl_float_ident(&t.1) {
+                return Some(Fam::F);
+            }
+            syms.get(&t.1).copied()
+        }
+        _ => None,
+    }
+}
+
+/// If the value ending at significant position `end` is a plain int-typed
+/// variable primary (an identifier, with any `.swizzle`/`[idx]` postfix, but
+/// not a call), returns `(start, end)` of that primary in sig indices.
+fn int_primary_left(toks: &[(Tk, String)], sig: &[usize], end: usize, syms: &HashMap<String, Fam>, extra: &HashSet<usize>) -> Option<(usize, usize)> {
+    if extra.contains(&sig[end]) {
+        return None; // already wrapped
+    }
+    let mut cur = end;
+    loop {
+        let t = &toks[sig[cur]];
+        if t.1 == "]" {
+            // skip the subscript to its '['
+            let mut depth = 0i32;
+            while cur < sig.len() {
+                match toks[sig[cur]].1.as_str() {
+                    "]" => depth += 1,
+                    "[" => {
+                        depth -= 1;
+                        if depth == 0 {
+                            break;
+                        }
+                    }
+                    _ => {}
+                }
+                if cur == 0 {
+                    return None;
+                }
+                cur -= 1;
+            }
+            if cur == 0 {
+                return None;
+            }
+            cur -= 1; // token before '['
+            continue;
+        }
+        if t.0 == Tk::Ident {
+            // swizzle/member: `base . this`
+            if cur >= 2 && toks[sig[cur - 1]].1 == "." {
+                cur -= 2;
+                continue;
+            }
+            // not a call
+            if cur + 1 < sig.len() && toks[sig[cur + 1]].1 == "(" {
+                return None;
+            }
+            let fam = syms.get(&t.1).copied();
+            if matches!(fam, Some(Fam::I) | Some(Fam::U)) {
+                return Some((cur, end));
+            }
+            return None;
+        }
+        return None;
+    }
+}
+
+/// If the value starting at significant position `start` is a plain int-typed
+/// variable primary, returns `(start, end)` of that primary.
+fn int_primary_right(toks: &[(Tk, String)], sig: &[usize], start: usize, syms: &HashMap<String, Fam>, extra: &HashSet<usize>) -> Option<(usize, usize)> {
+    let mut s = start;
+    while s < sig.len() && matches!(toks[sig[s]].1.as_str(), "-" | "+" | "!") {
+        s += 1;
+    }
+    if s >= sig.len() || toks[sig[s]].0 != Tk::Ident || extra.contains(&sig[s]) {
+        return None;
+    }
+    if s + 1 < sig.len() && toks[sig[s + 1]].1 == "(" {
+        return None; // a call
+    }
+    if !matches!(syms.get(&toks[sig[s]].1).copied(), Some(Fam::I) | Some(Fam::U)) {
+        return None;
+    }
+    // extend over postfix .swizzle / [idx]
+    let mut end = s;
+    loop {
+        if end + 1 < sig.len() && toks[sig[end + 1]].1 == "." && end + 2 < sig.len() {
+            end += 2;
+        } else if end + 1 < sig.len() && toks[sig[end + 1]].1 == "[" {
+            let mut depth = 0i32;
+            let mut k = end + 1;
+            while k < sig.len() {
+                match toks[sig[k]].1.as_str() {
+                    "[" => depth += 1,
+                    "]" => {
+                        depth -= 1;
+                        if depth == 0 {
+                            break;
+                        }
+                    }
+                    _ => {}
+                }
+                k += 1;
+            }
+            end = k;
+        } else {
+            break;
+        }
+    }
+    Some((s, end))
+}
+
+/// Encloses the given significant index in a call: returns `(name, arg_index,
+/// any_sibling_is_float)`.
+fn enclosing_call(
+    toks: &[(Tk, String)],
+    sig: &[usize],
+    at: usize,
+    syms: &HashMap<String, Fam>,
+    extra: &HashSet<usize>,
+) -> Option<(String, usize, bool)> {
+    // walk left to the '(' that opens this argument list
+    let mut depth = 0i32;
+    let mut k = at;
+    let mut arg = 0usize;
+    loop {
+        let s = &toks[sig[k]].1;
+        match s.as_str() {
+            ")" | "]" => depth += 1,
+            "(" | "[" => {
+                if depth == 0 {
+                    break;
+                }
+                depth -= 1;
+            }
+            "," if depth == 0 => arg += 1,
+            _ => {}
+        }
+        if k == 0 {
+            return None;
+        }
+        k -= 1;
+    }
+    // sig[k] is '(' ; the name is before it
+    if toks[sig[k]].1 != "(" || k == 0 || toks[sig[k - 1]].0 != Tk::Ident {
+        return None;
+    }
+    let name = toks[sig[k - 1]].1.clone();
+    // Scan the whole arg list for any float — including inside parenthesised
+    // sub-expressions, since `clamp((sin(t)*0.5+0.5), 0, 1)` is float-typed.
+    let mut depth2 = 0i32;
+    let mut j = k + 1;
+    let mut sibling_float = false;
+    while j < sig.len() {
+        let s = &toks[sig[j]].1;
+        match s.as_str() {
+            "(" | "[" => depth2 += 1,
+            ")" | "]" => {
+                if depth2 == 0 {
+                    break;
+                }
+                depth2 -= 1;
+            }
+            _ => {}
+        }
+        if floatish_at(toks, sig, j, syms, extra) {
+            sibling_float = true;
+        }
+        j += 1;
+    }
+    Some((name, arg, sibling_float))
+}
+
+fn floatify(src: &str) -> String {
+    let mut toks = lex(src);
+    let syms = symbol_families(&toks);
+    let sig: Vec<usize> = (0..toks.len())
+        .filter(|&k| !matches!(toks[k].0, Tk::Ws | Tk::Comment | Tk::Pp))
+        .collect();
+    // map token index → position in sig
+    let mut sig_pos = vec![usize::MAX; toks.len()];
+    for (p, &k) in sig.iter().enumerate() {
+        sig_pos[k] = p;
+    }
+    // bracket depth of '[' at each significant position, so array indices
+    // and sizes are left alone.
+    let mut sub_depth = vec![0i32; sig.len()];
+    {
+        let mut d = 0i32;
+        for (p, &k) in sig.iter().enumerate() {
+            let s = &toks[k].1;
+            if s == "[" {
+                sub_depth[p] = d; // the '[' itself is not inside yet
+                d += 1;
+            } else if s == "]" {
+                d -= 1;
+                sub_depth[p] = d;
+            } else {
+                sub_depth[p] = d;
+            }
+        }
+    }
+
+    // Token indices whose value now reads as float (promoted literals and
+    // wrapped primaries). Analysis consults this instead of re-reading
+    // mutated text, so passes stay consistent; text is written once at the
+    // end.
+    let mut extra: HashSet<usize> = HashSet::new();
+
+    // A literal becomes a float once it is seen mixed with a float; marking
+    // it float can in turn make a neighbour float (`a * 2 + 1`), so the scan
+    // repeats until nothing new is promoted. (Promotion flips the token to
+    // Float directly, which the resolvers read.)
+    loop {
+        let mut promote: Vec<usize> = Vec::new();
+        for (p, &k) in sig.iter().enumerate() {
+            if toks[k].0 != Tk::Int {
+                continue;
+            }
+            let text = &toks[k].1;
+            // leave hex and unsigned literals as integers
+            if text.starts_with("0x") || text.starts_with("0X") || text.contains(['u', 'U']) {
+                continue;
+            }
+            if sub_depth[p] > 0 {
+                continue;
+            }
+            let left = if p > 0 { Some(&toks[sig[p - 1]].1) } else { None };
+            let right = if p + 1 < sig.len() { Some(&toks[sig[p + 1]].1) } else { None };
+
+            // 1) mixed with a float operand across a binary operator
+            let mut hit = false;
+            if let Some(op) = left {
+                if is_binop(op) && p >= 2 {
+                    // step over a unary sign in front of the literal
+                    let mut q = p - 1;
+                    if matches!(toks[sig[q]].1.as_str(), "-" | "+")
+                        && q >= 1
+                        && (is_binop(&toks[sig[q - 1]].1)
+                            || matches!(toks[sig[q - 1]].1.as_str(), "(" | "," | "return"))
+                    {
+                        q -= 1;
+                    }
+                    if q >= 1 && is_binop(&toks[sig[q]].1) {
+                        if operand_left(&toks, &sig, q - 1, &syms, &extra) == Some(Fam::F) {
+                            hit = true;
+                        }
+                    }
+                }
+            }
+            if !hit {
+                if let Some(op) = right {
+                    if is_binop(op) && p + 2 <= sig.len() && p + 1 < sig.len() {
+                        if operand_right(&toks, &sig, p + 2, &syms, &extra) == Some(Fam::F) {
+                            hit = true;
+                        }
+                    }
+                }
+            }
+
+            // 2) function argument
+            if !hit {
+                if let Some((name, arg, sibling_float)) =
+                    enclosing_call(&toks, &sig, p, &syms, &extra)
+                {
+                    if int_arg(&name, arg) {
+                        // stays int
+                    } else if name == "textureLod" && arg == 2 {
+                        hit = true; // lod is float
+                    } else if float_builtin(&name) && sibling_float {
+                        hit = true;
+                    } else if syms.get(&name) == Some(&Fam::F) && sibling_float {
+                        hit = true;
+                    }
+                }
+            }
+
+            if hit {
+                promote.push(k);
+            }
+        }
+        if promote.is_empty() {
+            break;
+        }
+        for k in promote {
+            toks[k].1.push_str(".0");
+            toks[k].0 = Tk::Float;
+        }
+    }
+
+    // Int *variables* mixed with a float need an explicit `float(...)`; GLSL
+    // ES has no implicit widening. Wrap an int-variable primary that is a
+    // binary operand opposite a float, or an int argument to a float-argument
+    // function. Repeated to a fixpoint (so `i * j * f` casts both), tracking
+    // results in `extra`; the text is applied afterwards.
+    let mut wraps_all: Vec<(usize, usize)> = Vec::new();
+    loop {
+        let mut round: Vec<(usize, usize)> = Vec::new();
+        for (q, &k) in sig.iter().enumerate() {
+            if !is_binop(&toks[k].1) || toks[k].1 == "?" || sub_depth[q] > 0 {
+                continue;
+            }
+            let assign = matches!(toks[k].1.as_str(), "=" | "+=" | "-=" | "*=" | "/=");
+            let left_float = q >= 1 && operand_left(&toks, &sig, q - 1, &syms, &extra) == Some(Fam::F);
+            let right_float =
+                q + 1 < sig.len() && operand_right(&toks, &sig, q + 1, &syms, &extra) == Some(Fam::F);
+            if left_float && q + 1 < sig.len() {
+                if let Some(span) = int_primary_right(&toks, &sig, q + 1, &syms, &extra) {
+                    // For an assignment the right side is the whole RHS, not
+                    // just a primary (`c = isSharp ? … `), so only wrap when
+                    // the primary is the entire RHS.
+                    let whole = span.1 + 1 >= sig.len()
+                        || matches!(toks[sig[span.1 + 1]].1.as_str(), ";" | ",");
+                    if !assign || whole {
+                        round.push(span);
+                    }
+                }
+            }
+            if right_float && q >= 1 && !assign {
+                if let Some(span) = int_primary_left(&toks, &sig, q - 1, &syms, &extra) {
+                    round.push(span);
+                }
+            }
+        }
+        // Int-variable primaries passed to a float-argument function.
+        for (p, &k) in sig.iter().enumerate() {
+            if toks[k].0 != Tk::Ident || sub_depth[p] > 0 || extra.contains(&k) {
+                continue;
+            }
+            if p == 0 || !matches!(toks[sig[p - 1]].1.as_str(), "(" | ",") {
+                continue;
+            }
+            let Some((s, e)) = int_primary_right(&toks, &sig, p, &syms, &extra) else {
+                continue;
+            };
+            // the whole argument must be just this primary (next is ',' or ')')
+            if e + 1 >= sig.len() || !matches!(toks[sig[e + 1]].1.as_str(), "," | ")") {
+                continue;
+            }
+            if let Some((name, arg, sibling_float)) = enclosing_call(&toks, &sig, p, &syms, &extra) {
+                if int_arg(&name, arg) {
+                    continue;
+                }
+                let want_float =
+                    if matches!(name.as_str(), "min" | "max" | "clamp" | "abs" | "sign") {
+                        sibling_float
+                    } else {
+                        returns_float(&name)
+                    };
+                if want_float {
+                    round.push((s, e));
+                }
+            }
+        }
+        round.sort();
+        round.dedup();
+        // keep only spans not already wrapped
+        round.retain(|&(s, e)| !extra.contains(&sig[s]) && !extra.contains(&sig[e]));
+        if round.is_empty() {
+            break;
+        }
+        for &(s, e) in &round {
+            extra.insert(sig[s]);
+            extra.insert(sig[e]);
+            wraps_all.push((s, e));
+        }
+    }
+
+    // Apply the wraps to the token text.
+    wraps_all.sort();
+    wraps_all.dedup();
+    for (s, e) in wraps_all {
+        toks[sig[s]].1.insert_str(0, "float(");
+        toks[sig[e]].1.push(')');
+    }
+    toks.into_iter().map(|(_, s)| s).collect()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -925,6 +1794,50 @@ noperspective out vec2 uv;\nvoid main() {}\n";
         assert_eq!(numbers("true", 1), Some(vec![1.0]));
         assert_eq!(numbers("2u", 1), Some(vec![2.0]));
         assert_eq!(numbers("someConst", 1), None);
+    }
+
+    #[test]
+    fn floatify_promotes_only_mixed_literals() {
+        let src = "void f() {\n\
+float a = 0;\n\
+int i = 0;\n\
+float b = a * 2 + 1;\n\
+int j = i * 2 + 1;\n\
+float c = clamp(a, 0, 1);\n\
+int k = min(i, 3);\n\
+if (a < 64) a = 1;\n\
+if (i < 64) i = 1;\n\
+vec4 t = textureLod(s, uv, 0);\n\
+float arr[4];\n\
+a = arr[2];\n\
+int n = 7 / 2;\n\
+float r = sqrt(i + 0.5);\n\
+float q = a * i;\n\
+}\n";
+        let o = floatify(src);
+        assert!(o.contains("float a = 0.0;"), "{o}");
+        assert!(o.contains("int i = 0;\n"), "{o}");
+        assert!(o.contains("float b = a * 2.0 + 1.0;"), "{o}");
+        assert!(o.contains("int j = i * 2 + 1;"), "{o}");
+        assert!(o.contains("float c = clamp(a, 0.0, 1.0);"), "{o}");
+        assert!(o.contains("int k = min(i, 3);"), "{o}");
+        assert!(o.contains("if (a < 64.0) a = 1.0;"), "{o}");
+        assert!(o.contains("if (i < 64) i = 1;"), "{o}");
+        assert!(o.contains("textureLod(s, uv, 0.0)"), "{o}");
+        assert!(o.contains("float arr[4];"), "{o}"); // array size kept int
+        assert!(o.contains("a = arr[2];"), "{o}"); // index kept int
+        assert!(o.contains("int n = 7 / 2;"), "{o}"); // int division kept
+        assert!(o.contains("sqrt(float(i) + 0.5)"), "{o}"); // int var cast
+        assert!(o.contains("float q = a * float(i);"), "{o}"); // int var cast
+    }
+
+    #[test]
+    fn floatify_leaves_preprocessor_and_hex() {
+        let src = "#define HAS_COLOR 1\nconst int E = 15;\nuint m = 0xFFu;\n";
+        let o = floatify(src);
+        assert!(o.contains("#define HAS_COLOR 1\n"), "{o}");
+        assert!(o.contains("const int E = 15;"), "{o}");
+        assert!(o.contains("0xFFu"), "{o}");
     }
 
     #[test]
@@ -1102,6 +2015,15 @@ noperspective out vec2 uv;\nvoid main() {}\n";
                 let log = String::from_utf8_lossy(&buf);
                 let first = log.lines().take(4).collect::<Vec<_>>().join(" | ");
                 fails.push(format!("{name}: {first}"));
+                // Save the translated source (numbered) for inspection.
+                let fdir = format!("{dir}/../fail");
+                let _ = std::fs::create_dir_all(&fdir);
+                let numbered: String = es_src
+                    .lines()
+                    .enumerate()
+                    .map(|(i, l)| format!("{:4} {l}\n", i + 1))
+                    .collect();
+                let _ = std::fs::write(format!("{fdir}/{name}.log"), format!("{log}\n\n{numbered}"));
             }
         }
 
