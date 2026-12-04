@@ -122,6 +122,7 @@ const SAME: &[&str] = &[
     "execv",
     "execve",
     "waitpid",
+    "waitid",
     // files (flags and structures that differ are shimmed elsewhere)
     "close",
     "read",
