@@ -184,21 +184,27 @@ async fn run(dir: &Path, tx: &mpsc::Sender<Setup>) -> Result<PathBuf> {
     let saved = signed_in(&http, dir, tx).await?;
     say(Setup::SignedIn(saved.profile.username.clone()));
     let tokens = &saved.tokens;
+    // A launcher login gets the game as the launcher does, from the client
+    // build (which holds `Assets.zip`); the server's channel list and
+    // package are not open to it.
+    let launcher = aerie_auth::is_launcher(saved.client.as_deref());
 
     say(Setup::Status("Looking for the game version...".into()));
-    let lines = patient(tx, || game::patchlines(&http, tokens)).await?;
-    let name = lines
-        .iter()
-        .find(|l| l.name == DEFAULT_PATCHLINE)
-        .or(lines.first())
-        .map(|l| l.name.clone())
-        .ok_or_else(|| anyhow!("this account cannot download the game (no release channel)"))?;
-    let manifest = patient(tx, || game::manifest(&http, tokens, &name)).await?;
-    log::info!("game version {} on channel {name}", manifest.version);
+    let name = if launcher {
+        DEFAULT_PATCHLINE.to_owned()
+    } else {
+        let lines = patient(tx, || game::patchlines(&http, tokens)).await?;
+        lines
+            .iter()
+            .find(|l| l.name == DEFAULT_PATCHLINE)
+            .or(lines.first())
+            .map(|l| l.name.clone())
+            .ok_or_else(|| anyhow!("this account cannot download the game (no release channel)"))?
+    };
 
-    if client_data(dir).is_none() {
+    if client_data(dir).is_none() || (launcher && !usable(&assets_file(dir))) {
         let want_assets = !usable(&assets_file(dir));
-        match fetch_client(&http, tokens, &name, dir, tx, want_assets).await {
+        match fetch_client(&http, tokens, &name, dir, tx, want_assets, launcher).await {
             Ok(()) => {}
             Err(e) => {
                 log::warn!(
@@ -215,6 +221,16 @@ async fn run(dir: &Path, tx: &mpsc::Sender<Setup>) -> Result<PathBuf> {
     if usable(&assets_file(dir)) {
         return Ok(assets_file(dir));
     }
+    let manifest = patient(tx, || game::manifest(&http, tokens, &name))
+        .await
+        .map_err(|e| {
+            if launcher {
+                anyhow!("{e}; the game files could not be downloaded with this sign-in, try signing in with the code")
+            } else {
+                e.into()
+            }
+        })?;
+    log::info!("game version {} on channel {name}", manifest.version);
 
     let package = dir.join(format!("package-{}.zip", manifest.version));
     if !package.exists() {
@@ -263,9 +279,11 @@ async fn fetch_client(
     dir: &Path,
     tx: &mpsc::Sender<Setup>,
     want_assets: bool,
+    launcher: bool,
 ) -> Result<()> {
     let _ = tx.send(Setup::Status("Looking for the game's interface...".into()));
-    let (build, url) = patient(tx, || game::client_patch(http, tokens, channel)).await?;
+    let (build, url) =
+        patient(tx, || game::client_patch_for(http, tokens, channel, launcher)).await?;
     log::info!("client build {build} on channel {channel}");
     let patch = dir.join(format!("client-{build}.pwr"));
     if !patch.exists() {
@@ -364,14 +382,19 @@ pub fn start_client_data(dir: PathBuf) -> mpsc::Receiver<Setup> {
                             .await?;
                         save_private(&saved, &account_file(&dir)).await?;
                     }
-                    let lines = game::patchlines(&http, &saved.tokens).await?;
-                    let name = lines
-                        .iter()
-                        .find(|l| l.name == DEFAULT_PATCHLINE)
-                        .or(lines.first())
-                        .map(|l| l.name.clone())
-                        .ok_or_else(|| anyhow!("no release channel"))?;
-                    fetch_client(&http, &saved.tokens, &name, &dir, &tx, false).await
+                    let launcher = aerie_auth::is_launcher(saved.client.as_deref());
+                    let name = if launcher {
+                        DEFAULT_PATCHLINE.to_owned()
+                    } else {
+                        let lines = game::patchlines(&http, &saved.tokens).await?;
+                        lines
+                            .iter()
+                            .find(|l| l.name == DEFAULT_PATCHLINE)
+                            .or(lines.first())
+                            .map(|l| l.name.clone())
+                            .ok_or_else(|| anyhow!("no release channel"))?
+                    };
+                    fetch_client(&http, &saved.tokens, &name, &dir, &tx, false, launcher).await
                 })
             });
         let last = match result {
@@ -458,7 +481,8 @@ async fn signed_in(http: &reqwest::Client, dir: &Path, tx: &mpsc::Sender<Setup>)
     };
     let (tokens, client) = first_login(by_browser, by_code).await?;
     log::info!("signed in ({client})");
-    let profile = patient(tx, || account::profiles(http, &tokens))
+    let launcher = client == LAUNCHER_CLIENT_ID;
+    let profile = patient(tx, || account::profiles_for(http, &tokens, launcher))
         .await?
         .into_iter()
         .next()

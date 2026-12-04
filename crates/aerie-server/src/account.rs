@@ -67,7 +67,12 @@ async fn open_session(
             .context("run `aerie-server login` again")?;
     }
     let session = retry("opening the game session", || {
-        account::new_session(http, &saved.tokens, saved.profile.uuid)
+        account::new_session_for(
+            http,
+            &saved.tokens,
+            saved.profile.uuid,
+            aerie_auth::is_launcher(saved.client.as_deref()),
+        )
     })
     .await?;
     saved.session = Some(session.clone());

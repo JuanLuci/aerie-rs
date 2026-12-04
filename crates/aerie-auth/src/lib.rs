@@ -66,6 +66,42 @@ impl Error {
     }
 }
 
+/// Whether a saved login is the official launcher's (the browser sign-in):
+/// the account service answers it only on the launcher's own endpoints, and
+/// only when the request says it comes from the launcher (`as_launcher`).
+pub fn is_launcher(client: Option<&str>) -> bool {
+    client == Some(oauth::LAUNCHER_CLIENT_ID)
+}
+
+static LAUNCHER_VERSION: tokio::sync::OnceCell<Option<String>> = tokio::sync::OnceCell::const_new();
+
+/// The launcher's published version, asked once per run.
+pub async fn launcher_version(http: &reqwest::Client) -> Option<String> {
+    LAUNCHER_VERSION
+        .get_or_init(|| game::launcher_version(http))
+        .await
+        .clone()
+}
+
+/// `req` with the launcher's user agent and version headers when `launcher`
+/// (a launcher login's requests must carry them), unchanged otherwise.
+pub async fn as_launcher(
+    http: &reqwest::Client,
+    req: reqwest::RequestBuilder,
+    launcher: bool,
+) -> reqwest::RequestBuilder {
+    if !launcher {
+        return req;
+    }
+    match launcher_version(http).await {
+        Some(v) => req
+            .header("User-Agent", format!("hytale-launcher/{v}"))
+            .header("x-hytale-launcher-version", v)
+            .header("x-hytale-launcher-branch", "release"),
+        None => req.header("x-hytale-launcher-branch", "release"),
+    }
+}
+
 pub fn http() -> reqwest::Client {
     reqwest::Client::builder()
         .user_agent(USER_AGENT)
