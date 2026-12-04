@@ -1264,11 +1264,14 @@ impl Session {
 /// Shown while the hosted world starts.
 const HOST_WAIT: &str = "Getting the world ready (the first time takes longer).";
 
-/// Where the camera sits above the player model's feet in first person:
-/// the player's eye. The first-person animations swing the arms forward
-/// from shoulders lowered in front of the body, so a held item shows at
-/// the bottom of the view, and empty arms hang mostly below it.
-const MODEL_EYE: f32 = EYE_HEIGHT as f32;
+/// Where the camera sits above the first-person model's feet (metres).
+/// The game's first-person animations move the shoulders 30 to 55 units
+/// down and about 60 forward (a sword's hand ends ~1.5 m ahead and ~1 m
+/// below the model's eye), so with the camera at the eye (1.6) the hands
+/// sit on or below the bottom edge and only the blade shows. Lower, the
+/// empty hands come in at the bottom corners and a held item's hand shows
+/// with it, about a quarter of the view below the centre.
+const MODEL_EYE: f32 = 1.2;
 
 /// First person's current action animation.
 #[derive(Default)]
