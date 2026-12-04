@@ -1436,6 +1436,95 @@ fn fam_put(map: &mut HashMap<String, Fam>, amb: &mut HashSet<String>, name: &str
 /// pairs. A name declared both float and int in different scopes is dropped
 /// as ambiguous — there is no scoping here, so the safe choice is to touch
 /// it nowhere.
+/// Parameter families of each user-defined function, by position, read from
+/// its signature (`void f(float a, int b)` → `[F, I]`). Lets a call promote or
+/// cast an integer argument passed where the function wants a float.
+fn function_params(toks: &[(Tk, String)]) -> HashMap<String, Vec<Fam>> {
+    let sig: Vec<usize> = (0..toks.len())
+        .filter(|&k| !matches!(toks[k].0, Tk::Ws | Tk::Comment | Tk::Pp))
+        .collect();
+    let mut map: HashMap<String, Vec<Fam>> = HashMap::new();
+    let mut bd = 0i32;
+    for i in 0..sig.len() {
+        match toks[sig[i]].1.as_str() {
+            "{" => bd += 1,
+            "}" => bd -= 1,
+            _ => {}
+        }
+        if bd != 0 {
+            continue;
+        }
+        // `type name (` at top level opens a function signature.
+        if i + 2 < sig.len()
+            && toks[sig[i]].0 == Tk::Ident
+            && toks[sig[i + 1]].0 == Tk::Ident
+            && toks[sig[i + 2]].1 == "("
+        {
+            let open = i + 2;
+            let mut depth = 0i32;
+            let mut c = open;
+            while c < sig.len() {
+                match toks[sig[c]].1.as_str() {
+                    "(" => depth += 1,
+                    ")" => {
+                        depth -= 1;
+                        if depth == 0 {
+                            break;
+                        }
+                    }
+                    _ => {}
+                }
+                c += 1;
+            }
+            if c >= sig.len() {
+                continue;
+            }
+            let type_fam = |lo: usize, hi: usize| -> Option<Fam> {
+                for p in lo..hi {
+                    let w = &toks[sig[p]].1;
+                    if matches!(
+                        w.as_str(),
+                        "in" | "out" | "inout" | "const" | "highp" | "mediump" | "lowp"
+                    ) {
+                        continue;
+                    }
+                    if toks[sig[p]].0 != Tk::Ident {
+                        return None;
+                    }
+                    return Some(if is_float_type(w) {
+                        Fam::F
+                    } else if w == "uint" || w.starts_with("uvec") {
+                        Fam::U
+                    } else {
+                        Fam::I
+                    });
+                }
+                None
+            };
+            let mut params: Vec<Fam> = Vec::new();
+            let (mut start, mut depth) = (open + 1, 0i32);
+            for k in (open + 1)..c {
+                match toks[sig[k]].1.as_str() {
+                    "(" | "[" => depth += 1,
+                    ")" | "]" => depth -= 1,
+                    "," if depth == 0 => {
+                        if let Some(f) = type_fam(start, k) {
+                            params.push(f);
+                        }
+                        start = k + 1;
+                    }
+                    _ => {}
+                }
+            }
+            if let Some(f) = type_fam(start, c) {
+                params.push(f);
+            }
+            map.insert(toks[sig[i + 1]].1.clone(), params);
+        }
+    }
+    map
+}
+
 fn symbol_families(toks: &[(Tk, String)]) -> HashMap<String, Fam> {
     let mut map: HashMap<String, Fam> = HashMap::new();
     let mut ambiguous: HashSet<String> = HashSet::new();
@@ -1585,16 +1674,10 @@ fn operand_left(toks: &[(Tk, String)], sig: &[usize], mut pos: usize, syms: &Has
         Tk::Float => Some(Fam::F),
         Tk::Int => Some(Fam::I),
         Tk::Ident => {
-            // swizzle: `base . this`
-            if pos >= 2 && toks[sig[pos - 1]].1 == "." && toks[sig[pos - 2]].0 == Tk::Ident {
-                let base = &toks[sig[pos - 2]].1;
-                if gl_float_ident(base) {
-                    return Some(Fam::F);
-                }
-                if gl_int_ident(base) {
-                    return Some(Fam::I);
-                }
-                return syms.get(base).copied();
+            // swizzle/member `base . this`: its family is the base's, whatever
+            // the base is — a name, a subscript (`arr[0].x`) or a call result.
+            if pos >= 2 && toks[sig[pos - 1]].1 == "." {
+                return operand_left(toks, sig, pos - 2, syms, extra);
             }
             if gl_float_ident(&t.1) {
                 return Some(Fam::F);
@@ -1818,6 +1901,91 @@ fn int_group_right(toks: &[(Tk, String)], sig: &[usize], start: usize, syms: &Ha
     }
 }
 
+/// The builtins that return their argument's type (`abs`, `sign`, `min`,
+/// `max`, `clamp`), so a call to one with only integer arguments yields an int.
+fn arg_typed_builtin(name: &str) -> bool {
+    matches!(name, "abs" | "sign" | "min" | "max" | "clamp")
+}
+
+/// If the value beginning at `start` is a call to an argument-typed builtin
+/// whose arguments hold no float (so it returns int), returns its span.
+fn int_call_right(
+    toks: &[(Tk, String)],
+    sig: &[usize],
+    start: usize,
+    syms: &HashMap<String, Fam>,
+    extra: &HashSet<usize>,
+) -> Option<(usize, usize)> {
+    let mut s = start;
+    while s < sig.len() && matches!(toks[sig[s]].1.as_str(), "-" | "+" | "!") {
+        s += 1;
+    }
+    if s + 1 >= sig.len() || toks[sig[s]].0 != Tk::Ident || !arg_typed_builtin(&toks[sig[s]].1) {
+        return None;
+    }
+    if toks[sig[s + 1]].1 != "(" {
+        return None;
+    }
+    let mut d = 0i32;
+    let mut c = s + 1;
+    while c < sig.len() {
+        match toks[sig[c]].1.as_str() {
+            "(" => d += 1,
+            ")" => {
+                d -= 1;
+                if d == 0 {
+                    break;
+                }
+            }
+            _ => {}
+        }
+        c += 1;
+    }
+    if c >= sig.len() || range_floatish(toks, sig, s + 2, c, syms, extra) {
+        return None;
+    }
+    Some((s, c))
+}
+
+/// As [`int_call_right`] but for a call whose `)` is at significant position
+/// `end`.
+fn int_call_left(
+    toks: &[(Tk, String)],
+    sig: &[usize],
+    end: usize,
+    syms: &HashMap<String, Fam>,
+    extra: &HashSet<usize>,
+) -> Option<(usize, usize)> {
+    if toks[sig[end]].1 != ")" {
+        return None;
+    }
+    let mut d = 0i32;
+    let mut o = end;
+    loop {
+        match toks[sig[o]].1.as_str() {
+            ")" => d += 1,
+            "(" => {
+                d -= 1;
+                if d == 0 {
+                    break;
+                }
+            }
+            _ => {}
+        }
+        if o == 0 {
+            return None;
+        }
+        o -= 1;
+    }
+    if o == 0 || toks[sig[o - 1]].0 != Tk::Ident || !arg_typed_builtin(&toks[sig[o - 1]].1) {
+        return None;
+    }
+    if range_floatish(toks, sig, o + 1, end, syms, extra) {
+        return None;
+    }
+    Some((o - 1, end))
+}
+
 /// If the value ending at significant position `end` is a plain int-typed
 /// variable primary (an identifier, with any `.swizzle`/`[idx]` postfix, but
 /// not a call), returns `(start, end)` of that primary in sig indices.
@@ -1921,14 +2089,17 @@ fn int_primary_right(toks: &[(Tk, String)], sig: &[usize], start: usize, syms: &
 }
 
 /// Encloses the given significant index in a call: returns `(name, arg_index,
-/// any_sibling_is_float)`.
+/// any_sibling_is_float, declared_param_family)`. The last is the family the
+/// function declares for this argument position, when it is a known user
+/// function.
 fn enclosing_call(
     toks: &[(Tk, String)],
     sig: &[usize],
     at: usize,
     syms: &HashMap<String, Fam>,
     extra: &HashSet<usize>,
-) -> Option<(String, usize, bool)> {
+    fnp: &HashMap<String, Vec<Fam>>,
+) -> Option<(String, usize, bool, Option<Fam>)> {
     // walk left to the '(' that opens this argument list
     let mut depth = 0i32;
     let mut k = at;
@@ -1979,7 +2150,8 @@ fn enclosing_call(
         j += 1;
     };
     let sibling_float = range_floatish(toks, sig, k + 1, end, syms, extra);
-    Some((name, arg, sibling_float))
+    let param_fam = fnp.get(&name).and_then(|p| p.get(arg)).copied();
+    Some((name, arg, sibling_float, param_fam))
 }
 
 /// Splits the source at top-level function boundaries and runs [`floatify_one`]
@@ -2010,6 +2182,9 @@ fn floatify(src: &str) -> String {
         }
         symbol_families(&g)
     };
+    // Function parameter families are global (a call in any region may target
+    // any function), so read them once from the whole source.
+    let fnp = function_params(&toks);
 
     // Cut after every top-level function body so each region carries at most
     // one function's locals. `}` of a function (a brace opened right after a
@@ -2031,7 +2206,7 @@ fn floatify(src: &str) -> String {
                     bd -= 1;
                     let was_fn = brace_is_fn.pop().unwrap_or(false);
                     if was_fn && bd == 0 {
-                        out.push_str(&floatify_one(&region, &globals));
+                        out.push_str(&floatify_one(&region, &globals, &fnp));
                         region.clear();
                     }
                 }
@@ -2043,12 +2218,16 @@ fn floatify(src: &str) -> String {
         }
     }
     if !region.is_empty() {
-        out.push_str(&floatify_one(&region, &globals));
+        out.push_str(&floatify_one(&region, &globals, &fnp));
     }
     out
 }
 
-fn floatify_one(src: &str, globals: &HashMap<String, Fam>) -> String {
+fn floatify_one(
+    src: &str,
+    globals: &HashMap<String, Fam>,
+    fnp: &HashMap<String, Vec<Fam>>,
+) -> String {
     let toks = lex(src);
     let syms = {
         // Locals (declared in this region) override the global seed.
@@ -2069,11 +2248,11 @@ fn floatify_one(src: &str, globals: &HashMap<String, Fam>) -> String {
         }
         if let Some((head, body)) = split_define_body(&t.1) {
             if !body.trim().is_empty() {
-                t.1 = format!("{head}{}", run_passes(lex(&body), syms.clone()));
+                t.1 = format!("{head}{}", run_passes(lex(&body), syms.clone(), fnp));
             }
         }
     }
-    run_passes(toks, syms)
+    run_passes(toks, syms, fnp)
 }
 
 /// Splits an object-like `#define NAME body` line into (`"#define NAME "`,
@@ -2100,7 +2279,11 @@ fn split_define_body(line: &str) -> Option<(String, String)> {
     Some((line[..body_start].to_string(), line[body_start..].to_string()))
 }
 
-fn run_passes(mut toks: Vec<(Tk, String)>, syms: HashMap<String, Fam>) -> String {
+fn run_passes(
+    mut toks: Vec<(Tk, String)>,
+    syms: HashMap<String, Fam>,
+    fnp: &HashMap<String, Vec<Fam>>,
+) -> String {
     let sig: Vec<usize> = (0..toks.len())
         .filter(|&k| !matches!(toks[k].0, Tk::Ws | Tk::Comment | Tk::Pp))
         .collect();
@@ -2187,11 +2370,14 @@ fn run_passes(mut toks: Vec<(Tk, String)>, syms: HashMap<String, Fam>) -> String
 
             // 2) function argument
             if !hit {
-                if let Some((name, arg, sibling_float)) =
-                    enclosing_call(&toks, &sig, p, &syms, &extra)
+                if let Some((name, arg, sibling_float, param_fam)) =
+                    enclosing_call(&toks, &sig, p, &syms, &extra, fnp)
                 {
                     if int_arg(&name, arg) {
                         // stays int
+                    } else if param_fam == Some(Fam::F) && !int_op_neighbor(&toks, &sig, p) {
+                        // a user function declares this argument float
+                        hit = true;
                     } else if returns_float(&name) && !int_op_neighbor(&toks, &sig, p) {
                         // genType-only float builtin (pow, sin, mix, …): it has
                         // no integer overload, so every numeric argument is
@@ -2342,7 +2528,8 @@ fn run_passes(mut toks: Vec<(Tk, String)>, syms: HashMap<String, Fam>) -> String
                 q + 1 < sig.len() && operand_right(&toks, &sig, q + 1, &syms, &extra) == Some(Fam::F);
             if left_float && q + 1 < sig.len() {
                 let span = int_primary_right(&toks, &sig, q + 1, &syms, &extra)
-                    .or_else(|| int_group_right(&toks, &sig, q + 1, &syms, &extra));
+                    .or_else(|| int_group_right(&toks, &sig, q + 1, &syms, &extra))
+                    .or_else(|| int_call_right(&toks, &sig, q + 1, &syms, &extra));
                 if let Some(span) = span {
                     // For an assignment the right side is the whole RHS, not
                     // just a primary (`c = isSharp ? … `), so only wrap when
@@ -2356,7 +2543,8 @@ fn run_passes(mut toks: Vec<(Tk, String)>, syms: HashMap<String, Fam>) -> String
             }
             if right_float && q >= 1 && !assign {
                 let span = int_primary_left(&toks, &sig, q - 1, &syms, &extra)
-                    .or_else(|| int_group_left(&toks, &sig, q - 1, &syms, &extra));
+                    .or_else(|| int_group_left(&toks, &sig, q - 1, &syms, &extra))
+                    .or_else(|| int_call_left(&toks, &sig, q - 1, &syms, &extra));
                 if let Some(span) = span {
                     round.push(span);
                 }
@@ -2377,12 +2565,14 @@ fn run_passes(mut toks: Vec<(Tk, String)>, syms: HashMap<String, Fam>) -> String
             if e + 1 >= sig.len() || !matches!(toks[sig[e + 1]].1.as_str(), "," | ")") {
                 continue;
             }
-            if let Some((name, arg, sibling_float)) = enclosing_call(&toks, &sig, p, &syms, &extra) {
+            if let Some((name, arg, sibling_float, param_fam)) =
+                enclosing_call(&toks, &sig, p, &syms, &extra, fnp)
+            {
                 if int_arg(&name, arg) {
                     continue;
                 }
-                let want_float =
-                    if matches!(name.as_str(), "min" | "max" | "clamp" | "abs" | "sign") {
+                let want_float = param_fam == Some(Fam::F)
+                    || if matches!(name.as_str(), "min" | "max" | "clamp" | "abs" | "sign") {
                         sibling_float
                     } else {
                         returns_float(&name)
@@ -2607,6 +2797,16 @@ float af(vec2 p) {\n    return p.x * 2.0;\n}\n";
         assert!(o.contains("d.x == 1u"), "{o}"); // compared to uint member
         assert!(o.contains("int i = 2;"), "{o}"); // plain int untouched
         assert!(o.contains("int j = i + 1;"), "{o}"); // int arithmetic untouched
+    }
+
+    #[test]
+    fn floatify_casts_int_returning_calls_and_user_float_params() {
+        let src = "void sink(vec3 c, float occlusion, bool flag);\n\
+void f() {\n    int lo = 0;\n    int hi = 4;\n    float avg = 1.0;\n\
+    avg /= abs(hi - lo);\n    sink(vec3(0.0), 1, true);\n}\n";
+        let o = floatify(src);
+        assert!(o.contains("avg /= float(abs(hi - lo));"), "{o}"); // int-returning call cast
+        assert!(o.contains("sink(vec3(0.0), 1.0, true)"), "{o}"); // int literal to float param
     }
 
     #[test]
