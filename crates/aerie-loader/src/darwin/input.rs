@@ -80,25 +80,33 @@ fn script() -> &'static [Ev] {
     })
 }
 
-/// The window id for injected events: the client's window, resolved once
-/// through the real `SDL_GetWindowID`.
+/// The window id for injected events: the client's window, resolved through
+/// the real `SDL_GetWindowID`. Cached once known, but a zero result (the
+/// window not captured yet, or the lookup not ready) is not cached, so a
+/// later event resolves it.
 fn window_id() -> u32 {
-    static ID: OnceLock<u32> = OnceLock::new();
-    *ID.get_or_init(|| {
-        let w = WINDOW.load(Ordering::Relaxed);
-        if w == 0 {
-            return 0;
-        }
-        let Ok(c) = CString::new("SDL_GetWindowID") else {
-            return 0;
-        };
-        let f = unsafe { libc::dlsym(libc::RTLD_DEFAULT, c.as_ptr()) };
-        if f.is_null() {
-            return 0;
-        }
-        let get: extern "C" fn(u64) -> u32 = unsafe { std::mem::transmute(f) };
-        get(w)
-    })
+    static ID: AtomicU64 = AtomicU64::new(0);
+    let cached = ID.load(Ordering::Relaxed) as u32;
+    if cached != 0 {
+        return cached;
+    }
+    let w = WINDOW.load(Ordering::Relaxed);
+    if w == 0 {
+        return 0;
+    }
+    let Ok(c) = CString::new("SDL_GetWindowID") else {
+        return 0;
+    };
+    let f = unsafe { libc::dlsym(libc::RTLD_DEFAULT, c.as_ptr()) };
+    if f.is_null() {
+        return 0;
+    }
+    let get: extern "C" fn(u64) -> u32 = unsafe { std::mem::transmute(f) };
+    let id = get(w);
+    if id != 0 {
+        ID.store(id as u64, Ordering::Relaxed);
+    }
+    id
 }
 
 fn elapsed_ms() -> u64 {
