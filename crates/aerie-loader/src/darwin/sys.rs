@@ -324,13 +324,16 @@ fn shoot(frame: u64) {
     get(0x0BA2, vp.as_mut_ptr()); // GL_VIEWPORT
     get(0x8CA6, &mut fb); // GL_DRAW_FRAMEBUFFER_BINDING
     let (w, hgt) = (vp[2].max(1), vp[3].max(1));
-    let mut px = vec![0u8; (w * hgt * 3) as usize];
+    // GLES glReadPixels only guarantees GL_RGBA/UNSIGNED_BYTE; GL_RGB is
+    // rejected (GL_INVALID_OPERATION) and leaves the buffer untouched — which
+    // is why every captured frame came back black. Read RGBA, drop alpha.
+    let mut px = vec![0u8; (w * hgt * 4) as usize];
     bind(0x8CA8, 0); // GL_READ_FRAMEBUFFER: the default one
     if let Some(ps) = super::image::gl_symbol("_glPixelStorei") {
         let ps: Bind = unsafe { std::mem::transmute(ps as usize) };
         ps(0x0D05, 1); // GL_PACK_ALIGNMENT
     }
-    read(0, 0, w, hgt, 0x1907, 0x1401, px.as_mut_ptr() as *mut c_void); // RGB, UNSIGNED_BYTE
+    read(0, 0, w, hgt, 0x1908, 0x1401, px.as_mut_ptr() as *mut c_void); // RGBA, UNSIGNED_BYTE
     bind(0x8CA8, fb as u32);
     let nonzero = px.iter().filter(|&&b| b != 0).count();
     eprintln!(
@@ -338,10 +341,13 @@ fn shoot(frame: u64) {
         px.len()
     );
     let dir = std::env::var("AERIE_SHOT").unwrap_or_default();
+    let (w, hgt) = (w as usize, hgt as usize);
     let mut out = format!("P6\n{w} {hgt}\n255\n").into_bytes();
-    for row in (0..hgt as usize).rev() {
-        let r = row * w as usize * 3;
-        out.extend_from_slice(&px[r..r + w as usize * 3]);
+    for row in (0..hgt).rev() {
+        for col in 0..w {
+            let p = (row * w + col) * 4;
+            out.extend_from_slice(&px[p..p + 3]); // RGB, skip alpha
+        }
     }
     let _ = std::fs::write(format!("{dir}/frame-{frame:05}.ppm"), out);
 }
