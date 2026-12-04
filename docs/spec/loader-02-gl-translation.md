@@ -84,9 +84,10 @@ calls met by a float, uint literal suffixing (`uint h = 10u`), hex
 literals met by a float, user-function parameter types, and object-like
 `#define` bodies. The one thing a source rewrite cannot settle on its own
 is an **unsized uniform array** (`uniform vec4[] uColors;`): desktop GL
-sizes it from the client's uniform uploads, so the loader injects the
-length at link time from the `glUniform*v` counts rather than guessing in
-`to_es`.
+sizes it from the client's uniform uploads, where GLES needs a compile-time
+length. For now `to_es` caps such an array at a fixed `[64]` so it
+compiles; sizing it exactly from the client's `glUniform*v` counts at link
+time is the follow-up.
 
 ## Status
 
@@ -97,10 +98,14 @@ past token-signature validation, since a real login's keys are not present
 on a dev box — the flag is test-only and never set on a device). The
 offline harness `translated_shaders_compile_under_gles` (gated by
 `AERIE_GLES_CHECK=<dump dir>`) runs every dumped stage through `to_es` and
-compiles it against Mesa's real GLES driver under qemu: **144 of 145
-stages compile**; the one that does not is the unsized-uniform-array stage
-above, which the loader sizes at link time rather than in `to_es`, so the
-harness counts it as a known runtime-sizing case rather than a failure.
+compiles it against Mesa's real GLES driver under qemu: **145 of 145
+stages compile**, the unsized-uniform-array stage among them (capped at
+`[64]` by `to_es`, pending exact link-time sizing).
+
+A program with only a vertex stage, which desktop GL links, GLES refuses:
+it wants a fragment (or compute) stage to link. `link_program` attaches a
+throw-away fragment shader to such a program before the link so the client's
+vertex-only programs link under GLES.
 
 The test *client* build still draws with desktop GL through
 `$AERIE_GL_LIB` (llvmpipe/Mesa under qemu); the GLES layer is what a phone

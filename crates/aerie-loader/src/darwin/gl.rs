@@ -706,6 +706,45 @@ fn fnv(b: &[u8]) -> u64 {
 }
 
 extern "C" fn link_program(prog: u32) {
+    // Desktop GL links a program that has only a vertex shader (transform
+    // feedback / rasterizer-discard passes); GLSL ES refuses it ("program
+    // lacks a fragment shader"). Attach a no-op fragment shader so the link
+    // succeeds — its output is discarded by these passes anyway. Compute
+    // programs (a compute shader, no vertex) are left alone.
+    {
+        let (has_vert, has_frag, has_comp) = {
+            let p = PROGRAMS.lock().unwrap();
+            let stages: Vec<u32> = p
+                .attached
+                .get(&prog)
+                .into_iter()
+                .flatten()
+                .filter_map(|s| p.stage.get(s).copied())
+                .collect();
+            (
+                stages.contains(&0x8B31),
+                stages.contains(&0x8B30),
+                stages.contains(&0x91B9),
+            )
+        };
+        if has_vert && !has_frag && !has_comp {
+            let fs = real!("glCreateShader": fn(u32) -> u32)(0x8B30);
+            let src = CString::new(
+                "#version 320 es\nprecision mediump float;\nout vec4 _aerie_unused;\nvoid main() { _aerie_unused = vec4(0.0); }",
+            )
+            .unwrap();
+            let ptr = src.as_ptr();
+            real!("glShaderSource": fn(u32, i32, *const *const c_char, *const i32))(
+                fs,
+                1,
+                &ptr,
+                std::ptr::null(),
+            );
+            real!("glCompileShader": fn(u32))(fs);
+            real!("glAttachShader": fn(u32, u32))(prog, fs);
+            once("attached a no-op fragment shader to a vertex-only program");
+        }
+    }
     real!("glLinkProgram": fn(u32))(prog);
     let defaults: Vec<UniformInit> = {
         let p = PROGRAMS.lock().unwrap();
@@ -847,6 +886,15 @@ pub fn to_es(src: &str) -> (String, Vec<UniformInit>) {
             continue;
         }
         let line = line.replace("noperspective ", "");
+        // GLSL ES forbids an unsized uniform array (`uniform vec4[] uColors;`);
+        // desktop GL sizes it from the client's uploads. Until the loader sets
+        // the length at link time from the `glUniform*v` counts, give it a
+        // fixed upper bound so the shader compiles.
+        let line = if t.contains("uniform ") && line.contains("[]") {
+            line.replacen("[]", "[64]", 1)
+        } else {
+            line
+        };
         match uniform_default(&line) {
             Some((kept, d)) => {
                 out.push_str(&kept);
