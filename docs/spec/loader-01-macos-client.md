@@ -168,8 +168,26 @@ native `libSDL3.so`, whose C ABI matches. libpng's error path uses
 the `jmp_buf`, so glibc's variants stay a consistent pair, and the
 client's Darwin-sized buffer has room to spare).
 
-Still to do: `waitid$NOCANCEL` for the crash reporter (only on a fault
-path); the parts of Network.framework and GSS the client has not needed
-yet. `AERIE_SIGNALS=1` names each frame of a fault as `image+offset`;
+The remaining unanswered imports (from `AERIE_MISSING=1`) are the game's
+networking, reached only once a world is joined, not in the menu:
+
+- **Network.framework** (~35: `nw_connection_*`, `nw_framer_*`,
+  `nw_parameters_create_secure_udp`, `nw_tls_*`) and the **Security**
+  `sec_protocol_*` options (~17) it configures. This is the client's
+  transport to a world server: secure UDP, i.e. DTLS, framed by an
+  `nw_framer` for the game protocol. Both the singleplayer and the
+  multiplayer paths go through it — singleplayer starts an embedded server
+  (`StartSingleplayerServerAsync`) and `JoinSingleplayerWorld` connects to
+  `127.0.0.1` (`LocalHostAddress`) over the same secure-UDP stack;
+  multiplayer adds ICE/P2P (`StartIceP2PAsync`) for NAT traversal. So
+  answering Network.framework over real UDP sockets with a DTLS layer is
+  the next step toward rendering a world, and the shortest route to
+  validate it end-to-end is the loopback singleplayer world (no external
+  server or P2P needed). The client takes `--address` to direct-connect.
+- **GSS** (~20 Kerberos/GSSAPI symbols): not on the game path; unneeded so
+  far.
+- **`waitid$NOCANCEL`**: answered (host `waitid`), reached only on a fault.
+
+`AERIE_SIGNALS=1` names each frame of a fault as `image+offset`;
 `AERIE_SHOT=<dir>` saves presented frames; `AERIE_MISSING=1` lists any
 unanswered import.
