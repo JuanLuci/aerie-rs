@@ -258,9 +258,15 @@ extern "C" fn dlsym(handle: u64, name: *const c_char) -> u64 {
     {
         return sig_verify_ok as *const () as u64;
     }
-    if n == "SDL_GL_SwapWindow" && a != 0 && std::env::var_os("AERIE_SHOT").is_some() {
+    if n == "SDL_GL_SwapWindow"
+        && a != 0
+        && (std::env::var_os("AERIE_SHOT").is_some() || std::env::var_os("AERIE_INPUT").is_some())
+    {
         let _ = REAL_SWAP.set(a);
         return swap_and_shoot as *const () as u64;
+    }
+    if let Some(w) = super::input::hook(&n, a) {
+        return w;
     }
     a
 }
@@ -286,6 +292,8 @@ static REAL_SWAP: OnceLock<u64> = OnceLock::new();
 /// `$AERIE_SHOT` (a directory): every 30th frame is saved there as a PPM
 /// before it is presented, to see what the client draws with no screen.
 extern "C" fn swap_and_shoot(window: *mut c_void) -> bool {
+    // Record the window for scripted input (its id tags injected events).
+    super::input::WINDOW.store(window as u64, std::sync::atomic::Ordering::Relaxed);
     // Back FBO 0 with a pbuffer on this (the render/present) thread, since
     // eglMakeCurrent is per-thread; doing it where the context was created
     // leaves the drawing thread surfaceless and every read-back black.
@@ -297,7 +305,8 @@ extern "C" fn swap_and_shoot(window: *mut c_void) -> bool {
     // The client swaps few times offscreen (the menu renders on demand, not
     // in a tight loop), so capture every one of the first frames — not every
     // 30th — or the only frame saved is the blank first swap during start-up.
-    if f < 60 || f % 30 == 0 {
+    // With input but no shot directory, nothing is written.
+    if std::env::var_os("AERIE_SHOT").is_some() && (f < 60 || f % 30 == 0) {
         shoot(f);
     }
     let real: extern "C" fn(*mut c_void) -> bool =

@@ -14,6 +14,7 @@ pub mod errno;
 pub mod fs;
 pub mod gl;
 pub mod image;
+pub mod input;
 pub mod net;
 pub mod objc;
 pub mod pthread;
