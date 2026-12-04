@@ -286,6 +286,12 @@ static REAL_SWAP: OnceLock<u64> = OnceLock::new();
 /// `$AERIE_SHOT` (a directory): every 30th frame is saved there as a PPM
 /// before it is presented, to see what the client draws with no screen.
 extern "C" fn swap_and_shoot(window: *mut c_void) -> bool {
+    // Back FBO 0 with a pbuffer on this (the render/present) thread, since
+    // eglMakeCurrent is per-thread; doing it where the context was created
+    // leaves the drawing thread surfaceless and every read-back black.
+    if super::gl::es() {
+        super::gl::back_default_fbo();
+    }
     static FRAME: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     let f = FRAME.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     // The client swaps few times offscreen (the menu renders on demand, not

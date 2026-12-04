@@ -226,9 +226,6 @@ extern "C" fn sdl_create_context(window: *mut c_void) -> *mut c_void {
     if debug() {
         install_debug();
     }
-    if es() && std::env::var_os("AERIE_SHOT").is_some() {
-        back_default_fbo();
-    }
     ctx
 }
 
@@ -247,8 +244,19 @@ fn shot_size() -> (i32, i32) {
 /// SDL's offscreen video driver), so FBO 0 has no backing: the client's
 /// presented frame — and `AERIE_SHOT`'s read of FBO 0 — land nowhere. Give
 /// the current context a pbuffer as its default surface so the frame can be
-/// read back. On device there is a real window surface and this is not called.
-fn back_default_fbo() {
+/// read back. `eglMakeCurrent` is per-thread, so this must run on the thread
+/// that draws and presents (the first swap), not the one that made the
+/// context. Runs once. On device there is a real window surface and this is
+/// not called.
+pub(crate) fn back_default_fbo() {
+    static DONE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+    if DONE.swap(true, std::sync::atomic::Ordering::Relaxed) {
+        return;
+    }
+    back_default_fbo_inner();
+}
+
+fn back_default_fbo_inner() {
     const EGL_CONFIG_ID: i32 = 0x3028;
     const EGL_WIDTH: i32 = 0x3057;
     const EGL_HEIGHT: i32 = 0x3056;
