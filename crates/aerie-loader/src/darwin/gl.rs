@@ -1092,6 +1092,59 @@ fn is_int_type(w: &str) -> bool {
         || w.contains("image")
 }
 
+/// Integer-conversion constructors. A float inside one of these is converted
+/// to int, so when deciding whether a surrounding expression is float-typed its
+/// contents must be skipped (`clamp(int(a.x*b.x), 0, n)` is an all-int clamp).
+fn is_int_ctor(name: &str) -> bool {
+    matches!(
+        name,
+        "int" | "uint" | "ivec2" | "ivec3" | "ivec4" | "uvec2" | "uvec3" | "uvec4"
+    )
+}
+
+/// Scans significant positions `lo..hi` for a float value, skipping the
+/// contents of any integer-conversion constructor (`int(...)` etc.).
+fn range_floatish(
+    toks: &[(Tk, String)],
+    sig: &[usize],
+    lo: usize,
+    hi: usize,
+    syms: &HashMap<String, Fam>,
+    extra: &HashSet<usize>,
+) -> bool {
+    let mut j = lo;
+    while j < hi {
+        if toks[sig[j]].0 == Tk::Ident
+            && is_int_ctor(&toks[sig[j]].1)
+            && j + 1 < hi
+            && toks[sig[j + 1]].1 == "("
+        {
+            let mut d = 0i32;
+            j += 1; // the '('
+            while j < hi {
+                match toks[sig[j]].1.as_str() {
+                    "(" => d += 1,
+                    ")" => {
+                        d -= 1;
+                        if d == 0 {
+                            j += 1;
+                            break;
+                        }
+                    }
+                    _ => {}
+                }
+                j += 1;
+            }
+            continue;
+        }
+        if floatish_at(toks, sig, j, syms, extra) {
+            return true;
+        }
+        j += 1;
+    }
+    false
+}
+
 /// Builtin functions whose result is float-family (so a call to one reads as
 /// a float operand).
 fn float_builtin(name: &str) -> bool {
@@ -1169,6 +1222,27 @@ fn gl_float_ident(name: &str) -> bool {
     )
 }
 
+/// Built-in variables that carry an integer value (no implicit widening in
+/// GLSL ES, so `gl_VertexID * 0.25` needs `float(gl_VertexID)`).
+fn gl_int_ident(name: &str) -> bool {
+    matches!(
+        name,
+        "gl_VertexID"
+            | "gl_InstanceID"
+            | "gl_VertexIndex"
+            | "gl_InstanceIndex"
+            | "gl_InvocationID"
+            | "gl_PrimitiveID"
+            | "gl_PrimitiveIDIn"
+            | "gl_Layer"
+            | "gl_ViewportIndex"
+            | "gl_SampleID"
+            | "gl_SampleMaskIn"
+            | "gl_LocalInvocationIndex"
+            | "gl_NumSamples"
+    )
+}
+
 /// Does the significant token at `p` begin/contribute a float value? Used to
 /// tell whether a literal is mixed with a float.
 fn floatish_at(toks: &[(Tk, String)], sig: &[usize], p: usize, syms: &HashMap<String, Fam>, extra: &HashSet<usize>) -> bool {
@@ -1179,6 +1253,12 @@ fn floatish_at(toks: &[(Tk, String)], sig: &[usize], p: usize, syms: &HashMap<St
     match t.0 {
         Tk::Float => true,
         Tk::Ident => {
+            // a member/swizzle (`v.x`): its family is the base's, which is
+            // scanned on its own, so don't resolve the member name as if it
+            // were a same-named variable.
+            if p >= 1 && toks[sig[p - 1]].1 == "." {
+                return false;
+            }
             // a call to a float-returning builtin, or a float-typed name/var
             if p + 1 < sig.len() && toks[sig[p + 1]].1 == "(" {
                 return returns_float(&t.1);
@@ -1201,6 +1281,20 @@ fn int_arg(name: &str, arg: usize) -> bool {
             | ("textureOffset", 2 | 3)
             | ("textureGather", 2)
     )
+}
+
+/// Is the significant token at sig-position `p` an immediate operand of a
+/// bitwise/shift/modulo operator? Those require integer operands, so a literal
+/// next to one must not be promoted to float even inside a float-only builtin.
+fn int_op_neighbor(toks: &[(Tk, String)], sig: &[usize], p: usize) -> bool {
+    let is = |s: &str| matches!(s, ">>" | "<<" | "&" | "|" | "^" | "%");
+    if p > 0 && is(&toks[sig[p - 1]].1) {
+        return true;
+    }
+    if p + 1 < sig.len() && is(&toks[sig[p + 1]].1) {
+        return true;
+    }
+    false
 }
 
 fn lex(src: &str) -> Vec<(Tk, String)> {
@@ -1497,10 +1591,16 @@ fn operand_left(toks: &[(Tk, String)], sig: &[usize], mut pos: usize, syms: &Has
                 if gl_float_ident(base) {
                     return Some(Fam::F);
                 }
+                if gl_int_ident(base) {
+                    return Some(Fam::I);
+                }
                 return syms.get(base).copied();
             }
             if gl_float_ident(&t.1) {
                 return Some(Fam::F);
+            }
+            if gl_int_ident(&t.1) {
+                return Some(Fam::I);
             }
             syms.get(&t.1).copied()
         }
@@ -1598,6 +1698,9 @@ fn operand_right(toks: &[(Tk, String)], sig: &[usize], mut pos: usize, syms: &Ha
             if gl_float_ident(&t.1) {
                 return Some(Fam::F);
             }
+            if gl_int_ident(&t.1) {
+                return Some(Fam::I);
+            }
             syms.get(&t.1).copied()
         }
         Tk::Punct if t.1 == "(" => {
@@ -1635,8 +1738,14 @@ fn group_has_float(toks: &[(Tk, String)], sig: &[usize], open: usize, close: usi
 /// Whether the tokens strictly between a `(`/`)` pair hold an integer value.
 fn group_has_int(toks: &[(Tk, String)], sig: &[usize], open: usize, close: usize, syms: &HashMap<String, Fam>) -> bool {
     (open + 1..close).any(|p| {
+        // skip a swizzle/member (`v.x`): `x` is not the variable `x`
+        if p >= 1 && toks[sig[p - 1]].1 == "." {
+            return false;
+        }
         let t = &toks[sig[p]];
-        t.0 == Tk::Int || (t.0 == Tk::Ident && matches!(syms.get(&t.1), Some(Fam::I) | Some(Fam::U)))
+        t.0 == Tk::Int
+            || (t.0 == Tk::Ident
+                && (matches!(syms.get(&t.1), Some(Fam::I) | Some(Fam::U)) || gl_int_ident(&t.1)))
     })
 }
 
@@ -1755,7 +1864,7 @@ fn int_primary_left(toks: &[(Tk, String)], sig: &[usize], end: usize, syms: &Has
                 return None;
             }
             let fam = syms.get(&t.1).copied();
-            if matches!(fam, Some(Fam::I) | Some(Fam::U)) {
+            if matches!(fam, Some(Fam::I) | Some(Fam::U)) || gl_int_ident(&t.1) {
                 return Some((cur, end));
             }
             return None;
@@ -1777,7 +1886,9 @@ fn int_primary_right(toks: &[(Tk, String)], sig: &[usize], start: usize, syms: &
     if s + 1 < sig.len() && toks[sig[s + 1]].1 == "(" {
         return None; // a call
     }
-    if !matches!(syms.get(&toks[sig[s]].1).copied(), Some(Fam::I) | Some(Fam::U)) {
+    if !matches!(syms.get(&toks[sig[s]].1).copied(), Some(Fam::I) | Some(Fam::U))
+        && !gl_int_ident(&toks[sig[s]].1)
+    {
         return None;
     }
     // extend over postfix .swizzle / [idx]
@@ -1845,34 +1956,108 @@ fn enclosing_call(
         return None;
     }
     let name = toks[sig[k - 1]].1.clone();
-    // Scan the whole arg list for any float — including inside parenthesised
-    // sub-expressions, since `clamp((sin(t)*0.5+0.5), 0, 1)` is float-typed.
+    // Find the end of this argument list, then scan it for a float — looking
+    // inside grouping parens (`clamp((sin(t)*0.5+0.5), 0, 1)` is float-typed)
+    // but not inside an integer conversion (`clamp(int(a.x*b.x), 0, n)` is an
+    // all-int clamp, not float).
     let mut depth2 = 0i32;
     let mut j = k + 1;
-    let mut sibling_float = false;
-    while j < sig.len() {
-        let s = &toks[sig[j]].1;
-        match s.as_str() {
+    let end = loop {
+        if j >= sig.len() {
+            break j;
+        }
+        match toks[sig[j]].1.as_str() {
             "(" | "[" => depth2 += 1,
             ")" | "]" => {
                 if depth2 == 0 {
-                    break;
+                    break j;
                 }
                 depth2 -= 1;
             }
             _ => {}
         }
-        if floatish_at(toks, sig, j, syms, extra) {
-            sibling_float = true;
-        }
         j += 1;
-    }
+    };
+    let sibling_float = range_floatish(toks, sig, k + 1, end, syms, extra);
     Some((name, arg, sibling_float))
 }
 
+/// Splits the source at top-level function boundaries and runs [`floatify_one`]
+/// on each region with a clean global symbol table. A name used with different
+/// types in different functions (`ivec2 posSS` in one, `vec2 posSS` in another)
+/// resolves per function instead of being dropped as globally ambiguous.
 fn floatify(src: &str) -> String {
+    let toks = lex(src);
+
+    // Global symbol table: declarations at brace-depth 0 AND paren-depth 0
+    // (so function parameters and locals are excluded), plus every `#define`.
+    let globals = {
+        let (mut bd, mut pd) = (0i32, 0i32);
+        let mut g: Vec<(Tk, String)> = Vec::new();
+        for t in &toks {
+            if t.0 == Tk::Punct {
+                match t.1.as_str() {
+                    "{" => bd += 1,
+                    "}" => bd -= 1,
+                    "(" => pd += 1,
+                    ")" => pd -= 1,
+                    _ => {}
+                }
+            }
+            if t.0 == Tk::Pp || (bd == 0 && pd == 0) {
+                g.push(t.clone());
+            }
+        }
+        symbol_families(&g)
+    };
+
+    // Cut after every top-level function body so each region carries at most
+    // one function's locals. `}` of a function (a brace opened right after a
+    // `)`) that returns brace-depth to 0 ends a region.
+    let mut out = String::with_capacity(src.len());
+    let mut region = String::new();
+    let mut bd = 0i32;
+    let mut brace_is_fn: Vec<bool> = Vec::new();
+    let mut last_sig: Option<&str> = None; // last non-ws/comment token text
+    for t in &toks {
+        region.push_str(&t.1);
+        if t.0 == Tk::Punct {
+            match t.1.as_str() {
+                "{" => {
+                    bd += 1;
+                    brace_is_fn.push(last_sig == Some(")"));
+                }
+                "}" => {
+                    bd -= 1;
+                    let was_fn = brace_is_fn.pop().unwrap_or(false);
+                    if was_fn && bd == 0 {
+                        out.push_str(&floatify_one(&region, &globals));
+                        region.clear();
+                    }
+                }
+                _ => {}
+            }
+        }
+        if !matches!(t.0, Tk::Ws | Tk::Comment) {
+            last_sig = Some(&t.1);
+        }
+    }
+    if !region.is_empty() {
+        out.push_str(&floatify_one(&region, &globals));
+    }
+    out
+}
+
+fn floatify_one(src: &str, globals: &HashMap<String, Fam>) -> String {
     let mut toks = lex(src);
-    let syms = symbol_families(&toks);
+    let syms = {
+        // Locals (declared in this region) override the global seed.
+        let mut s = globals.clone();
+        for (k, v) in symbol_families(&toks) {
+            s.insert(k, v);
+        }
+        s
+    };
     let sig: Vec<usize> = (0..toks.len())
         .filter(|&k| !matches!(toks[k].0, Tk::Ws | Tk::Comment | Tk::Pp))
         .collect();
@@ -1964,9 +2149,19 @@ fn floatify(src: &str) -> String {
                 {
                     if int_arg(&name, arg) {
                         // stays int
-                    } else if name == "textureLod" && arg == 2 {
-                        hit = true; // lod is float
+                    } else if returns_float(&name) && !int_op_neighbor(&toks, &sig, p) {
+                        // genType-only float builtin (pow, sin, mix, …): it has
+                        // no integer overload, so every numeric argument is
+                        // float even with no float sibling in view. This covers
+                        // `pow(1 - x, 4)` where `x` is a cross-scope-ambiguous
+                        // float param the symbol table had to drop. A literal
+                        // that is an operand of a bitwise/shift/modulo operator
+                        // inside the argument (`vec4(v >> 8, …)`) must stay int,
+                        // so those are excluded.
+                        hit = true;
                     } else if float_builtin(&name) && sibling_float {
+                        // abs/sign/min/max/clamp keep their argument type, so a
+                        // literal here is float only when mixed with one.
                         hit = true;
                     } else if syms.get(&name) == Some(&Fam::F) && sibling_float {
                         hit = true;
@@ -2033,11 +2228,10 @@ fn floatify(src: &str) -> String {
         }
         let arm_a = (qp + 1)..colon;
         let arm_b = (colon + 1)..end;
-        // float context?
-        let arm_floatish = arm_a
-            .clone()
-            .chain(arm_b.clone())
-            .any(|p| floatish_at(&toks, &sig, p, &syms, &extra));
+        // float context? (a float inside an `int(...)` arm does not make the
+        // arm float-typed)
+        let arm_floatish = range_floatish(&toks, &sig, arm_a.start, arm_a.end, &syms, &extra)
+            || range_floatish(&toks, &sig, arm_b.start, arm_b.end, &syms, &extra);
         let mut assigned_float = false;
         if !arm_floatish {
             // scan left for an '=' at this level
@@ -2257,6 +2451,38 @@ float q = a * i;\n\
         assert!(o.contains("float r = b ? 1.0 : 0.0;"), "{o}");
         assert!(o.contains("int j = b ? 1 : 0;"), "{o}"); // int target: untouched
         assert!(o.contains("float s = b ? float(i) : 2.0;"), "{o}");
+    }
+
+    #[test]
+    fn floatify_scopes_a_name_used_as_both_int_and_float() {
+        // `p` is an int vector in one function and a float vector in another.
+        // A global table would drop it as ambiguous; per-function scoping keeps
+        // each use correct, so the int group `(p.x ^ p.y)` is cast once.
+        let src = "float ai(ivec2 p) {\n    return 3.0 * (p.x ^ p.y);\n}\n\
+float af(vec2 p) {\n    return p.x * 2.0;\n}\n";
+        let o = floatify(src);
+        assert!(o.contains("return 3.0 * float((p.x ^ p.y));"), "{o}");
+        assert!(o.contains("return p.x * 2.0;"), "{o}"); // float p untouched
+    }
+
+    #[test]
+    fn floatify_casts_builtin_int_variables() {
+        let src = "void f() {\n    int g = gl_VertexID - 4 * int(gl_VertexID * 0.25);\n}\n";
+        let o = floatify(src);
+        assert!(o.contains("int(float(gl_VertexID) * 0.25)"), "{o}");
+        // the int-int subtraction and multiply stay int
+        assert!(o.contains("gl_VertexID - 4 * int("), "{o}");
+    }
+
+    #[test]
+    fn floatify_ignores_float_inside_int_conversion() {
+        // A float that is converted to int does not make its surrounding
+        // clamp/ternary float-typed.
+        let src = "void f() {\n    ivec2 m = ivec2(1);\n    float x = 2.0;\n\
+    int a = clamp(int(x * 3.0), 0, m.x - 1);\n    int b = true ? m.x : int(x);\n}\n";
+        let o = floatify(src);
+        assert!(o.contains("clamp(int(x * 3.0), 0, m.x - 1)"), "{o}"); // 0 and 1 stay int
+        assert!(o.contains("true ? m.x : int(x)"), "{o}"); // arms stay int
     }
 
     #[test]
