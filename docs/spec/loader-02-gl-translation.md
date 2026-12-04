@@ -138,7 +138,15 @@ offscreen turned up things the per-shader harness could not:
 
 Still open: `GL_RGB10` and the `GL_UNSIGNED_INT_10_10_10_2` type have no
 clean ES equivalent (a considered mapping, not a guess); `glGenerateMipmap`
-on a depth texture is a harmless client no-op ES rejects. The menu itself
-renders black offline because every backend call is refused without a real
-login (`AERIE_SKIP_SIG` only bypasses the local signature check, not the
-services), so there is no profile, live config or gameplay config to draw.
+on a depth texture is a harmless client no-op ES rejects.
+
+Offline the menu renders black, because every backend call is refused
+without a real login (`AERIE_SKIP_SIG` only bypasses the local signature
+check, not the services), so there is no profile, live config or gameplay
+config to draw. **With tokens from a real login it renders in full**: the
+GLES layer draws the player's avatar, the 3D scene and the whole menu UI,
+frame after frame (each `AERIE_SHOT` capture ~99.9% non-black), through a
+clean `SDL_QUIT` shutdown. The capture reads `GL_RGBA`/`UNSIGNED_BYTE` —
+the only format GLES guarantees for `glReadPixels`; `GL_RGB` is rejected
+with `GL_INVALID_OPERATION`, which is what made every earlier capture
+black.

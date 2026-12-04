@@ -9,6 +9,7 @@ use std::ffi::CString;
 
 pub mod cc;
 pub mod cf;
+pub mod codec;
 pub mod errno;
 pub mod fs;
 pub mod gl;
@@ -183,6 +184,15 @@ const SAME: &[&str] = &[
     "pthread_condattr_destroy",
     "pthread_attr_init",
     "pthread_attr_destroy",
+    // non-local jumps: libpng's error path sets one up and the client's
+    // save/load wrapper arms it. Whether the mask was saved is recorded in
+    // the jmp_buf itself, so glibc's setjmp and longjmp stay a consistent
+    // pair however the client mixes the variants (`host_name` folds the
+    // `_setjmp`/`_longjmp` spellings onto these), and the client allocates a
+    // Darwin-sized jmp_buf, larger than glibc's, so there is room to spare.
+    "setjmp",
+    "longjmp",
+    "siglongjmp",
     // loading
     "dlerror",
     // networking (the structures that differ are shimmed)
@@ -205,13 +215,38 @@ pub fn resolve(name: &str) -> Option<u64> {
     if SAME.contains(&host) {
         return host_symbol(host);
     }
+    // SDL is the host's own native build (`libSDL3.so`); its C ABI matches,
+    // so any SDL entry point this layer has not shimmed (the GL and window
+    // ones are shimmed; the rest, e.g. `SDL_IOFromFile`, are not) is answered
+    // straight from it.
+    if host.starts_with("SDL_") {
+        if let Some(a) = host_sdl(host) {
+            return Some(a);
+        }
+    }
     None
+}
+
+/// `name` from the native `libSDL3.so`, loaded once (global, so its symbols
+/// stay visible to everything the loader binds afterwards).
+fn host_sdl(name: &str) -> Option<u64> {
+    static SDL: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    let h = *SDL.get_or_init(|| unsafe {
+        libc::dlopen(c"libSDL3.so".as_ptr(), libc::RTLD_NOW | libc::RTLD_GLOBAL) as usize
+    });
+    if h == 0 {
+        return None;
+    }
+    let c = CString::new(name).ok()?;
+    let p = unsafe { libc::dlsym(h as *mut libc::c_void, c.as_ptr()) };
+    (!p.is_null()).then_some(p as u64)
 }
 
 /// The shims and data, by Darwin name.
 fn shim(name: &str) -> Option<u64> {
     errno::resolve(name)
         .or_else(|| cc::resolve(name))
+        .or_else(|| codec::resolve(name))
         .or_else(|| tlv::resolve(name))
         .or_else(|| signal::resolve(name))
         .or_else(|| va::resolve(name))
