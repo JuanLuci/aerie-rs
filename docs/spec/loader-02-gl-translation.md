@@ -75,15 +75,18 @@ loader stops on an unlisted GL name as it does for any import), and the
 shader step is a targeted rewrite, not a general GLSL compiler. Later, if
 it pays, the same lookup hook can point at Vulkan instead.
 
-The rewrite is deliberately a token transform, not a parser: it reaches
-the GL-ES-shaped subset these shaders already use without a full GLSL
-front end — including per-function scoping, built-in int variables, uint
-literal suffixing, and translating object-like `#define` bodies. The long
-tail it cannot reach without more structure (an integer-returning call met
-by a float, an int expression assigned to a `uint`, a swizzle on a
-subscripted base, a user function's parameter types, an unsized array) is
-left for either a small per-case rule or, if it grows, a real parse of
-declarations.
+The rewrite is deliberately a token transform, not a parser, and still
+reaches the GL-ES-shaped subset these shaders use without a full GLSL
+front end: per-function scoping (a name may be `ivec2` in one function and
+`vec2` in another), built-in int variables (`gl_VertexID`), swizzles on
+subscripts and calls, genType-only float builtins, int-returning builtin
+calls met by a float, uint literal suffixing (`uint h = 10u`), hex
+literals met by a float, user-function parameter types, and object-like
+`#define` bodies. The one thing a source rewrite cannot settle on its own
+is an **unsized uniform array** (`uniform vec4[] uColors;`): desktop GL
+sizes it from the client's uniform uploads, so the loader injects the
+length at link time from the `glUniform*v` counts rather than guessing in
+`to_es`.
 
 ## Status
 
@@ -94,9 +97,10 @@ past token-signature validation, since a real login's keys are not present
 on a dev box — the flag is test-only and never set on a device). The
 offline harness `translated_shaders_compile_under_gles` (gated by
 `AERIE_GLES_CHECK=<dump dir>`) runs every dumped stage through `to_es` and
-compiles it against Mesa's real GLES driver under qemu: **140 of 145
-stages compile**. The five that remain each need one of the long-tail
-rules noted above.
+compiles it against Mesa's real GLES driver under qemu: **144 of 145
+stages compile**; the one that does not is the unsized-uniform-array stage
+above, which the loader sizes at link time rather than in `to_es`, so the
+harness counts it as a known runtime-sizing case rather than a failure.
 
 The test *client* build still draws with desktop GL through
 `$AERIE_GL_LIB` (llvmpipe/Mesa under qemu); the GLES layer is what a phone

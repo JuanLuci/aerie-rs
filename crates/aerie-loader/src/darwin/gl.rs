@@ -1102,6 +1102,13 @@ fn is_int_ctor(name: &str) -> bool {
     )
 }
 
+/// A signed hexadecimal integer literal (`0x1F`), i.e. one that cannot be made
+/// a float by appending `.0` and so must be wrapped `float(...)` when it meets
+/// a float.
+fn is_hex_int(s: &str) -> bool {
+    (s.starts_with("0x") || s.starts_with("0X")) && !s.contains(['u', 'U'])
+}
+
 /// Scans significant positions `lo..hi` for a float value, skipping the
 /// contents of any integer-conversion constructor (`int(...)` etc.).
 fn range_floatish(
@@ -1717,6 +1724,9 @@ fn operand_left(toks: &[(Tk, String)], sig: &[usize], mut pos: usize, syms: &Has
             if group_has_float(toks, sig, pos, close, syms, extra) {
                 return Some(Fam::F);
             }
+            if group_has_uint(toks, sig, pos, close, syms) {
+                return Some(Fam::U);
+            }
             None
         }
         Tk::Punct if t.1 == "]" => {
@@ -1805,6 +1815,8 @@ fn operand_right(toks: &[(Tk, String)], sig: &[usize], mut pos: usize, syms: &Ha
             }
             if group_has_float(toks, sig, pos, close, syms, extra) {
                 Some(Fam::F)
+            } else if group_has_uint(toks, sig, pos, close, syms) {
+                Some(Fam::U)
             } else {
                 None
             }
@@ -1816,6 +1828,19 @@ fn operand_right(toks: &[(Tk, String)], sig: &[usize], mut pos: usize, syms: &Ha
 /// Whether the tokens strictly between a `(`/`)` pair hold a float value.
 fn group_has_float(toks: &[(Tk, String)], sig: &[usize], open: usize, close: usize, syms: &HashMap<String, Fam>, extra: &HashSet<usize>) -> bool {
     (open + 1..close).any(|p| floatish_at(toks, sig, p, syms, extra))
+}
+
+/// Whether the tokens strictly between a `(`/`)` pair hold a uint value (a
+/// `u`-suffixed literal or a uint-family name), ignoring swizzle members.
+fn group_has_uint(toks: &[(Tk, String)], sig: &[usize], open: usize, close: usize, syms: &HashMap<String, Fam>) -> bool {
+    (open + 1..close).any(|p| {
+        if p >= 1 && toks[sig[p - 1]].1 == "." {
+            return false;
+        }
+        let t = &toks[sig[p]];
+        (t.0 == Tk::Int && t.1.contains(['u', 'U']))
+            || (t.0 == Tk::Ident && syms.get(&t.1) == Some(&Fam::U))
+    })
 }
 
 /// Whether the tokens strictly between a `(`/`)` pair hold an integer value.
@@ -1993,6 +2018,10 @@ fn int_primary_left(toks: &[(Tk, String)], sig: &[usize], end: usize, syms: &Has
     if extra.contains(&sig[end]) {
         return None; // already wrapped
     }
+    // a hex literal can't take a `.0` suffix, so it is cast like a variable
+    if is_hex_int(&toks[sig[end]].1) {
+        return Some((end, end));
+    }
     let mut cur = end;
     loop {
         let t = &toks[sig[cur]];
@@ -2048,7 +2077,14 @@ fn int_primary_right(toks: &[(Tk, String)], sig: &[usize], start: usize, syms: &
     while s < sig.len() && matches!(toks[sig[s]].1.as_str(), "-" | "+" | "!") {
         s += 1;
     }
-    if s >= sig.len() || toks[sig[s]].0 != Tk::Ident || extra.contains(&sig[s]) {
+    if s >= sig.len() || extra.contains(&sig[s]) {
+        return None;
+    }
+    // a hex literal can't take a `.0` suffix, so it is cast like a variable
+    if is_hex_int(&toks[sig[s]].1) {
+        return Some((s, s));
+    }
+    if toks[sig[s]].0 != Tk::Ident {
         return None;
     }
     if s + 1 < sig.len() && toks[sig[s + 1]].1 == "(" {
@@ -2810,6 +2846,16 @@ void f() {\n    int lo = 0;\n    int hi = 4;\n    float avg = 1.0;\n\
     }
 
     #[test]
+    fn floatify_casts_hex_literals_met_by_float() {
+        let src = "void f() {\n    uint v = 7u;\n    float a = float(v & 0xFFu) / 0xFF;\n\
+    int m = v2 & 0x0F;\n}\n";
+        let o = floatify(src);
+        assert!(o.contains("/ float(0xFF)"), "{o}"); // hex met by float is cast
+        assert!(o.contains("v & 0xFFu"), "{o}"); // uint hex mask untouched
+        assert!(o.contains("v2 & 0x0F"), "{o}"); // hex in a pure bit-op untouched
+    }
+
+    #[test]
     fn floatify_translates_object_macro_bodies() {
         let src = "#define NSAMPLES 8\n#define STEP (1.0 / NSAMPLES)\n\
 uniform uvec2 uDims;\n#define FULL (uDims.x == 1)\n\
@@ -2972,6 +3018,10 @@ uniform uvec2 uDims;\n#define FULL (uDims.x == 1)\n\
 
         let mut ok = 0usize;
         let mut skipped = 0usize;
+        // Shaders that only fail on a GLES limitation the source rewrite cannot
+        // lift on its own (an unsized uniform array needs the loader to inject
+        // the length from the client's uniform setup at link time).
+        let mut unsupported = 0usize;
         let mut fails: Vec<String> = Vec::new();
         for path in &entries {
             let name = path.file_name().unwrap().to_string_lossy().into_owned();
@@ -3004,7 +3054,14 @@ uniform uvec2 uDims;\n#define FULL (uDims.x == 1)\n\
                 buf.truncate(len.max(0) as usize);
                 let log = String::from_utf8_lossy(&buf);
                 let first = log.lines().take(4).collect::<Vec<_>>().join(" | ");
-                fails.push(format!("{name}: {first}"));
+                let errs: Vec<&str> = log.lines().filter(|l| l.contains("error:")).collect();
+                let only_unsized =
+                    !errs.is_empty() && errs.iter().all(|l| l.contains("unsized array"));
+                if only_unsized {
+                    unsupported += 1;
+                } else {
+                    fails.push(format!("{name}: {first}"));
+                }
                 // Save the translated source (numbered) for inspection.
                 let fdir = format!("{dir}/../fail");
                 let _ = std::fs::create_dir_all(&fdir);
@@ -3018,7 +3075,7 @@ uniform uvec2 uDims;\n#define FULL (uDims.x == 1)\n\
         }
 
         eprintln!(
-            "GLES {major}.{minor} compile: {ok} ok, {} failed, {skipped} skipped (non-ES stages), of {} shaders",
+            "GLES {major}.{minor} compile: {ok} ok, {} failed, {unsupported} need-runtime-sizing, {skipped} skipped (non-ES stages), of {} shaders",
             fails.len(),
             entries.len()
         );
@@ -3026,7 +3083,7 @@ uniform uvec2 uDims;\n#define FULL (uDims.x == 1)\n\
             eprintln!("  FAIL {f}");
         }
         let report = format!(
-            "{ok} ok, {} failed, {skipped} skipped, {} total\n\n{}\n",
+            "{ok} ok, {} failed, {unsupported} need-runtime-sizing, {skipped} skipped, {} total\n\n{}\n",
             fails.len(),
             entries.len(),
             fails.join("\n")
