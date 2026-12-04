@@ -190,7 +190,7 @@ impl UniqueGen {
         };
         let turns = match c.get("Rotations")? {
             None => None,
-            Some(r) => Some(match &r.v {
+            Some(r) => Some(match &*r.v {
                 Value::Array(a) => a
                     .iter()
                     .map(|t| Turn::parse(t.as_str().unwrap_or_default()))
@@ -200,7 +200,7 @@ impl UniqueGen {
             }),
         };
         let biomes = match c.get("BiomeMask")? {
-            Some(m) => match &m.v {
+            Some(m) => match &*m.v {
                 Value::Array(a) => Some(
                     a.iter()
                         .map(|r| BiomeRule::parse(r.as_str().unwrap_or_default()))
@@ -213,7 +213,7 @@ impl UniqueGen {
         let parents = match c.get("Parent")? {
             None => None,
             Some(p) => Some(
-                parse_cells(&p.v)?
+                parse_cells(&*p.v)?
                     .iter()
                     .map(|c| (c.block, c.fluid))
                     .collect(),
@@ -224,7 +224,7 @@ impl UniqueGen {
         }
         let anchor = vector(&c.req("Anchor")?.v, 2)?;
         let spawn_offset = match c.get("SpawnOffset")? {
-            Some(o) => vector(&o.v, 3)?,
+            Some(o) => vector(&*o.v, 3)?,
             None => vec![0.0, -5000.0, 0.0],
         };
         let exclusion = c.f64_or("ExclusionRadius", 50.0)?;
@@ -260,10 +260,10 @@ impl Uniques {
         let mut gens = Vec::new();
         if let Some(u) = zone.get("UniquePrefabs")? {
             if !u.v.is_null() {
-                for (i, e) in u.req("Entries")?.array()?.iter().enumerate() {
+                for (i, e) in u.req("Entries")?.items()?.iter().enumerate() {
                     gens.push(UniqueGen::read(
                         seed.append_str(&format!("-{i}")),
-                        &Node::new(zone.src, e)?,
+                        e,
                     )?);
                 }
             }

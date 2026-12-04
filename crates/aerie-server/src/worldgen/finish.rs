@@ -88,10 +88,10 @@ fn default_node<'a>(n: Option<&Node<'a>>) -> Result<Option<Node<'a>>> {
     let Some(n) = n else {
         return Ok(None);
     };
-    Ok(match &n.v {
+    Ok(match &*n.v {
         Value::Null | Value::Array(_) => None,
         Value::Object(_) if n.has("Default") => n.get("Default")?,
-        _ => Some(Node::new(n.src, &n.v)?),
+        _ => Some(Node::new(n.src, &*n.v)?),
     })
 }
 
@@ -99,7 +99,7 @@ fn entries<'a>(n: Option<&Node<'a>>) -> Result<Vec<Node<'a>>> {
     let Some(a) = n.map(|n| n.get("Entries")).transpose()?.flatten() else {
         return Ok(vec![]);
     };
-    a.array()?.iter().map(|e| Node::new(a.src, e)).collect()
+    a.items()
 }
 
 /// A colour written as hex, with an optional `#` or `0x` (24 bits kept).
@@ -115,7 +115,7 @@ fn hex(s: &str) -> Result<u32> {
 /// Values listed under `key` (one, or an array with optional `Weights`).
 fn listed<T>(n: &Node, key: &str, parse: impl Fn(&str) -> Result<T>) -> Result<Vec<(T, f64)>> {
     let v = n.req(key)?;
-    match &v.v {
+    match &*v.v {
         Value::Array(a) => {
             let weights = match n.get("Weights")? {
                 Some(w) => Some(w.array()?),
@@ -145,7 +145,7 @@ pub fn read_tint(seed: SeedPath, n: Option<&Node>) -> Result<ByColumn<u32>> {
     let colours = |n: Option<&Node>| -> Result<Vec<(u32, f64)>> {
         match n {
             None => Ok(vec![(NO_TINT, 1.0)]),
-            Some(n) => match &n.v {
+            Some(n) => match &*n.v {
                 Value::Null => Ok(vec![(NO_TINT, 1.0)]),
                 Value::Object(_) => listed(n, "Colors", hex),
                 _ => Ok(vec![(hex(n.as_str()?)?, 1.0)]),
@@ -176,7 +176,7 @@ pub fn read_envs(seed: SeedPath, n: Option<&Node>) -> Result<ByColumn<u16>> {
     let names = |n: Option<&Node>| -> Result<Vec<(u16, f64)>> {
         match n {
             None => Ok(vec![(0, 1.0)]),
-            Some(n) => match &n.v {
+            Some(n) => match &*n.v {
                 Value::Null => Ok(vec![(0, 1.0)]),
                 Value::Object(_) => listed(n, "Names", |s| Ok(env_id(s))),
                 _ => Ok(vec![(env_id(n.as_str()?), 1.0)]),

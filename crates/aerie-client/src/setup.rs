@@ -15,7 +15,8 @@ use std::time::{Duration, Instant};
 
 use aerie_auth::account::{self, Saved};
 use aerie_auth::game::{self, DEFAULT_PATCHLINE};
-use aerie_auth::oauth::OAuth;
+use aerie_auth::launcher;
+use aerie_auth::oauth::{LAUNCHER_CLIENT_ID, OAuth, SERVER_CLIENT_ID, Tokens};
 use anyhow::{Context, Result, anyhow, bail};
 
 /// What the worker tells the screen.
@@ -23,7 +24,9 @@ use anyhow::{Context, Result, anyhow, bail};
 pub enum Setup {
     /// A line for the status area.
     Status(String),
-    /// The person must open `link` and type `code`.
+    /// The person must sign in: in the browser at `browser` (the page
+    /// comes back to the app on its own), or on any device by opening
+    /// `link` and typing `code`.
     Code {
         code: String,
         /// The page to show, short enough to type.
@@ -31,6 +34,9 @@ pub enum Setup {
         /// The page with the code already filled in, for the button that opens it.
         open_link: String,
         minutes: u64,
+        /// The browser sign-in page (the launcher's login), when this
+        /// device can take the browser's answer.
+        browser: Option<String>,
     },
     /// The connection is lost (the phone's network goes away while the app is
     /// in the background); the worker waits and tries again. Any other
@@ -178,21 +184,27 @@ async fn run(dir: &Path, tx: &mpsc::Sender<Setup>) -> Result<PathBuf> {
     let saved = signed_in(&http, dir, tx).await?;
     say(Setup::SignedIn(saved.profile.username.clone()));
     let tokens = &saved.tokens;
+    // A launcher login gets the game as the launcher does, from the client
+    // build (which holds `Assets.zip`); the server's channel list and
+    // package are not open to it.
+    let launcher = aerie_auth::is_launcher(saved.client.as_deref());
 
     say(Setup::Status("Looking for the game version...".into()));
-    let lines = patient(tx, || game::patchlines(&http, tokens)).await?;
-    let name = lines
-        .iter()
-        .find(|l| l.name == DEFAULT_PATCHLINE)
-        .or(lines.first())
-        .map(|l| l.name.clone())
-        .ok_or_else(|| anyhow!("this account cannot download the game (no release channel)"))?;
-    let manifest = patient(tx, || game::manifest(&http, tokens, &name)).await?;
-    log::info!("game version {} on channel {name}", manifest.version);
+    let name = if launcher {
+        DEFAULT_PATCHLINE.to_owned()
+    } else {
+        let lines = patient(tx, || game::patchlines(&http, tokens)).await?;
+        lines
+            .iter()
+            .find(|l| l.name == DEFAULT_PATCHLINE)
+            .or(lines.first())
+            .map(|l| l.name.clone())
+            .ok_or_else(|| anyhow!("this account cannot download the game (no release channel)"))?
+    };
 
-    if client_data(dir).is_none() {
+    if client_data(dir).is_none() || (launcher && !usable(&assets_file(dir))) {
         let want_assets = !usable(&assets_file(dir));
-        match fetch_client(&http, tokens, &name, dir, tx, want_assets).await {
+        match fetch_client(&http, tokens, &name, dir, tx, want_assets, launcher).await {
             Ok(()) => {}
             Err(e) => {
                 log::warn!(
@@ -209,6 +221,16 @@ async fn run(dir: &Path, tx: &mpsc::Sender<Setup>) -> Result<PathBuf> {
     if usable(&assets_file(dir)) {
         return Ok(assets_file(dir));
     }
+    let manifest = patient(tx, || game::manifest(&http, tokens, &name))
+        .await
+        .map_err(|e| {
+            if launcher {
+                anyhow!("{e}; the game files could not be downloaded with this sign-in, try signing in with the code")
+            } else {
+                e.into()
+            }
+        })?;
+    log::info!("game version {} on channel {name}", manifest.version);
 
     let package = dir.join(format!("package-{}.zip", manifest.version));
     if !package.exists() {
@@ -257,9 +279,11 @@ async fn fetch_client(
     dir: &Path,
     tx: &mpsc::Sender<Setup>,
     want_assets: bool,
+    launcher: bool,
 ) -> Result<()> {
     let _ = tx.send(Setup::Status("Looking for the game's interface...".into()));
-    let (build, url) = patient(tx, || game::client_patch(http, tokens, channel)).await?;
+    let (build, url) =
+        patient(tx, || game::client_patch_for(http, tokens, channel, launcher)).await?;
     log::info!("client build {build} on channel {channel}");
     let patch = dir.join(format!("client-{build}.pwr"));
     if !patch.exists() {
@@ -353,17 +377,24 @@ pub fn start_client_data(dir: PathBuf) -> mpsc::Receiver<Setup> {
                         .await?
                         .ok_or_else(|| anyhow!("not signed in"))?;
                     if saved.tokens.expires_soon() {
-                        saved.tokens = OAuth::server(http.clone()).refresh(&saved.tokens).await?;
+                        saved.tokens = OAuth::for_client(http.clone(), saved.client.as_deref())
+                            .refresh(&saved.tokens)
+                            .await?;
                         save_private(&saved, &account_file(&dir)).await?;
                     }
-                    let lines = game::patchlines(&http, &saved.tokens).await?;
-                    let name = lines
-                        .iter()
-                        .find(|l| l.name == DEFAULT_PATCHLINE)
-                        .or(lines.first())
-                        .map(|l| l.name.clone())
-                        .ok_or_else(|| anyhow!("no release channel"))?;
-                    fetch_client(&http, &saved.tokens, &name, &dir, &tx, false).await
+                    let launcher = aerie_auth::is_launcher(saved.client.as_deref());
+                    let name = if launcher {
+                        DEFAULT_PATCHLINE.to_owned()
+                    } else {
+                        let lines = game::patchlines(&http, &saved.tokens).await?;
+                        lines
+                            .iter()
+                            .find(|l| l.name == DEFAULT_PATCHLINE)
+                            .or(lines.first())
+                            .map(|l| l.name.clone())
+                            .ok_or_else(|| anyhow!("no release channel"))?
+                    };
+                    fetch_client(&http, &saved.tokens, &name, &dir, &tx, false, launcher).await
                 })
             });
         let last = match result {
@@ -402,27 +433,56 @@ async fn signed_in(http: &reqwest::Client, dir: &Path, tx: &mpsc::Sender<Setup>)
             Err(e) => return Err(e.into()),
         }
     }
-    // A code the person did not use in time is replaced by a new one (the
-    // app may have been in the background for all of it).
-    let mut round = 0;
-    let tokens = loop {
-        round += 1;
-        let code = patient(tx, || oauth.start()).await?;
-        let _ = tx.send(Setup::Code {
-            code: code.user_code.clone(),
-            link: code.verification_uri.clone(),
-            open_link: code
-                .verification_uri_complete
-                .clone()
-                .unwrap_or_else(|| code.verification_uri.clone()),
-            minutes: code.expires_in / 60,
-        });
-        match oauth.wait(&code).await {
-            Err(aerie_auth::Error::LoginExpired) if round < CODES => continue,
-            r => break r?,
+    // Two ways at once; the first to finish is the login. The browser
+    // sign-in (the launcher's, as the official launcher does it): the page
+    // comes back to a local port and the app goes on at once. And a code to
+    // type on any device, for a browser that cannot reach this one (another
+    // device, a check the phone's browser does not pass); it is polled
+    // every few seconds, so it is the slower one.
+    let launcher_oauth = OAuth::launcher(http.clone());
+    let browser = match launcher::start(&launcher_oauth).await {
+        Ok(p) => Some(p),
+        Err(e) => {
+            log::warn!("no browser sign-in ({e}); a code only");
+            None
         }
     };
-    let profile = patient(tx, || account::profiles(http, &tokens))
+    let browser_link = browser.as_ref().map(|p| p.link.clone());
+    let by_browser = async {
+        let Some(p) = &browser else {
+            return std::future::pending().await;
+        };
+        let code = p.code().await?;
+        let _ = tx.send(Setup::Status("Finishing the sign-in...".into()));
+        patient(tx, || p.exchange(&launcher_oauth, &code)).await
+    };
+    // A code the person did not use in time is replaced by a new one (the
+    // app may have been in the background for all of it).
+    let by_code = async {
+        let mut round = 0;
+        loop {
+            round += 1;
+            let code = patient(tx, || oauth.start()).await?;
+            let _ = tx.send(Setup::Code {
+                code: code.user_code.clone(),
+                link: code.verification_uri.clone(),
+                open_link: code
+                    .verification_uri_complete
+                    .clone()
+                    .unwrap_or_else(|| code.verification_uri.clone()),
+                minutes: code.expires_in / 60,
+                browser: browser_link.clone(),
+            });
+            match oauth.wait(&code).await {
+                Err(aerie_auth::Error::LoginExpired) if round < CODES => continue,
+                r => break r,
+            }
+        }
+    };
+    let (tokens, client) = first_login(by_browser, by_code).await?;
+    log::info!("signed in ({client})");
+    let launcher = client == LAUNCHER_CLIENT_ID;
+    let profile = patient(tx, || account::profiles_for(http, &tokens, launcher))
         .await?
         .into_iter()
         .next()
@@ -430,10 +490,34 @@ async fn signed_in(http: &reqwest::Client, dir: &Path, tx: &mpsc::Sender<Setup>)
     let saved = Saved {
         tokens,
         profile,
+        client: Some(client.to_owned()),
         session: None,
     };
     save_private(&saved, &path).await?;
     Ok(saved)
+}
+
+/// The first of the two sign-ins to finish, with its OAuth client. A
+/// browser sign-in that fails (refused on the page, an answer that is not
+/// ours) leaves the code to finish; the code's failure ends the wait.
+async fn first_login(
+    by_browser: impl std::future::Future<Output = aerie_auth::Result<Tokens>>,
+    by_code: impl std::future::Future<Output = aerie_auth::Result<Tokens>>,
+) -> aerie_auth::Result<(Tokens, &'static str)> {
+    tokio::pin!(by_browser, by_code);
+    let mut browser_done = false;
+    loop {
+        tokio::select! {
+            r = &mut by_browser, if !browser_done => match r {
+                Ok(t) => return Ok((t, LAUNCHER_CLIENT_ID)),
+                Err(e) => {
+                    log::warn!("the browser sign-in failed ({}); the code still works", scrub(&e.to_string()));
+                    browser_done = true;
+                }
+            },
+            r = &mut by_code => return r.map(|t| (t, SERVER_CLIENT_ID)),
+        }
+    }
 }
 
 /// Saves the login where only this app can read it (the app's own folder on

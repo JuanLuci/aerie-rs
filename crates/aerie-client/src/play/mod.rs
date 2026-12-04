@@ -119,6 +119,7 @@ fn wire_type(ty: InteractionType) -> proto::InteractionType {
 struct Env<'a> {
     actor: &'a Actor,
     own: Option<&'a OwnInteractions>,
+    creative: bool,
 }
 
 impl InteractionEnv for Env<'_> {
@@ -135,9 +136,9 @@ impl InteractionEnv for Env<'_> {
     fn rules_allow(&self, _ty: InteractionType, _root: &RootInfo) -> bool {
         !self.actor.busy()
     }
-    fn cooldown_ready(&self, _root: &RootInfo) -> bool {
+    fn cooldown_ready(&self, root: &RootInfo) -> bool {
         // The runner keeps the cooldowns of the chains it runs.
-        true
+        !self.actor.cooling(root.id, self.creative)
     }
 }
 
@@ -1691,6 +1692,7 @@ impl Play {
         let mut env = Env {
             actor: &self.actor,
             own: self.own_interactions.as_ref(),
+            creative: self.creative,
         };
         let outcome = self
             .interaction

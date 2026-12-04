@@ -123,6 +123,16 @@ pub async fn client_patch(
     client_patch_on(http, oauth, CLIENT_OS, CLIENT_ARCH, channel).await
 }
 
+/// `client_patch` asked as the launcher when the login is its (`launcher`).
+pub async fn client_patch_for(
+    http: &reqwest::Client,
+    oauth: &Tokens,
+    channel: &str,
+    launcher: bool,
+) -> Result<(u64, String)> {
+    client_patch_as(http, oauth, CLIENT_OS, CLIENT_ARCH, channel, launcher).await
+}
+
 /// `client_patch` for the client of platform `os`/`arch` (the macOS
 /// arm64 build for the loader).
 pub async fn client_patch_on(
@@ -132,7 +142,18 @@ pub async fn client_patch_on(
     arch: &str,
     channel: &str,
 ) -> Result<(u64, String)> {
-    match listed_patches(http, oauth, os, arch, channel).await {
+    client_patch_as(http, oauth, os, arch, channel, false).await
+}
+
+async fn client_patch_as(
+    http: &reqwest::Client,
+    oauth: &Tokens,
+    os: &str,
+    arch: &str,
+    channel: &str,
+    launcher: bool,
+) -> Result<(u64, String)> {
+    match listed_patches(http, oauth, os, arch, channel, launcher).await {
         Ok(Some(found)) => return Ok(found),
         Ok(None) => info!("the account service lists no client patch; asking the patch host"),
         Err(e) => {
@@ -216,13 +237,13 @@ async fn listed_patches(
     os: &str,
     arch: &str,
     channel: &str,
+    launcher: bool,
 ) -> Result<Option<(u64, String)>> {
-    let r = http
+    let req = http
         .get(format!("{ACCOUNT_DATA}/patches/{os}/{arch}/{channel}/0"))
         .bearer_auth(&oauth.access_token)
-        .header("Accept", "application/json")
-        .send()
-        .await?;
+        .header("Accept", "application/json");
+    let r = crate::as_launcher(http, req, launcher).await.send().await?;
     let v: serde_json::Value = check("client patches", r).await?.json().await?;
     Ok(fresh_install(&v))
 }

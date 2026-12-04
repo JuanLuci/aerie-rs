@@ -1,6 +1,7 @@
 //! Start-up cache: the registries (and the common asset list) built from
 //! `Assets.zip` are saved and reused while nothing they depend on changes.
-//! The key covers the zip (path, size, modification time), the code that
+//! The key covers the zip's content (its entries' names, CRCs and sizes, not
+//! where it sits or when it was written), the code that
 //! builds them (`aerie_assets::CODE_HASH`, `common::VERSION`) and the
 //! capture used for pins, if any. Files live in `%LOCALAPPDATA%\aerie\cache` (or the temp
 //! directory); `--no-cache` skips them.
@@ -8,6 +9,7 @@
 use std::collections::HashMap;
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
+use std::sync::Mutex;
 
 use aerie_protocol::types::AssetRef;
 use anyhow::{Context, Result, bail};
@@ -35,15 +37,34 @@ fn dir() -> PathBuf {
         .join("cache")
 }
 
+/// Content fingerprints of zips already opened this run, so the digest (one
+/// pass over the archive's directory) is computed once per file.
+static DIGESTS: std::sync::OnceLock<Mutex<HashMap<PathBuf, [u8; 16]>>> = std::sync::OnceLock::new();
+
+/// Stamps the archive at `p` into the key by its *content*, not its path or
+/// modification time: the same `Assets.zip` keys the same cache wherever it
+/// sits and whenever it was downloaded, so a cache can be shipped with the
+/// app for a warm first start, and a re-download does not throw it away.
+/// If the file cannot be opened as a zip, its size is used so a changed file
+/// still takes a new key.
 fn stamp(h: &mut Sha256, p: &Path) {
-    h.update(p.to_string_lossy().as_bytes());
-    if let Ok(m) = std::fs::metadata(p) {
-        h.update(m.len().to_le_bytes());
-        if let Ok(t) = m.modified().and_then(|t| {
-            t.duration_since(std::time::UNIX_EPOCH)
-                .map_err(std::io::Error::other)
-        }) {
-            h.update(t.as_nanos().to_le_bytes());
+    let cache = DIGESTS.get_or_init(Default::default);
+    let hit = cache.lock().unwrap().get(p).copied();
+    let digest = hit.or_else(|| {
+        let d = aerie_assets::pack::Pack::open(p).ok().map(|z| z.content_digest());
+        if let Some(d) = d {
+            cache.lock().unwrap().insert(p.to_path_buf(), d);
+        }
+        d
+    });
+    match digest {
+        Some(d) => h.update(d),
+        // No readable archive: fall back to the file's size (never the path,
+        // so a cache stays portable), or nothing if it is not there.
+        None => {
+            if let Ok(m) = std::fs::metadata(p) {
+                h.update(m.len().to_le_bytes());
+            }
         }
     }
 }

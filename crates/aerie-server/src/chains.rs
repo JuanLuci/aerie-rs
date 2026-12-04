@@ -2057,7 +2057,12 @@ pub struct Manager {
     /// step last took, and when one last ran (0: never).
     chaining: HashMap<String, usize>,
     last_chaining: i64,
+    /// Real time not yet run (`tick_for`), in seconds.
+    behind: f32,
 }
+
+/// The most steps `tick_for` runs at once to catch up with real time.
+const MAX_CATCH_UP: u32 = 4;
 
 impl Default for Manager {
     fn default() -> Self {
@@ -2078,6 +2083,7 @@ impl Default for Manager {
             holding: false,
             chaining: HashMap::new(),
             last_chaining: 0,
+            behind: 0.0,
         }
     }
 }
@@ -2152,6 +2158,41 @@ impl Manager {
         self.starting.push(chain);
     }
 
+    /// Whether a chain of `root` would wait for its cooldown now. A client
+    /// asks before it starts one, as the server holds back a chain that
+    /// comes early: started anyway, each would wait a little longer there
+    /// than the one before (breaks, sounds and drops seconds late).
+    pub fn cooling(&self, book: &Book, root: i32, creative: bool) -> bool {
+        let Some(root) = book.root(root) else {
+            return false;
+        };
+        let mode = if creative {
+            p::GameMode::CREATIVE
+        } else {
+            p::GameMode::ADVENTURE
+        };
+        let settings = root.settings.iter().find(|s| s.0 == mode).map(|s| &s.1);
+        let mut id = &root.id;
+        for c in [
+            root.cooldown.as_ref(),
+            settings.and_then(|s| s.cooldown.as_ref()),
+        ]
+        .into_iter()
+        .flatten()
+        {
+            if let Some(i) = &c.cooldown_id {
+                id = i;
+            }
+        }
+        self.cooldowns.get(id).is_some_and(Cooldown::running)
+    }
+
+    /// Time passes for the cooldowns while no chain runs (a client's
+    /// runner, which ticks only while one does).
+    pub fn idle(&mut self, dt: f32) {
+        self.cooldowns.retain(|_, c| !c.tick(dt));
+    }
+
     /// A server chain the client has to confirm too (the game mode swap
     /// chain): it is sent to the client and waits for its states.
     pub fn start_server_synced(
@@ -2195,6 +2236,25 @@ impl Manager {
         let updates = self.out.iter().map(Sync::packet).collect();
         self.out.clear();
         Some(p::SyncInteractionChains { updates })
+    }
+
+    /// Runs the chains for `dt` seconds of real time: as many fixed steps
+    /// as fit (up to `MAX_CATCH_UP`). A world running under 30 ticks a
+    /// second (a phone hosting while it plays) so keeps its chains at the
+    /// client's pace; one step a tick would fall further behind with every
+    /// chain the client starts (breaks, sounds and drops coming seconds
+    /// late).
+    pub fn tick_for(&mut self, book: &Book, host: &mut dyn Host, dt: f32) {
+        let step = TICK_NANOS as f32 / 1.0e9;
+        self.behind += dt.max(0.0);
+        let mut ran = 0;
+        while self.behind >= step * 0.5 && ran < MAX_CATCH_UP {
+            self.tick(book, host, step);
+            self.behind -= step;
+            ran += 1;
+        }
+        // Further behind than that: the rest is let go.
+        self.behind = self.behind.clamp(0.0, step);
     }
 
     pub fn tick(&mut self, book: &Book, host: &mut dyn Host, dt: f32) {

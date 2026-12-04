@@ -74,7 +74,7 @@ impl FRange {
         let Some(n) = n else {
             return Ok(pair(d.0, d.1, d.0 == d.1));
         };
-        match &n.v {
+        match &*n.v {
             Value::Null => Ok(pair(d.0, d.1, d.0 == d.1)),
             Value::Array(a) if a.len() == 1 => Ok(pair(json_f32(&a[0])?, 0.0, true)),
             Value::Array(a) if a.len() == 2 => Ok(pair(json_f32(&a[0])?, json_f32(&a[1])?, false)),
@@ -500,7 +500,7 @@ impl PrefabEntry {
         }
         let turns = match c.get("Rotations")? {
             None => (0..4).map(Turn).collect(),
-            Some(r) => match &r.v {
+            Some(r) => match &*r.v {
                 Value::Array(a) => {
                     if a.is_empty() {
                         bail!("an empty list of rotations");
@@ -675,8 +675,7 @@ impl BlockMask {
         };
         let mut specific = Vec::new();
         if let Some(sp) = m.get("Specific")? {
-            for s in sp.array()? {
-                let s = Node::new(m.src, &s)?;
+            for s in sp.items()? {
                 let rule = std::sync::Arc::new(MaskRule::read(&s.req("Rule")?.array()?)?);
                 for c in parse_cells(&s.req("Block")?.v)? {
                     specific.push(((c.block, c.fluid), rule.clone()));
@@ -734,7 +733,7 @@ impl BiomeFlags {
             let Some(v) = n.get(k)? else {
                 return Ok(None);
             };
-            let Value::Array(a) = &v.v else {
+            let Value::Array(a) = &*v.v else {
                 return Ok(None);
             };
             let mut ids = Vec::new();
@@ -855,7 +854,7 @@ impl Loader<'_> {
         let seed = self.seed.append(SALT_NODE).append(name);
         let fillings = match n.get("Filling")? {
             None => vec![(Cell::default(), 1.0)],
-            Some(f) => match &f.v {
+            Some(f) => match &*f.v {
                 Value::Null => vec![(Cell::default(), 1.0)],
                 Value::Object(_) => {
                     let types = parse_cells(&f.req("Types")?.v)?;
@@ -866,7 +865,7 @@ impl Loader<'_> {
                         .map(|(c, w)| Ok((c, json_f64(w)?)))
                         .collect::<Result<_>>()?
                 }
-                Value::Array(_) => parse_cells(&f.v)?.into_iter().map(|c| (c, 1.0)).collect(),
+                Value::Array(_) => parse_cells(&*f.v)?.into_iter().map(|c| (c, 1.0)).collect(),
                 Value::String(s) => vec![(parse_block(s)?, 1.0)],
                 v => bail!("bad filling {v}"),
             },
@@ -901,7 +900,7 @@ impl Loader<'_> {
         };
         let prefab = if kind == ShapeKind::Prefab {
             let p = n.req("Prefab")?;
-            let keys = match &p.v {
+            let keys = match &*p.v {
                 Value::Array(a) => a
                     .iter()
                     .map(|k| k.as_str().unwrap_or_default().to_string())
@@ -958,7 +957,7 @@ impl Loader<'_> {
         };
         let mut covers = Vec::new();
         if let Some(c) = n.get("Cover")? {
-            match &c.v {
+            match &*c.v {
                 Value::Array(a) => {
                     for (i, e) in a.iter().enumerate() {
                         covers.push(read_cover(
@@ -975,8 +974,7 @@ impl Loader<'_> {
             && !c.v.is_null()
         {
             let pseed = seed.append(SALT_PREFABS);
-            for (i, e) in c.req("Entries")?.array()?.iter().enumerate() {
-                let e = Node::new(self.src, e)?;
+            for (i, e) in c.req("Entries")?.items()?.into_iter().enumerate() {
                 let eseed = pseed.append_str(&format!("-{i}")).append(SALT_PREFAB_ENTRY);
                 prefabs.push(
                     PrefabEntry::read(eseed, &e, &mut self.supported)
@@ -1001,7 +999,7 @@ impl Loader<'_> {
         }
         let mut children = Vec::new();
         if let Some(c) = n.get("Children")? {
-            let list = match &c.v {
+            let list = match &*c.v {
                 Value::Array(a) => a.clone(),
                 v => vec![v.clone()],
             };
@@ -1028,7 +1026,7 @@ impl Loader<'_> {
                 v => bail!("bad cave node {v}"),
             }
         };
-        match &node_v.v {
+        match &*node_v.v {
             Value::Array(a) => {
                 let w = match e.get("Weights")? {
                     Some(w) => Some(w.array()?),
@@ -1083,7 +1081,7 @@ impl Loader<'_> {
         };
         let turns = match e.get("Rotation")? {
             None => vec![Turn(0)],
-            Some(r) => match &r.v {
+            Some(r) => match &*r.v {
                 Value::Array(a) => a.iter().map(turn).collect::<Result<_>>()?,
                 v => vec![turn(v)?],
             },
@@ -1143,7 +1141,7 @@ fn read_cover(seed: SeedPath, n: &Node) -> Result<CoverEntry> {
         },
         parents: match n.get("Parent")? {
             Some(p) => Some(
-                parse_cells(&p.v)?
+                parse_cells(&*p.v)?
                     .iter()
                     .map(|c| (c.block, c.fluid))
                     .collect(),
@@ -1171,8 +1169,7 @@ pub fn read_zone(
     let caves = Node::new(src, &*src.json(&path)?)?;
     let seed = zone_seed.append(SALT_CAVES);
     let mut out = Vec::new();
-    for t in caves.req("Types")?.array()? {
-        let t = Node::new(src, &t)?;
+    for t in caves.req("Types")?.items()? {
         let name = t.req("Name")?.as_str()?.to_string();
         let tseed = seed.append_str(&format!("-\"{name}\"")).append(SALT_TYPE);
         out.push(
@@ -1204,11 +1201,11 @@ fn read_type(
         supported: true,
     };
     let entry_v = t.req("Entry")?;
-    let entry = match &entry_v.v {
+    let entry = match &*entry_v.v {
         Value::Object(_) => {
             let n = NAME_ENTRY.then_str(&names.entry.to_string());
             names.entry += 1;
-            l.load(n, None, &entry_v.v, names)?
+            l.load(n, None, &*entry_v.v, names)?
         }
         Value::String(s) => {
             if s.starts_with("Zones.") {

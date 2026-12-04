@@ -131,6 +131,13 @@ impl Actor {
         self.manager.has_chains()
     }
 
+    /// Whether a chain of `root` waits for its cooldown now.
+    pub fn cooling(&self, root: i32, creative: bool) -> bool {
+        self.book
+            .as_ref()
+            .is_some_and(|b| self.manager.cooling(b, root, creative))
+    }
+
     /// The root interaction of a type (spec client-09, "Starting a
     /// chain"): the player entity's own map first (an entry for the type
     /// wins; `overrideAll` stops there), then the held item's, with no
@@ -201,7 +208,9 @@ impl Actor {
                 .or(start.normal.map(|n| n.map(|v| v as f32))),
             ..Default::default()
         };
-        self.manager = Manager::default();
+        // One runner for every chain: it keeps the cooldowns, as the
+        // server's does (a fresh one each time sent chains faster than the
+        // server takes them).
         self.manager.act_as_client = true;
         self.manager.start_local(start.ty, ctx, root, data);
         self.chain = start.chain_id;
@@ -214,6 +223,7 @@ impl Actor {
     /// Runs the chain for `dt` seconds; the packet to send, if any.
     pub fn tick(&mut self, dt: f32, view: &View) -> Option<proto::SyncInteractionChains> {
         if !self.busy() {
+            self.manager.idle(dt);
             return None;
         }
         let book = self.book.as_ref()?;

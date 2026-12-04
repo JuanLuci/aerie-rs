@@ -136,7 +136,7 @@ impl Pattern {
         let parents = match n.get("Parent")? {
             None => None,
             Some(p) => Some(
-                super::blocks::parse_cells(&p.v)?
+                super::blocks::parse_cells(&*p.v)?
                     .iter()
                     .map(|c| (c.block, c.fluid))
                     .collect(),
@@ -144,7 +144,7 @@ impl Pattern {
         };
         let turns = match n.get("Rotations")? {
             None => None,
-            Some(r) => Some(match &r.v {
+            Some(r) => Some(match &*r.v {
                 Value::Array(a) => {
                     if a.is_empty() {
                         bail!("an empty list of rotations");
@@ -236,7 +236,7 @@ pub(super) fn height_rule(
 /// The prefab keys of an entry (`Prefab`: a key or a list) with the
 /// weights given in `Weight`.
 pub(super) fn read_keys(n: &Node, prefab: &Node) -> Result<Vec<(String, Option<f64>)>> {
-    Ok(match &prefab.v {
+    Ok(match &*prefab.v {
         Value::Array(a) => {
             let weights = match n.raw("Weight") {
                 Value::Array(w) => Some(w),
@@ -349,8 +349,7 @@ impl Container {
         let seed = seed.append(SALT_CONTAINER);
         let mut entries = Vec::new();
         if let Some(a) = n.get("Entries")? {
-            for (i, e) in a.array()?.iter().enumerate() {
-                let e = Node::new(n.src, e)?;
+            for (i, e) in a.items()?.into_iter().enumerate() {
                 entries.push(
                     Entry::read(seed.append_str(&format!("-{i}")), &e)
                         .map_err(|err| anyhow!("prefab entry {i}: {err:#}"))?,

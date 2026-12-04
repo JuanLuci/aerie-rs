@@ -63,6 +63,8 @@ enum Hit {
     Pick(Dest),
     Retry,
     OpenLink,
+    /// The browser sign-in page.
+    OpenBrowser,
     CopyCode,
     /// The question about Bedrock's buttons.
     Ask(popup::Hit),
@@ -75,6 +77,8 @@ struct SignIn {
     link: String,
     open_link: String,
     minutes: u64,
+    /// The browser sign-in page, when there is one.
+    browser: Option<String>,
 }
 
 pub struct Menu {
@@ -168,13 +172,16 @@ impl Menu {
                 link,
                 open_link,
                 minutes,
+                browser,
             } => {
                 self.screen = Screen::SignIn;
+                self.status.clear();
                 self.code = Some(SignIn {
                     code,
                     link,
                     open_link,
                     minutes,
+                    browser,
                 });
             }
             Setup::SignedIn(name) => {
@@ -318,6 +325,7 @@ impl Menu {
             Hit::Host => None,
             Hit::Retry => Some(Action::Retry),
             Hit::OpenLink => Some(Action::OpenLink(self.code.as_ref()?.open_link.clone())),
+            Hit::OpenBrowser => Some(Action::OpenLink(self.code.as_ref()?.browser.clone()?)),
             Hit::CopyCode => Some(Action::CopyCode(self.code.as_ref()?.code.clone())),
         }
     }
@@ -426,6 +434,7 @@ impl Menu {
             code,
             link,
             minutes,
+            browser,
             ..
         }) = self.code.clone()
         else {
@@ -443,13 +452,35 @@ impl Menu {
             };
             return Self::lines(ui, y, t, size::BODY, color);
         };
-        y = Self::lines(
-            ui,
-            y,
-            "Open this page and type the code:",
-            size::BODY,
-            ui.c.ink_soft,
-        );
+        // The browser sign-in first: the page comes back to the app.
+        if browser.is_some() {
+            y = Self::lines(
+                ui,
+                y,
+                "Sign in in your browser; Aerie carries on by itself when you are done.",
+                size::BODY,
+                ui.c.ink_soft,
+            );
+            y += space::M;
+            let label = Style::new(Face::SemiBold, size::LABEL, ui.c.ink);
+            let w = (ui.measure(label, "Sign in with the browser") + 2.0 * space::XL)
+                .max(220.0)
+                .min(cw);
+            ui.button(
+                Rect::new(cx - w / 2.0, y, w, control::BUTTON),
+                "Sign in with the browser",
+                Look::Primary,
+                size::LABEL,
+                Hit::OpenBrowser,
+            );
+            y += control::BUTTON + space::L;
+        }
+        let intro = if browser.is_some() {
+            "Or, on another device, open this page and type the code:"
+        } else {
+            "Open this page and type the code:"
+        };
+        y = Self::lines(ui, y, intro, size::BODY, ui.c.ink_soft);
         y = Self::lines(ui, y + space::XS, &link, size::BODY, ui.c.accent);
         y += space::M;
         // The code, big, on a plate.
@@ -464,7 +495,11 @@ impl Menu {
         ui.text_centered(cx, y + space::L / 2.0, big, &code);
         y += bh + space::L;
         // Big buttons: the page opens with the code filled in.
-        let mut buttons = vec![("Open sign-in page", Hit::OpenLink, Look::Primary)];
+        let mut buttons = if browser.is_some() {
+            vec![("Open code page", Hit::OpenLink, Look::Secondary)]
+        } else {
+            vec![("Open sign-in page", Hit::OpenLink, Look::Primary)]
+        };
         if self.can_copy {
             buttons.push(("Copy code", Hit::CopyCode, Look::Secondary));
         }
@@ -511,6 +546,9 @@ impl Menu {
         let dots = ".".repeat((self.opened.elapsed().as_secs() % 3 + 1) as usize);
         let (waiting, color) = if self.retrying {
             ("Connection lost, retrying...".to_owned(), ui.c.warn)
+        } else if !self.status.is_empty() {
+            // The browser came back: the sign-in is being finished.
+            (self.status.clone(), ui.c.ink_soft)
         } else {
             (format!("Waiting for you to sign in{dots}"), ui.c.ink_soft)
         };
@@ -723,6 +761,7 @@ mod tests {
             link: "https://example.invalid/x".into(),
             open_link: "https://example.invalid/x?code=ABCD".into(),
             minutes: 15,
+            browser: None,
         });
         m.draw((1920.0, 1080.0));
         let tap = |m: &mut Menu, want: Hit| {
@@ -748,6 +787,28 @@ mod tests {
     }
 
     #[test]
+    fn the_browser_sign_in_comes_first_and_the_code_stays() {
+        let mut m = Menu::new(Screen::SignIn);
+        m.apply(Setup::Code {
+            code: "ABCD".into(),
+            link: "https://example.invalid/x".into(),
+            open_link: "https://example.invalid/x?code=ABCD".into(),
+            minutes: 15,
+            browser: Some("https://example.invalid/auth?x=1".into()),
+        });
+        m.draw((1920.0, 1080.0));
+        let at = |m: &Menu, want: Hit| m.hits.iter().find(|(_, h)| *h == want).unwrap().0;
+        let (b, c) = (at(&m, Hit::OpenBrowser), at(&m, Hit::OpenLink));
+        assert!(b.y < c.y, "the browser button is above the code's");
+        assert_eq!(
+            m.press((b.x + 1.0, b.y + 1.0)),
+            Some(Action::OpenLink("https://example.invalid/auth?x=1".into()))
+        );
+        m.apply(Setup::Status("Finishing the sign-in...".into()));
+        assert_eq!(m.screen, Screen::SignIn);
+    }
+
+    #[test]
     fn follows_the_worker_and_taps_land_on_the_field() {
         let mut m = Menu::new(Screen::SignIn);
         m.apply(Setup::Code {
@@ -755,6 +816,7 @@ mod tests {
             link: "https://example.invalid/x".into(),
             open_link: "https://example.invalid/x?code=ABCD".into(),
             minutes: 15,
+            browser: None,
         });
         assert_eq!(m.screen, Screen::SignIn);
         m.apply(Setup::SignedIn("Someone".into()));

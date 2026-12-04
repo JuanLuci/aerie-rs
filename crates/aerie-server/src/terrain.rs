@@ -184,6 +184,35 @@ fn fnv(parts: &[&[u8]]) -> u64 {
     h
 }
 
+/// The world generator being opened ahead of [`Real::start`] (`prefetch`):
+/// for which game files and seed, and the thread doing it.
+type Opening = std::thread::JoinHandle<anyhow::Result<crate::worldgen::World>>;
+static OPENING: Mutex<Option<(std::path::PathBuf, u64, Opening)>> = Mutex::new(None);
+
+/// Starts reading the world generator's definitions from `assets` now, on a
+/// thread of its own, so it goes on beside the rest of the start-up (the
+/// registries, the world's tables) instead of after it: the longest part
+/// of a warm start. [`Real::start`] takes it for the same files and seed.
+pub fn prefetch(assets: std::path::PathBuf, seed: u64) {
+    if let Ok(h) = spawn_open(assets.clone(), seed) {
+        *OPENING.lock().unwrap() = Some((assets, seed, h));
+    }
+}
+
+fn spawn_open(assets: std::path::PathBuf, seed: u64) -> std::io::Result<Opening> {
+    std::thread::Builder::new()
+        .name("worldgen-open".into())
+        .spawn(move || crate::worldgen::World::open(&assets, seed as i64))
+}
+
+/// The generator opened ahead for `assets` and `seed`, else one opened now.
+fn opening(assets: &std::path::Path, seed: u64) -> std::io::Result<Opening> {
+    match OPENING.lock().unwrap().take() {
+        Some((a, s, h)) if a == assets && s == seed => Ok(h),
+        _ => spawn_open(assets.to_owned(), seed),
+    }
+}
+
 impl Real {
     /// Opens the world generator from `Assets.zip` for the seed, works it on
     /// `threads` threads of their own (sharing one copy) and makes it
@@ -198,6 +227,9 @@ impl Real {
         world: Option<&std::path::Path>,
         fluid_book: Arc<crate::fluids::Book>,
     ) -> anyhow::Result<()> {
+        // Reading the generator's definitions takes the longest: it goes on
+        // while the registries are decoded and the block spawners read.
+        let opening = opening(&assets, seed)?;
         let payload = |id: u32| {
             registries
                 .iter()
@@ -272,7 +304,9 @@ impl Real {
         }
         // One generator for every thread: each works on a fork of it (with
         // columns of its own).
-        let mut base = crate::worldgen::World::open(&assets, seed as i64)?;
+        let mut base = opening
+            .join()
+            .map_err(|_| anyhow::anyhow!("opening the world generator panicked"))??;
         let spawn = base
             .spawn_points()?
             .first()

@@ -130,8 +130,22 @@ pub async fn start(oauth: &OAuth) -> Result<Pending> {
 
 impl Pending {
     /// Step 2: wait for the browser to come back, then trade the code for
-    /// tokens. Requests that are not the callback are answered and ignored.
+    /// tokens.
     pub async fn finish(self, oauth: &OAuth) -> Result<Tokens> {
+        let code = self.code().await?;
+        self.exchange(oauth, &code).await
+    }
+
+    /// Trades the code the browser brought for tokens (once: a caller that
+    /// wants to try again after a lost connection calls it again; a code
+    /// lasts a few minutes).
+    pub async fn exchange(&self, oauth: &OAuth, code: &str) -> Result<Tokens> {
+        oauth.exchange(code, &self.verifier, REDIRECT).await
+    }
+
+    /// Waits for the browser to come back and returns the code it brings.
+    /// Requests that are not the callback are answered and ignored.
+    pub async fn code(&self) -> Result<String> {
         loop {
             let (mut s, _) = self.listener.accept().await?;
             let mut buf = vec![0u8; 8192];
@@ -157,21 +171,47 @@ impl Pending {
                 (_, Some(e)) => (false, Err(Error::LoginRefused(e))),
                 _ => (false, Err(Error::LoginRefused("no code in the sign-in answer".into()))),
             };
-            let page = if ok {
-                "Signed in. You can close this tab and go back to Aerie."
-            } else {
-                "Sign-in failed. Go back to Aerie for details."
-            };
+            let page = callback_page(ok);
             let reply = format!(
-                "HTTP/1.1 200 OK\r\nContent-Type: text/plain; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{page}",
+                "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nCache-Control: no-store\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{page}",
                 page.len()
             );
             let _ = s.write_all(reply.as_bytes()).await;
             let _ = s.flush().await;
-            let code = outcome?;
-            return oauth.exchange(&code, &self.verifier, REDIRECT).await;
+            return outcome;
         }
     }
+}
+
+/// Opens the app from the browser on Android (the activity's `aerie://`
+/// link); elsewhere the page just says to go back.
+pub const BACK_TO_APP: &str = "aerie://signed-in";
+
+/// The page the browser shows when it comes back: what happened, and on a
+/// phone a button that brings the app back.
+fn callback_page(ok: bool) -> String {
+    let (title, text) = if ok {
+        (
+            "Signed in",
+            "Aerie is finishing the sign-in. You can close this tab.",
+        )
+    } else {
+        (
+            "Sign-in failed",
+            "Go back to Aerie to see why and try again.",
+        )
+    };
+    format!(
+        "<!doctype html><html><head><meta charset=\"utf-8\">\
+<meta name=\"viewport\" content=\"width=device-width,initial-scale=1\">\
+<title>Aerie: {title}</title><style>\
+body{{margin:0;min-height:100vh;display:flex;align-items:center;justify-content:center;\
+background:#14161c;color:#e8eaf0;font:16px/1.5 system-ui,sans-serif;text-align:center}}\
+main{{padding:32px 24px;max-width:420px}}h1{{font-size:24px;margin:0 0 8px}}\
+p{{color:#aab0bf;margin:0 0 24px}}a{{display:inline-block;padding:14px 28px;border-radius:10px;\
+background:#4b7bec;color:#fff;text-decoration:none;font-weight:600}}</style></head>\
+<body><main><h1>{title}</h1><p>{text}</p><a href=\"{BACK_TO_APP}\">Back to Aerie</a></main></body></html>"
+    )
 }
 
 #[cfg(test)]

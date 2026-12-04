@@ -58,11 +58,29 @@ impl GameSession {
 }
 
 pub async fn profiles(http: &reqwest::Client, oauth: &Tokens) -> Result<Vec<Profile>> {
-    let r = http
-        .get(format!("{ACCOUNT_DATA}/my-account/get-profiles"))
+    profiles_for(http, oauth, false).await
+}
+
+/// The account's game profiles; a launcher login (`launcher`) reads them
+/// from the launcher's data, which is the only place it may.
+pub async fn profiles_for(
+    http: &reqwest::Client,
+    oauth: &Tokens,
+    launcher: bool,
+) -> Result<Vec<Profile>> {
+    let url = if launcher {
+        format!(
+            "{ACCOUNT_DATA}/my-account/get-launcher-data?client_id={}",
+            crate::oauth::LAUNCHER_CLIENT_ID
+        )
+    } else {
+        format!("{ACCOUNT_DATA}/my-account/get-profiles")
+    };
+    let req = http
+        .get(url)
         .bearer_auth(&oauth.access_token)
-        .send()
-        .await?;
+        .header("Accept", "application/json");
+    let r = crate::as_launcher(http, req, launcher).await.send().await?;
     Ok(check("profiles", r)
         .await?
         .json::<Profiles>()
@@ -75,12 +93,21 @@ pub async fn new_session(
     oauth: &Tokens,
     profile: Uuid,
 ) -> Result<GameSession> {
-    let r = http
+    new_session_for(http, oauth, profile, false).await
+}
+
+/// `new_session` for a login of the launcher's (`launcher`) or the server's.
+pub async fn new_session_for(
+    http: &reqwest::Client,
+    oauth: &Tokens,
+    profile: Uuid,
+    launcher: bool,
+) -> Result<GameSession> {
+    let req = http
         .post(format!("{SESSION_SERVICE}/game-session/new"))
         .bearer_auth(&oauth.access_token)
-        .json(&json!({ "uuid": profile }))
-        .send()
-        .await?;
+        .json(&json!({ "uuid": profile }));
+    let r = crate::as_launcher(http, req, launcher).await.send().await?;
     Ok(check("game session", r).await?.json().await?)
 }
 
@@ -153,6 +180,11 @@ pub async fn auth_token(
 pub struct Saved {
     pub tokens: Tokens,
     pub profile: Profile,
+    /// The OAuth client the login was made with (`hytale-launcher` for the
+    /// browser sign-in, `hytale-server` for a code); a refresh token only
+    /// renews with its own client. Absent in older files: the server's.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub client: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub session: Option<GameSession>,
 }

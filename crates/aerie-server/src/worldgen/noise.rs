@@ -125,7 +125,7 @@ impl Range {
                 }
             });
         };
-        match &n.v {
+        match &*n.v {
             Value::Null => Range::read(None, default),
             Value::Array(a) => match a.len() {
                 1 => Ok(Range::Constant(json_f64(&a[0])?)),
@@ -493,7 +493,7 @@ impl Points {
         };
         let density = match n.get("Density")? {
             None => None,
-            Some(d) => Some(Threshold::read(Some(&d.v), true)?),
+            Some(d) => Some(Threshold::read(Some(&*d.v), true)?),
         };
         let skip_count = n.i32_or("Skip", 0)?;
         let skip = if skip_count > 0 {
@@ -1337,11 +1337,10 @@ impl Warp {
         if n.v.is_null() {
             return Ok(Warp::none());
         }
-        let gens = n.req("Generators")?.array()?;
+        let gens = n.req("Generators")?.items()?;
         let axis = |name: &str| -> Result<Vec<(Prop, f64)>> {
             let mut out = Vec::new();
-            for (i, g) in gens.iter().enumerate() {
-                let node = Node::new(n.src, g)?;
+            for (i, node) in gens.iter().enumerate() {
                 let p = Prop::read(seed.alternate(&format!(".{name}-Noise#{i}")), &node)?;
                 let amp = json_f64(node.raw("Amplitude"))?;
                 out.push((p, amp));
@@ -1636,7 +1635,7 @@ impl Prop {
 
     /// Reads a noise property definition under seed path `seed`.
     pub fn read(seed: SeedPath, n: &Node) -> Result<Prop> {
-        let n = Node::new(n.src, &n.v)?;
+        let n = Node::new(n.src, &*n.v)?;
         let seed = seed.append(SALT_PROPERTY);
         let ty = if n.has("Type") {
             Some(n.req("Type")?.as_str()?.to_string())
@@ -1647,7 +1646,7 @@ impl Prop {
             let Some(arr) = n.get(key)? else {
                 bail!("a combined noise needs {key}");
             };
-            let Value::Array(a) = &arr.v else {
+            let Value::Array(a) = &*arr.v else {
                 return Ok(vec![]);
             };
             let mut out = Vec::new();
@@ -1669,7 +1668,7 @@ impl Prop {
                     bail!("a sum needs Factors");
                 }
                 let k = ps.len();
-                let factors: Vec<f64> = match &n.req("Factors")?.v {
+                let factors: Vec<f64> = match &*n.req("Factors")?.v {
                     Value::Null => vec![1.0 / k as f64; k],
                     Value::Array(a) => (0..k).map(|i| json_f64(&a[i])).collect::<Result<_>>()?,
                     _ => vec![0.0; k],
@@ -1857,7 +1856,7 @@ fn read_gradient(n: &Node, p: Prop) -> Result<Prop> {
 pub fn seed_value(seed: SeedPath, n: &Node) -> Result<i32> {
     if n.has("Seed") {
         let s = n.req("Seed")?;
-        let text = match &s.v {
+        let text = match &*s.v {
             Value::String(t) => t.clone(),
             v => v.to_string(),
         };
@@ -2135,7 +2134,7 @@ pub fn read_grid(n: &Node, border: bool) -> Result<Grid> {
     border_pts.jitter = read_jitter(n)?;
     let density = match n.get("Density")? {
         None => None,
-        Some(d) => Some(Threshold::read(Some(&d.v), true)?),
+        Some(d) => Some(Threshold::read(Some(&*d.v), true)?),
     };
     Ok(Grid::Border(Box::new(base), Box::new(border_pts), density))
 }

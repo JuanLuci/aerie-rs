@@ -57,6 +57,7 @@ pub fn run(cfg: Config) -> Result<()> {
             let _ = env_logger::Builder::from_env(
                 env_logger::Env::default().default_filter_or("aerie_client=info"),
             )
+            .format_timestamp_millis()
             .try_init();
         }
         return app::screenshot(&cfg);
