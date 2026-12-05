@@ -2,6 +2,7 @@
 //! preferred base when free, else slid), its chained fixups applied, each
 //! segment given its protection.
 
+use crate::darwin::sys::MAP_FIXED_NOREPLACE;
 use crate::fixups::{Fixup, Fixups};
 use crate::macho::{Error, Image, Result};
 
@@ -48,7 +49,7 @@ pub fn map(
                 want,
                 span as usize,
                 libc::PROT_READ | libc::PROT_WRITE,
-                libc::MAP_PRIVATE | libc::MAP_ANONYMOUS | libc::MAP_FIXED_NOREPLACE,
+                libc::MAP_PRIVATE | libc::MAP_ANONYMOUS | MAP_FIXED_NOREPLACE,
                 -1,
                 0,
             )
@@ -148,12 +149,30 @@ pub fn map(
 /// New code must be seen by the instruction cache (arm64 does not keep
 /// them in step).
 pub fn clear_icache(start: u64, len: u64) {
+    // Done inline (what compiler-rt's __clear_cache does), since Android's
+    // NDK does not link compiler-rt's builtins into a Rust binary.
     #[cfg(target_arch = "aarch64")]
     unsafe {
-        unsafe extern "C" {
-            fn __clear_cache(start: *mut libc::c_char, end: *mut libc::c_char);
+        if len == 0 {
+            return;
         }
-        __clear_cache(start as *mut _, (start + len) as *mut _);
+        let ctr: u64;
+        std::arch::asm!("mrs {}, ctr_el0", out(reg) ctr);
+        let dline = 4u64 << ((ctr >> 16) & 15);
+        let iline = 4u64 << (ctr & 15);
+        let end = start + len;
+        let mut a = start & !(dline - 1);
+        while a < end {
+            std::arch::asm!("dc cvau, {}", in(reg) a);
+            a += dline;
+        }
+        std::arch::asm!("dsb ish");
+        let mut a = start & !(iline - 1);
+        while a < end {
+            std::arch::asm!("ic ivau, {}", in(reg) a);
+            a += iline;
+        }
+        std::arch::asm!("dsb ish", "isb");
     }
     #[cfg(not(target_arch = "aarch64"))]
     let _ = (start, len);

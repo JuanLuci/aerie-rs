@@ -1027,7 +1027,7 @@ extern "C" fn vm_allocate(_task: u32, addr: *mut u64, size: u64, flags: c_int) -
                 *addr as *mut c_void,
                 size as usize,
                 rw,
-                f | h::MAP_FIXED_NOREPLACE,
+                f | MAP_FIXED_NOREPLACE,
                 -1,
                 0,
             )
@@ -1159,7 +1159,7 @@ extern "C" fn vm_remap(
         f |= if flags & 0x4000 != 0 {
             h::MAP_FIXED
         } else {
-            h::MAP_FIXED_NOREPLACE
+            MAP_FIXED_NOREPLACE
         };
         unsafe { *target as *mut c_void }
     };
@@ -1325,39 +1325,22 @@ extern "C" fn assert_rtn(
     unsafe { h::abort() }
 }
 
-/// Darwin's `qsort_r` passes the context *before* the comparator, and its
-/// comparator takes the context first; glibc puts both last. Translate by
-/// running glibc's `qsort_r` with a trampoline that restores Darwin's order.
+/// Darwin's `qsort_r`: the context comes *before* the comparator, and the
+/// comparator takes the context first. Sorted here (bionic has no
+/// `qsort_r`): a stable sort of the element order, then one copy into place.
 type DarwinCmp = extern "C" fn(*mut c_void, *const c_void, *const c_void) -> c_int;
-struct QsortCtx {
-    cmp: DarwinCmp,
-    thunk: *mut c_void,
-}
-extern "C" fn qsort_trampoline(a: *const c_void, b: *const c_void, arg: *mut c_void) -> c_int {
-    let ctx = unsafe { &*(arg as *const QsortCtx) };
-    (ctx.cmp)(ctx.thunk, a, b)
-}
 extern "C" fn qsort_r(base: *mut c_void, nmemb: usize, size: usize, thunk: *mut c_void, cmp: DarwinCmp) {
-    unsafe extern "C" {
-        #[link_name = "qsort_r"]
-        fn host_qsort_r(
-            base: *mut c_void,
-            nmemb: usize,
-            size: usize,
-            compar: extern "C" fn(*const c_void, *const c_void, *mut c_void) -> c_int,
-            arg: *mut c_void,
-        );
+    if nmemb < 2 || size == 0 || base.is_null() {
+        return;
     }
-    let mut ctx = QsortCtx { cmp, thunk };
-    unsafe {
-        host_qsort_r(
-            base,
-            nmemb,
-            size,
-            qsort_trampoline,
-            &mut ctx as *mut QsortCtx as *mut c_void,
-        )
-    };
+    let b = base as *mut u8;
+    let at = |i: usize| unsafe { b.add(i * size) as *const c_void };
+    let mut order: Vec<usize> = (0..nmemb).collect();
+    order.sort_by(|&x, &y| cmp(thunk, at(x), at(y)).cmp(&0));
+    let copy = unsafe { std::slice::from_raw_parts(b, nmemb * size) }.to_vec();
+    for (dst, &src) in order.iter().enumerate() {
+        unsafe { std::ptr::copy_nonoverlapping(copy.as_ptr().add(src * size), b.add(dst * size), size) };
+    }
 }
 
 /// `pthread_atfork`: the client never forks under the loader, so the handlers
@@ -1613,3 +1596,6 @@ mod tests {
         assert_eq!(&buf[..7], b"24.0.0\0");
     }
 }
+
+/// Linux's MAP_FIXED_NOREPLACE (4.17+); bionic's libc crate does not export it.
+pub(crate) const MAP_FIXED_NOREPLACE: i32 = 0x100000;

@@ -827,9 +827,9 @@ extern "C" fn getnameinfo(
             &s as *const _ as *const h::sockaddr,
             l,
             host,
-            hostlen,
+            hostlen as _,
             serv,
-            servlen,
+            servlen as _,
             flags(&NI_FLAGS, fl),
         )
     };
@@ -931,7 +931,7 @@ fn apply(kq: c_int, fd: c_int, want: Option<u32>, had: bool) -> c_int {
             (true, true) => {
                 let r = h::epoll_ctl(kq, h::EPOLL_CTL_MOD, fd, &mut ev);
                 // The descriptor was closed and its number reused.
-                if r < 0 && *h::__errno_location() == h::ENOENT {
+                if r < 0 && *errno::host() == h::ENOENT {
                     h::epoll_ctl(kq, h::EPOLL_CTL_ADD, fd, &mut ev)
                 } else {
                     r
@@ -939,7 +939,7 @@ fn apply(kq: c_int, fd: c_int, want: Option<u32>, had: bool) -> c_int {
             }
             (true, false) => {
                 let r = h::epoll_ctl(kq, h::EPOLL_CTL_ADD, fd, &mut ev);
-                if r < 0 && *h::__errno_location() == h::EEXIST {
+                if r < 0 && *errno::host() == h::EEXIST {
                     h::epoll_ctl(kq, h::EPOLL_CTL_MOD, fd, &mut ev)
                 } else {
                     r
@@ -947,7 +947,7 @@ fn apply(kq: c_int, fd: c_int, want: Option<u32>, had: bool) -> c_int {
             }
             (false, true) => {
                 let r = h::epoll_ctl(kq, h::EPOLL_CTL_DEL, fd, &mut ev);
-                if r < 0 && *h::__errno_location() == h::ENOENT {
+                if r < 0 && *errno::host() == h::ENOENT {
                     0
                 } else {
                     r
@@ -957,7 +957,7 @@ fn apply(kq: c_int, fd: c_int, want: Option<u32>, had: bool) -> c_int {
         }
     };
     if r < 0 {
-        unsafe { errno::to_darwin(*h::__errno_location()) }
+        unsafe { errno::to_darwin(*errno::host()) }
     } else {
         0
     }
