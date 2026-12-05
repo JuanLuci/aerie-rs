@@ -103,6 +103,13 @@ pub fn account_file(dir: &Path) -> PathBuf {
     dir.join("account.json")
 }
 
+/// The hosted server's own login, when the app's is the browser's: a
+/// world that official clients join needs a server login (the code
+/// sign-in); the browser's makes client sessions only.
+pub fn server_account_file(dir: &Path) -> PathBuf {
+    dir.join("server-account.json")
+}
+
 pub fn assets_file(dir: &Path) -> PathBuf {
     dir.join("Assets.zip")
 }
@@ -522,7 +529,7 @@ async fn first_login(
 
 /// Saves the login where only this app can read it (the app's own folder on
 /// Android; on a desktop the file is also made owner-only).
-async fn save_private(saved: &Saved, path: &Path) -> Result<()> {
+pub(crate) async fn save_private(saved: &Saved, path: &Path) -> Result<()> {
     saved.save(path).await?;
     if let Some(dir) = path.parent() {
         crate::diag::hide_account(dir);

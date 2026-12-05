@@ -25,6 +25,17 @@ pub fn dir(data: &Path) -> PathBuf {
     data.join("server")
 }
 
+/// The login the server signs in with: its own when the app keeps one
+/// (`setup::server_account_file`), else the app's.
+fn account(data: &Path) -> PathBuf {
+    let own = crate::setup::server_account_file(data);
+    if own.is_file() {
+        own
+    } else {
+        crate::setup::account_file(data)
+    }
+}
+
 /// The command line the hosted server runs with: every file it keeps in
 /// its folder, the game files `assets` and the account from the app's.
 fn args(data: &Path, assets: &Path) -> Vec<String> {
@@ -36,7 +47,7 @@ fn args(data: &Path, assets: &Path) -> Vec<String> {
         "--assets".into(),
         s(assets.to_owned()),
         "--account".into(),
-        s(crate::setup::account_file(data)),
+        s(account(data)),
         "--config".into(),
         s(d.join("config.json")),
         "--permissions".into(),

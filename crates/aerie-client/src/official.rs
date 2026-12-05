@@ -15,7 +15,7 @@ use std::time::{Duration, Instant};
 
 use aerie_auth::account::{self, Saved};
 use aerie_auth::game;
-use aerie_auth::oauth::OAuth;
+use aerie_auth::oauth::{OAuth, SERVER_CLIENT_ID};
 use anyhow::{Context, Result, anyhow, bail};
 
 use crate::setup::{self, Setup, scrub};
@@ -126,10 +126,54 @@ async fn run(data: &Path, assets: &Path, tx: &mpsc::Sender<Setup>) -> Result<()>
     if !assets.is_file() {
         bail!("no Assets.zip at {}", assets.display());
     }
+    if launcher && !setup::server_account_file(data).is_file() {
+        server_login(&http, data, &saved, tx).await?;
+    }
     say(Setup::Status("Starting a game session...".into()));
     let session =
         account::new_session_for(&http, &saved.tokens, saved.profile.uuid, launcher).await?;
     write_args(data, assets, &saved, &session)?;
+    Ok(())
+}
+
+/// The hosted world's own login (the code sign-in): official clients
+/// refuse a world whose server cannot sign them in, and the browser's
+/// login makes client sessions only.
+async fn server_login(
+    http: &reqwest::Client,
+    data: &Path,
+    saved: &Saved,
+    tx: &mpsc::Sender<Setup>,
+) -> Result<()> {
+    let oauth = OAuth::server(http.clone());
+    let code = oauth.start().await?;
+    let _ = tx.send(Setup::Code {
+        code: code.user_code.clone(),
+        link: code.verification_uri.clone(),
+        open_link: code
+            .verification_uri_complete
+            .clone()
+            .unwrap_or_else(|| code.verification_uri.clone()),
+        minutes: code.expires_in / 60,
+        browser: None,
+    });
+    let tokens = oauth.wait(&code).await?;
+    let profiles = account::profiles(http, &tokens).await?;
+    let profile = profiles
+        .iter()
+        .find(|p| p.uuid == saved.profile.uuid)
+        .or(profiles.first())
+        .cloned()
+        .ok_or(aerie_auth::Error::NoProfile)?;
+    let _ = tx.send(Setup::SignedIn(profile.username.clone()));
+    let server = Saved {
+        tokens,
+        profile,
+        client: Some(SERVER_CLIENT_ID.to_owned()),
+        session: None,
+    };
+    setup::save_private(&server, &setup::server_account_file(data)).await?;
+    log::info!("official client: the hosted world has its own login now");
     Ok(())
 }
 
@@ -264,6 +308,9 @@ fn write_args(
         saved.profile.uuid.to_string(),
         "--name".into(),
         saved.profile.username.clone(),
+        // Straight into the world hosted on this device.
+        "--server".into(),
+        format!("127.0.0.1:{}", crate::host::PORT),
     ];
     let file = args_file(data);
     // A fresh log for each start.

@@ -1474,6 +1474,17 @@ fn data_import(name: &str) -> Option<u64> {
     })
 }
 
+/// CoreGraphics' mouse calls, which the client makes when it captures the
+/// mouse in a world (its P/Invoke into CoreGraphics). SDL's relative mouse
+/// mode does the capturing here, so both only report success (kCGErrorSuccess).
+extern "C" fn cg_associate_mouse(_connected: u32) -> i32 {
+    0
+}
+
+extern "C" fn cg_set_events_suppression(_seconds: f64) -> i32 {
+    0
+}
+
 pub fn resolve(name: &str) -> Option<u64> {
     if let Some(a) = data_import(name) {
         return Some(a);
@@ -1486,6 +1497,8 @@ pub fn resolve(name: &str) -> Option<u64> {
         "dlopen" => crate::addr!(dlopen),
         "dlsym" => crate::addr!(dlsym),
         "_NSGetExecutablePath" => crate::addr!(nsget_executable_path),
+        "CGAssociateMouseAndMouseCursorPosition" => crate::addr!(cg_associate_mouse),
+        "CGSetLocalEventsSuppressionInterval" => crate::addr!(cg_set_events_suppression),
         "__memcpy_chk" => crate::addr!(memcpy_chk),
         "__memset_chk" => crate::addr!(memset_chk),
         "__strcat_chk" => crate::addr!(strcat_chk),

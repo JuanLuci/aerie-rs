@@ -2137,6 +2137,7 @@ pub fn run_window(cfg: Config, event_loop: EventLoop<()>) -> Result<()> {
         menu,
         setup_rx,
         official_rx: None,
+        official_waiting: false,
         browser_opened: false,
         ui_rx,
         ui_progress: 0,
@@ -2184,6 +2185,8 @@ struct App {
     setup_rx: Option<mpsc::Receiver<Setup>>,
     /// The official client being got ready (download, game session).
     official_rx: Option<mpsc::Receiver<Setup>>,
+    /// The official client is ready and waits for the hosted world to take connections.
+    official_waiting: bool,
     /// The browser sign-in page was opened for this sign-in (once: the
     /// person may come back to the app without finishing it).
     browser_opened: bool,
@@ -2371,6 +2374,20 @@ impl App {
     /// The official client's worker: its download shows on the menu; once
     /// ready, the game activity starts with the arguments it wrote.
     fn watch_official(&mut self) {
+        if self.official_waiting {
+            match self.host.as_ref() {
+                Some(h) if h.ready() => {
+                    self.official_waiting = false;
+                    let args = crate::official::args_file(&self.data);
+                    if let Err(why) = platform::start_official(&args) {
+                        self.menu.error = Some(format!("The official client could not start: {why}"));
+                    }
+                }
+                Some(_) => {}
+                // The world stopped (watch_host says why).
+                None => self.official_waiting = false,
+            }
+        }
         let Some(rx) = self.official_rx.as_ref() else { return };
         let mut done = None;
         while let Ok(e) = rx.try_recv() {
@@ -2384,10 +2401,29 @@ impl App {
         self.official_rx = None;
         // Back to the home, whatever the worker showed.
         self.menu.apply(Setup::Ready);
-        let r = r.and_then(|()| platform::start_official(&crate::official::args_file(&self.data)));
         if let Err(why) = r {
             self.menu.error = Some(format!("The official client could not start: {why}"));
+            return;
         }
+        // The client goes straight into the world hosted here: start it
+        // first (with the server's own login, now there is one).
+        if self.host.as_ref().is_some_and(|h| h.ended.is_some()) {
+            self.host = None;
+        }
+        if self.host.is_none() {
+            let assets = asset_candidates(&self.cfg, &self.data)
+                .into_iter()
+                .find(|p| Pack::open(p).is_ok())
+                .unwrap_or_else(|| setup::assets_file(&self.data));
+            match crate::host::Host::start(&self.data, &assets) {
+                Ok(h) => self.host = Some(h),
+                Err(e) => {
+                    self.menu.error = Some(format!("Could not start the world: {e:#}"));
+                    return;
+                }
+            }
+        }
+        self.official_waiting = true;
     }
 
     /// The hosted world: joined once it takes connections; its end, if it
