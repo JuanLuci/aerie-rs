@@ -589,6 +589,8 @@ fn note_depth_texture(ifmt: i32, format: u32, ty: u32, w: i32, h: i32) {
     let m = g.get_or_insert_with(HashMap::new);
     if matches!(format, 0x1902 | 0x84F9) {
         m.insert(name, (ifmt, format, ty, w, h));
+        drop(g);
+        fix_depth_filters(0x0DE1);
     } else {
         m.remove(&name);
     }
@@ -646,13 +648,99 @@ fn es_tex_param(pname: u32) -> bool {
 
 extern "C" fn tex_parameteri(target: u32, pname: u32, v: i32) {
     if es_tex_param(pname) {
+        if pname == 0x884C {
+            real!("glTexParameteri": fn(u32, u32, i32))(target, pname, v);
+            depth_filter(target, pname, v);
+            return;
+        }
+        let v = depth_filter(target, pname, v);
         real!("glTexParameteri": fn(u32, u32, i32))(target, pname, v);
     }
 }
 
 extern "C" fn tex_parameterf(target: u32, pname: u32, v: f32) {
     if es_tex_param(pname) {
-        real!("glTexParameterf": fn(u32, u32, f32))(target, pname, v);
+        if matches!(pname, 0x2800 | 0x2801) {
+            let v = depth_filter(target, pname, v as i32);
+            real!("glTexParameteri": fn(u32, u32, i32))(target, pname, v);
+        } else {
+            real!("glTexParameterf": fn(u32, u32, f32))(target, pname, v);
+        }
+    }
+}
+
+/// The nearest form of a filter (`GL_LINEAR*` -> `GL_NEAREST*`).
+fn nearest_filter(v: i32) -> i32 {
+    match v {
+        0x2601 => 0x2600,                   // LINEAR -> NEAREST
+        0x2701..=0x2703 => 0x2700,          // *_MIPMAP_* -> NEAREST_MIPMAP_NEAREST
+        v => v,
+    }
+}
+
+fn is_bound_depth_texture(target: u32) -> bool {
+    target == 0x0DE1
+        && DEPTH_TEXTURES
+            .lock()
+            .unwrap()
+            .as_ref()
+            .is_some_and(|m| m.contains_key(&bound_texture_2d()))
+}
+
+fn compare_mode_none(target: u32) -> bool {
+    let mut mode = 0i32;
+    real!("glGetTexParameteriv": fn(u32, u32, *mut i32))(target, 0x884C, &mut mode);
+    mode == 0 // GL_NONE
+}
+
+/// ES does not filter depth textures read as values (no compare mode):
+/// with a linear filter such a texture is incomplete and reads as zero,
+/// where desktop GL filters it. Its filters become the nearest ones.
+fn depth_filter(target: u32, pname: u32, v: i32) -> i32 {
+    if !is_bound_depth_texture(target) {
+        return v;
+    }
+    let tex = bound_texture_2d();
+    match pname {
+        0x2800 | 0x2801 => {
+            // MAG_FILTER, MIN_FILTER: kept as asked, for a compare mode later.
+            WANTED_FILTERS.lock().unwrap().insert((tex, pname), v);
+            if compare_mode_none(target) { nearest_filter(v) } else { v }
+        }
+        0x884C if v != 0 => {
+            // A compare mode on: the filters asked for come back (ES filters
+            // depth compared with a reference).
+            let wanted: Vec<(u32, i32)> = [0x2800u32, 0x2801]
+                .iter()
+                .filter_map(|p| WANTED_FILTERS.lock().unwrap().get(&(tex, *p)).map(|w| (*p, *w)))
+                .collect();
+            for (p, w) in wanted {
+                real!("glTexParameteri": fn(u32, u32, i32))(target, p, w);
+            }
+            v
+        }
+        _ => v,
+    }
+}
+
+/// The filters the client asked for on depth textures ((texture, pname) -> value).
+static WANTED_FILTERS: std::sync::LazyLock<Mutex<HashMap<(u32, u32), i32>>> =
+    std::sync::LazyLock::new(|| Mutex::new(HashMap::new()));
+
+/// The bound depth texture's filters, made nearest when it is read as
+/// values (called when it gets its depth format).
+fn fix_depth_filters(target: u32) {
+    if !compare_mode_none(target) {
+        return;
+    }
+    for pname in [0x2800u32, 0x2801] {
+        let mut v = 0i32;
+        real!("glGetTexParameteriv": fn(u32, u32, *mut i32))(target, pname, &mut v);
+        let n = nearest_filter(v);
+        if n != v {
+            WANTED_FILTERS.lock().unwrap().insert((bound_texture_2d(), pname), v);
+            real!("glTexParameteri": fn(u32, u32, i32))(target, pname, n);
+        }
     }
 }
 
@@ -1130,6 +1218,16 @@ extern "C" fn shader_source(shader: u32, count: i32, strings: *const *const c_ch
         src.push_str(&String::from_utf8_lossy(&part));
     }
     let (out, defaults) = if es() { to_es(&src) } else { (src.clone(), Vec::new()) };
+    let out = if es() {
+        let stage = PROGRAMS.lock().unwrap().stage.get(&shader).copied();
+        match stage {
+            Some(0x8B31) => flat_integers(&out, "out"),
+            Some(0x8B30) => flat_integers(&out, "in"),
+            _ => out,
+        }
+    } else {
+        out
+    };
     if let Some(dir) = dump_dir() {
         let h = fnv(src.as_bytes());
         let stage = match PROGRAMS.lock().unwrap().stage.get(&shader).copied() {
@@ -1451,6 +1549,32 @@ precision highp uimageBuffer;\n";
 
 /// A `#version 410 core` shader as GLSL ES 3.20, and the uniform
 /// initializers taken out of it.
+/// GLSL ES wants integer varyings `flat` (a vertex shader's integer
+/// outputs, a fragment shader's integer inputs); desktop GLSL takes them
+/// without it for outputs only transform feedback reads. `dir` is the
+/// storage qualifier of the varyings in this stage ("out" or "in").
+pub fn flat_integers(src: &str, dir: &str) -> String {
+    const INTS: [&str; 8] = ["int", "ivec2", "ivec3", "ivec4", "uint", "uvec2", "uvec3", "uvec4"];
+    let mut out = String::with_capacity(src.len() + 64);
+    for line in src.split_inclusive('\n') {
+        let t = line.trim_start();
+        let mut words = t.split_whitespace();
+        let is = words.next() == Some(dir)
+            && words
+                .next()
+                .is_some_and(|ty| INTS.contains(&ty.trim_end_matches(';')));
+        if is {
+            let indent = &line[..line.len() - t.len()];
+            out.push_str(indent);
+            out.push_str("flat ");
+            out.push_str(t);
+        } else {
+            out.push_str(line);
+        }
+    }
+    out
+}
+
 pub fn to_es(src: &str) -> (String, Vec<UniformInit>) {
     // GLES forbids non-constant global initializers; move them to macros
     // first, then make desktop GLSL's implicit int→float mixing explicit
@@ -3761,5 +3885,19 @@ uniform uvec2 uDims;\n#define FULL (uDims.x == 1)\n\
         );
         let _ = std::fs::write(format!("{dir}/../gles-report.txt"), report);
         assert!(fails.is_empty(), "{} shader(s) failed to compile", fails.len());
+    }
+}
+
+#[cfg(test)]
+mod flat_tests {
+    #[test]
+    fn integer_varyings_become_flat() {
+        let v = "in vec3 a;\nout int outVisible;\n  out vec2 uv;\nflat out int k;\n";
+        assert_eq!(
+            super::flat_integers(v, "out"),
+            "in vec3 a;\nflat out int outVisible;\n  out vec2 uv;\nflat out int k;\n"
+        );
+        let f = "in uvec2 id;\nout vec4 c;\n";
+        assert_eq!(super::flat_integers(f, "in"), "flat in uvec2 id;\nout vec4 c;\n");
     }
 }

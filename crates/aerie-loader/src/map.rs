@@ -2,9 +2,11 @@
 //! preferred base when free, else slid), its chained fixups applied, each
 //! segment given its protection.
 
-use crate::darwin::sys::MAP_FIXED_NOREPLACE;
 use crate::fixups::{Fixup, Fixups};
 use crate::macho::{Error, Image, Result};
+
+/// Linux's MAP_FIXED_NOREPLACE (4.17+); bionic's libc crate does not export it.
+const MAP_FIXED_NOREPLACE: i32 = 0x100000;
 
 /// An image in memory.
 pub struct Mapped {
