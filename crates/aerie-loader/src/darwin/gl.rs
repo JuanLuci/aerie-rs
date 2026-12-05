@@ -77,6 +77,9 @@ fn once(what: &str) {
 
 /// The address the client gets for GL function `name` (no underscore).
 pub fn lookup(name: &str) -> u64 {
+    if debug() {
+        once(&format!("lookup {name}"));
+    }
     if let Some(a) = shim(name) {
         return a;
     }
@@ -542,6 +545,9 @@ extern "C" fn tex_image_3d(
         }
     }
     trace_storage("glTexImage3D", from, internalformat, width, height, depth);
+    if debug() {
+        once(&format!("glTexImage3D({target:#x}) format {format:#x} type {ty:#x} data {}", !pixels.is_null()));
+    }
     real!("glTexImage3D": fn(u32, i32, i32, i32, i32, i32, i32, u32, u32, *const c_void))(
         target, level, internalformat, width, height, depth, border, format, ty, pixels,
     );
@@ -648,6 +654,9 @@ fn es_tex_param(pname: u32) -> bool {
 
 extern "C" fn tex_parameteri(target: u32, pname: u32, v: i32) {
     if es_tex_param(pname) {
+        if debug() && target != 0x0DE1 {
+            once(&format!("glTexParameteri({target:#x}, {pname:#x}, {v:#x})"));
+        }
         if pname == 0x884C {
             real!("glTexParameteri": fn(u32, u32, i32))(target, pname, v);
             depth_filter(target, pname, v);
@@ -1094,6 +1103,9 @@ extern "C" fn tex_sub_image_3d(
     pixels: *const c_void,
 ) {
     let (format, ty) = (format_type as u32, (format_type >> 32) as u32);
+    if debug() {
+        once(&format!("glTexSubImage3D({target:#x}, level {level}, format {format:#x}, type {ty:#x})"));
+    }
     real!("glTexSubImage3D": fn(u32, i32, i32, i32, i32, i32, i32, i32, u32, u32, *const c_void))(
         target, level, xoff, yoff, zoff, width, height, depth, format, ty, pixels,
     );
