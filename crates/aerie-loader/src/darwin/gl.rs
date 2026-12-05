@@ -137,6 +137,7 @@ fn shim(name: &str) -> Option<u64> {
         "glTexParameterf" => addr!(tex_parameterf),
         "glPixelStorei" => addr!(pixel_storei),
         "glTexImage3D" => addr!(tex_image_3d),
+        "glGenerateMipmap" => addr!(generate_mipmap),
         "glTexStorage2D" => addr!(tex_storage_2d),
         "glTexStorage3D" => addr!(tex_storage_3d),
         "glRenderbufferStorage" => addr!(renderbuffer_storage),
@@ -493,6 +494,9 @@ extern "C" fn tex_image_2d(
     if pixels.is_null() && level == 0 {
         trace_storage("glTexImage2D target", from, internalformat, width, height, 1);
     }
+    if target == 0x0DE1 && level == 0 {
+        note_depth_texture(internalformat, format, ty, width, height);
+    }
     real!("glTexImage2D": fn(u32, i32, i32, i32, i32, i32, u32, u32, *const c_void))(
         target, level, internalformat, width, height, border, format, ty, pixels,
     );
@@ -567,6 +571,67 @@ extern "C" fn renderbuffer_storage_multisample(target: u32, samples: i32, ifmt: 
     let f = es_storage_format(ifmt);
     trace_storage("glRenderbufferStorageMultisample", ifmt, f, w, h, samples);
     real!("glRenderbufferStorageMultisample": fn(u32, i32, i32, i32, i32))(target, samples, f, w, h);
+}
+
+/// The 2D depth textures (name -> internal format, format, type, size):
+/// ES makes no mipmaps of depth, which desktop GL does.
+static DEPTH_TEXTURES: Mutex<Option<HashMap<u32, (i32, u32, u32, i32, i32)>>> = Mutex::new(None);
+
+fn bound_texture_2d() -> u32 {
+    let mut t = 0i32;
+    real!("glGetIntegerv": fn(u32, *mut i32))(0x8069, &mut t); // TEXTURE_BINDING_2D
+    t as u32
+}
+
+fn note_depth_texture(ifmt: i32, format: u32, ty: u32, w: i32, h: i32) {
+    let name = bound_texture_2d();
+    let mut g = DEPTH_TEXTURES.lock().unwrap();
+    let m = g.get_or_insert_with(HashMap::new);
+    if matches!(format, 0x1902 | 0x84F9) {
+        m.insert(name, (ifmt, format, ty, w, h));
+    } else {
+        m.remove(&name);
+    }
+}
+
+/// `glGenerateMipmap`: for a depth texture (a depth pyramid the client
+/// then fills level by level) the levels are made empty, as ES has no
+/// mipmap generation for depth.
+extern "C" fn generate_mipmap(target: u32) {
+    let depth = if target == 0x0DE1 {
+        let name = bound_texture_2d();
+        DEPTH_TEXTURES
+            .lock()
+            .unwrap()
+            .as_ref()
+            .and_then(|m| m.get(&name).copied())
+    } else {
+        None
+    };
+    let Some((ifmt, format, ty, w, h)) = depth else {
+        real!("glGenerateMipmap": fn(u32))(target);
+        return;
+    };
+    let mut unpack = 0i32;
+    real!("glGetIntegerv": fn(u32, *mut i32))(0x88EF, &mut unpack);
+    if unpack != 0 {
+        real!("glBindBuffer": fn(u32, u32))(0x88EC, 0);
+    }
+    let (mut lw, mut lh, mut level) = (w, h, 0);
+    while lw > 1 || lh > 1 {
+        lw = (lw / 2).max(1);
+        lh = (lh / 2).max(1);
+        level += 1;
+        real!("glTexImage2D": fn(u32, i32, i32, i32, i32, i32, u32, u32, *const c_void))(
+            target, level, ifmt, lw, lh, 0, format, ty, std::ptr::null(),
+        );
+    }
+    if unpack != 0 {
+        real!("glBindBuffer": fn(u32, u32))(0x88EC, unpack as u32);
+    }
+    if debug() {
+        once(&format!("glGenerateMipmap: depth {ifmt:#x} {w}x{h}: {level} levels made empty"));
+    }
 }
 
 /// Texture parameters ES does not have (the LOD bias, the border colour's
