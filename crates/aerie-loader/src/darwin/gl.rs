@@ -1223,7 +1223,8 @@ extern "C" fn shader_source(shader: u32, count: i32, strings: *const *const c_ch
     let out = if std::env::var_os("AERIE_GL_NO_HIZ").is_some_and(|v| v != "0") {
         out.replace(
             "outVisible = HiZOcclusionCull(center, halfSize);",
-            "outVisible = 1;",
+            // The call stays: its uniforms and inputs must stay active.
+            "outVisible = HiZOcclusionCull(center, halfSize) | 1;",
         )
     } else {
         out
