@@ -330,22 +330,60 @@ fn msg_flags_to_darwin(hf: c_int) -> c_int {
 
 // ---- calls ----------------------------------------------------------------
 
+/// `AERIE_NET=1`: one line for each socket made, bound, connected and for
+/// the first sends of each socket (where the client's networking stops).
+fn trace() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("AERIE_NET").is_some_and(|v| v != "0"))
+}
+
+fn show(a: *const u8, n: u32) -> String {
+    match unsafe { addr_to_host(a, n) } {
+        Some((s, _)) => match s.ss_family as i32 {
+            h::AF_INET => {
+                let v = unsafe { &*(&s as *const _ as *const h::sockaddr_in) };
+                let ip = std::net::Ipv4Addr::from(u32::from_be(v.sin_addr.s_addr));
+                format!("{ip}:{}", u16::from_be(v.sin_port))
+            }
+            h::AF_INET6 => {
+                let v = unsafe { &*(&s as *const _ as *const h::sockaddr_in6) };
+                let ip = std::net::Ipv6Addr::from(v.sin6_addr.s6_addr);
+                format!("[{ip}]:{}", u16::from_be(v.sin6_port))
+            }
+            f => format!("family {f}"),
+        },
+        None => "?".into(),
+    }
+}
+
 extern "C" fn socket(domain: c_int, ty: c_int, proto: c_int) -> c_int {
-    checked(unsafe { h::socket(family_to_host(domain), ty, proto) })
+    let r = checked(unsafe { h::socket(family_to_host(domain), ty, proto) });
+    if trace() {
+        eprintln!("aerie-net: socket(domain {domain}, type {ty}, proto {proto}) = {r}");
+    }
+    r
 }
 
 extern "C" fn bind(fd: c_int, a: *const u8, n: u32) -> c_int {
-    match unsafe { addr_to_host(a, n) } {
+    let r = match unsafe { addr_to_host(a, n) } {
         Some((s, l)) => checked(unsafe { h::bind(fd, &s as *const _ as *const h::sockaddr, l) }),
         None => errno::fail(47), // EAFNOSUPPORT
+    };
+    if trace() {
+        eprintln!("aerie-net: bind({fd}, {}) = {r}", show(a, n));
     }
+    r
 }
 
 extern "C" fn connect(fd: c_int, a: *const u8, n: u32) -> c_int {
-    match unsafe { addr_to_host(a, n) } {
+    let r = match unsafe { addr_to_host(a, n) } {
         Some((s, l)) => checked(unsafe { h::connect(fd, &s as *const _ as *const h::sockaddr, l) }),
         None => errno::fail(47),
+    };
+    if trace() {
+        eprintln!("aerie-net: connect({fd}, {}) = {r} errno {}", show(a, n), unsafe { *errno::host() });
     }
+    r
 }
 
 extern "C" fn listen(fd: c_int, backlog: c_int) -> c_int {
@@ -399,6 +437,9 @@ extern "C" fn sendto(
     an: u32,
 ) -> isize {
     let f = msg_flags_to_host(flags) | h::MSG_NOSIGNAL;
+    if trace() && !a.is_null() {
+        eprintln!("aerie-net: sendto({fd}, {n} bytes, {})", show(a, an));
+    }
     if a.is_null() {
         return checked_size(unsafe { h::sendto(fd, b, n, f, std::ptr::null(), 0) });
     }
@@ -538,7 +579,12 @@ extern "C" fn sendmsg(fd: c_int, m: *const DarwinMsg, flags: c_int) -> isize {
         hm.msg_control = control.as_mut_ptr() as *mut c_void;
         hm.msg_controllen = control.len() as _;
     }
-    checked_size(unsafe { h::sendmsg(fd, &hm, msg_flags_to_host(flags) | h::MSG_NOSIGNAL) })
+    let r = checked_size(unsafe { h::sendmsg(fd, &hm, msg_flags_to_host(flags) | h::MSG_NOSIGNAL) });
+    if trace() {
+        let to = if m.name.is_null() { "-".into() } else { show(m.name, m.namelen) };
+        eprintln!("aerie-net: sendmsg({fd}, to {to}) = {r}");
+    }
+    r
 }
 
 extern "C" fn recvmsg(fd: c_int, m: *mut DarwinMsg, flags: c_int) -> isize {

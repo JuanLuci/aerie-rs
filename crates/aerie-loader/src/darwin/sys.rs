@@ -165,6 +165,9 @@ extern "C" fn dlopen(path: *const c_char, mode: c_int) -> u64 {
         return SELF_HANDLE;
     }
     let p = unsafe { CStr::from_ptr(path).to_string_lossy().into_owned() };
+    if std::env::var_os("AERIE_NET").is_some() {
+        eprintln!("aerie-net: dlopen {p}");
+    }
     if p.starts_with("/usr/lib/") || p.starts_with("/System/Library/") {
         return SYSTEM_HANDLE;
     }
