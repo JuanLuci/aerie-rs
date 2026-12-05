@@ -133,6 +133,9 @@ fn shim(name: &str) -> Option<u64> {
         "glVertexAttribI2i" => addr!(vertex_attrib_i2i),
         "glTexImage1D" => addr!(tex_image_1d),
         "glTexImage2D" => addr!(tex_image_2d),
+        "glTexParameteri" => addr!(tex_parameteri),
+        "glTexParameterf" => addr!(tex_parameterf),
+        "glPixelStorei" => addr!(pixel_storei),
         "glTexImage2DMultisample" => addr!(tex_image_2d_multisample),
         "glGetFramebufferAttachmentParameteriv" => addr!(get_framebuffer_attachment_parameteriv),
         // >8-argument calls whose packed 32-bit stack args need re-reading.
@@ -400,8 +403,65 @@ extern "C" fn get_framebuffer_attachment_parameteriv(
     );
 }
 
-/// `glTexImage2D` is passed through, but ES has no 32-bit integer depth
-/// format; map `GL_DEPTH_COMPONENT32` to the 24-bit one it does have.
+/// The format and type ES requires for sized internal format `f` (ES
+/// takes only the combinations of its table, where desktop GL converts),
+/// and the internal format ES has in its place.
+fn es_texture_format(f: i32) -> Option<(i32, u32, u32)> {
+    const UBYTE: u32 = 0x1401;
+    const USHORT: u32 = 0x1403;
+    const UINT: u32 = 0x1405;
+    const FLOAT: u32 = 0x1406;
+    const HALF: u32 = 0x140B;
+    const RED: u32 = 0x1903;
+    const RG: u32 = 0x8227;
+    const RGB: u32 = 0x1907;
+    const RGBA: u32 = 0x1908;
+    const DEPTH: u32 = 0x1902;
+    Some(match f {
+        0x8229 => (f, RED, UBYTE),                  // R8
+        0x822B => (f, RG, UBYTE),                   // RG8
+        0x8051 => (f, RGB, UBYTE),                  // RGB8
+        0x8058 | 0x8C43 => (f, RGBA, UBYTE),        // RGBA8, SRGB8_ALPHA8
+        0x8C41 => (f, RGB, UBYTE),                  // SRGB8
+        0x8059 => (f, RGBA, 0x8368),                // RGB10_A2
+        0x8052 => (0x8059, RGBA, 0x8368),           // RGB10: ES has RGB10_A2
+        0x8C3A => (f, RGB, HALF),                   // R11F_G11F_B10F
+        0x822D => (f, RED, HALF),                   // R16F
+        0x822E => (f, RED, FLOAT),                  // R32F
+        0x822F => (f, RG, HALF),                    // RG16F
+        0x8230 => (f, RG, FLOAT),                   // RG32F
+        0x881B => (f, RGB, HALF),                   // RGB16F
+        0x881A => (f, RGBA, HALF),                  // RGBA16F
+        0x8815 => (f, RGB, FLOAT),                  // RGB32F
+        0x8814 => (f, RGBA, FLOAT),                 // RGBA32F
+        0x8232 => (f, 0x8D94, UBYTE),               // R8UI
+        0x8234 => (f, 0x8D94, USHORT),              // R16UI
+        0x8236 => (f, 0x8D94, UINT),                // R32UI
+        0x823C => (f, 0x8228, UINT),                // RG32UI
+        0x8D70 => (f, 0x8D99, UINT),                // RGBA32UI
+        0x81A5 => (f, DEPTH, USHORT),               // DEPTH_COMPONENT16
+        0x81A6 | 0x81A7 => (0x81A6, DEPTH, UINT),   // DEPTH_COMPONENT24 (and 32)
+        0x8CAC => (f, DEPTH, FLOAT),                // DEPTH_COMPONENT32F
+        0x88F0 => (f, 0x84F9, 0x84FA),              // DEPTH24_STENCIL8
+        0x8CAD => (f, 0x84F9, 0x8DAD),              // DEPTH32F_STENCIL8
+        _ => return None,
+    })
+}
+
+/// Whether a pixel-unpack buffer is bound (then `pixels` is an offset into
+/// it, and a null one is data).
+fn unpack_buffer_bound() -> bool {
+    let mut b = 0i32;
+    real!("glGetIntegerv": fn(u32, *mut i32))(0x88EF, &mut b);
+    b != 0
+}
+
+/// `glTexImage2D` in ES's terms: ES takes a sized internal format only
+/// with the format and type of its table, where desktop GL converts. A
+/// texture made without data (a render target) gets the table's; data
+/// given as RGBA bytes for an RGB8 texture keeps an RGBA8 one (the data
+/// decides). `GL_RGB10` and the 32-bit depth format become the nearest ES
+/// has.
 #[allow(clippy::too_many_arguments)]
 extern "C" fn tex_image_2d(
     target: u32,
@@ -414,10 +474,52 @@ extern "C" fn tex_image_2d(
     ty: u32,
     pixels: *const c_void,
 ) {
-    let internalformat = if internalformat == 0x81A7 { 0x81A6 } else { internalformat }; // 32 -> 24
+    let (mut internalformat, mut format, mut ty) = (internalformat, format, ty);
+    if let Some((f, fmt, t)) = es_texture_format(internalformat) {
+        if pixels.is_null() && !unpack_buffer_bound() {
+            (internalformat, format, ty) = (f, fmt, t);
+        } else if internalformat == 0x8051 && format == 0x1908 && ty == 0x1401 {
+            internalformat = 0x8058; // RGBA bytes: RGBA8
+        } else {
+            internalformat = f;
+        }
+    }
     real!("glTexImage2D": fn(u32, i32, i32, i32, i32, i32, u32, u32, *const c_void))(
         target, level, internalformat, width, height, border, format, ty, pixels,
     );
+}
+
+/// Texture parameters ES does not have (the LOD bias, the border colour's
+/// integer forms) are dropped.
+fn es_tex_param(pname: u32) -> bool {
+    !matches!(pname, 0x8501) // GL_TEXTURE_LOD_BIAS
+}
+
+extern "C" fn tex_parameteri(target: u32, pname: u32, v: i32) {
+    if es_tex_param(pname) {
+        real!("glTexParameteri": fn(u32, u32, i32))(target, pname, v);
+    }
+}
+
+extern "C" fn tex_parameterf(target: u32, pname: u32, v: f32) {
+    if es_tex_param(pname) {
+        real!("glTexParameterf": fn(u32, u32, f32))(target, pname, v);
+    }
+}
+
+/// `glPixelStorei`: only the parameters ES has (desktop's byte swapping,
+/// bit order and the image-height/skip-images pack forms are not there).
+extern "C" fn pixel_storei(pname: u32, v: i32) {
+    let es = matches!(
+        pname,
+        0x0CF2..=0x0CF5 // UNPACK_ROW_LENGTH, SKIP_ROWS, SKIP_PIXELS, ALIGNMENT
+            | 0x0D02..=0x0D05 // PACK_ROW_LENGTH, SKIP_ROWS, SKIP_PIXELS, ALIGNMENT
+            | 0x806E // UNPACK_IMAGE_HEIGHT
+            | 0x806D // UNPACK_SKIP_IMAGES
+    );
+    if es {
+        real!("glPixelStorei": fn(u32, i32))(pname, v);
+    }
 }
 
 // --- capabilities ES does not have -------------------------------------------
