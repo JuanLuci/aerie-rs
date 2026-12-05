@@ -1403,6 +1403,19 @@ extern "C" fn shader_source(shader: u32, count: i32, strings: *const *const c_ch
     } else {
         out
     };
+    // Triangles culled by a NaN in a vertex's w: desktop GPUs drop them,
+    // but GLSL ES leaves `sqrt(-1.0)` undefined (drivers fold it to 0 or
+    // infinity, drawing streaks to infinity). The vertex goes outside the
+    // clip volume instead; a face's vertices share the decision, so the
+    // whole triangle is clipped.
+    let out = if es() {
+        out.replace(
+            "gl_Position.w = NaN;",
+            "gl_Position = vec4(2.0, 2.0, 2.0, 1.0);",
+        )
+    } else {
+        out
+    };
     let out = if es() {
         let stage = PROGRAMS.lock().unwrap().stage.get(&shader).copied();
         match stage {
