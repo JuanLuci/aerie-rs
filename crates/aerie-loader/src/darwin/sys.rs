@@ -1290,6 +1290,66 @@ extern "C" fn dyld_get_image_name(index: u32) -> *const c_char {
         .map_or(std::ptr::null(), |i| i.path.as_ptr())
 }
 
+/// Darwin's assertion failure (`assert()` expands to `__assert_rtn`). Report
+/// where it fired and abort, as Darwin does; it never returns.
+extern "C" fn assert_rtn(
+    func: *const c_char,
+    file: *const c_char,
+    line: c_int,
+    expr: *const c_char,
+) -> ! {
+    let s = |p: *const c_char| {
+        if p.is_null() {
+            "?".to_owned()
+        } else {
+            unsafe { CStr::from_ptr(p) }.to_string_lossy().into_owned()
+        }
+    };
+    eprintln!(
+        "aerie-loader: assertion failed: ({}), function {}, file {}, line {}",
+        s(expr),
+        s(func),
+        s(file),
+        line
+    );
+    unsafe { h::abort() }
+}
+
+/// Darwin's `qsort_r` passes the context *before* the comparator, and its
+/// comparator takes the context first; glibc puts both last. Translate by
+/// running glibc's `qsort_r` with a trampoline that restores Darwin's order.
+type DarwinCmp = extern "C" fn(*mut c_void, *const c_void, *const c_void) -> c_int;
+struct QsortCtx {
+    cmp: DarwinCmp,
+    thunk: *mut c_void,
+}
+extern "C" fn qsort_trampoline(a: *const c_void, b: *const c_void, arg: *mut c_void) -> c_int {
+    let ctx = unsafe { &*(arg as *const QsortCtx) };
+    (ctx.cmp)(ctx.thunk, a, b)
+}
+extern "C" fn qsort_r(base: *mut c_void, nmemb: usize, size: usize, thunk: *mut c_void, cmp: DarwinCmp) {
+    unsafe extern "C" {
+        #[link_name = "qsort_r"]
+        fn host_qsort_r(
+            base: *mut c_void,
+            nmemb: usize,
+            size: usize,
+            compar: extern "C" fn(*const c_void, *const c_void, *mut c_void) -> c_int,
+            arg: *mut c_void,
+        );
+    }
+    let mut ctx = QsortCtx { cmp, thunk };
+    unsafe {
+        host_qsort_r(
+            base,
+            nmemb,
+            size,
+            qsort_trampoline,
+            &mut ctx as *mut QsortCtx as *mut c_void,
+        )
+    };
+}
+
 /// `pthread_atfork`: the client never forks under the loader, so the handlers
 /// would never run; accept and ignore them.
 extern "C" fn pthread_atfork(
@@ -1477,6 +1537,8 @@ pub fn resolve(name: &str) -> Option<u64> {
         "_dyld_get_image_vmaddr_slide" => crate::addr!(dyld_get_image_vmaddr_slide),
         "_dyld_get_image_name" => crate::addr!(dyld_get_image_name),
         "pthread_atfork" => crate::addr!(pthread_atfork),
+        "__assert_rtn" => crate::addr!(assert_rtn),
+        "qsort_r" => crate::addr!(qsort_r),
         "_Block_object_assign" => crate::addr!(block_object_assign),
         "_Block_object_dispose" => crate::addr!(block_object_dispose),
         "arc4random_buf" => crate::addr!(arc4random_buf),

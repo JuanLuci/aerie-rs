@@ -13,6 +13,8 @@ fn main() {
     let path = std::env::args().nth(1).expect("usage: imports <dylib>");
     let data = std::fs::read(&path).expect("read dylib");
     let data: &'static [u8] = Box::leak(data.into_boxed_slice());
+    // Pick the arm64 slice out of a fat (universal) binary if needed.
+    let data = aerie_loader::macho::arm64_slice(data).expect("arm64 slice");
     let img = Image::parse(data).expect("parse Mach-O");
     let fx = Fixups::read(&img).expect("read fixups");
     let by = fx.by_dylib(&img);

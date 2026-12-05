@@ -61,6 +61,7 @@ const SAME: &[&str] = &[
     "bsearch",
     "qsort",
     "tolower",
+    "clock",
     // allocation
     "malloc",
     "calloc",
@@ -168,6 +169,7 @@ const SAME: &[&str] = &[
     "fclose",
     "fflush",
     "fputs",
+    "fputc",
     "perror",
     "fread",
     "fwrite",
