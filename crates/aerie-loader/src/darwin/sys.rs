@@ -1212,6 +1212,94 @@ extern "C" fn dispatch_queue_create(_label: *const c_char, _attr: *const c_void)
 }
 extern "C" fn dispatch_release(_o: *mut c_void) {}
 
+/// A GCD counting semaphore (quiche uses one to park its event thread).
+struct Semaphore {
+    count: Mutex<i64>,
+    wake: std::sync::Condvar,
+}
+
+extern "C" fn dispatch_semaphore_create(value: i64) -> u64 {
+    Box::leak(Box::new(Semaphore {
+        count: Mutex::new(value),
+        wake: std::sync::Condvar::new(),
+    })) as *const Semaphore as u64
+}
+
+/// `dispatch_semaphore_wait`: decrement, and block while the count is
+/// negative. `timeout` is a `dispatch_time_t`; `DISPATCH_TIME_NOW` (0) means
+/// do not block (report a timeout instead), anything else waits. Returns 0 on
+/// success, non-zero on timeout.
+extern "C" fn dispatch_semaphore_wait(sem: u64, timeout: u64) -> i64 {
+    let s = unsafe { &*(sem as *const Semaphore) };
+    let mut count = s.count.lock().unwrap();
+    *count -= 1;
+    if *count < 0 {
+        if timeout == 0 {
+            *count += 1;
+            return 1;
+        }
+        while *count < 0 {
+            count = s.wake.wait(count).unwrap();
+        }
+    }
+    0
+}
+
+/// `dispatch_semaphore_signal`: increment, and wake a waiter if one was
+/// parked. Returns non-zero when it woke a thread, as GCD does.
+extern "C" fn dispatch_semaphore_signal(sem: u64) -> i64 {
+    let s = unsafe { &*(sem as *const Semaphore) };
+    let mut count = s.count.lock().unwrap();
+    *count += 1;
+    if *count <= 0 {
+        s.wake.notify_one();
+        1
+    } else {
+        0
+    }
+}
+
+/// dyld's image list, as quiche's backtrace/symbolization walks it. Only the
+/// images this loader mapped are reported (the host's own libraries answer
+/// `dladdr` directly).
+extern "C" fn dyld_image_count() -> u32 {
+    IMAGES.read().unwrap().len() as u32
+}
+
+extern "C" fn dyld_get_image_header(index: u32) -> u64 {
+    IMAGES
+        .read()
+        .unwrap()
+        .get(index as usize)
+        .map_or(0, |i| i.header)
+}
+
+extern "C" fn dyld_get_image_vmaddr_slide(index: u32) -> u64 {
+    IMAGES
+        .read()
+        .unwrap()
+        .get(index as usize)
+        .map_or(0, |i| i.slide)
+}
+
+extern "C" fn dyld_get_image_name(index: u32) -> *const c_char {
+    IMAGES
+        .read()
+        .unwrap()
+        .get(index as usize)
+        .map_or(std::ptr::null(), |i| i.path.as_ptr())
+}
+
+/// `pthread_atfork`: the client never forks under the loader, so the handlers
+/// would never run; accept and ignore them.
+extern "C" fn pthread_atfork(
+    _prepare: *const c_void,
+    _parent: *const c_void,
+    _child: *const c_void,
+) -> c_int {
+    0
+}
+
 /// A dispatch data object: (bytes, size), owned.
 #[repr(C)]
 struct DispatchData {
@@ -1381,6 +1469,14 @@ pub fn resolve(name: &str) -> Option<u64> {
         "dispatch_release" => crate::addr!(dispatch_release),
         "dispatch_data_create" => crate::addr!(dispatch_data_create),
         "dispatch_data_create_map" => crate::addr!(dispatch_data_create_map),
+        "dispatch_semaphore_create" => crate::addr!(dispatch_semaphore_create),
+        "dispatch_semaphore_wait" => crate::addr!(dispatch_semaphore_wait),
+        "dispatch_semaphore_signal" => crate::addr!(dispatch_semaphore_signal),
+        "_dyld_image_count" => crate::addr!(dyld_image_count),
+        "_dyld_get_image_header" => crate::addr!(dyld_get_image_header),
+        "_dyld_get_image_vmaddr_slide" => crate::addr!(dyld_get_image_vmaddr_slide),
+        "_dyld_get_image_name" => crate::addr!(dyld_get_image_name),
+        "pthread_atfork" => crate::addr!(pthread_atfork),
         "_Block_object_assign" => crate::addr!(block_object_assign),
         "_Block_object_dispose" => crate::addr!(block_object_dispose),
         "arc4random_buf" => crate::addr!(arc4random_buf),

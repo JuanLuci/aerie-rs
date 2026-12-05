@@ -67,6 +67,7 @@ const SAME: &[&str] = &[
     "realloc",
     "free",
     "aligned_alloc",
+    "posix_memalign",
     // math
     "acosf",
     "asin",
@@ -95,6 +96,7 @@ const SAME: &[&str] = &[
     // process
     "getenv",
     "getpid",
+    "getentropy",
     "atanf",
     "exp2f",
     "puts",
@@ -128,11 +130,13 @@ const SAME: &[&str] = &[
     "close",
     "read",
     "write",
+    "writev",
     "pread",
     "pwrite",
     "preadv",
     "pwritev",
     "lseek",
+    "dirfd",
     "dup2",
     "pipe",
     "isatty",
@@ -164,10 +168,14 @@ const SAME: &[&str] = &[
     "fclose",
     "fflush",
     "fputs",
+    "perror",
     "fread",
     "fwrite",
     "fseek",
     "ftell",
+    "feof",
+    "ferror",
+    "fgets",
     "rewind",
     "getline",
     // time
@@ -186,6 +194,11 @@ const SAME: &[&str] = &[
     "pthread_condattr_destroy",
     "pthread_attr_init",
     "pthread_attr_destroy",
+    // thread-local storage keys (key_t is a small integer on both systems)
+    "pthread_key_create",
+    "pthread_key_delete",
+    "pthread_getspecific",
+    "pthread_setspecific",
     // non-local jumps: libpng's error path sets one up and the client's
     // save/load wrapper arms it. Whether the mask was saved is recorded in
     // the jmp_buf itself, so glibc's setjmp and longjmp stay a consistent
@@ -226,7 +239,34 @@ pub fn resolve(name: &str) -> Option<u64> {
             return Some(a);
         }
     }
+    // The language unwinder (`_Unwind_*`): on Darwin these live in
+    // libSystem, on the host in libgcc_s / libc++abi. `host_name` strips only
+    // the Mach-O underscore, so `host` is already the host's own spelling
+    // (one leading underscore kept). The Rust-built `libquiche` needs these
+    // for its panic/landing-pad paths.
+    if host.starts_with("_Unwind_") {
+        if let Some(a) = host_unwind(host) {
+            return Some(a);
+        }
+    }
     None
+}
+
+/// A `_Unwind_*` symbol from the host, making sure a library that provides
+/// the unwinder is loaded globally first (libgcc_s always is on glibc; the
+/// libc++ ones are tried too for the libc++abi build).
+fn host_unwind(name: &str) -> Option<u64> {
+    static READY: std::sync::OnceLock<()> = std::sync::OnceLock::new();
+    READY.get_or_init(|| unsafe {
+        for lib in [
+            c"libgcc_s.so.1".as_ptr(),
+            c"libc++abi.so.1".as_ptr(),
+            c"libc++abi.so".as_ptr(),
+        ] {
+            libc::dlopen(lib, libc::RTLD_NOW | libc::RTLD_GLOBAL);
+        }
+    });
+    host_symbol(name)
 }
 
 /// `name` from the native `libSDL3.so`, loaded once (global, so its symbols
