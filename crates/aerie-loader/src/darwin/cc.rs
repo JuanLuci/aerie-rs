@@ -747,6 +747,9 @@ extern "C" fn cc_cryptor_create_legacy(
     iv: *const c_void,
     out: *mut *mut c_void,
 ) -> c_int {
+    if std::env::var_os("AERIE_CC").is_some() {
+        eprintln!("aerie-loader: CCCryptorCreate (legacy) op={op} alg={alg} options={options} keylen={key_len}");
+    }
     let mode = if options & 2 != 0 { 1 } else { 2 };
     let padding = u32::from(options & 1 != 0);
     cc_cryptor_create(
@@ -808,6 +811,9 @@ extern "C" fn cc_cryptor_final(
     out_avail: usize,
     out_moved: *mut usize,
 ) -> c_int {
+    if std::env::var_os("AERIE_CC").is_some() {
+        eprintln!("aerie-loader: CCCryptorFinal ref {r:?} out_avail={out_avail}");
+    }
     if r.is_null() {
         return K_CC_PARAM_ERROR;
     }
