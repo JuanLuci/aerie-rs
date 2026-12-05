@@ -143,6 +143,10 @@ fn window_id() -> u32 {
         return cached;
     }
     let w = WINDOW.load(Ordering::Relaxed);
+    static SEEN: AtomicU64 = AtomicU64::new(0);
+    if std::env::var_os("AERIE_INPUT_DEBUG").is_some() && SEEN.swap(1, Ordering::Relaxed) == 0 {
+        eprintln!("aerie-loader: window_id: WINDOW.load() = {w:#x}");
+    }
     if w == 0 {
         return 0;
     }

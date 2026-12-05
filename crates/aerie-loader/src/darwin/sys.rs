@@ -293,7 +293,11 @@ static REAL_SWAP: OnceLock<u64> = OnceLock::new();
 /// before it is presented, to see what the client draws with no screen.
 extern "C" fn swap_and_shoot(window: *mut c_void) -> bool {
     // Record the window for scripted input (its id tags injected events).
-    super::input::WINDOW.store(window as u64, std::sync::atomic::Ordering::Relaxed);
+    // Only a real window — a later swap with a null window must not clobber
+    // the one we captured.
+    if !window.is_null() {
+        super::input::WINDOW.store(window as u64, std::sync::atomic::Ordering::Relaxed);
+    }
     if std::env::var_os("AERIE_INPUT_DEBUG").is_some() {
         static SAID: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
         if !SAID.swap(true, std::sync::atomic::Ordering::Relaxed) {
