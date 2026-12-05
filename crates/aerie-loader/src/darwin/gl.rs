@@ -136,6 +136,11 @@ fn shim(name: &str) -> Option<u64> {
         "glTexParameteri" => addr!(tex_parameteri),
         "glTexParameterf" => addr!(tex_parameterf),
         "glPixelStorei" => addr!(pixel_storei),
+        "glTexImage3D" => addr!(tex_image_3d),
+        "glTexStorage2D" => addr!(tex_storage_2d),
+        "glTexStorage3D" => addr!(tex_storage_3d),
+        "glRenderbufferStorage" => addr!(renderbuffer_storage),
+        "glRenderbufferStorageMultisample" => addr!(renderbuffer_storage_multisample),
         "glTexImage2DMultisample" => addr!(tex_image_2d_multisample),
         "glGetFramebufferAttachmentParameteriv" => addr!(get_framebuffer_attachment_parameteriv),
         // >8-argument calls whose packed 32-bit stack args need re-reading.
@@ -474,6 +479,7 @@ extern "C" fn tex_image_2d(
     ty: u32,
     pixels: *const c_void,
 ) {
+    let from = internalformat;
     let (mut internalformat, mut format, mut ty) = (internalformat, format, ty);
     if let Some((f, fmt, t)) = es_texture_format(internalformat) {
         if pixels.is_null() && !unpack_buffer_bound() {
@@ -484,9 +490,83 @@ extern "C" fn tex_image_2d(
             internalformat = f;
         }
     }
+    if pixels.is_null() && level == 0 {
+        trace_storage("glTexImage2D target", from, internalformat, width, height, 1);
+    }
     real!("glTexImage2D": fn(u32, i32, i32, i32, i32, i32, u32, u32, *const c_void))(
         target, level, internalformat, width, height, border, format, ty, pixels,
     );
+}
+
+/// The ES internal format for a desktop one of a texture or renderbuffer
+/// with storage only (no data): the table's, or the sized form of an
+/// unsized one.
+fn es_storage_format(f: i32) -> i32 {
+    es_texture_format(f).map_or(sized(f as u32) as i32, |(e, _, _)| e)
+}
+
+/// Logs a storage call when `AERIE_GL_DEBUG` is set (each distinct one once).
+fn trace_storage(what: &str, from: i32, to: i32, w: i32, h: i32, d: i32) {
+    if debug() {
+        once(&format!("{what}: {from:#x} -> {to:#x} ({w}x{h}x{d})"));
+    }
+}
+
+/// `glTexImage3D` (arrays, 3D textures) in ES's terms, as `glTexImage2D`.
+#[allow(clippy::too_many_arguments)]
+extern "C" fn tex_image_3d(
+    target: u32,
+    level: i32,
+    internalformat: i32,
+    width: i32,
+    height: i32,
+    depth: i32,
+    border: i32,
+    format: u32,
+    ty: u32,
+    pixels: *const c_void,
+) {
+    let from = internalformat;
+    let (mut internalformat, mut format, mut ty) = (internalformat, format, ty);
+    if let Some((f, fmt, t)) = es_texture_format(internalformat) {
+        if pixels.is_null() && !unpack_buffer_bound() {
+            (internalformat, format, ty) = (f, fmt, t);
+        } else if internalformat == 0x8051 && format == 0x1908 && ty == 0x1401 {
+            internalformat = 0x8058;
+        } else {
+            internalformat = f;
+        }
+    }
+    trace_storage("glTexImage3D", from, internalformat, width, height, depth);
+    real!("glTexImage3D": fn(u32, i32, i32, i32, i32, i32, i32, u32, u32, *const c_void))(
+        target, level, internalformat, width, height, depth, border, format, ty, pixels,
+    );
+}
+
+extern "C" fn tex_storage_2d(target: u32, levels: i32, ifmt: i32, w: i32, h: i32) {
+    let f = es_storage_format(ifmt);
+    trace_storage("glTexStorage2D", ifmt, f, w, h, 1);
+    real!("glTexStorage2D": fn(u32, i32, i32, i32, i32))(target, levels, f, w, h);
+}
+
+extern "C" fn tex_storage_3d(target: u32, levels: i32, ifmt: i32, w: i32, h: i32, d: i32) {
+    let f = es_storage_format(ifmt);
+    trace_storage("glTexStorage3D", ifmt, f, w, h, d);
+    real!("glTexStorage3D": fn(u32, i32, i32, i32, i32, i32))(target, levels, f, w, h, d);
+}
+
+/// Renderbuffers: ES renders only to sized formats of its own (no 32-bit
+/// integer depth, no unsized ones, no RGB10).
+extern "C" fn renderbuffer_storage(target: u32, ifmt: i32, w: i32, h: i32) {
+    let f = es_storage_format(ifmt);
+    trace_storage("glRenderbufferStorage", ifmt, f, w, h, 1);
+    real!("glRenderbufferStorage": fn(u32, i32, i32, i32))(target, f, w, h);
+}
+
+extern "C" fn renderbuffer_storage_multisample(target: u32, samples: i32, ifmt: i32, w: i32, h: i32) {
+    let f = es_storage_format(ifmt);
+    trace_storage("glRenderbufferStorageMultisample", ifmt, f, w, h, samples);
+    real!("glRenderbufferStorageMultisample": fn(u32, i32, i32, i32, i32))(target, samples, f, w, h);
 }
 
 /// Texture parameters ES does not have (the LOD bias, the border colour's
