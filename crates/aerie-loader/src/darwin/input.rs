@@ -155,10 +155,37 @@ fn window_id() -> u32 {
     }
     let get: extern "C" fn(u64) -> u32 = unsafe { std::mem::transmute(f) };
     let id = get(w);
+    static LOGGED: AtomicU64 = AtomicU64::new(0);
+    if std::env::var_os("AERIE_INPUT_DEBUG").is_some()
+        && LOGGED.swap(1, Ordering::Relaxed) == 0
+    {
+        eprintln!("aerie-loader: window ptr {w:#x} -> SDL_GetWindowID = {id}");
+    }
     if id != 0 {
         ID.store(id as u64, Ordering::Relaxed);
     }
     id
+}
+
+/// A native SDL function by name (`libSDL3.so` is loaded global).
+fn sdl_sym(name: &str) -> Option<u64> {
+    let c = CString::new(name).ok()?;
+    let p = unsafe { libc::dlsym(libc::RTLD_DEFAULT, c.as_ptr()) };
+    (!p.is_null()).then_some(p as u64)
+}
+
+/// Move the real SDL cursor to `(x, y)` in the client's window, so a UI that
+/// reads the live mouse position (rather than the event's coordinates) sees
+/// the pointer where the scripted click is aimed.
+fn warp(x: f32, y: f32) {
+    let w = WINDOW.load(Ordering::Relaxed);
+    if w == 0 {
+        return;
+    }
+    if let Some(f) = sdl_sym("SDL_WarpMouseInWindow") {
+        let warp: extern "C" fn(u64, f32, f32) = unsafe { std::mem::transmute(f as usize) };
+        warp(w, x, y);
+    }
 }
 
 fn elapsed_ms() -> u64 {
@@ -257,6 +284,12 @@ extern "C" fn poll(event: *mut u8) -> i32 {
     }
     if elapsed_ms() < s[i].at_ms {
         return 0;
+    }
+    // For pointer events, put the real cursor where we aim, so a UI that
+    // polls the mouse position (not the event coords) agrees with the click.
+    match &s[i].act {
+        Act::Move { x, y } | Act::Button { x, y, .. } => warp(*x, *y),
+        _ => {}
     }
     unsafe { write_event(event, &s[i]) };
     eprintln!(

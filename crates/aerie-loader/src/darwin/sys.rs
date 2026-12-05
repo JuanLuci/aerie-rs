@@ -294,6 +294,12 @@ static REAL_SWAP: OnceLock<u64> = OnceLock::new();
 extern "C" fn swap_and_shoot(window: *mut c_void) -> bool {
     // Record the window for scripted input (its id tags injected events).
     super::input::WINDOW.store(window as u64, std::sync::atomic::Ordering::Relaxed);
+    if std::env::var_os("AERIE_INPUT_DEBUG").is_some() {
+        static SAID: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+        if !SAID.swap(true, std::sync::atomic::Ordering::Relaxed) {
+            eprintln!("aerie-loader: first SDL_GL_SwapWindow window = {:#x}", window as u64);
+        }
+    }
     // Back FBO 0 with a pbuffer on this (the render/present) thread, since
     // eglMakeCurrent is per-thread; doing it where the context was created
     // leaves the drawing thread surfaceless and every read-back black.
