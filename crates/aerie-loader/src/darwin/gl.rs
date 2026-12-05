@@ -1409,10 +1409,13 @@ extern "C" fn shader_source(shader: u32, count: i32, strings: *const *const c_ch
     // clip volume instead; a face's vertices share the decision, so the
     // whole triangle is clipped.
     let out = if es() {
-        out.replace(
-            "gl_Position.w = NaN;",
-            "gl_Position = vec4(2.0, 2.0, 2.0, 1.0);",
-        )
+        // AERIE_GL_NO_VCULL=1 (a test): no culling in vertex shaders at all.
+        let cull = if std::env::var_os("AERIE_GL_NO_VCULL").is_some_and(|v| v != "0") {
+            "gl_Position = gl_Position;"
+        } else {
+            "gl_Position = vec4(2.0, 2.0, 2.0, 1.0);"
+        };
+        out.replace("gl_Position.w = NaN;", cull)
     } else {
         out
     };
