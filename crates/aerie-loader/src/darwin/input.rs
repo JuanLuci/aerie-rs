@@ -28,6 +28,90 @@ use std::time::Instant;
 pub static WINDOW: AtomicU64 = AtomicU64::new(0);
 
 static REAL_POLL: OnceLock<u64> = OnceLock::new();
+static REAL_MOUSE: OnceLock<u64> = OnceLock::new();
+static REAL_MOUSE_FOCUS: OnceLock<u64> = OnceLock::new();
+static REAL_KBD_FOCUS: OnceLock<u64> = OnceLock::new();
+static REAL_WINDOW_FLAGS: OnceLock<u64> = OnceLock::new();
+
+/// The scripted cursor position (`f32` bits) and held-button mask, so a UI
+/// that polls `SDL_GetMouseState` rather than reading the event sees the
+/// pointer where the script put it. Zero until the first pointer event.
+static CURSOR_X: AtomicU64 = AtomicU64::new(0);
+static CURSOR_Y: AtomicU64 = AtomicU64::new(0);
+static BUTTONS: AtomicU64 = AtomicU64::new(0);
+/// Set once any pointer event has been injected: only then do the mouse-state
+/// hooks answer, so earlier (real) polling is left untouched.
+static HAVE_CURSOR: AtomicU64 = AtomicU64::new(0);
+
+fn set_cursor(x: f32, y: f32) {
+    CURSOR_X.store(x.to_bits() as u64, Ordering::Relaxed);
+    CURSOR_Y.store(y.to_bits() as u64, Ordering::Relaxed);
+    HAVE_CURSOR.store(1, Ordering::Relaxed);
+}
+
+/// `SDL_GetMouseState(float *x, float *y) -> SDL_MouseButtonFlags`: once the
+/// script has moved the cursor, hand back its position and button mask;
+/// before that, defer to the real SDL so start-up is untouched.
+extern "C" fn get_mouse_state(x: *mut f32, y: *mut f32) -> u32 {
+    if HAVE_CURSOR.load(Ordering::Relaxed) == 0 {
+        if let Some(&r) = REAL_MOUSE.get() {
+            let real: extern "C" fn(*mut f32, *mut f32) -> u32 =
+                unsafe { std::mem::transmute(r as usize) };
+            return real(x, y);
+        }
+    }
+    if !x.is_null() {
+        unsafe { *x = f32::from_bits(CURSOR_X.load(Ordering::Relaxed) as u32) };
+    }
+    if !y.is_null() {
+        unsafe { *y = f32::from_bits(CURSOR_Y.load(Ordering::Relaxed) as u32) };
+    }
+    BUTTONS.load(Ordering::Relaxed) as u32
+}
+
+/// `SDL_GetMouseFocus()`/`SDL_GetKeyboardFocus() -> SDL_Window*`. The client's
+/// input layer routes mouse and keyboard only to the focused window; an
+/// offscreen (headless) window never gains focus from the driver, so once the
+/// script is injecting, report the client's own window. Before any injection,
+/// defer to the real SDL so start-up focus bookkeeping is untouched.
+extern "C" fn mouse_focus() -> u64 {
+    if HAVE_CURSOR.load(Ordering::Relaxed) == 0 {
+        if let Some(&r) = REAL_MOUSE_FOCUS.get() {
+            let real: extern "C" fn() -> u64 = unsafe { std::mem::transmute(r as usize) };
+            return real();
+        }
+    }
+    WINDOW.load(Ordering::Relaxed)
+}
+
+extern "C" fn keyboard_focus() -> u64 {
+    if HAVE_CURSOR.load(Ordering::Relaxed) == 0 {
+        if let Some(&r) = REAL_KBD_FOCUS.get() {
+            let real: extern "C" fn() -> u64 = unsafe { std::mem::transmute(r as usize) };
+            return real();
+        }
+    }
+    WINDOW.load(Ordering::Relaxed)
+}
+
+/// `SDL_GetWindowFlags(SDL_Window*) -> Uint64`, with the focus bits forced on
+/// once the script is injecting, so code that gates input on them treats the
+/// offscreen window as focused.
+extern "C" fn window_flags(window: u64) -> u64 {
+    const SDL_WINDOW_INPUT_FOCUS: u64 = 0x200;
+    const SDL_WINDOW_MOUSE_FOCUS: u64 = 0x400;
+    let real = REAL_WINDOW_FLAGS
+        .get()
+        .map(|&r| {
+            let f: extern "C" fn(u64) -> u64 = unsafe { std::mem::transmute(r as usize) };
+            f(window)
+        })
+        .unwrap_or(0);
+    if HAVE_CURSOR.load(Ordering::Relaxed) == 0 {
+        return real;
+    }
+    real | SDL_WINDOW_INPUT_FOCUS | SDL_WINDOW_MOUSE_FOCUS
+}
 
 enum Act {
     Move { x: f32, y: f32 },
@@ -225,6 +309,7 @@ unsafe fn write_event(buf: *mut u8, e: &Ev) {
         Act::Move { x, y } => {
             put32(0, 0x400); // SDL_EVENT_MOUSE_MOTION
             put32(16, win); // windowID
+            put32(20, 1); // which (a real, non-touch mouse id)
             put32(24, 0); // state (no buttons held)
             putf(28, *x);
             putf(32, *y);
@@ -234,6 +319,7 @@ unsafe fn write_event(buf: *mut u8, e: &Ev) {
         Act::Button { x, y, button, down } => {
             put32(0, if *down { 0x401 } else { 0x402 });
             put32(16, win);
+            put32(20, 1); // which (a real, non-touch mouse id)
             unsafe {
                 buf.add(24).write(*button); // button
                 buf.add(25).write(*down as u8); // down
@@ -304,10 +390,24 @@ extern "C" fn poll(event: *mut u8) -> i32 {
     if elapsed_ms() < s[i].at_ms {
         return 0;
     }
-    // For pointer events, put the real cursor where we aim, so a UI that
-    // polls the mouse position (not the event coords) agrees with the click.
+    // For pointer events, record the cursor (for the SDL_GetMouseState hook)
+    // and also warp the real cursor, so a UI that polls the mouse position
+    // (not the event coords) agrees with where the click is aimed.
     match &s[i].act {
-        Act::Move { x, y } | Act::Button { x, y, .. } => warp(*x, *y),
+        Act::Move { x, y } => {
+            set_cursor(*x, *y);
+            warp(*x, *y);
+        }
+        Act::Button { x, y, button, down } => {
+            set_cursor(*x, *y);
+            let bit = 1u64 << (button.saturating_sub(1));
+            if *down {
+                BUTTONS.fetch_or(bit, Ordering::Relaxed);
+            } else {
+                BUTTONS.fetch_and(!bit, Ordering::Relaxed);
+            }
+            warp(*x, *y);
+        }
         _ => {}
     }
     unsafe { write_event(event, &s[i]) };
@@ -326,9 +426,28 @@ extern "C" fn poll(event: *mut u8) -> i32 {
 /// otherwise `None`, leaving the real function in place. `real` is the real
 /// `SDL_PollEvent`.
 pub fn hook(name: &str, real: u64) -> Option<u64> {
-    if real != 0 && name == "SDL_PollEvent" && std::env::var_os("AERIE_INPUT").is_some() {
+    if std::env::var_os("AERIE_INPUT").is_none() {
+        return None;
+    }
+    if real != 0 && name == "SDL_PollEvent" {
         let _ = REAL_POLL.set(real);
         return Some(poll as *const () as u64);
+    }
+    if real != 0 && name == "SDL_GetMouseState" {
+        let _ = REAL_MOUSE.set(real);
+        return Some(get_mouse_state as *const () as u64);
+    }
+    if real != 0 && name == "SDL_GetMouseFocus" {
+        let _ = REAL_MOUSE_FOCUS.set(real);
+        return Some(mouse_focus as *const () as u64);
+    }
+    if real != 0 && name == "SDL_GetKeyboardFocus" {
+        let _ = REAL_KBD_FOCUS.set(real);
+        return Some(keyboard_focus as *const () as u64);
+    }
+    if real != 0 && name == "SDL_GetWindowFlags" {
+        let _ = REAL_WINDOW_FLAGS.set(real);
+        return Some(window_flags as *const () as u64);
     }
     None
 }
