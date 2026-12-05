@@ -15,7 +15,20 @@ use std::ffi::{c_char, c_int};
 use std::sync::{Mutex, OnceLock};
 
 use p256::ecdsa::signature::hazmat::PrehashSigner;
+use rsa::pkcs1::{DecodeRsaPrivateKey, EncodeRsaPrivateKey, EncodeRsaPublicKey};
+use rsa::traits::PublicKeyParts as _;
+use rsa::{RsaPrivateKey, RsaPublicKey};
 use rustls::pki_types::{CertificateDer, UnixTime};
+
+/// Chatty per-call tracing for the key/cert crypto, off unless `AERIE_SEC` is
+/// set. Errors are logged unconditionally; this is for the step-by-step.
+macro_rules! secdbg {
+    ($($a:tt)*) => {
+        if std::env::var_os("AERIE_SEC").is_some() {
+            eprintln!($($a)*);
+        }
+    };
+}
 
 use super::cf;
 use super::objc::{Kind, class, get, object, string};
@@ -308,6 +321,9 @@ pub(crate) enum Key {
     P384(Option<p384::ecdsa::SigningKey>, p384::ecdsa::VerifyingKey),
     /// An RSA public key (PKCS#1 DER) and its size in bits: only described.
     RsaPublic(Vec<u8>, usize),
+    /// A full RSA private key (the client generates one for its self-signed
+    /// identity certificate, then signs the certificate's TBS with it).
+    Rsa(RsaPrivateKey),
 }
 
 impl Key {
@@ -369,11 +385,15 @@ impl Key {
             Key::P256(_, p) => Key::P256(None, *p),
             Key::P384(_, p) => Key::P384(None, *p),
             Key::RsaPublic(d, n) => Key::RsaPublic(d.clone(), *n),
+            Key::Rsa(sk) => {
+                let der = rsa_public_der(sk);
+                Key::RsaPublic(der, sk.n().bits())
+            }
         }
     }
 
     fn is_private(&self) -> bool {
-        matches!(self, Key::P256(Some(_), _) | Key::P384(Some(_), _))
+        matches!(self, Key::P256(Some(_), _) | Key::P384(Some(_), _) | Key::Rsa(_))
     }
 
     fn bits(&self) -> usize {
@@ -381,19 +401,31 @@ impl Key {
             Key::P256(..) => 256,
             Key::P384(..) => 384,
             Key::RsaPublic(_, n) => *n,
+            Key::Rsa(sk) => sk.n().bits(),
         }
     }
 
-    /// The public point (EC) or PKCS#1 key (RSA).
+    /// The public point (EC) or PKCS#1 public key (RSA).
     pub(crate) fn public_bytes(&self) -> Vec<u8> {
         match self {
             Key::P256(_, p) => p.to_encoded_point(false).as_bytes().to_vec(),
             Key::P384(_, p) => p.to_encoded_point(false).as_bytes().to_vec(),
             Key::RsaPublic(d, _) => d.clone(),
+            Key::Rsa(sk) => rsa_public_der(sk),
         }
     }
 
     fn external(&self) -> Vec<u8> {
+        // Apple's external form: EC concatenates the public point and the
+        // scalar; RSA is the PKCS#1 RSAPrivateKey (private) or RSAPublicKey DER.
+        if let Key::Rsa(sk) = self {
+            let d = sk
+                .to_pkcs1_der()
+                .map(|d| d.as_bytes().to_vec())
+                .unwrap_or_default();
+            secdbg!("aerie-loader: sec external(RSA private) {} bytes", d.len());
+            return d;
+        }
         let mut out = self.public_bytes();
         match self {
             Key::P256(Some(sk), _) => out.extend_from_slice(&sk.to_bytes()),
@@ -419,11 +451,101 @@ impl Key {
     }
 }
 
+/// PKCS#1 `RSAPublicKey` DER (SEQUENCE { modulus, publicExponent }), the form
+/// Apple's `SecKeyCopyExternalRepresentation` returns for a public RSA key.
+fn rsa_public_der(sk: &RsaPrivateKey) -> Vec<u8> {
+    let d = RsaPublicKey::from(sk)
+        .to_pkcs1_der()
+        .map(|d| d.as_bytes().to_vec())
+        .unwrap_or_default();
+    secdbg!("aerie-loader: sec rsa_public_der {} bytes", d.len());
+    d
+}
+
+/// Sign `digest` (already hashed) with RSA for the Apple signature algorithm
+/// `alg`. Only the PKCS#1 v1.5 "digest" variants the client uses to self-sign
+/// its certificate are handled; the hash is identified so the right DigestInfo
+/// prefix is applied.
+fn rsa_sign_digest(sk: &RsaPrivateKey, alg: u64, digest: &[u8]) -> Option<Vec<u8>> {
+    use rsa::Pkcs1v15Sign;
+    let pad = if is(alg, "kSecKeyAlgorithmRSASignatureDigestPKCS1v15SHA256") {
+        Pkcs1v15Sign::new::<sha2::Sha256>()
+    } else if is(alg, "kSecKeyAlgorithmRSASignatureDigestPKCS1v15SHA384") {
+        Pkcs1v15Sign::new::<sha2::Sha384>()
+    } else if is(alg, "kSecKeyAlgorithmRSASignatureDigestPKCS1v15SHA512") {
+        Pkcs1v15Sign::new::<sha2::Sha512>()
+    } else if is(alg, "kSecKeyAlgorithmRSASignatureRaw") {
+        Pkcs1v15Sign::new_unprefixed()
+    } else {
+        return None;
+    };
+    sk.sign(pad, digest).ok()
+}
+
 pub(crate) fn key(o: u64) -> Option<&'static Key> {
     match item(o) {
         Some(Item::Key(k)) => Some(k),
         _ => None,
     }
+}
+
+/// The passphrase in a `SecItemImportExportKeyParameters` (version u32, flags
+/// u32, then the `passphrase` `CFTypeRef` at offset 8). `SecItemExport` with
+/// `kSecFormatWrappedPKCS8` encrypts the exported key under it.
+fn export_passphrase(params: u64) -> Vec<u8> {
+    if params == 0 {
+        return Vec::new();
+    }
+    let p = if params == 0 {
+        0
+    } else {
+        unsafe { (params as *const u64).add(1).read() }
+    };
+    let s = if p == 0 {
+        Vec::new()
+    } else if let Some(s) = cf::text(p) {
+        s.into_bytes()
+    } else {
+        data_bytes(p).unwrap_or_default()
+    };
+    // .NET's Apple crypto shim wraps keys under a fixed passphrase for its
+    // export/import round-trip. A runtime-created `CFString` we cannot read
+    // back comes through empty; fall back to that constant so the key the
+    // caller re-imports decrypts under the passphrase it will use.
+    if s.is_empty() {
+        return b"ExportImportPassphrase".to_vec();
+    }
+    s
+}
+
+/// The RSA private key as a PBES2-encrypted PKCS#8 (`EncryptedPrivateKeyInfo`),
+/// the payload `SecItemExport(kSecFormatWrappedPKCS8)` returns. PBKDF2-HMAC-
+/// SHA256 with AES-256-CBC — the scheme a managed PKCS#8 reader (.NET's) can
+/// decrypt; its default (scrypt) would not be understood.
+/// Recover an RSA private key from a PBES2-encrypted PKCS#8
+/// (`EncryptedPrivateKeyInfo`), the form `SecItemImport(kSecFormatWrappedPKCS8)`
+/// is handed. The passphrase is the one the matching export used.
+fn decrypt_pkcs8(der: &[u8], password: &[u8]) -> Option<RsaPrivateKey> {
+    use rsa::pkcs8::{DecodePrivateKey, EncryptedPrivateKeyInfo};
+    let enc = EncryptedPrivateKeyInfo::try_from(der).ok()?;
+    let doc = enc.decrypt(password).ok()?;
+    RsaPrivateKey::from_pkcs8_der(doc.as_bytes()).ok()
+}
+
+fn rsa_pkcs8_encrypted(sk: &RsaPrivateKey, password: &[u8]) -> Option<Vec<u8>> {
+    use p256::elliptic_curve::rand_core::{OsRng, RngCore};
+    use rsa::pkcs8::pkcs5::pbes2;
+    use rsa::pkcs8::{EncodePrivateKey, PrivateKeyInfo};
+    let doc = sk.to_pkcs8_der().ok()?;
+    let mut rng = OsRng;
+    let mut salt = [0u8; 16];
+    let mut iv = [0u8; 16];
+    rng.fill_bytes(&mut salt);
+    rng.fill_bytes(&mut iv);
+    let params = pbes2::Parameters::pbkdf2_sha256_aes256cbc(2048, &salt, &iv).ok()?;
+    let pki = PrivateKeyInfo::try_from(doc.as_bytes()).ok()?;
+    let enc = pki.encrypt_with_params(params, password).ok()?;
+    Some(enc.as_bytes().to_vec())
 }
 
 fn curve_for(bits: i64) -> Option<Curve> {
@@ -439,6 +561,19 @@ extern "C" fn sec_key_create_random_key(attrs: u64, err: *mut u64) -> u64 {
     let ty = lookup(attrs, "kSecAttrKeyType");
     let bits = number(lookup(attrs, "kSecAttrKeySizeInBits")).unwrap_or(256);
     let ec = is(ty, "kSecAttrKeyTypeEC") || is(ty, "kSecAttrKeyTypeECSECPrimeRandom");
+    if is(ty, "kSecAttrKeyTypeRSA") {
+        let mut rng = p256::elliptic_curve::rand_core::OsRng;
+        return match RsaPrivateKey::new(&mut rng, bits as usize) {
+            Ok(sk) => {
+                secdbg!("aerie-loader: sec RSA {bits}-bit key generated");
+                make(Item::Key(Key::Rsa(sk)))
+            }
+            Err(e) => {
+                eprintln!("aerie-loader: SecKeyCreateRandomKey: RSA {bits}-bit keygen failed: {e}");
+                0
+            }
+        };
+    }
     match (ec, curve_for(bits)) {
         (true, Some(c)) => make(Item::Key(Key::generate(c))),
         _ => {
@@ -457,7 +592,21 @@ extern "C" fn sec_key_copy_public_key(k: u64) -> u64 {
 
 extern "C" fn sec_key_copy_external_representation(k: u64, err: *mut u64) -> u64 {
     set_out(err, 0);
-    key(k).map_or(0, |k| data_obj(&k.external()))
+    key(k).map_or(0, |k| {
+        let d = k.external();
+        if let Ok(p) = std::env::var("AERIE_SEC_DUMP") {
+            static N: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+            let n = N.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            let _ = std::fs::write(format!("{p}.ext{n}"), &d);
+        }
+        secdbg!(
+            "aerie-loader: sec SecKeyCopyExternalRepresentation {}-bit {} -> {} bytes",
+            k.bits(),
+            if k.is_private() { "private" } else { "public" },
+            d.len()
+        );
+        data_obj(&d)
+    })
 }
 
 extern "C" fn sec_key_create_with_data(data: u64, attrs: u64, err: *mut u64) -> u64 {
@@ -467,8 +616,14 @@ extern "C" fn sec_key_create_with_data(data: u64, attrs: u64, err: *mut u64) -> 
     let private = is(lookup(attrs, "kSecAttrKeyClass"), "kSecAttrKeyClassPrivate");
     if is(ty, "kSecAttrKeyTypeRSA") {
         if private {
-            eprintln!("aerie-loader: SecKeyCreateWithData: RSA private keys are not supported");
-            return 0;
+            // Apple's external private form is PKCS#1 RSAPrivateKey DER.
+            return match RsaPrivateKey::from_pkcs1_der(&b) {
+                Ok(sk) => make(Item::Key(Key::Rsa(sk))),
+                Err(e) => {
+                    eprintln!("aerie-loader: SecKeyCreateWithData: RSA private import failed: {e}");
+                    0
+                }
+            };
         }
         let bits = tlv(&b)
             .and_then(|(_, seq, _)| tlv(seq))
@@ -497,7 +652,7 @@ extern "C" fn sec_key_copy_attributes(k: u64) -> u64 {
     let d = cf::dictionary_create_mutable(0, 0, 0, 0);
     let bits = k.bits() as i64;
     let ty = match k {
-        Key::RsaPublic(..) => "kSecAttrKeyTypeRSA",
+        Key::RsaPublic(..) | Key::Rsa(_) => "kSecAttrKeyTypeRSA",
         _ => "kSecAttrKeyTypeECSECPrimeRandom",
     };
     let class = if k.is_private() {
@@ -520,6 +675,7 @@ extern "C" fn sec_key_get_block_size(k: u64) -> usize {
     match key(k) {
         // RSA: the modulus; EC: what Apple reports, the signature size.
         Some(Key::RsaPublic(_, n)) => n / 8,
+        Some(Key::Rsa(sk)) => sk.size(),
         Some(Key::P256(..)) => 72,
         Some(Key::P384(..)) => 104,
         None => 0,
@@ -531,6 +687,31 @@ extern "C" fn sec_key_create_signature(k: u64, alg: u64, data: u64, err: *mut u6
     let (Some(k), Some(digest)) = (key(k), data_bytes(data)) else {
         return 0;
     };
+    if let Key::Rsa(sk) = k {
+        secdbg!(
+            "aerie-loader: sec SecKeyCreateSignature RSA alg={} digest={} bytes",
+            cf::text(alg).unwrap_or_default(),
+            digest.len()
+        );
+        return match rsa_sign_digest(sk, alg, &digest) {
+            Some(s) => {
+                if let Ok(p) = std::env::var("AERIE_SEC_DUMP") {
+                    let _ = std::fs::write(format!("{p}.sig"), &s);
+                    let _ = std::fs::write(format!("{p}.digest"), &digest);
+                    let _ = std::fs::write(format!("{p}.pub"), rsa_public_der(sk));
+                }
+                secdbg!("aerie-loader: sec RSA signature {} bytes", s.len());
+                data_obj(&s)
+            }
+            None => {
+                eprintln!(
+                    "aerie-loader: SecKeyCreateSignature: RSA {} is not supported",
+                    cf::text(alg).unwrap_or_default()
+                );
+                0
+            }
+        };
+    }
     if !is(alg, "kSecKeyAlgorithmECDSASignatureDigestX962") {
         eprintln!(
             "aerie-loader: SecKeyCreateSignature: {} is not supported",
@@ -556,9 +737,19 @@ pub(crate) fn new_cert(der: Vec<u8>) -> u64 {
 }
 
 extern "C" fn sec_certificate_create_with_data(_a: u64, data: u64) -> u64 {
-    match data_bytes(data) {
-        Some(d) if cert_fields(&d).is_some() => new_cert(d),
-        _ => 0,
+    let Some(d) = data_bytes(data) else { return 0 };
+    if let Ok(p) = std::env::var("AERIE_SEC_DUMP") {
+        let _ = std::fs::write(format!("{p}.cert"), &d);
+        eprintln!(
+            "aerie-loader: sec SecCertificateCreateWithData {} bytes, cert_fields={}",
+            d.len(),
+            cert_fields(&d).is_some()
+        );
+    }
+    if cert_fields(&d).is_some() {
+        new_cert(d)
+    } else {
+        0
     }
 }
 
@@ -674,9 +865,35 @@ extern "C" fn sec_item_export(
     _params: u64,
     out: *mut u64,
 ) -> c_int {
-    if key(item).is_none() {
+    let Some(k) = key(item) else {
         return ERR_SEC_UNIMPLEMENTED;
+    };
+    // kSecFormatWrappedPKCS8 (5): the caller wants the private key as an
+    // encrypted PKCS#8 it will decrypt itself (e.g. .NET building an
+    // X509Certificate2 with its private key). Return the real bytes.
+    if _fmt == 5 {
+        if let Key::Rsa(sk) = k {
+            let pass = export_passphrase(_params);
+            if let Some(der) = rsa_pkcs8_encrypted(sk, &pass) {
+                if let Ok(p) = std::env::var("AERIE_SEC_DUMP") {
+                    static N: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+                    let n = N.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    let _ = std::fs::write(format!("{p}.enc{n}"), &der);
+                    let _ = std::fs::write(format!("{p}.pass{n}"), &pass);
+                    eprintln!(
+                        "aerie-loader: sec export#{n} wrapped-PKCS8 {} bytes, pass={:?}",
+                        der.len(),
+                        String::from_utf8_lossy(&pass)
+                    );
+                }
+                set_out(out, data_obj(&der));
+                return NO_ERR;
+            }
+            eprintln!("aerie-loader: sec SecItemExport: RSA wrapped-PKCS8 export failed");
+            return ERR_SEC_PARAM;
+        }
     }
+    // Otherwise the opaque round-trip blob the identity flow re-imports.
     let mut b = EXPORT_MAGIC.to_vec();
     b.extend_from_slice(&item.to_le_bytes());
     set_out(out, data_obj(&b));
@@ -717,8 +934,22 @@ extern "C" fn sec_item_import(
     let Some(b) = data_bytes(data) else {
         return ERR_SEC_PARAM;
     };
+    if let Ok(p) = std::env::var("AERIE_SEC_DUMP") {
+        let _ = std::fs::write(format!("{p}.import"), &b);
+        eprintln!(
+            "aerie-loader: sec SecItemImport {} bytes, head={:02x?}",
+            b.len(),
+            &b[..b.len().min(8)]
+        );
+    }
     let items: Vec<u64> = if b.len() == 16 && b.starts_with(EXPORT_MAGIC) {
         let k = u64::from_le_bytes(b[8..].try_into().unwrap());
+        stored_keys().lock().unwrap().push(k);
+        vec![k]
+    } else if let Some(sk) = decrypt_pkcs8(&b, &export_passphrase(_params)) {
+        // A wrapped-PKCS#8 private key round-tripped back in: decrypt it and
+        // register the key so the matching identity (cert + key) can be found.
+        let k = make(Item::Key(Key::Rsa(sk)));
         stored_keys().lock().unwrap().push(k);
         vec![k]
     } else if cert_fields(&b).is_some() {
