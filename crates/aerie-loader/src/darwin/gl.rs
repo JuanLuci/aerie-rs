@@ -630,7 +630,11 @@ extern "C" fn generate_mipmap(target: u32) {
         real!("glBindBuffer": fn(u32, u32))(0x88EC, unpack as u32);
     }
     if debug() {
-        once(&format!("glGenerateMipmap: depth {ifmt:#x} {w}x{h}: {level} levels made empty"));
+        static CALLS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let n = CALLS.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
+        if n.is_power_of_two() {
+            eprintln!("aerie-loader: gl: glGenerateMipmap: depth {ifmt:#x} {w}x{h}: {level} levels made empty (call {n})");
+        }
     }
 }
 
