@@ -315,6 +315,9 @@ extern "C" fn swap_and_shoot(window: *mut c_void) -> bool {
     }
     static FRAME: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     let f = FRAME.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    if super::gl::es() {
+        super::gl::frame_end(f);
+    }
     // The client swaps few times offscreen (the menu renders on demand, not
     // in a tight loop), so capture every one of the first frames — not every
     // 30th — or the only frame saved is the blank first swap during start-up.

@@ -140,6 +140,11 @@ fn shim(name: &str) -> Option<u64> {
         "glTexParameterf" => addr!(tex_parameterf),
         "glPixelStorei" => addr!(pixel_storei),
         "glTexImage3D" => addr!(tex_image_3d),
+        "glUseProgram" if draws_on() => addr!(use_program),
+        "glDrawArrays" if draws_on() => addr!(draw_arrays),
+        "glDrawElements" if draws_on() => addr!(draw_elements),
+        "glDrawArraysInstanced" if draws_on() => addr!(draw_arrays_instanced),
+        "glDrawElementsInstanced" if draws_on() => addr!(draw_elements_instanced),
         "glGenerateMipmap" => addr!(generate_mipmap),
         "glTexStorage2D" => addr!(tex_storage_2d),
         "glTexStorage3D" => addr!(tex_storage_3d),
@@ -643,6 +648,86 @@ extern "C" fn generate_mipmap(target: u32) {
         if n.is_power_of_two() {
             eprintln!("aerie-loader: gl: glGenerateMipmap: depth {ifmt:#x} {w}x{h}: {level} levels made empty (call {n})");
         }
+    }
+}
+
+// --- draw counts (AERIE_GL_DRAWS=1, a test) ---------------------------------
+
+fn draws_on() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("AERIE_GL_DRAWS").is_some_and(|v| v != "0"))
+}
+
+static CURRENT_PROGRAM: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+/// This frame's draws: (program, draw framebuffer) -> (calls, elements).
+static DRAWS: std::sync::LazyLock<Mutex<HashMap<(u32, u32), (u64, u64)>>> =
+    std::sync::LazyLock::new(|| Mutex::new(HashMap::new()));
+
+fn count_draw(n: i64) {
+    let prog = CURRENT_PROGRAM.load(std::sync::atomic::Ordering::Relaxed);
+    let mut fbo = 0i32;
+    real!("glGetIntegerv": fn(u32, *mut i32))(0x8CA6, &mut fbo); // DRAW_FRAMEBUFFER_BINDING
+    let mut d = DRAWS.lock().unwrap();
+    let e = d.entry((prog, fbo as u32)).or_default();
+    e.0 += 1;
+    e.1 += n.max(0) as u64;
+}
+
+extern "C" fn use_program(p: u32) {
+    CURRENT_PROGRAM.store(p, std::sync::atomic::Ordering::Relaxed);
+    real!("glUseProgram": fn(u32))(p);
+}
+
+extern "C" fn draw_arrays(mode: u32, first: i32, count: i32) {
+    count_draw(count as i64);
+    real!("glDrawArrays": fn(u32, i32, i32))(mode, first, count);
+}
+
+extern "C" fn draw_elements(mode: u32, count: i32, ty: u32, idx: *const c_void) {
+    count_draw(count as i64);
+    real!("glDrawElements": fn(u32, i32, u32, *const c_void))(mode, count, ty, idx);
+}
+
+extern "C" fn draw_arrays_instanced(mode: u32, first: i32, count: i32, inst: i32) {
+    count_draw(count as i64 * inst as i64);
+    real!("glDrawArraysInstanced": fn(u32, i32, i32, i32))(mode, first, count, inst);
+}
+
+extern "C" fn draw_elements_instanced(mode: u32, count: i32, ty: u32, idx: *const c_void, inst: i32) {
+    count_draw(count as i64 * inst as i64);
+    real!("glDrawElementsInstanced": fn(u32, i32, u32, *const c_void, i32))(mode, count, ty, idx, inst);
+}
+
+/// At the end of frame `f`: every 30th frame, the frame's draws by program
+/// (with its shaders' dump names) and framebuffer.
+pub fn frame_end(f: u64) {
+    if !draws_on() {
+        return;
+    }
+    let d = std::mem::take(&mut *DRAWS.lock().unwrap());
+    if f % 30 != 0 {
+        return;
+    }
+    let p = PROGRAMS.lock().unwrap();
+    let mut rows: Vec<_> = d.into_iter().collect();
+    rows.sort_by_key(|((prog, fbo), _)| (*fbo, *prog));
+    eprintln!("aerie-loader: gl: draws of frame {f}:");
+    for ((prog, fbo), (calls, n)) in rows {
+        let names: Vec<String> = p
+            .attached
+            .get(&prog)
+            .into_iter()
+            .flatten()
+            .filter_map(|s| {
+                let st = match p.stage.get(s)? {
+                    0x8B31 => "vert",
+                    0x8B30 => "frag",
+                    _ => return None,
+                };
+                Some(format!("{st}-{:016x}", p.hash.get(s)?))
+            })
+            .collect();
+        eprintln!("aerie-loader: gl:   fbo {fbo} prog {prog} [{}]: {calls} draws, {n} vertices", names.join(" "));
     }
 }
 
@@ -1185,6 +1270,8 @@ struct Programs {
     attached: HashMap<u32, Vec<u32>>,
     /// Each shader's stage (`glCreateShader`'s type).
     stage: HashMap<u32, u32>,
+    /// Each shader's source hash (the name `AERIE_GL_DUMP` saves it under).
+    hash: HashMap<u32, u64>,
 }
 
 static PROGRAMS: std::sync::LazyLock<Mutex<Programs>> =
@@ -1251,6 +1338,7 @@ extern "C" fn shader_source(shader: u32, count: i32, strings: *const *const c_ch
     } else {
         out
     };
+    PROGRAMS.lock().unwrap().hash.insert(shader, fnv(src.as_bytes()));
     if let Some(dir) = dump_dir() {
         let h = fnv(src.as_bytes());
         let stage = match PROGRAMS.lock().unwrap().stage.get(&shader).copied() {
