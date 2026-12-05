@@ -141,6 +141,8 @@ fn shim(name: &str) -> Option<u64> {
         "glPixelStorei" => addr!(pixel_storei),
         "glTexImage3D" => addr!(tex_image_3d),
         "glUseProgram" if draws_on() => addr!(use_program),
+        "glVertexAttribIPointer" if draws_on() => addr!(vertex_attrib_ipointer),
+        "glVertexAttribPointer" if draws_on() => addr!(vertex_attrib_pointer),
         "glDrawArrays" if draws_on() => addr!(draw_arrays),
         "glDrawElements" if draws_on() => addr!(draw_elements),
         "glDrawArraysInstanced" if draws_on() => addr!(draw_arrays_instanced),
@@ -750,6 +752,24 @@ fn dump_fbos(f: u64) {
     }
     bind(0x8CA8, old_read as u32);
     read_buffer(old_buf as u32);
+}
+
+extern "C" fn vertex_attrib_ipointer(i: u32, size: i32, ty: u32, stride: i32, p: *const c_void) {
+    once(&format!(
+        "glVertexAttribIPointer(prog {}, {i}, size {size}, type {ty:#x}, stride {stride}, offset {})",
+        CURRENT_PROGRAM.load(std::sync::atomic::Ordering::Relaxed),
+        p as usize
+    ));
+    real!("glVertexAttribIPointer": fn(u32, i32, u32, i32, *const c_void))(i, size, ty, stride, p);
+}
+
+extern "C" fn vertex_attrib_pointer(i: u32, size: i32, ty: u32, norm: u8, stride: i32, p: *const c_void) {
+    once(&format!(
+        "glVertexAttribPointer(prog {}, {i}, size {size}, type {ty:#x}, norm {norm}, stride {stride}, offset {})",
+        CURRENT_PROGRAM.load(std::sync::atomic::Ordering::Relaxed),
+        p as usize
+    ));
+    real!("glVertexAttribPointer": fn(u32, i32, u32, u8, i32, *const c_void))(i, size, ty, norm, stride, p);
 }
 
 /// At the end of frame `f`: every 30th frame, the frame's draws by program
