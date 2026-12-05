@@ -1218,6 +1218,16 @@ extern "C" fn shader_source(shader: u32, count: i32, strings: *const *const c_ch
         src.push_str(&String::from_utf8_lossy(&part));
     }
     let (out, defaults) = if es() { to_es(&src) } else { (src.clone(), Vec::new()) };
+    // AERIE_GL_NO_HIZ=1 (a test): the Hi-Z culling pass calls every chunk
+    // visible, to tell its result from the rest of the world's drawing.
+    let out = if std::env::var_os("AERIE_GL_NO_HIZ").is_some_and(|v| v != "0") {
+        out.replace(
+            "outVisible = HiZOcclusionCull(center, halfSize);",
+            "outVisible = 1;",
+        )
+    } else {
+        out
+    };
     let out = if es() {
         let stage = PROGRAMS.lock().unwrap().stage.get(&shader).copied();
         match stage {
