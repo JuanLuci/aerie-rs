@@ -1,17 +1,22 @@
 //! Scripted input, for driving the client with no screen or device. With
 //! `$AERIE_INPUT` set to a script file, the loader wraps `SDL_PollEvent`:
 //! when the real queue is empty it hands the client the next scripted event
-//! once its time has come. Mouse only (moves, buttons) — enough to walk the
-//! menus. Paired with `$AERIE_SHOT` it lets a run click through the UI and
-//! see what each step draws.
+//! once its time has come. Mouse, keyboard and text — enough to walk the
+//! menus and type into a field (e.g. a server address in DIRECT CONNECT).
+//! Paired with `$AERIE_SHOT` it lets a run click through the UI and see what
+//! each step draws.
 //!
 //! Script lines, whitespace-separated, `#` comments and blanks ignored:
 //!   <t_ms> move  <x> <y>
 //!   <t_ms> down  <x> <y> [button]
 //!   <t_ms> up    <x> <y> [button]
 //!   <t_ms> click <x> <y> [button]     // down then up, 20 ms apart
+//!   <t_ms> key   <name>                // press then release, 20 ms apart
+//!   <t_ms> text  <string...>           // one SDL_EVENT_TEXT_INPUT
 //! `<t_ms>` is milliseconds from the first poll; `button` defaults to 1
-//! (left). Coordinates are window pixels.
+//! (left). Coordinates are window pixels. `<name>` is one of: enter, tab,
+//! backspace, esc, space, left, right, up, down, home, end, delete. `text`
+//! takes the rest of the line verbatim (so it may contain spaces).
 
 use std::ffi::CString;
 use std::sync::OnceLock;
@@ -24,19 +29,39 @@ pub static WINDOW: AtomicU64 = AtomicU64::new(0);
 
 static REAL_POLL: OnceLock<u64> = OnceLock::new();
 
-#[derive(Clone, Copy)]
 enum Act {
-    Move,
-    Down,
-    Up,
+    Move { x: f32, y: f32 },
+    Button { x: f32, y: f32, button: u8, down: bool },
+    Key { scancode: u32, keycode: u32, down: bool },
+    Text(CString),
 }
 
 struct Ev {
     at_ms: u64,
     act: Act,
-    x: f32,
-    y: f32,
-    button: u8,
+}
+
+/// `(scancode, keycode)` for a named key. Scancodes are SDL physical codes
+/// (SDL_scancode.h); keycodes are the SDL virtual codes, which for the
+/// printable keys are their ASCII value and for the named ones are
+/// `scancode | SDLK_SCANCODE_MASK` (0x4000_0000).
+fn key_codes(name: &str) -> Option<(u32, u32)> {
+    const MASK: u32 = 0x4000_0000;
+    Some(match name {
+        "enter" | "return" => (40, 0x0d),
+        "esc" | "escape" => (41, 0x1b),
+        "backspace" => (42, 0x08),
+        "tab" => (43, 0x09),
+        "space" => (44, 0x20),
+        "right" => (79, 79 | MASK),
+        "left" => (80, 80 | MASK),
+        "down" => (81, 81 | MASK),
+        "up" => (82, 82 | MASK),
+        "home" => (74, 74 | MASK),
+        "end" => (77, 77 | MASK),
+        "delete" => (76, 76 | MASK),
+        _ => return None,
+    })
 }
 
 fn script() -> &'static [Ev] {
@@ -56,22 +81,49 @@ fn script() -> &'static [Ev] {
                 continue;
             }
             let f: Vec<&str> = line.split_whitespace().collect();
-            if f.len() < 4 {
+            if f.len() < 2 {
                 continue;
             }
             let at: u64 = f[0].parse().unwrap_or(0);
-            let x: f32 = f[2].parse().unwrap_or(0.0);
-            let y: f32 = f[3].parse().unwrap_or(0.0);
-            let button: u8 = f.get(4).and_then(|s| s.parse().ok()).unwrap_or(1);
             match f[1] {
-                "move" => v.push(Ev { at_ms: at, act: Act::Move, x, y, button }),
-                "down" => v.push(Ev { at_ms: at, act: Act::Down, x, y, button }),
-                "up" => v.push(Ev { at_ms: at, act: Act::Up, x, y, button }),
-                "click" => {
-                    v.push(Ev { at_ms: at, act: Act::Down, x, y, button });
-                    v.push(Ev { at_ms: at + 20, act: Act::Up, x, y, button });
+                "text" => {
+                    // The rest of the line verbatim (after "<t_ms> text ").
+                    let rest = line
+                        .splitn(3, char::is_whitespace)
+                        .nth(2)
+                        .unwrap_or("")
+                        .to_owned();
+                    if let Ok(c) = CString::new(rest) {
+                        v.push(Ev { at_ms: at, act: Act::Text(c) });
+                    }
                 }
-                _ => {}
+                "key" => {
+                    if let Some((sc, kc)) = f.get(2).and_then(|n| key_codes(n)) {
+                        v.push(Ev { at_ms: at, act: Act::Key { scancode: sc, keycode: kc, down: true } });
+                        v.push(Ev { at_ms: at + 20, act: Act::Key { scancode: sc, keycode: kc, down: false } });
+                    } else {
+                        eprintln!("aerie-loader: AERIE_INPUT: unknown key {:?}", f.get(2));
+                    }
+                }
+                m @ ("move" | "down" | "up" | "click") => {
+                    if f.len() < 4 {
+                        continue;
+                    }
+                    let x: f32 = f[2].parse().unwrap_or(0.0);
+                    let y: f32 = f[3].parse().unwrap_or(0.0);
+                    let button: u8 = f.get(4).and_then(|s| s.parse().ok()).unwrap_or(1);
+                    match m {
+                        "move" => v.push(Ev { at_ms: at, act: Act::Move { x, y } }),
+                        "down" => v.push(Ev { at_ms: at, act: Act::Button { x, y, button, down: true } }),
+                        "up" => v.push(Ev { at_ms: at, act: Act::Button { x, y, button, down: false } }),
+                        "click" => {
+                            v.push(Ev { at_ms: at, act: Act::Button { x, y, button, down: true } });
+                            v.push(Ev { at_ms: at + 20, act: Act::Button { x, y, button, down: false } });
+                        }
+                        _ => unreachable!(),
+                    }
+                }
+                other => eprintln!("aerie-loader: AERIE_INPUT: unknown action {other:?}"),
             }
         }
         v.sort_by_key(|e| e.at_ms);
@@ -115,35 +167,62 @@ fn elapsed_ms() -> u64 {
 }
 
 /// Write scripted event `e` into the client's 128-byte `SDL_Event`. Offsets
-/// are SDL 3's (see SDL_events.h): mouse-motion and mouse-button share the
-/// header, window id and `which`; the button struct adds button/down at 24.
+/// are SDL 3's (see SDL_events.h): mouse, keyboard and text events share the
+/// header, timestamp and window id; each adds its own fields past byte 24.
 unsafe fn write_event(buf: *mut u8, e: &Ev) {
     unsafe { std::ptr::write_bytes(buf, 0, 128) };
     let win = window_id();
     let put32 = |off: usize, v: u32| unsafe { buf.add(off).cast::<u32>().write_unaligned(v) };
     let putf = |off: usize, v: f32| unsafe { buf.add(off).cast::<f32>().write_unaligned(v) };
-    match e.act {
-        Act::Move => {
+    let putptr = |off: usize, v: u64| unsafe { buf.add(off).cast::<u64>().write_unaligned(v) };
+    match &e.act {
+        Act::Move { x, y } => {
             put32(0, 0x400); // SDL_EVENT_MOUSE_MOTION
             put32(16, win); // windowID
             put32(24, 0); // state (no buttons held)
-            putf(28, e.x);
-            putf(32, e.y);
+            putf(28, *x);
+            putf(32, *y);
             putf(36, 0.0); // xrel
             putf(40, 0.0); // yrel
         }
-        Act::Down | Act::Up => {
-            let down = matches!(e.act, Act::Down);
-            put32(0, if down { 0x401 } else { 0x402 });
+        Act::Button { x, y, button, down } => {
+            put32(0, if *down { 0x401 } else { 0x402 });
             put32(16, win);
             unsafe {
-                buf.add(24).write(e.button); // button
-                buf.add(25).write(down as u8); // down
+                buf.add(24).write(*button); // button
+                buf.add(25).write(*down as u8); // down
                 buf.add(26).write(1); // clicks
             }
-            putf(28, e.x);
-            putf(32, e.y);
+            putf(28, *x);
+            putf(32, *y);
         }
+        Act::Key { scancode, keycode, down } => {
+            put32(0, if *down { 0x300 } else { 0x301 }); // KEY_DOWN / KEY_UP
+            put32(16, win); // windowID
+            put32(20, 0); // which (keyboard id)
+            put32(24, *scancode);
+            put32(28, *keycode);
+            // mod @32 (u16), raw @34 (u16) left 0
+            unsafe {
+                buf.add(36).write(*down as u8); // down
+                buf.add(37).write(0); // repeat
+            }
+        }
+        Act::Text(text) => {
+            put32(0, 0x303); // SDL_EVENT_TEXT_INPUT
+            put32(16, win); // windowID
+            // text @24: a const char* the client reads during this poll.
+            putptr(24, text.as_ptr() as u64);
+        }
+    }
+}
+
+fn describe(act: &Act) -> String {
+    match act {
+        Act::Move { x, y } => format!("move {x} {y}"),
+        Act::Button { x, y, down, .. } => format!("{} {x} {y}", if *down { "down" } else { "up" }),
+        Act::Key { scancode, down, .. } => format!("key {} sc{scancode}", if *down { "down" } else { "up" }),
+        Act::Text(t) => format!("text {:?}", t.to_string_lossy()),
     }
 }
 
@@ -180,16 +259,9 @@ extern "C" fn poll(event: *mut u8) -> i32 {
         return 0;
     }
     unsafe { write_event(event, &s[i]) };
-    let e = &s[i];
-    let kind = match e.act {
-        Act::Move => "move",
-        Act::Down => "down",
-        Act::Up => "up",
-    };
     eprintln!(
-        "aerie-loader: input {kind} {} {} (event {}/{}, window {})",
-        e.x,
-        e.y,
+        "aerie-loader: input {} (event {}/{}, window {})",
+        describe(&s[i].act),
         i + 1,
         s.len(),
         window_id()
