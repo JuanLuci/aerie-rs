@@ -150,14 +150,10 @@ fn window_id() -> u32 {
     if w == 0 {
         return 0;
     }
-    let Ok(c) = CString::new("SDL_GetWindowID") else {
+    let Some(f) = sdl_sym("SDL_GetWindowID") else {
         return 0;
     };
-    let f = unsafe { libc::dlsym(libc::RTLD_DEFAULT, c.as_ptr()) };
-    if f.is_null() {
-        return 0;
-    }
-    let get: extern "C" fn(u64) -> u32 = unsafe { std::mem::transmute(f) };
+    let get: extern "C" fn(u64) -> u32 = unsafe { std::mem::transmute(f as usize) };
     let id = get(w);
     static LOGGED: AtomicU64 = AtomicU64::new(0);
     if std::env::var_os("AERIE_INPUT_DEBUG").is_some()
@@ -171,10 +167,29 @@ fn window_id() -> u32 {
     id
 }
 
-/// A native SDL function by name (`libSDL3.so` is loaded global).
+/// A handle to the native `libSDL3.so`. The client dlopens it with its own
+/// flags, which need not be `RTLD_GLOBAL`, so its symbols are not reliably in
+/// the default search; open it here (this bumps the refcount of the already
+/// loaded library) and look symbols up on the handle.
+fn sdl_handle() -> *mut libc::c_void {
+    static H: OnceLock<usize> = OnceLock::new();
+    *H.get_or_init(|| unsafe {
+        let mut h = libc::dlopen(c"libSDL3.so".as_ptr(), libc::RTLD_NOW);
+        if h.is_null() {
+            h = libc::dlopen(c"libSDL3.so.0".as_ptr(), libc::RTLD_NOW);
+        }
+        h as usize
+    }) as *mut libc::c_void
+}
+
+/// A native SDL function by name, looked up on the `libSDL3.so` handle.
 fn sdl_sym(name: &str) -> Option<u64> {
+    let h = sdl_handle();
+    if h.is_null() {
+        return None;
+    }
     let c = CString::new(name).ok()?;
-    let p = unsafe { libc::dlsym(libc::RTLD_DEFAULT, c.as_ptr()) };
+    let p = unsafe { libc::dlsym(h, c.as_ptr()) };
     (!p.is_null()).then_some(p as u64)
 }
 
