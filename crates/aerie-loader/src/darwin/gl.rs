@@ -1415,7 +1415,13 @@ extern "C" fn shader_source(shader: u32, count: i32, strings: *const *const c_ch
         } else {
             "gl_Position = vec4(2.0, 2.0, 2.0, 1.0);"
         };
-        out.replace("gl_Position.w = NaN;", cull)
+        let out = out.replace("gl_Position.w = NaN;", cull);
+        // AERIE_GL_NO_DISCARD=1 (a test): fragment shaders discard nothing.
+        if std::env::var_os("AERIE_GL_NO_DISCARD").is_some_and(|v| v != "0") {
+            out.replace("discard;", "{}")
+        } else {
+            out
+        }
     } else {
         out
     };
