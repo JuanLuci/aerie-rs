@@ -698,6 +698,60 @@ extern "C" fn draw_elements_instanced(mode: u32, count: i32, ty: u32, idx: *cons
     real!("glDrawElementsInstanced": fn(u32, i32, u32, *const c_void, i32))(mode, count, ty, idx, inst);
 }
 
+/// `AERIE_GL_FBO_DUMP=8,10` (with `AERIE_GL_DRAWS` and `AERIE_SHOT`): the
+/// colour attachments of these framebuffers as they are at the end of the
+/// frame, raw, in the format and type the driver reads them in
+/// (`fbo{id}-c{i}-f{frame}-{w}x{h}-{format}-{type}.raw`).
+fn dump_fbos(f: u64) {
+    let (Some(list), Some(dir)) = (
+        std::env::var("AERIE_GL_FBO_DUMP").ok(),
+        std::env::var("AERIE_SHOT").ok(),
+    ) else {
+        return;
+    };
+    let geti = |p: u32| {
+        let mut v = 0i32;
+        real!("glGetIntegerv": fn(u32, *mut i32))(p, &mut v);
+        v
+    };
+    let bind = real!("glBindFramebuffer": fn(u32, u32));
+    let read_buffer = real!("glReadBuffer": fn(u32));
+    let attach_iv = real!("glGetFramebufferAttachmentParameteriv": fn(u32, u32, u32, *mut i32));
+    let (old_read, old_buf) = (geti(0x8CAA), geti(0x0C02));
+    for id in list.split(',').filter_map(|x| x.trim().parse::<u32>().ok()) {
+        bind(0x8CA8, id);
+        for i in 0..8u32 {
+            let att = 0x8CE0 + i;
+            let mut ty = 0i32;
+            attach_iv(0x8CA8, att, 0x8CD0, &mut ty); // OBJECT_TYPE
+            if ty == 0 {
+                continue;
+            }
+            read_buffer(att);
+            let (fmt, typ) = (geti(0x8B9B) as u32, geti(0x8B9A) as u32);
+            let mut vp = [0i32; 4];
+            real!("glGetIntegerv": fn(u32, *mut i32))(0x0BA2, vp.as_mut_ptr());
+            let (w, h) = shot_size();
+            let bpp = match typ {
+                0x1406 => 16, // FLOAT (RGBA)
+                0x140B => 8,  // HALF_FLOAT
+                _ => 4,
+            };
+            let comps = match fmt { 0x1903 | 0x8D94 => 1, 0x8227 | 0x8228 => 2, _ => 4 };
+            let size = (w * h) as usize * bpp.max(4) * comps.max(1);
+            let mut buf = vec![0u8; size];
+            real!("glReadPixels": fn(i32, i32, i32, i32, u32, u32, *mut c_void))(
+                0, 0, w, h, fmt, typ, buf.as_mut_ptr().cast(),
+            );
+            let name = format!("{dir}/fbo{id}-c{i}-f{f}-{w}x{h}-{fmt:x}-{typ:x}.raw");
+            let _ = std::fs::write(&name, &buf);
+            eprintln!("aerie-loader: gl: dumped {name}");
+        }
+    }
+    bind(0x8CA8, old_read as u32);
+    read_buffer(old_buf as u32);
+}
+
 /// At the end of frame `f`: every 30th frame, the frame's draws by program
 /// (with its shaders' dump names) and framebuffer.
 pub fn frame_end(f: u64) {
@@ -708,6 +762,7 @@ pub fn frame_end(f: u64) {
     if f % 30 != 0 {
         return;
     }
+    dump_fbos(f);
     let p = PROGRAMS.lock().unwrap();
     let mut rows: Vec<_> = d.into_iter().collect();
     rows.sort_by_key(|((prog, fbo), _)| (*fbo, *prog));
