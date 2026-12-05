@@ -34,7 +34,8 @@ fn dlopen_global(names: &[&str]) -> bool {
 fn cxx_ready() -> bool {
     static READY: OnceLock<bool> = OnceLock::new();
     *READY.get_or_init(|| {
-        let abi = dlopen_global(&["libc++abi.so.1", "libc++abi.so"]);
+        // Android's libc++_shared.so carries the ABI library inside it.
+        let abi = dlopen_global(&["libc++abi.so.1", "libc++abi.so"]) || cfg!(target_os = "android");
         let cxx = dlopen_global(&["libc++.so.1", "libc++.so", "libc++_shared.so"]);
         if !(abi && cxx) {
             eprintln!("aerie-loader: no host libc++; C++ imports stay unanswered");

@@ -33,6 +33,8 @@ pub enum Action {
     Join(String),
     /// Start a world on this device and join it.
     Host,
+    /// Run the official Hytale client on this device (aerie-loader).
+    Official,
     Retry,
     /// Open this link in the browser.
     OpenLink(String),
@@ -52,6 +54,8 @@ pub enum Dest {
     Server,
     /// A world hosted on this device.
     Local,
+    /// The official Hytale client, run on this device by aerie-loader.
+    Official,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -59,6 +63,7 @@ enum Hit {
     Field,
     Join,
     Host,
+    Official,
     /// A destination picked on the home.
     Pick(Dest),
     Retry,
@@ -293,6 +298,7 @@ impl Menu {
                 Some(Action::Join(self.address.trim().to_owned()))
             }
             (Screen::Server, Dest::Local) if self.hosting.is_none() => Some(Action::Host),
+            (Screen::Server, Dest::Official) => Some(Action::Official),
             (Screen::Failed, _) => Some(Action::Retry),
             _ => None,
         }
@@ -323,6 +329,7 @@ impl Menu {
             Hit::Join => self.enter(),
             Hit::Host if self.hosting.is_none() => Some(Action::Host),
             Hit::Host => None,
+            Hit::Official => Some(Action::Official),
             Hit::Retry => Some(Action::Retry),
             Hit::OpenLink => Some(Action::OpenLink(self.code.as_ref()?.open_link.clone())),
             Hit::OpenBrowser => Some(Action::OpenLink(self.code.as_ref()?.browser.clone()?)),

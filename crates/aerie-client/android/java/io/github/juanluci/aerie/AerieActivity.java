@@ -173,6 +173,13 @@ public class AerieActivity extends NativeActivity {
         requestPermissions(new String[] {Manifest.permission.POST_NOTIFICATIONS}, 1);
     }
 
+    /** Starts the official client (GameActivity, its own process) with the arguments in `args`. */
+    public void startOfficial(String args) {
+        Intent intent = new Intent(this, GameActivity.class);
+        intent.putExtra(GameActivity.EXTRA_ARGS, args);
+        runOnUiThread(() -> startActivity(intent));
+    }
+
     /** The system's browser on a web page; false where none can. */
     public boolean openLink(String url) {
         if (!(url.startsWith("https://") || url.startsWith("http://"))) {

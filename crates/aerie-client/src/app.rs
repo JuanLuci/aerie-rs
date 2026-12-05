@@ -2136,6 +2136,7 @@ pub fn run_window(cfg: Config, event_loop: EventLoop<()>) -> Result<()> {
         session,
         menu,
         setup_rx,
+        official_rx: None,
         browser_opened: false,
         ui_rx,
         ui_progress: 0,
@@ -2181,6 +2182,8 @@ struct App {
     session: Option<Session>,
     menu: Menu,
     setup_rx: Option<mpsc::Receiver<Setup>>,
+    /// The official client being got ready (download, game session).
+    official_rx: Option<mpsc::Receiver<Setup>>,
     /// The browser sign-in page was opened for this sign-in (once: the
     /// person may come back to the app without finishing it).
     browser_opened: bool,
@@ -2309,6 +2312,18 @@ impl App {
                     self.menu.last = Some((address, std::time::SystemTime::now()));
                 }
             }
+            Action::Official => {
+                self.stop_editing();
+                self.menu.error = None;
+                if self.official_rx.is_none() {
+                    let assets = asset_candidates(&self.cfg, &self.data)
+                        .into_iter()
+                        .find(|p| Pack::open(p).is_ok())
+                        .unwrap_or_else(|| setup::assets_file(&self.data));
+                    self.menu.apply(Setup::Status("Getting the official client ready...".into()));
+                    self.official_rx = Some(crate::official::start(self.data.clone(), assets));
+                }
+            }
             Action::Host => {
                 self.stop_editing();
                 self.menu.error = None;
@@ -2350,6 +2365,28 @@ impl App {
                 self.menu.error = Some(format!("{e:#}"));
                 false
             }
+        }
+    }
+
+    /// The official client's worker: its download shows on the menu; once
+    /// ready, the game activity starts with the arguments it wrote.
+    fn watch_official(&mut self) {
+        let Some(rx) = self.official_rx.as_ref() else { return };
+        let mut done = None;
+        while let Ok(e) = rx.try_recv() {
+            match e {
+                Setup::Ready => done = Some(Ok(())),
+                Setup::Failed(why) => done = Some(Err(why)),
+                e => self.menu.apply(e),
+            }
+        }
+        let Some(r) = done else { return };
+        self.official_rx = None;
+        // Back to the home, whatever the worker showed.
+        self.menu.apply(Setup::Ready);
+        let r = r.and_then(|()| platform::start_official(&crate::official::args_file(&self.data)));
+        if let Err(why) = r {
+            self.menu.error = Some(format!("The official client could not start: {why}"));
         }
     }
 
@@ -2531,6 +2568,7 @@ impl App {
         }
         self.watch_ui_download();
         self.watch_host();
+        self.watch_official();
         let (Some(window), Some(g)) = (self.window.clone(), self.gfx.as_mut()) else {
             return;
         };

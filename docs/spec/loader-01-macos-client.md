@@ -168,22 +168,19 @@ native `libSDL3.so`, whose C ABI matches. libpng's error path uses
 the `jmp_buf`, so glibc's variants stay a consistent pair, and the
 client's Darwin-sized buffer has room to spare).
 
-The remaining unanswered imports (from `AERIE_MISSING=1`) are the game's
-networking, reached only once a world is joined, not in the menu:
+The remaining unanswered imports (from `AERIE_MISSING=1`):
 
 - **Network.framework** (~35: `nw_connection_*`, `nw_framer_*`,
   `nw_parameters_create_secure_udp`, `nw_tls_*`) and the **Security**
-  `sec_protocol_*` options (~17) it configures. This is the client's
-  transport to a world server: secure UDP, i.e. DTLS, framed by an
-  `nw_framer` for the game protocol. Both the singleplayer and the
-  multiplayer paths go through it — singleplayer starts an embedded server
-  (`StartSingleplayerServerAsync`) and `JoinSingleplayerWorld` connects to
-  `127.0.0.1` (`LocalHostAddress`) over the same secure-UDP stack;
-  multiplayer adds ICE/P2P (`StartIceP2PAsync`) for NAT traversal. So
-  answering Network.framework over real UDP sockets with a DTLS layer is
-  the next step toward rendering a world, and the shortest route to
-  validate it end-to-end is the loopback singleplayer world (no external
-  server or P2P needed). The client takes `--address` to direct-connect.
+  `sec_protocol_*` options (~17). These are .NET 10's second TLS back end
+  for `SslStream` (`pal_networkframework.m`: TLS inside Network.framework,
+  fed through an `nw_framer` by the managed stream). It is opt-in
+  (`System.Net.Security.UseNetworkFramework` /
+  `DOTNET_SYSTEM_NET_SECURITY_USENETWORKFRAMEWORK`, off by default), so
+  `SslStream` keeps SecureTransport, which `darwin::tls` answers; these
+  imports are never called. The game's own transport to a world server is
+  QUIC through the bundled `libquiche.dylib` (mapped as a Mach-O, it has no
+  Android build here) over the UDP sockets of `darwin::net`.
 - **GSS** (~20 Kerberos/GSSAPI symbols): not on the game path; unneeded so
   far.
 - **`waitid$NOCANCEL`**: answered (host `waitid`), reached only on a fault.
@@ -191,3 +188,22 @@ networking, reached only once a world is joined, not in the menu:
 `AERIE_SIGNALS=1` names each frame of a fault as `image+offset`;
 `AERIE_SHOT=<dir>` saves presented frames; `AERIE_MISSING=1` lists any
 unanswered import.
+
+## On the phone
+
+The Android app runs the official client next to Aerie's own: the home's
+"Hytale" destination (`crates/aerie-client/src/official.rs`) downloads the
+macOS build once with the player's own launcher sign-in (the app bundle;
+not the server or the node editor; the app's `Assets.zip` is shared and
+given to the client with `--assets-path`, which takes a zip), makes a game
+session for the player and writes the start's arguments to a private file.
+`GameActivity` (SDL's activity, its own `:game` process) reads and deletes
+that file and loads `libaerie_play.so` (`crates/aerie-play`), whose
+`SDL_main` sets the environment, sends stdout and stderr to
+`official.log` and starts the client with `aerie_loader::launch`. The APK
+carries the native builds of `native/build.sh` for Android and the NDK's
+`libc++_shared.so` (`build-apk.py`, `AERIE_NATIVE_ANDROID`).
+
+The loader builds for `aarch64-linux-android` as is; what bionic lacks is
+done in Rust (`qsort_r`, the instruction-cache flush) and
+`MAP_FIXED_NOREPLACE` is named by its Linux value.
