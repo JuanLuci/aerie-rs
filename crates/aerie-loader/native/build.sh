@@ -85,6 +85,30 @@ wuffs() {
         -DWUFFS_CONFIG__MODULE__ZLIB -DWUFFS_CONFIG__MODULE__PNG
 }
 
+zlib() {
+    # libpng links zlib; the cross toolchain's sysroot carries neither, so
+    # build it here into the shared prefix for libpng to find.
+    fetch https://zlib.net/fossils/zlib-1.3.1.tar.gz zlib-1.3.1.tar.gz
+    unpack zlib-1.3.1.tar.gz zlib-1.3.1
+    cmake_lib zlib "$SRC/zlib-1.3.1" -DZLIB_BUILD_EXAMPLES=OFF
+    cp -L "$WORK/prefix/lib/libz.so" "$OUT/libz.so"
+}
+
+libpng() {
+    # SDL_image's PNG read and write paths (the menu's avatar-preview cache
+    # reaches the write side). Needs zlib in the prefix first.
+    [ -f "$WORK/prefix/lib/libz.so" ] || zlib
+    fetch https://downloads.sourceforge.net/libpng/libpng-1.6.43.tar.xz libpng-1.6.43.tar.xz
+    unpack libpng-1.6.43.tar.xz libpng-1.6.43
+    # The toolchain file confines find_package to the sysroot, so name
+    # zlib's build outputs directly rather than relying on a search.
+    cmake_lib libpng "$SRC/libpng-1.6.43" -DPNG_SHARED=ON -DPNG_STATIC=OFF \
+        -DPNG_TESTS=OFF -DPNG_TOOLS=OFF -DPNG_FRAMEWORK=OFF \
+        -DZLIB_INCLUDE_DIR="$WORK/prefix/include" \
+        -DZLIB_LIBRARY="$WORK/prefix/lib/libz.so"
+    cp -L "$WORK/prefix/lib/libpng16.so" "$OUT/libpng16.so"
+}
+
 openal() {
     fetch https://github.com/kcat/openal-soft/releases/download/1.24.3/openal-soft-1.24.3.tar.bz2 openal-soft-1.24.3.tar.bz2
     unpack openal-soft-1.24.3.tar.bz2 openal-soft-1.24.3
@@ -144,7 +168,7 @@ H
     cp -L "$WORK/prefix/lib/librnnoise.so" "$OUT/librnnoise.so"
 }
 
-all=(sdl3 wuffs openal ogg vorbis opus sodium rnnoise)
+all=(sdl3 wuffs zlib libpng openal ogg vorbis opus sodium rnnoise)
 for lib in "${@:-${all[@]}}"; do
     echo "building $lib"
     "$lib"

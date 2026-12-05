@@ -26,6 +26,7 @@ mod meshjobs;
 mod mips;
 mod model;
 mod net;
+mod official;
 mod particles;
 mod phone;
 mod platform;

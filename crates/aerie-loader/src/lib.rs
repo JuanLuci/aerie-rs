@@ -6,6 +6,8 @@
 #[cfg(all(unix, target_arch = "aarch64"))]
 pub mod darwin;
 pub mod fixups;
+#[cfg(unix)]
+pub mod launch;
 pub mod macho;
 #[cfg(unix)]
 pub mod map;

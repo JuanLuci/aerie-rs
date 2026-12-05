@@ -2,7 +2,7 @@
 <!-- build-apk.py fills in @APPLICATION_ID@ and @LABEL@; aapt2 sets the SDK and version numbers.
      The app is one NativeActivity subclass (AerieActivity, android/java) that loads
      libaerie_client.so (android_main in src/lib.rs), plus the foreground service that keeps the
-     sign-in and the download alive in the background.
+     sign-in and the download alive in the background, and GameActivity, the official client.
      Adapted from the Android manifest of the MIT snapshot (see THIRD_PARTY_NOTICES.md). -->
 <manifest xmlns:android="http://schemas.android.com/apk/res/android"
     package="@APPLICATION_ID@">
@@ -43,6 +43,17 @@
                 <data android:scheme="aerie" android:host="signed-in" />
             </intent-filter>
         </activity>
+        <!-- The official client (GameActivity: SDL's activity, aerie-loader inside), in its own
+             process so the app's own window and the hosted world are not disturbed by it. -->
+        <activity
+            android:name=".GameActivity"
+            android:process=":game"
+            android:exported="false"
+            android:launchMode="singleTask"
+            android:screenOrientation="sensorLandscape"
+            android:theme="@style/Aerie.Game"
+            android:preferMinimalPostProcessing="true"
+            android:configChanges="layoutDirection|locale|fontScale|orientation|uiMode|screenLayout|screenSize|smallestScreenSize|keyboard|keyboardHidden|navigation" />
         <service
             android:name=".WorkService"
             android:exported="false"

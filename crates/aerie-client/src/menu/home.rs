@@ -306,6 +306,18 @@ impl Menu {
                     hit: Hit::Host,
                 }
             }
+            Dest::Official => Card {
+                kick: "Official client (beta)".into(),
+                facts: error.unwrap_or_else(|| {
+                    (
+                        "Hytale's own client, run on this device. The first start downloads its macOS build (about 2 GB).".into(),
+                        hex(t.ink2),
+                    )
+                }),
+                join: "Play",
+                ready: true,
+                hit: Hit::Official,
+            },
         }
     }
 
@@ -515,6 +527,9 @@ impl Menu {
             Dest::Local => {
                 ui.text(x, y, name, &clip(ui, name, w, "Local world"));
             }
+            Dest::Official => {
+                ui.text(x, y, name, &clip(ui, name, w, "Hytale"));
+            }
         }
         y += name_h + 2.0 * u;
         for l in &lines {
@@ -536,6 +551,7 @@ impl Menu {
         for (dest, name) in [
             (Dest::Server, server.as_str()),
             (Dest::Local, "Local world"),
+            (Dest::Official, "Hytale"),
         ] {
             let room = (x + w - cx - 28.0 * u).min(220.0 * u);
             if room < 40.0 * u {
@@ -597,7 +613,7 @@ impl Menu {
     /// picked one marked, with its own Join.
     fn list(&self, ui: &mut Ui<Hit>, t: &Launcher, m: &Metrics, r: Rect) {
         let u = m.u;
-        let rows: [(Dest, String, String, String); 2] = [
+        let rows: [(Dest, String, String, String); 3] = [
             (
                 Dest::Server,
                 self.host_part().unwrap_or("Server").to_owned(),
@@ -612,6 +628,12 @@ impl Menu {
                 Dest::Local,
                 "Local world".into(),
                 "On this device".into(),
+                "—".into(),
+            ),
+            (
+                Dest::Official,
+                "Hytale".into(),
+                "The official client (beta)".into(),
                 "—".into(),
             ),
         ];

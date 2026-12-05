@@ -13,6 +13,13 @@ Signing: with the release key when AERIE_KEYSTORE is set (AERIE_KEYSTORE_PASS or
 AERIE_KEYSTORE_PASS_FILE, AERIE_KEY_ALIAS, default "aerie"), else a debug key kept in the target dir.
 Output: <target dir>/android/aerie-client.apk
 
+The official client (GameActivity, crates/aerie-play running the player's own macOS build under
+aerie-loader) needs SDL's Java side, compiled in with the app's: AERIE_SDL_JAVA names its folder
+(SDL's android-project/app/src/main/java), by default the SDL 3.2.26 source that
+crates/aerie-loader/native/build.sh fetches. AERIE_NATIVE_ANDROID names the folder of the native
+libraries that build.sh makes for Android (libSDL3.so and the codecs), put in the APK with the
+NDK's libc++_shared.so. Without that folder the APK has no official client.
+
 Adapted from the Android packaging of the MIT snapshot (THIRD_PARTY_NOTICES.md): the steps
 (cargo ndk, aapt2 compile and link, the library added to the APK, zipalign, apksigner), the 16 KB
 page flag and the javac plus d8 step are its; the rest is Aerie's.
@@ -72,9 +79,19 @@ def start_cache(out):
     return files
 
 
+def sdl_java():
+    """SDL's Java side (org.libsdl.app), which GameActivity extends."""
+    default = Path.home() / ".cache/aerie-native/SDL3-3.2.26/android-project/app/src/main/java"
+    folder = Path(os.environ.get("AERIE_SDL_JAVA", default))
+    sources = sorted(folder.rglob("*.java"))
+    if not sources:
+        sys.exit(f"build-apk: no SDL Java sources in {folder} (set AERIE_SDL_JAVA)")
+    return sources
+
+
 def build_dex(build_tools, android_jar, out):
     """javac (Java 8 level, against the platform's android.jar) then d8: out/dex/classes.dex."""
-    sources = sorted((HERE / "java").rglob("*.java"))
+    sources = sorted((HERE / "java").rglob("*.java")) + sdl_java()
     if not sources:
         sys.exit("build-apk: no Java sources in android/java")
     classes = out / "classes"
@@ -121,6 +138,21 @@ def main():
     lib = target_dir / "aarch64-linux-android" / profile / LIBRARY
     if not lib.is_file():
         sys.exit(f"build-apk: {lib} was not built")
+    # The official client's libraries: aerie-play (the loader) and the native builds it answers
+    # the client's open-source libraries with.
+    extra = []
+    native = os.environ.get("AERIE_NATIVE_ANDROID")
+    if native:
+        run("cargo", "ndk", "-t", ABI, "--platform", MIN_SDK, "build", "--profile", profile,
+            "-p", "aerie-play", "--lib", cwd=ROOT, env=env)
+        extra.append(target_dir / "aarch64-linux-android" / profile / "libaerie_play.so")
+        extra += sorted(p for p in Path(native).glob("lib*.so") if p.name != "libz.so")
+        cxx = next(Path(ndk).glob("toolchains/llvm/prebuilt/*/sysroot/usr/lib/aarch64-linux-android/libc++_shared.so"), None)
+        if not cxx:
+            sys.exit("build-apk: no libc++_shared.so in the NDK")
+        extra.append(cxx)
+    else:
+        print("build-apk: AERIE_NATIVE_ANDROID not set; the APK has no official client", flush=True)
 
     out = target_dir / "android"
     shutil.rmtree(out, ignore_errors=True)
@@ -152,6 +184,8 @@ def main():
     with zipfile.ZipFile(unsigned, "a") as apk:
         apk.write(dex, "classes.dex", compress_type=zipfile.ZIP_DEFLATED)
         apk.write(lib, f"lib/{ABI}/{LIBRARY}", compress_type=zipfile.ZIP_DEFLATED)
+        for f in extra:
+            apk.write(f, f"lib/{ABI}/{f.name}", compress_type=zipfile.ZIP_DEFLATED)
         for f in cache:
             apk.write(f, f"assets/cache/{f.name}", compress_type=zipfile.ZIP_DEFLATED)
     aligned = out / "aligned.apk"

@@ -139,6 +139,12 @@ pub fn keep_working(reason: &str, line: &str, on: bool) {
 
 /// How many starts in a row were cut short before this one (the app never drew a frame): 0
 /// normally, always 0 on a desktop.
+/// Starts the official client's game activity (its own process), which
+/// reads its arguments from `args` (a file in the app's private folder).
+pub fn start_official(args: &std::path::Path) -> Result<(), String> {
+    imp::start_official(&args.display().to_string())
+}
+
 pub fn startup_failures() -> u32 {
     imp::startup_failures()
 }
@@ -302,6 +308,19 @@ mod imp {
         })
     }
 
+    pub fn start_official(args: &str) -> Result<(), String> {
+        with_activity(|env, activity| {
+            let args = env.new_string(args)?;
+            env.call_method(
+                activity,
+                jni_str!("startOfficial"),
+                jni_sig!((args: java.lang.String) -> void),
+                &[JValue::Object(&args)],
+            )?;
+            Ok(())
+        })
+    }
+
     pub fn startup_failures() -> u32 {
         with_activity(|env, activity| {
             env.call_method(
@@ -367,6 +386,10 @@ mod imp {
 
     pub fn startup_failures() -> u32 {
         0
+    }
+
+    pub fn start_official(_: &str) -> Result<(), String> {
+        Err("the official client runs on Android only".into())
     }
 
     pub fn first_frame() {}

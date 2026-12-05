@@ -120,6 +120,7 @@ bionic (Android's C library) or Rust. One module per area:
 | `sec`, `tls` | Security.framework (EC keys, certificates, SecTrust over webpki) and SecureTransport over rustls |
 | `sys` | `sysctl`/`sysconf`, the Mach VM calls, `dlopen`/`dlsym`/`dlclose`, NativeAOT's thunk pool |
 | `image` | mapping a bundled Mach-O (Noesis) and answering its imports by the library it names |
+| `codec` | open-source image codecs answered from native builds (libpng's `png_*`) |
 
 Two details the client's .NET runtime (NativeAOT) depends on:
 
@@ -147,9 +148,62 @@ game's real keys, so the client only passes it with tokens from a real
 login (the Aerie launcher mints them on the device). Everything before it
 runs.
 
-Still to do: the GL → GLES 3.2 translation for Android (the test uses
-desktop GL through `$AERIE_GL_LIB`); `waitid$NOCANCEL` for the crash
-reporter; the parts of Network.framework and GSS the client has not needed
-yet. `AERIE_SIGNALS=1` names each frame of a fault as `image+offset`;
+With tokens from a real login (`--auth-mode authenticated`), the client
+goes the rest of the way: it loads the live and gameplay config, reaches
+`MainMenu`, builds its 76 GPU programs, and renders the full interactive
+menu — the player's own avatar posed in the 3D scene, the world behind it,
+and the whole UI — then shuts down cleanly on `SDL_QUIT` (friends service,
+NAT traversal and the game session all torn down in order). The GL → GLES
+3.2 translation (loader-02) draws every frame through a real GLES driver;
+with `AERIE_GLES=1` the test uses it in place of desktop GL.
+
+Two libraries the bundled copies were built against are replaced with
+native builds, the same way as SDL (`native/build.sh`): **libpng** (+zlib),
+which `SDL_image` needs for the menu's avatar-preview cache (read and
+write), and whose `png_*` symbols `darwin::codec` answers from
+`libpng16.so`. `SDL_image` reaches a few SDL entry points the GL/window
+shims do not cover (`SDL_IOFromFile`, …); those resolve straight from the
+native `libSDL3.so`, whose C ABI matches. libpng's error path uses
+`setjmp`/`longjmp`, answered from host libc (the mask-saved flag lives in
+the `jmp_buf`, so glibc's variants stay a consistent pair, and the
+client's Darwin-sized buffer has room to spare).
+
+The remaining unanswered imports (from `AERIE_MISSING=1`):
+
+- **Network.framework** (~35: `nw_connection_*`, `nw_framer_*`,
+  `nw_parameters_create_secure_udp`, `nw_tls_*`) and the **Security**
+  `sec_protocol_*` options (~17). These are .NET 10's second TLS back end
+  for `SslStream` (`pal_networkframework.m`: TLS inside Network.framework,
+  fed through an `nw_framer` by the managed stream). It is opt-in
+  (`System.Net.Security.UseNetworkFramework` /
+  `DOTNET_SYSTEM_NET_SECURITY_USENETWORKFRAMEWORK`, off by default), so
+  `SslStream` keeps SecureTransport, which `darwin::tls` answers; these
+  imports are never called. The game's own transport to a world server is
+  QUIC through the bundled `libquiche.dylib` (mapped as a Mach-O, it has no
+  Android build here) over the UDP sockets of `darwin::net`.
+- **GSS** (~20 Kerberos/GSSAPI symbols): not on the game path; unneeded so
+  far.
+- **`waitid$NOCANCEL`**: answered (host `waitid`), reached only on a fault.
+
+`AERIE_SIGNALS=1` names each frame of a fault as `image+offset`;
 `AERIE_SHOT=<dir>` saves presented frames; `AERIE_MISSING=1` lists any
 unanswered import.
+
+## On the phone
+
+The Android app runs the official client next to Aerie's own: the home's
+"Hytale" destination (`crates/aerie-client/src/official.rs`) downloads the
+macOS build once with the player's own launcher sign-in (the app bundle;
+not the server or the node editor; the app's `Assets.zip` is shared and
+given to the client with `--assets-path`, which takes a zip), makes a game
+session for the player and writes the start's arguments to a private file.
+`GameActivity` (SDL's activity, its own `:game` process) reads and deletes
+that file and loads `libaerie_play.so` (`crates/aerie-play`), whose
+`SDL_main` sets the environment, sends stdout and stderr to
+`official.log` and starts the client with `aerie_loader::launch`. The APK
+carries the native builds of `native/build.sh` for Android and the NDK's
+`libc++_shared.so` (`build-apk.py`, `AERIE_NATIVE_ANDROID`).
+
+The loader builds for `aarch64-linux-android` as is; what bionic lacks is
+done in Rust (`qsort_r`, the instruction-cache flush) and
+`MAP_FIXED_NOREPLACE` is named by its Linux value.

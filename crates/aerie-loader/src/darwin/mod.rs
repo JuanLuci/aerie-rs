@@ -9,9 +9,12 @@ use std::ffi::CString;
 
 pub mod cc;
 pub mod cf;
+pub mod codec;
 pub mod errno;
 pub mod fs;
+pub mod gl;
 pub mod image;
+pub mod input;
 pub mod net;
 pub mod objc;
 pub mod pthread;
@@ -58,12 +61,14 @@ const SAME: &[&str] = &[
     "bsearch",
     "qsort",
     "tolower",
+    "clock",
     // allocation
     "malloc",
     "calloc",
     "realloc",
     "free",
     "aligned_alloc",
+    "posix_memalign",
     // math
     "acosf",
     "asin",
@@ -92,6 +97,7 @@ const SAME: &[&str] = &[
     // process
     "getenv",
     "getpid",
+    "getentropy",
     "atanf",
     "exp2f",
     "puts",
@@ -120,15 +126,18 @@ const SAME: &[&str] = &[
     "execv",
     "execve",
     "waitpid",
+    "waitid",
     // files (flags and structures that differ are shimmed elsewhere)
     "close",
     "read",
     "write",
+    "writev",
     "pread",
     "pwrite",
     "preadv",
     "pwritev",
     "lseek",
+    "dirfd",
     "dup2",
     "pipe",
     "isatty",
@@ -160,10 +169,15 @@ const SAME: &[&str] = &[
     "fclose",
     "fflush",
     "fputs",
+    "fputc",
+    "perror",
     "fread",
     "fwrite",
     "fseek",
     "ftell",
+    "feof",
+    "ferror",
+    "fgets",
     "rewind",
     "getline",
     // time
@@ -182,6 +196,20 @@ const SAME: &[&str] = &[
     "pthread_condattr_destroy",
     "pthread_attr_init",
     "pthread_attr_destroy",
+    // thread-local storage keys (key_t is a small integer on both systems)
+    "pthread_key_create",
+    "pthread_key_delete",
+    "pthread_getspecific",
+    "pthread_setspecific",
+    // non-local jumps: libpng's error path sets one up and the client's
+    // save/load wrapper arms it. Whether the mask was saved is recorded in
+    // the jmp_buf itself, so glibc's setjmp and longjmp stay a consistent
+    // pair however the client mixes the variants (`host_name` folds the
+    // `_setjmp`/`_longjmp` spellings onto these), and the client allocates a
+    // Darwin-sized jmp_buf, larger than glibc's, so there is room to spare.
+    "setjmp",
+    "longjmp",
+    "siglongjmp",
     // loading
     "dlerror",
     // networking (the structures that differ are shimmed)
@@ -204,13 +232,65 @@ pub fn resolve(name: &str) -> Option<u64> {
     if SAME.contains(&host) {
         return host_symbol(host);
     }
+    // SDL is the host's own native build (`libSDL3.so`); its C ABI matches,
+    // so any SDL entry point this layer has not shimmed (the GL and window
+    // ones are shimmed; the rest, e.g. `SDL_IOFromFile`, are not) is answered
+    // straight from it.
+    if host.starts_with("SDL_") {
+        if let Some(a) = host_sdl(host) {
+            return Some(a);
+        }
+    }
+    // The language unwinder (`_Unwind_*`): on Darwin these live in
+    // libSystem, on the host in libgcc_s / libc++abi. `host_name` strips only
+    // the Mach-O underscore, so `host` is already the host's own spelling
+    // (one leading underscore kept). The Rust-built `libquiche` needs these
+    // for its panic/landing-pad paths.
+    if host.starts_with("_Unwind_") {
+        if let Some(a) = host_unwind(host) {
+            return Some(a);
+        }
+    }
     None
+}
+
+/// A `_Unwind_*` symbol from the host, making sure a library that provides
+/// the unwinder is loaded globally first (libgcc_s always is on glibc; the
+/// libc++ ones are tried too for the libc++abi build).
+fn host_unwind(name: &str) -> Option<u64> {
+    static READY: std::sync::OnceLock<()> = std::sync::OnceLock::new();
+    READY.get_or_init(|| unsafe {
+        for lib in [
+            c"libgcc_s.so.1".as_ptr(),
+            c"libc++abi.so.1".as_ptr(),
+            c"libc++abi.so".as_ptr(),
+        ] {
+            libc::dlopen(lib, libc::RTLD_NOW | libc::RTLD_GLOBAL);
+        }
+    });
+    host_symbol(name)
+}
+
+/// `name` from the native `libSDL3.so`, loaded once (global, so its symbols
+/// stay visible to everything the loader binds afterwards).
+fn host_sdl(name: &str) -> Option<u64> {
+    static SDL: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    let h = *SDL.get_or_init(|| unsafe {
+        libc::dlopen(c"libSDL3.so".as_ptr(), libc::RTLD_NOW | libc::RTLD_GLOBAL) as usize
+    });
+    if h == 0 {
+        return None;
+    }
+    let c = CString::new(name).ok()?;
+    let p = unsafe { libc::dlsym(h as *mut libc::c_void, c.as_ptr()) };
+    (!p.is_null()).then_some(p as u64)
 }
 
 /// The shims and data, by Darwin name.
 fn shim(name: &str) -> Option<u64> {
     errno::resolve(name)
         .or_else(|| cc::resolve(name))
+        .or_else(|| codec::resolve(name))
         .or_else(|| tlv::resolve(name))
         .or_else(|| signal::resolve(name))
         .or_else(|| va::resolve(name))

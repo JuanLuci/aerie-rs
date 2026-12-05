@@ -248,6 +248,53 @@ extern "C" fn pthread_rwlock_unlock(l: *mut h::pthread_rwlock_t) -> c_int {
     fix_rwlock(l);
     code(unsafe { h::pthread_rwlock_unlock(l) })
 }
+extern "C" fn pthread_rwlock_destroy(l: *mut h::pthread_rwlock_t) -> c_int {
+    // An rwlock still carrying its Darwin signature was never locked, so our
+    // host init never ran on it: there is nothing to destroy.
+    if first_word(l as *const c_void) == RWLOCK_SIG {
+        return 0;
+    }
+    code(unsafe { h::pthread_rwlock_destroy(l) })
+}
+
+/// Our own markers, overwriting the control's first word once we own it.
+/// (A fresh Darwin control holds `PTHREAD_ONCE_INIT`'s signature,
+/// `0x30b1_bcba`, which is neither of these, so it reads as "not yet run".)
+const ONCE_BUSY: u32 = 0x2bd0_17e2;
+const ONCE_DONE: u32 = 0x2bd0_17e1;
+
+/// `pthread_once`: run `init` exactly once per control. glibc's own
+/// `pthread_once` cannot be used on a Darwin `pthread_once_t`: Darwin fills
+/// it with a nonzero signature that glibc reads as "already run", so `init`
+/// would never fire. Instead the control's first word is driven as a small
+/// state machine (signature → busy → done), which works for the static
+/// `PTHREAD_ONCE_INIT` controls BoringSSL's `CRYPTO_once` uses. No lock is
+/// held across `init`, so an init routine that itself calls `pthread_once`
+/// (on another control) cannot deadlock.
+extern "C" fn pthread_once(once: *mut c_void, init: extern "C" fn()) -> c_int {
+    use std::sync::atomic::{AtomicU32, Ordering};
+    let w = once as *const AtomicU32;
+    loop {
+        let cur = unsafe { &*w }.load(Ordering::Acquire);
+        if cur == ONCE_DONE {
+            return 0;
+        }
+        if cur == ONCE_BUSY {
+            std::thread::yield_now();
+            continue;
+        }
+        // Anything else (the Darwin signature, on first call) means not yet
+        // run; claim it. CAS so only one caller runs `init`.
+        if unsafe { &*w }
+            .compare_exchange(cur, ONCE_BUSY, Ordering::AcqRel, Ordering::Acquire)
+            .is_ok()
+        {
+            init();
+            unsafe { &*w }.store(ONCE_DONE, Ordering::Release);
+            return 0;
+        }
+    }
+}
 
 /// For libc++'s std::mutex, whose objects hold a pthread mutex.
 pub fn lock(m: *mut c_void) {
@@ -274,6 +321,8 @@ fn statics(n: &str) -> Option<u64> {
         "pthread_rwlock_rdlock" => crate::addr!(pthread_rwlock_rdlock),
         "pthread_rwlock_wrlock" => crate::addr!(pthread_rwlock_wrlock),
         "pthread_rwlock_unlock" => crate::addr!(pthread_rwlock_unlock),
+        "pthread_rwlock_destroy" => crate::addr!(pthread_rwlock_destroy),
+        "pthread_once" => crate::addr!(pthread_once),
         _ => None,
     }
 }

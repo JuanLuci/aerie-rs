@@ -244,11 +244,47 @@ extern "C" fn dlsym(handle: u64, name: *const c_char) -> u64 {
         return 0;
     }
     let a = unsafe { h::dlsym(handle as *mut c_void, name) as u64 };
-    if n == "SDL_GL_SwapWindow" && a != 0 && std::env::var_os("AERIE_SHOT").is_some() {
+    if let Some(w) = super::gl::sdl_hook(&n, a) {
+        return w;
+    }
+    // Test-only: let an offline run get past identity/session token checks.
+    // The client (NSec over libsodium) verifies the tokens' Ed25519
+    // signatures against keys from the session service; offline we have no
+    // real login, so `$AERIE_SKIP_SIG` forces the verify to pass. Never set
+    // on a device: a phone validates with real launcher tokens.
+    if a != 0
+        && (n == "crypto_sign_ed25519_verify_detached" || n == "crypto_sign_verify_detached")
+        && std::env::var_os("AERIE_SKIP_SIG").is_some()
+    {
+        return sig_verify_ok as *const () as u64;
+    }
+    if n == "SDL_GL_SwapWindow"
+        && a != 0
+        && (std::env::var_os("AERIE_SHOT").is_some() || std::env::var_os("AERIE_INPUT").is_some())
+    {
         let _ = REAL_SWAP.set(a);
         return swap_and_shoot as *const () as u64;
     }
+    if let Some(w) = super::input::hook(&n, a) {
+        return w;
+    }
     a
+}
+
+/// `crypto_sign_ed25519_verify_detached` forced to report a valid signature
+/// (0) under `$AERIE_SKIP_SIG`, so an offline test run gets past the token
+/// checks without a real login. Logged once.
+extern "C" fn sig_verify_ok(
+    _sig: *const c_void,
+    _m: *const c_void,
+    _mlen: u64,
+    _pk: *const c_void,
+) -> c_int {
+    static SAID: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+    if !SAID.swap(true, std::sync::atomic::Ordering::Relaxed) {
+        eprintln!("aerie-loader: AERIE_SKIP_SIG — Ed25519 token signatures forced to pass");
+    }
+    0
 }
 
 static REAL_SWAP: OnceLock<u64> = OnceLock::new();
@@ -256,9 +292,31 @@ static REAL_SWAP: OnceLock<u64> = OnceLock::new();
 /// `$AERIE_SHOT` (a directory): every 30th frame is saved there as a PPM
 /// before it is presented, to see what the client draws with no screen.
 extern "C" fn swap_and_shoot(window: *mut c_void) -> bool {
+    // Record the window for scripted input (its id tags injected events).
+    // Only a real window — a later swap with a null window must not clobber
+    // the one we captured.
+    if !window.is_null() {
+        super::input::WINDOW.store(window as u64, std::sync::atomic::Ordering::Relaxed);
+    }
+    if std::env::var_os("AERIE_INPUT_DEBUG").is_some() {
+        static SAID: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+        if !SAID.swap(true, std::sync::atomic::Ordering::Relaxed) {
+            eprintln!("aerie-loader: first SDL_GL_SwapWindow window = {:#x}", window as u64);
+        }
+    }
+    // Back FBO 0 with a pbuffer on this (the render/present) thread, since
+    // eglMakeCurrent is per-thread; doing it where the context was created
+    // leaves the drawing thread surfaceless and every read-back black.
+    if super::gl::es() {
+        super::gl::back_default_fbo();
+    }
     static FRAME: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     let f = FRAME.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-    if f % 30 == 0 {
+    // The client swaps few times offscreen (the menu renders on demand, not
+    // in a tight loop), so capture every one of the first frames — not every
+    // 30th — or the only frame saved is the blank first swap during start-up.
+    // With input but no shot directory, nothing is written.
+    if std::env::var_os("AERIE_SHOT").is_some() && (f < 60 || f % 30 == 0) {
         shoot(f);
     }
     let real: extern "C" fn(*mut c_void) -> bool =
@@ -285,19 +343,30 @@ fn shoot(frame: u64) {
     get(0x0BA2, vp.as_mut_ptr()); // GL_VIEWPORT
     get(0x8CA6, &mut fb); // GL_DRAW_FRAMEBUFFER_BINDING
     let (w, hgt) = (vp[2].max(1), vp[3].max(1));
-    let mut px = vec![0u8; (w * hgt * 3) as usize];
+    // GLES glReadPixels only guarantees GL_RGBA/UNSIGNED_BYTE; GL_RGB is
+    // rejected (GL_INVALID_OPERATION) and leaves the buffer untouched — which
+    // is why every captured frame came back black. Read RGBA, drop alpha.
+    let mut px = vec![0u8; (w * hgt * 4) as usize];
     bind(0x8CA8, 0); // GL_READ_FRAMEBUFFER: the default one
     if let Some(ps) = super::image::gl_symbol("_glPixelStorei") {
         let ps: Bind = unsafe { std::mem::transmute(ps as usize) };
         ps(0x0D05, 1); // GL_PACK_ALIGNMENT
     }
-    read(0, 0, w, hgt, 0x1907, 0x1401, px.as_mut_ptr() as *mut c_void); // RGB, UNSIGNED_BYTE
+    read(0, 0, w, hgt, 0x1908, 0x1401, px.as_mut_ptr() as *mut c_void); // RGBA, UNSIGNED_BYTE
     bind(0x8CA8, fb as u32);
+    let nonzero = px.iter().filter(|&&b| b != 0).count();
+    eprintln!(
+        "aerie-loader: shot frame {frame} {w}x{hgt} (draw-fbo {fb}) nonzero {nonzero}/{}",
+        px.len()
+    );
     let dir = std::env::var("AERIE_SHOT").unwrap_or_default();
+    let (w, hgt) = (w as usize, hgt as usize);
     let mut out = format!("P6\n{w} {hgt}\n255\n").into_bytes();
-    for row in (0..hgt as usize).rev() {
-        let r = row * w as usize * 3;
-        out.extend_from_slice(&px[r..r + w as usize * 3]);
+    for row in (0..hgt).rev() {
+        for col in 0..w {
+            let p = (row * w + col) * 4;
+            out.extend_from_slice(&px[p..p + 3]); // RGB, skip alpha
+        }
     }
     let _ = std::fs::write(format!("{dir}/frame-{frame:05}.ppm"), out);
 }
@@ -958,7 +1027,7 @@ extern "C" fn vm_allocate(_task: u32, addr: *mut u64, size: u64, flags: c_int) -
                 *addr as *mut c_void,
                 size as usize,
                 rw,
-                f | h::MAP_FIXED_NOREPLACE,
+                f | MAP_FIXED_NOREPLACE,
                 -1,
                 0,
             )
@@ -1090,7 +1159,7 @@ extern "C" fn vm_remap(
         f |= if flags & 0x4000 != 0 {
             h::MAP_FIXED
         } else {
-            h::MAP_FIXED_NOREPLACE
+            MAP_FIXED_NOREPLACE
         };
         unsafe { *target as *mut c_void }
     };
@@ -1152,6 +1221,137 @@ extern "C" fn dispatch_queue_create(_label: *const c_char, _attr: *const c_void)
     Box::leak(Box::new([0u64; 8])).as_ptr() as u64
 }
 extern "C" fn dispatch_release(_o: *mut c_void) {}
+
+/// A GCD counting semaphore (quiche uses one to park its event thread).
+struct Semaphore {
+    count: Mutex<i64>,
+    wake: std::sync::Condvar,
+}
+
+extern "C" fn dispatch_semaphore_create(value: i64) -> u64 {
+    Box::leak(Box::new(Semaphore {
+        count: Mutex::new(value),
+        wake: std::sync::Condvar::new(),
+    })) as *const Semaphore as u64
+}
+
+/// `dispatch_semaphore_wait`: decrement, and block while the count is
+/// negative. `timeout` is a `dispatch_time_t`; `DISPATCH_TIME_NOW` (0) means
+/// do not block (report a timeout instead), anything else waits. Returns 0 on
+/// success, non-zero on timeout.
+extern "C" fn dispatch_semaphore_wait(sem: u64, timeout: u64) -> i64 {
+    let s = unsafe { &*(sem as *const Semaphore) };
+    let mut count = s.count.lock().unwrap();
+    *count -= 1;
+    if *count < 0 {
+        if timeout == 0 {
+            *count += 1;
+            return 1;
+        }
+        while *count < 0 {
+            count = s.wake.wait(count).unwrap();
+        }
+    }
+    0
+}
+
+/// `dispatch_semaphore_signal`: increment, and wake a waiter if one was
+/// parked. Returns non-zero when it woke a thread, as GCD does.
+extern "C" fn dispatch_semaphore_signal(sem: u64) -> i64 {
+    let s = unsafe { &*(sem as *const Semaphore) };
+    let mut count = s.count.lock().unwrap();
+    *count += 1;
+    if *count <= 0 {
+        s.wake.notify_one();
+        1
+    } else {
+        0
+    }
+}
+
+/// dyld's image list, as quiche's backtrace/symbolization walks it. Only the
+/// images this loader mapped are reported (the host's own libraries answer
+/// `dladdr` directly).
+extern "C" fn dyld_image_count() -> u32 {
+    IMAGES.read().unwrap().len() as u32
+}
+
+extern "C" fn dyld_get_image_header(index: u32) -> u64 {
+    IMAGES
+        .read()
+        .unwrap()
+        .get(index as usize)
+        .map_or(0, |i| i.header)
+}
+
+extern "C" fn dyld_get_image_vmaddr_slide(index: u32) -> u64 {
+    IMAGES
+        .read()
+        .unwrap()
+        .get(index as usize)
+        .map_or(0, |i| i.slide)
+}
+
+extern "C" fn dyld_get_image_name(index: u32) -> *const c_char {
+    IMAGES
+        .read()
+        .unwrap()
+        .get(index as usize)
+        .map_or(std::ptr::null(), |i| i.path.as_ptr())
+}
+
+/// Darwin's assertion failure (`assert()` expands to `__assert_rtn`). Report
+/// where it fired and abort, as Darwin does; it never returns.
+extern "C" fn assert_rtn(
+    func: *const c_char,
+    file: *const c_char,
+    line: c_int,
+    expr: *const c_char,
+) -> ! {
+    let s = |p: *const c_char| {
+        if p.is_null() {
+            "?".to_owned()
+        } else {
+            unsafe { CStr::from_ptr(p) }.to_string_lossy().into_owned()
+        }
+    };
+    eprintln!(
+        "aerie-loader: assertion failed: ({}), function {}, file {}, line {}",
+        s(expr),
+        s(func),
+        s(file),
+        line
+    );
+    unsafe { h::abort() }
+}
+
+/// Darwin's `qsort_r`: the context comes *before* the comparator, and the
+/// comparator takes the context first. Sorted here (bionic has no
+/// `qsort_r`): a stable sort of the element order, then one copy into place.
+type DarwinCmp = extern "C" fn(*mut c_void, *const c_void, *const c_void) -> c_int;
+extern "C" fn qsort_r(base: *mut c_void, nmemb: usize, size: usize, thunk: *mut c_void, cmp: DarwinCmp) {
+    if nmemb < 2 || size == 0 || base.is_null() {
+        return;
+    }
+    let b = base as *mut u8;
+    let at = |i: usize| unsafe { b.add(i * size) as *const c_void };
+    let mut order: Vec<usize> = (0..nmemb).collect();
+    order.sort_by(|&x, &y| cmp(thunk, at(x), at(y)).cmp(&0));
+    let copy = unsafe { std::slice::from_raw_parts(b, nmemb * size) }.to_vec();
+    for (dst, &src) in order.iter().enumerate() {
+        unsafe { std::ptr::copy_nonoverlapping(copy.as_ptr().add(src * size), b.add(dst * size), size) };
+    }
+}
+
+/// `pthread_atfork`: the client never forks under the loader, so the handlers
+/// would never run; accept and ignore them.
+extern "C" fn pthread_atfork(
+    _prepare: *const c_void,
+    _parent: *const c_void,
+    _child: *const c_void,
+) -> c_int {
+    0
+}
 
 /// A dispatch data object: (bytes, size), owned.
 #[repr(C)]
@@ -1322,6 +1522,16 @@ pub fn resolve(name: &str) -> Option<u64> {
         "dispatch_release" => crate::addr!(dispatch_release),
         "dispatch_data_create" => crate::addr!(dispatch_data_create),
         "dispatch_data_create_map" => crate::addr!(dispatch_data_create_map),
+        "dispatch_semaphore_create" => crate::addr!(dispatch_semaphore_create),
+        "dispatch_semaphore_wait" => crate::addr!(dispatch_semaphore_wait),
+        "dispatch_semaphore_signal" => crate::addr!(dispatch_semaphore_signal),
+        "_dyld_image_count" => crate::addr!(dyld_image_count),
+        "_dyld_get_image_header" => crate::addr!(dyld_get_image_header),
+        "_dyld_get_image_vmaddr_slide" => crate::addr!(dyld_get_image_vmaddr_slide),
+        "_dyld_get_image_name" => crate::addr!(dyld_get_image_name),
+        "pthread_atfork" => crate::addr!(pthread_atfork),
+        "__assert_rtn" => crate::addr!(assert_rtn),
+        "qsort_r" => crate::addr!(qsort_r),
         "_Block_object_assign" => crate::addr!(block_object_assign),
         "_Block_object_dispose" => crate::addr!(block_object_dispose),
         "arc4random_buf" => crate::addr!(arc4random_buf),
@@ -1386,3 +1596,6 @@ mod tests {
         assert_eq!(&buf[..7], b"24.0.0\0");
     }
 }
+
+/// Linux's MAP_FIXED_NOREPLACE (4.17+); bionic's libc crate does not export it.
+pub(crate) const MAP_FIXED_NOREPLACE: i32 = 0x100000;
