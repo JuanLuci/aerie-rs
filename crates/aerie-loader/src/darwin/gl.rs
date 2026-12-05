@@ -1741,6 +1741,17 @@ fn set_uniform(prog: u32, loc: i32, d: &UniformInit) -> bool {
 
 /// Default precisions: ES requires one for floats and for every opaque
 /// type a shader declares.
+/// The int→float conversion the translator inserts (`_af(x)`): overloaded
+/// by width, so `vec3(_af(ivec3_expr))` keeps all three components (a plain
+/// `float(...)` would keep only the first).
+const AF_PRELUDE: &str = "\
+float _af(int x){return float(x);}vec2 _af(ivec2 x){return vec2(x);}\
+vec3 _af(ivec3 x){return vec3(x);}vec4 _af(ivec4 x){return vec4(x);}\
+float _af(uint x){return float(x);}vec2 _af(uvec2 x){return vec2(x);}\
+vec3 _af(uvec3 x){return vec3(x);}vec4 _af(uvec4 x){return vec4(x);}\
+float _af(float x){return x;}vec2 _af(vec2 x){return x;}\
+vec3 _af(vec3 x){return x;}vec4 _af(vec4 x){return x;}\n";
+
 const PRECISIONS: &str = "precision highp float;\nprecision highp int;\n\
 precision highp sampler2D;\nprecision highp sampler3D;\nprecision highp samplerCube;\n\
 precision highp sampler2DArray;\nprecision highp sampler2DShadow;\n\
@@ -1845,6 +1856,9 @@ pub fn to_es(src: &str) -> (String, Vec<UniformInit>) {
         if t.starts_with("#version") || t.starts_with("#extension") {
             at = pos;
         }
+    }
+    if out.contains("_af(") {
+        out.insert_str(at, AF_PRELUDE);
     }
     out.insert_str(at, PRECISIONS);
     (out, defaults)
@@ -3612,7 +3626,7 @@ fn run_passes(
     wraps_all.sort();
     wraps_all.dedup();
     for (s, e) in wraps_all {
-        toks[sig[s]].1.insert_str(0, "float(");
+        toks[sig[s]].1.insert_str(0, "_af(");
         toks[sig[e]].1.push(')');
     }
 
@@ -3754,8 +3768,8 @@ float q = a * i;\n\
         assert!(o.contains("float arr[4];"), "{o}"); // array size kept int
         assert!(o.contains("a = arr[2];"), "{o}"); // index kept int
         assert!(o.contains("int n = 7 / 2;"), "{o}"); // int division kept
-        assert!(o.contains("sqrt(float(i) + 0.5)"), "{o}"); // int var cast
-        assert!(o.contains("float q = a * float(i);"), "{o}"); // int var cast
+        assert!(o.contains("sqrt(_af(i) + 0.5)"), "{o}"); // int var cast
+        assert!(o.contains("float q = a * _af(i);"), "{o}"); // int var cast
     }
 
     #[test]
@@ -3764,7 +3778,7 @@ float q = a * i;\n\
         let o = floatify(src);
         assert!(o.contains("float r = b ? 1.0 : 0.0;"), "{o}");
         assert!(o.contains("int j = b ? 1 : 0;"), "{o}"); // int target: untouched
-        assert!(o.contains("float s = b ? float(i) : 2.0;"), "{o}");
+        assert!(o.contains("float s = b ? _af(i) : 2.0;"), "{o}");
     }
 
     #[test]
@@ -3775,7 +3789,7 @@ float q = a * i;\n\
         let src = "float ai(ivec2 p) {\n    return 3.0 * (p.x ^ p.y);\n}\n\
 float af(vec2 p) {\n    return p.x * 2.0;\n}\n";
         let o = floatify(src);
-        assert!(o.contains("return 3.0 * float((p.x ^ p.y));"), "{o}");
+        assert!(o.contains("return 3.0 * _af((p.x ^ p.y));"), "{o}");
         assert!(o.contains("return p.x * 2.0;"), "{o}"); // float p untouched
     }
 
@@ -3783,7 +3797,7 @@ float af(vec2 p) {\n    return p.x * 2.0;\n}\n";
     fn floatify_casts_builtin_int_variables() {
         let src = "void f() {\n    int g = gl_VertexID - 4 * int(gl_VertexID * 0.25);\n}\n";
         let o = floatify(src);
-        assert!(o.contains("int(float(gl_VertexID) * 0.25)"), "{o}");
+        assert!(o.contains("int(_af(gl_VertexID) * 0.25)"), "{o}");
         // the int-int subtraction and multiply stay int
         assert!(o.contains("gl_VertexID - 4 * int("), "{o}");
     }
@@ -3817,8 +3831,20 @@ float af(vec2 p) {\n    return p.x * 2.0;\n}\n";
 void f() {\n    int lo = 0;\n    int hi = 4;\n    float avg = 1.0;\n\
     avg /= abs(hi - lo);\n    sink(vec3(0.0), 1, true);\n}\n";
         let o = floatify(src);
-        assert!(o.contains("avg /= float(abs(hi - lo));"), "{o}"); // int-returning call cast
+        assert!(o.contains("avg /= _af(abs(hi - lo));"), "{o}"); // int-returning call cast
         assert!(o.contains("sink(vec3(0.0), 1.0, true)"), "{o}"); // int literal to float param
+    }
+
+    #[test]
+    fn int_vectors_keep_their_width() {
+        let src = "#version 410 core\nin ivec4 p;\nout vec3 o;\n\
+                   void main() { o = vec3(p.xyz) / 512.0; }\n";
+        let (o, _) = to_es(src);
+        // Whatever the pass wraps, the wrapper must not narrow a vector.
+        assert!(!o.contains("float(p"), "{o}");
+        if o.contains("_af(") {
+            assert!(o.contains("vec3 _af(ivec3 x)"), "{o}");
+        }
     }
 
     #[test]
@@ -3826,7 +3852,7 @@ void f() {\n    int lo = 0;\n    int hi = 4;\n    float avg = 1.0;\n\
         let src = "void f() {\n    uint v = 7u;\n    float a = float(v & 0xFFu) / 0xFF;\n\
     int m = v2 & 0x0F;\n}\n";
         let o = floatify(src);
-        assert!(o.contains("/ float(0xFF)"), "{o}"); // hex met by float is cast
+        assert!(o.contains("/ _af(0xFF)"), "{o}"); // hex met by float is cast
         assert!(o.contains("v & 0xFFu"), "{o}"); // uint hex mask untouched
         assert!(o.contains("v2 & 0x0F"), "{o}"); // hex in a pure bit-op untouched
     }
@@ -3837,7 +3863,7 @@ void f() {\n    int lo = 0;\n    int hi = 4;\n    float avg = 1.0;\n\
 uniform uvec2 uDims;\n#define FULL (uDims.x == 1)\n\
 #define SCALE(x) ((x) * 2)\nvoid f() {}\n";
         let o = floatify(src);
-        assert!(o.contains("#define STEP (1.0 / float(NSAMPLES))"), "{o}");
+        assert!(o.contains("#define STEP (1.0 / _af(NSAMPLES))"), "{o}");
         assert!(o.contains("#define FULL (uDims.x == 1u)"), "{o}");
         assert!(o.contains("#define NSAMPLES 8\n"), "{o}"); // plain int macro kept
         assert!(o.contains("#define SCALE(x) ((x) * 2)"), "{o}"); // function-like left alone
