@@ -492,30 +492,24 @@ pub(crate) fn key(o: u64) -> Option<&'static Key> {
 /// The passphrase in a `SecItemImportExportKeyParameters` (version u32, flags
 /// u32, then the `passphrase` `CFTypeRef` at offset 8). `SecItemExport` with
 /// `kSecFormatWrappedPKCS8` encrypts the exported key under it.
+/// The passphrase from a `SecItemImportExportKeyParameters` (its `passphrase`
+/// `CFTypeRef` sits after the two leading `u32` fields). .NET picks the
+/// passphrase for each export/import; the key export uses a fixed string, the
+/// identity round-trip an empty one, and either must be used verbatim so the
+/// wrapped key the caller re-imports decrypts under the same passphrase.
 fn export_passphrase(params: u64) -> Vec<u8> {
     if params == 0 {
         return Vec::new();
     }
-    let p = if params == 0 {
-        0
-    } else {
-        unsafe { (params as *const u64).add(1).read() }
-    };
-    let s = if p == 0 {
-        Vec::new()
-    } else if let Some(s) = cf::text(p) {
+    let p = unsafe { (params as *const u64).add(1).read() };
+    if p == 0 {
+        return Vec::new();
+    }
+    if let Some(s) = cf::text(p) {
         s.into_bytes()
     } else {
         data_bytes(p).unwrap_or_default()
-    };
-    // .NET's Apple crypto shim wraps keys under a fixed passphrase for its
-    // export/import round-trip. A runtime-created `CFString` we cannot read
-    // back comes through empty; fall back to that constant so the key the
-    // caller re-imports decrypts under the passphrase it will use.
-    if s.is_empty() {
-        return b"ExportImportPassphrase".to_vec();
     }
-    s
 }
 
 /// The RSA private key as a PBES2-encrypted PKCS#8 (`EncryptedPrivateKeyInfo`),
@@ -530,6 +524,15 @@ fn decrypt_pkcs8(der: &[u8], password: &[u8]) -> Option<RsaPrivateKey> {
     let enc = EncryptedPrivateKeyInfo::try_from(der).ok()?;
     let doc = enc.decrypt(password).ok()?;
     RsaPrivateKey::from_pkcs8_der(doc.as_bytes()).ok()
+}
+
+/// An unencrypted RSA private key in either `RSAPrivateKey` (PKCS#1) or
+/// `PrivateKeyInfo` (PKCS#8) DER.
+fn rsa_private_from_der(der: &[u8]) -> Option<RsaPrivateKey> {
+    use rsa::pkcs8::DecodePrivateKey;
+    RsaPrivateKey::from_pkcs1_der(der)
+        .ok()
+        .or_else(|| RsaPrivateKey::from_pkcs8_der(der).ok())
 }
 
 fn rsa_pkcs8_encrypted(sk: &RsaPrivateKey, password: &[u8]) -> Option<Vec<u8>> {
@@ -949,6 +952,13 @@ extern "C" fn sec_item_import(
     } else if let Some(sk) = decrypt_pkcs8(&b, &export_passphrase(_params)) {
         // A wrapped-PKCS#8 private key round-tripped back in: decrypt it and
         // register the key so the matching identity (cert + key) can be found.
+        let k = make(Item::Key(Key::Rsa(sk)));
+        stored_keys().lock().unwrap().push(k);
+        vec![k]
+    } else if let Some(sk) = rsa_private_from_der(&b) {
+        // An unencrypted private key (PKCS#1 `RSAPrivateKey` or PKCS#8
+        // `PrivateKeyInfo`): .NET imports the key this way after unwrapping its
+        // own PKCS#12 while assembling the identity.
         let k = make(Item::Key(Key::Rsa(sk)));
         stored_keys().lock().unwrap().push(k);
         vec![k]

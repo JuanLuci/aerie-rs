@@ -596,13 +596,15 @@ extern "C" fn cc_unimplemented() -> c_int {
     K_CC_UNIMPLEMENTED
 }
 
-// ---- AES block cipher (CCCryptor) ----------------------------------------
+// ---- block ciphers (CCCryptor) -------------------------------------------
 //
 // .NET's managed symmetric pipeline (`UniversalCryptoTransform`) adds and
 // strips PKCS#7 padding itself and drives the CommonCrypto cryptor with
-// block-aligned, unpadded data, so the case that actually runs for PBES2 is
-// AES-CBC with `ccNoPadding`. We implement CBC and ECB, and PKCS#7 padding
-// too, so the cryptor behaves like Apple's regardless of how it is driven.
+// block-aligned, unpadded data. For the identity certificate it decrypts the
+// exported key with AES-256-CBC and then re-encrypts it, as a PKCS#12, with
+// 3DES-CBC. We implement AES (128/192/256) and DES/3DES, CBC and ECB, and
+// PKCS#7 padding too, so the cryptor behaves like Apple's however it is
+// driven.
 
 const K_CC_BUFFER_TOO_SMALL: c_int = -4301;
 const K_CC_ALIGNMENT_ERROR: c_int = -4303;
@@ -611,35 +613,48 @@ const K_CC_KEY_SIZE_ERROR: c_int = -4309;
 
 use aes::cipher::{BlockDecrypt, BlockEncrypt, KeyInit};
 
-enum Aes {
-    K128(Box<aes::Aes128>),
-    K192(Box<aes::Aes192>),
-    K256(Box<aes::Aes256>),
+enum Cipher {
+    Aes128(Box<aes::Aes128>),
+    Aes192(Box<aes::Aes192>),
+    Aes256(Box<aes::Aes256>),
+    Des(Box<des::Des>),
+    Tdes(Box<des::TdesEde3>),
 }
 
-impl Aes {
-    fn new(key: &[u8]) -> Option<Aes> {
-        match key.len() {
-            16 => Some(Aes::K128(Box::new(aes::Aes128::new(GenericArray::from_slice(key))))),
-            24 => Some(Aes::K192(Box::new(aes::Aes192::new(GenericArray::from_slice(key))))),
-            32 => Some(Aes::K256(Box::new(aes::Aes256::new(GenericArray::from_slice(key))))),
+impl Cipher {
+    /// `alg` is CommonCrypto's `CCAlgorithm`: 0 = AES, 1 = DES, 2 = 3DES.
+    fn new(alg: u32, key: &[u8]) -> Option<Cipher> {
+        match (alg, key.len()) {
+            (0, 16) => Some(Cipher::Aes128(Box::new(aes::Aes128::new(GenericArray::from_slice(key))))),
+            (0, 24) => Some(Cipher::Aes192(Box::new(aes::Aes192::new(GenericArray::from_slice(key))))),
+            (0, 32) => Some(Cipher::Aes256(Box::new(aes::Aes256::new(GenericArray::from_slice(key))))),
+            (1, 8) => Some(Cipher::Des(Box::new(des::Des::new(GenericArray::from_slice(key))))),
+            (2, 24) => Some(Cipher::Tdes(Box::new(des::TdesEde3::new(GenericArray::from_slice(key))))),
             _ => None,
         }
     }
-    fn enc(&self, blk: &mut [u8; 16]) {
-        let g = GenericArray::from_mut_slice(blk);
+    fn block_size(&self) -> usize {
         match self {
-            Aes::K128(c) => c.encrypt_block(g),
-            Aes::K192(c) => c.encrypt_block(g),
-            Aes::K256(c) => c.encrypt_block(g),
+            Cipher::Aes128(_) | Cipher::Aes192(_) | Cipher::Aes256(_) => 16,
+            Cipher::Des(_) | Cipher::Tdes(_) => 8,
         }
     }
-    fn dec(&self, blk: &mut [u8; 16]) {
-        let g = GenericArray::from_mut_slice(blk);
+    fn enc(&self, blk: &mut [u8]) {
         match self {
-            Aes::K128(c) => c.decrypt_block(g),
-            Aes::K192(c) => c.decrypt_block(g),
-            Aes::K256(c) => c.decrypt_block(g),
+            Cipher::Aes128(c) => c.encrypt_block(GenericArray::from_mut_slice(blk)),
+            Cipher::Aes192(c) => c.encrypt_block(GenericArray::from_mut_slice(blk)),
+            Cipher::Aes256(c) => c.encrypt_block(GenericArray::from_mut_slice(blk)),
+            Cipher::Des(c) => c.encrypt_block(GenericArray::from_mut_slice(blk)),
+            Cipher::Tdes(c) => c.encrypt_block(GenericArray::from_mut_slice(blk)),
+        }
+    }
+    fn dec(&self, blk: &mut [u8]) {
+        match self {
+            Cipher::Aes128(c) => c.decrypt_block(GenericArray::from_mut_slice(blk)),
+            Cipher::Aes192(c) => c.decrypt_block(GenericArray::from_mut_slice(blk)),
+            Cipher::Aes256(c) => c.decrypt_block(GenericArray::from_mut_slice(blk)),
+            Cipher::Des(c) => c.decrypt_block(GenericArray::from_mut_slice(blk)),
+            Cipher::Tdes(c) => c.decrypt_block(GenericArray::from_mut_slice(blk)),
         }
     }
 }
@@ -648,39 +663,41 @@ struct Cryptor {
     decrypt: bool,
     cbc: bool,
     pkcs7: bool,
-    cipher: Aes,
+    cipher: Cipher,
+    block: usize,
     iv: [u8; 16],
     buf: Vec<u8>,
 }
 
 impl Cryptor {
     /// Transform whole blocks from `input` into `output` (same length, a
-    /// multiple of 16), advancing the CBC chain.
+    /// multiple of the block size), advancing the CBC chain.
     fn blocks(&mut self, input: &[u8], output: &mut [u8]) {
-        for (chunk, out) in input.chunks_exact(16).zip(output.chunks_exact_mut(16)) {
+        let bs = self.block;
+        for (chunk, out) in input.chunks_exact(bs).zip(output.chunks_exact_mut(bs)) {
             let mut blk = [0u8; 16];
-            blk.copy_from_slice(chunk);
+            blk[..bs].copy_from_slice(chunk);
             if self.decrypt {
                 let cph = blk;
-                self.cipher.dec(&mut blk);
+                self.cipher.dec(&mut blk[..bs]);
                 if self.cbc {
-                    for j in 0..16 {
+                    for j in 0..bs {
                         blk[j] ^= self.iv[j];
                     }
                     self.iv = cph;
                 }
             } else {
                 if self.cbc {
-                    for j in 0..16 {
+                    for j in 0..bs {
                         blk[j] ^= self.iv[j];
                     }
                 }
-                self.cipher.enc(&mut blk);
+                self.cipher.enc(&mut blk[..bs]);
                 if self.cbc {
                     self.iv = blk;
                 }
             }
-            out.copy_from_slice(&blk);
+            out.copy_from_slice(&blk[..bs]);
         }
     }
 }
@@ -695,36 +712,42 @@ extern "C" fn cc_cryptor_create(
     key: *const c_void,
     key_len: usize,
     _tweak: *const c_void,
+    // The client is Apple-arm64 code, whose ABI packs stack arguments by their
+    // natural size rather than rounding each to 8 bytes (as AAPCS, and so
+    // Rust's `extern "C"` here, do). `tweakLength` (size_t) takes the first
+    // stack slot; `numRounds` (int) and `options` (uint32) share the next 8
+    // bytes; `cryptorRef` then sits at sp+16, not sp+24. Collapsing the two
+    // 4-byte arguments into one slot we ignore puts `out` at that offset, so
+    // the returned cryptor reaches the caller instead of a stale null.
     _tweak_len: usize,
-    _num_rounds: c_int,
-    _options: u32,
+    _rounds_and_options: u64,
     out: *mut *mut c_void,
 ) -> c_int {
     if std::env::var_os("AERIE_CC").is_some() {
         eprintln!("aerie-loader: CCCryptorCreate op={op} mode={mode} alg={alg} padding={padding} keylen={key_len}");
     }
-    // kCCAlgorithmAES = 0; kCCModeECB = 1, kCCModeCBC = 2.
-    if alg != 0 {
-        return cc_unimplemented();
-    }
+    // kCCModeECB = 1, kCCModeCBC = 2.
     let cbc = match mode {
         1 => false,
         2 => true,
         _ => return cc_unimplemented(),
     };
-    let cipher = match Aes::new(unsafe { bytes(key, key_len) }) {
+    let cipher = match Cipher::new(alg, unsafe { bytes(key, key_len) }) {
         Some(c) => c,
+        None if alg > 2 => return cc_unimplemented(),
         None => return K_CC_KEY_SIZE_ERROR,
     };
+    let block = cipher.block_size();
     let mut iv_arr = [0u8; 16];
     if cbc && !iv.is_null() {
-        iv_arr.copy_from_slice(unsafe { bytes(iv, 16) });
+        iv_arr[..block].copy_from_slice(unsafe { bytes(iv, block) });
     }
     let c = Box::new(Cryptor {
         decrypt: op == 1,
         cbc,
         pkcs7: padding == 1,
         cipher,
+        block,
         iv: iv_arr,
         buf: Vec::new(),
     });
@@ -763,7 +786,6 @@ extern "C" fn cc_cryptor_create_legacy(
         std::ptr::null(),
         0,
         0,
-        0,
         out,
     )
 }
@@ -784,10 +806,11 @@ extern "C" fn cc_cryptor_update(
     }
     let c = unsafe { &mut *(r as *mut Cryptor) };
     c.buf.extend_from_slice(unsafe { bytes(data_in, in_len) });
-    let nblocks = c.buf.len() / 16;
+    let bs = c.block;
+    let nblocks = c.buf.len() / bs;
     // PKCS#7 decryption keeps one block back so Final can strip the padding.
     let reserve = usize::from(c.pkcs7 && c.decrypt && nblocks > 0);
-    let emit = nblocks.saturating_sub(reserve) * 16;
+    let emit = nblocks.saturating_sub(reserve) * bs;
     if emit > out_avail {
         return K_CC_BUFFER_TOO_SMALL;
     }
@@ -818,6 +841,7 @@ extern "C" fn cc_cryptor_final(
         return K_CC_PARAM_ERROR;
     }
     let c = unsafe { &mut *(r as *mut Cryptor) };
+    let bs = c.block;
     let mut moved = 0usize;
     let mut status = K_CC_SUCCESS;
     if !c.pkcs7 {
@@ -826,17 +850,17 @@ extern "C" fn cc_cryptor_final(
             status = K_CC_ALIGNMENT_ERROR;
         }
     } else if c.decrypt {
-        if c.buf.len() != 16 {
+        if c.buf.len() != bs {
             status = K_CC_ALIGNMENT_ERROR;
         } else {
             let input = std::mem::take(&mut c.buf);
             let mut plain = [0u8; 16];
-            c.blocks(&input, &mut plain);
-            let pad = plain[15] as usize;
-            if pad == 0 || pad > 16 || plain[16 - pad..].iter().any(|&b| b as usize != pad) {
+            c.blocks(&input, &mut plain[..bs]);
+            let pad = plain[bs - 1] as usize;
+            if pad == 0 || pad > bs || plain[bs - pad..bs].iter().any(|&b| b as usize != pad) {
                 status = K_CC_DECODE_ERROR;
             } else {
-                let n = 16 - pad;
+                let n = bs - pad;
                 if n > out_avail {
                     status = K_CC_BUFFER_TOO_SMALL;
                 } else {
@@ -851,7 +875,7 @@ extern "C" fn cc_cryptor_final(
         }
     } else {
         // Encryption: pad the trailing partial block (a full block when aligned).
-        let pad = 16 - (c.buf.len() % 16);
+        let pad = bs - (c.buf.len() % bs);
         let mut input = std::mem::take(&mut c.buf);
         input.extend(std::iter::repeat(pad as u8).take(pad));
         if input.len() > out_avail {
@@ -879,9 +903,10 @@ extern "C" fn cc_cryptor_reset(r: *mut c_void, iv: *const c_void) -> c_int {
     }
     let c = unsafe { &mut *(r as *mut Cryptor) };
     c.buf.clear();
+    let block = c.block;
     c.iv = [0u8; 16];
     if c.cbc && !iv.is_null() {
-        c.iv.copy_from_slice(unsafe { bytes(iv, 16) });
+        c.iv[..block].copy_from_slice(unsafe { bytes(iv, block) });
     }
     K_CC_SUCCESS
 }
@@ -896,12 +921,13 @@ extern "C" fn cc_cryptor_release(r: *mut c_void) -> c_int {
 extern "C" fn cc_cryptor_output_length(r: *mut c_void, in_len: usize, _final: bool) -> usize {
     // Upper bound: buffered bytes plus input, rounded up by one block for
     // padding. Callers size their output buffer from this.
-    let buffered = if r.is_null() {
-        0
+    let (buffered, block) = if r.is_null() {
+        (0, 16)
     } else {
-        unsafe { &*(r as *mut Cryptor) }.buf.len()
+        let c = unsafe { &*(r as *mut Cryptor) };
+        (c.buf.len(), c.block)
     };
-    ((buffered + in_len) / 16 + 1) * 16
+    ((buffered + in_len) / block + 1) * block
 }
 
 pub fn resolve(name: &str) -> Option<u64> {
@@ -1004,7 +1030,7 @@ mod tests {
         // Encrypt (no padding, one block).
         let mut cr: *mut c_void = std::ptr::null_mut();
         assert_eq!(
-            cc_cryptor_create(0, 2, 0, 0, iv.as_ptr().cast(), key.as_ptr().cast(), 32, null, 0, 0, 0, &mut cr),
+            cc_cryptor_create(0, 2, 0, 0, iv.as_ptr().cast(), key.as_ptr().cast(), 32, null, 0, 0, &mut cr),
             K_CC_SUCCESS
         );
         let mut out = [0u8; 16];
@@ -1022,7 +1048,7 @@ mod tests {
         // Decrypt back.
         let mut cr2: *mut c_void = std::ptr::null_mut();
         assert_eq!(
-            cc_cryptor_create(1, 2, 0, 0, iv.as_ptr().cast(), key.as_ptr().cast(), 32, null, 0, 0, 0, &mut cr2),
+            cc_cryptor_create(1, 2, 0, 0, iv.as_ptr().cast(), key.as_ptr().cast(), 32, null, 0, 0, &mut cr2),
             K_CC_SUCCESS
         );
         let mut back = [0u8; 16];
@@ -1036,7 +1062,7 @@ mod tests {
         // PKCS#7 round-trip across the streaming boundary.
         let msg = b"the quick brown fox!!"; // 21 bytes -> pads into 2 blocks
         let mut ce: *mut c_void = std::ptr::null_mut();
-        cc_cryptor_create(0, 2, 0, 1, iv.as_ptr().cast(), key.as_ptr().cast(), 32, null, 0, 0, 0, &mut ce);
+        cc_cryptor_create(0, 2, 0, 1, iv.as_ptr().cast(), key.as_ptr().cast(), 32, null, 0, 0, &mut ce);
         let mut enc = [0u8; 32];
         let mut em = 0usize;
         cc_cryptor_update(ce, msg.as_ptr().cast(), msg.len(), enc.as_mut_ptr().cast(), 32, &mut em);
@@ -1045,12 +1071,45 @@ mod tests {
         assert_eq!(em + ef, 32);
         cc_cryptor_release(ce);
         let mut cd: *mut c_void = std::ptr::null_mut();
-        cc_cryptor_create(1, 2, 0, 1, iv.as_ptr().cast(), key.as_ptr().cast(), 32, null, 0, 0, 0, &mut cd);
+        cc_cryptor_create(1, 2, 0, 1, iv.as_ptr().cast(), key.as_ptr().cast(), 32, null, 0, 0, &mut cd);
         let mut dec = [0u8; 32];
         let mut dm = 0usize;
         cc_cryptor_update(cd, enc.as_ptr().cast(), 32, dec.as_mut_ptr().cast(), 32, &mut dm);
         let mut df = 0usize;
         cc_cryptor_final(cd, dec[dm..].as_mut_ptr().cast(), 32 - dm, &mut df);
+        assert_eq!(&dec[..dm + df], msg);
+        cc_cryptor_release(cd);
+    }
+
+    #[test]
+    fn tdes_cbc_pkcs7_roundtrip() {
+        // 3DES has an 8-byte block and a 24-byte key; exercise the block-size
+        // plumbing and PKCS#7 padding that .NET's PKCS#12 path drives.
+        let key: Vec<u8> = (0u8..24).collect();
+        let iv: Vec<u8> = (0u8..8).collect();
+        let null: *const c_void = std::ptr::null();
+        let msg = b"identity key bytes that span several DES blocks!!"; // 49 bytes
+        // alg=2 (3DES), mode=2 (CBC), padding=1 (PKCS#7).
+        let mut ce: *mut c_void = std::ptr::null_mut();
+        assert_eq!(
+            cc_cryptor_create(0, 2, 2, 1, iv.as_ptr().cast(), key.as_ptr().cast(), 24, null, 0, 0, &mut ce),
+            K_CC_SUCCESS
+        );
+        let mut enc = vec![0u8; msg.len() + 8];
+        let mut em = 0usize;
+        cc_cryptor_update(ce, msg.as_ptr().cast(), msg.len(), enc.as_mut_ptr().cast(), enc.len(), &mut em);
+        let mut ef = 0usize;
+        cc_cryptor_final(ce, enc[em..].as_mut_ptr().cast(), enc.len() - em, &mut ef);
+        let clen = em + ef;
+        assert_eq!(clen % 8, 0);
+        cc_cryptor_release(ce);
+        let mut cd: *mut c_void = std::ptr::null_mut();
+        cc_cryptor_create(1, 2, 2, 1, iv.as_ptr().cast(), key.as_ptr().cast(), 24, null, 0, 0, &mut cd);
+        let mut dec = vec![0u8; clen];
+        let mut dm = 0usize;
+        cc_cryptor_update(cd, enc.as_ptr().cast(), clen, dec.as_mut_ptr().cast(), dec.len(), &mut dm);
+        let mut df = 0usize;
+        cc_cryptor_final(cd, dec[dm..].as_mut_ptr().cast(), dec.len() - dm, &mut df);
         assert_eq!(&dec[..dm + df], msg);
         cc_cryptor_release(cd);
     }

@@ -111,6 +111,7 @@ dependencies = [
  "aerie-auth",
  "aes",
  "base64 0.22.1",
+ "des",
  "libc",
  "p256",
  "p384",
@@ -918,6 +919,15 @@ dependencies = [
  "proc-macro2",
  "quote",
  "syn 3.0.10",
+]
+
+[[package]]
+name = "des"
+version = "0.8.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "ffdd80ce8ce993de27e9f063a444a4d53ce8e8db4c1f00cc03af5ad5a9867a1e"
+dependencies = [
+ "cipher",
 ]
 
 [[package]]
