@@ -172,6 +172,11 @@ extern "C" fn dlopen(path: *const c_char, mode: c_int) -> u64 {
         return SYSTEM_HANDLE;
     }
     let leaf = p.rsplit('/').next().unwrap_or(&p);
+    // libc by its short names (.NET's P/Invokes ask for "libc"): Darwin's C
+    // library is this layer, not the host's (whose structs and errno differ).
+    if matches!(leaf, "libc" | "libc.dylib" | "libSystem" | "libSystem.dylib" | "libSystem.B.dylib") {
+        return SYSTEM_HANDLE;
+    }
     // A bundled library: the host's native build of the same library.
     let host = match leaf.strip_suffix(".dylib") {
         Some(stem) => format!("{}.so", stem.split('.').next().unwrap_or(stem)),

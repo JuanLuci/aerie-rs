@@ -382,8 +382,27 @@ extern "C" fn fcopyfile(from: c_int, to: c_int, _state: *mut c_void, _flags: u32
     }
 }
 
+/// `clonefile` and kin: copy-on-write clones are an APFS feature; "not
+/// supported" (Darwin's ENOTSUP) sends the caller (.NET's File.Copy) to a
+/// plain copy.
+extern "C" fn clonefile(_from: *const c_char, _to: *const c_char, _flags: u32) -> c_int {
+    super::errno::set(45);
+    -1
+}
+extern "C" fn clonefileat(_a: c_int, _f: *const c_char, _b: c_int, _t: *const c_char, _fl: u32) -> c_int {
+    super::errno::set(45);
+    -1
+}
+extern "C" fn fclonefileat(_fd: c_int, _b: c_int, _t: *const c_char, _fl: u32) -> c_int {
+    super::errno::set(45);
+    -1
+}
+
 pub fn resolve(name: &str) -> Option<u64> {
     match super::host_name(name) {
+        "clonefile" => crate::addr!(clonefile),
+        "clonefileat" => crate::addr!(clonefileat),
+        "fclonefileat" => crate::addr!(fclonefileat),
         "stat" => crate::addr!(stat),
         "lstat" => crate::addr!(lstat),
         "fstat" => crate::addr!(fstat),
