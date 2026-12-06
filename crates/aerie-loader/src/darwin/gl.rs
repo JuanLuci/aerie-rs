@@ -1750,7 +1750,9 @@ vec3 _af(ivec3 x){return vec3(x);}vec4 _af(ivec4 x){return vec4(x);}\
 float _af(uint x){return float(x);}vec2 _af(uvec2 x){return vec2(x);}\
 vec3 _af(uvec3 x){return vec3(x);}vec4 _af(uvec4 x){return vec4(x);}\
 float _af(float x){return x;}vec2 _af(vec2 x){return x;}\
-vec3 _af(vec3 x){return x;}vec4 _af(vec4 x){return x;}\n";
+vec3 _af(vec3 x){return x;}vec4 _af(vec4 x){return x;}\
+float _af(bool x){return float(x);}vec2 _af(bvec2 x){return vec2(x);}\
+vec3 _af(bvec3 x){return vec3(x);}vec4 _af(bvec4 x){return vec4(x);}\n";
 
 const PRECISIONS: &str = "precision highp float;\nprecision highp int;\n\
 precision highp sampler2D;\nprecision highp sampler3D;\nprecision highp samplerCube;\n\
@@ -3626,7 +3628,16 @@ fn run_passes(
     wraps_all.sort();
     wraps_all.dedup();
     for (s, e) in wraps_all {
-        toks[sig[s]].1.insert_str(0, "_af(");
+        // `_af` is a function call, which a `const` initializer may not hold;
+        // there the cast stays `float(` (such constants are scalars).
+        let in_const = sig[..s]
+            .iter()
+            .rev()
+            .map(|&k| toks[k].1.as_str())
+            .take_while(|t| !matches!(*t, ";" | "{" | "}"))
+            .any(|t| t == "const");
+        let cast = if in_const { "float(" } else { "_af(" };
+        toks[sig[s]].1.insert_str(0, cast);
         toks[sig[e]].1.push(')');
     }
 
@@ -3833,6 +3844,37 @@ void f() {\n    int lo = 0;\n    int hi = 4;\n    float avg = 1.0;\n\
         let o = floatify(src);
         assert!(o.contains("avg /= _af(abs(hi - lo));"), "{o}"); // int-returning call cast
         assert!(o.contains("sink(vec3(0.0), 1.0, true)"), "{o}"); // int literal to float param
+    }
+
+    /// Translates every `*.glsl` of an `AERIE_GL_DUMP` directory (named by
+    /// `AERIE_ES_CHECK`) to `*.check.glsl`, for an offline compiler check.
+    #[test]
+    #[ignore]
+    fn translate_dump_dir() {
+        let Ok(dir) = std::env::var("AERIE_ES_CHECK") else { return };
+        for e in std::fs::read_dir(&dir).unwrap() {
+            let p = e.unwrap().path();
+            let n = p.file_name().unwrap().to_string_lossy().to_string();
+            if !n.ends_with(".glsl") || n.matches('.').count() != 1 {
+                continue;
+            }
+            let src = std::fs::read_to_string(&p).unwrap();
+            let src = if n.starts_with("vert") {
+                flat_integers(&src, "out")
+            } else {
+                flat_integers(&src, "in")
+            };
+            let (es, _) = to_es(&src);
+            std::fs::write(p.with_extension("check.glsl"), es).unwrap();
+        }
+    }
+
+    #[test]
+    fn const_initializers_keep_a_constructor_cast() {
+        let src = "#define N 4\nconst float k = 1.0 / N;\nvoid main() { float a = 1.0 / N; }\n";
+        let o = floatify(src);
+        assert!(o.contains("const float k = 1.0 / float(N);"), "{o}");
+        assert!(o.contains("float a = 1.0 / _af(N);"), "{o}");
     }
 
     #[test]
