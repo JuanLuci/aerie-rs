@@ -1295,21 +1295,32 @@ extern "C" fn compressed_tex_sub_image_3d(
     );
 }
 
-// --- timer queries: ES has none in core; they report no time ---------------
+// --- queries -----------------------------------------------------------------
+// Timer queries: ES has none in core; they report no time. Occlusion: ES has
+// no sample count, only "any sample passed"; the client culls what its query
+// reports as zero samples, so a query ES rejects (or a result read as 0)
+// makes chunks and entities vanish. A count becomes the any-passed query,
+// whose 1 reads as "visible".
 
 const TIME_ELAPSED: u32 = 0x88BF;
+const SAMPLES_PASSED: u32 = 0x8914;
+const ANY_SAMPLES_PASSED: u32 = 0x8C2F;
+
+fn es_query_target(target: u32) -> u32 {
+    if es() && target == SAMPLES_PASSED { ANY_SAMPLES_PASSED } else { target }
+}
 
 extern "C" fn begin_query(target: u32, id: u32) {
     if target == TIME_ELAPSED {
         TIMERS.lock().unwrap().insert(id);
         return;
     }
-    real!("glBeginQuery": fn(u32, u32))(target, id);
+    real!("glBeginQuery": fn(u32, u32))(es_query_target(target), id);
 }
 
 extern "C" fn end_query(target: u32) {
     if target != TIME_ELAPSED {
-        real!("glEndQuery": fn(u32))(target);
+        real!("glEndQuery": fn(u32))(es_query_target(target));
     }
 }
 
@@ -1317,10 +1328,17 @@ extern "C" fn query_counter(id: u32, _target: u32) {
     TIMERS.lock().unwrap().insert(id);
 }
 
-extern "C" fn get_query_object_ui64v(_id: u32, _pname: u32, out: *mut u64) {
-    if !out.is_null() {
-        unsafe { *out = 0 };
+extern "C" fn get_query_object_ui64v(id: u32, pname: u32, out: *mut u64) {
+    if out.is_null() {
+        return;
     }
+    if TIMERS.lock().unwrap().contains(&id) {
+        unsafe { *out = u64::from(pname == 0x8867) };
+        return;
+    }
+    let mut v = 0u32;
+    real!("glGetQueryObjectuiv": fn(u32, u32, *mut u32))(id, pname, &mut v);
+    unsafe { *out = u64::from(v) };
 }
 
 extern "C" fn get_query_objectuiv(id: u32, pname: u32, out: *mut u32) {

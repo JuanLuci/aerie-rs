@@ -120,3 +120,8 @@ pub fn wheel(dy: f32) {
         put(e, 48, (dy as i32).to_le_bytes());
     });
 }
+
+/// Frames per second over the last second.
+pub fn fps() -> u32 {
+    super::sys::FPS.load(Ordering::Relaxed)
+}

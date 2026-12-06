@@ -411,6 +411,9 @@ extern "C" fn swap_and_shoot(window: *mut c_void) -> bool {
 
 /// Every 5 s: frames per second, and the mean and worst time between two
 /// presented frames, to the loader's log.
+/// Frames presented in the last second, for the touch controls' counter.
+pub static FPS: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+
 fn frame_times() {
     use std::time::Instant;
     struct Win {
@@ -428,6 +431,18 @@ fn frame_times() {
     w.frames += 1;
     w.worst = w.worst.max(dt);
     let span = now.duration_since(w.start).as_secs_f64();
+    // The on-screen counter: frames over the last second.
+    static SHOWN: Mutex<Option<(Instant, u32)>> = Mutex::new(None);
+    {
+        let mut s = SHOWN.lock().unwrap();
+        let (t0, n) = s.get_or_insert((now, 0));
+        *n += 1;
+        let d = now.duration_since(*t0).as_secs_f64();
+        if d >= 1.0 {
+            FPS.store((*n as f64 / d).round() as u32, Ordering::Relaxed);
+            *s = Some((now, 0));
+        }
+    }
     if span >= 5.0 {
         eprintln!(
             "aerie-loader: fps {:.1}, frame mean {:.1} ms, worst {:.1} ms",

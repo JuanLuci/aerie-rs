@@ -22,6 +22,7 @@ import android.view.View;
  */
 public class TouchControls extends View {
     static native boolean nativePlaying();
+    static native int nativeFps();
     static native void nativeKey(int scancode, boolean down);
     static native void nativeButton(int button, boolean down);
     static native void nativeLook(float dx, float dy);
@@ -95,6 +96,7 @@ public class TouchControls extends View {
     private static final int[] DIR_KEYS = { SC_W, SC_A, SC_S, SC_D };
 
     private boolean playing;
+    private int fps;
     private final Paint fill = new Paint(Paint.ANTI_ALIAS_FLAG);
     private final Paint ring = new Paint(Paint.ANTI_ALIAS_FLAG);
     private final Paint text = new Paint(Paint.ANTI_ALIAS_FLAG);
@@ -120,6 +122,16 @@ public class TouchControls extends View {
                 now = nativePlaying();
             } catch (UnsatisfiedLinkError e) {
                 now = false;
+            }
+            int f;
+            try {
+                f = nativeFps();
+            } catch (UnsatisfiedLinkError e) {
+                f = 0;
+            }
+            if (f != fps) {
+                fps = f;
+                invalidate();
             }
             if (now != playing) {
                 playing = now;
@@ -152,6 +164,13 @@ public class TouchControls extends View {
 
     @Override
     protected void onDraw(Canvas canvas) {
+        // The frame counter, always: in menus too.
+        text.setTextSize(12 * dp);
+        text.setTextAlign(Paint.Align.LEFT);
+        text.setShadowLayer(2 * dp, 0, 0, Color.BLACK);
+        canvas.drawText(fps + " FPS", 84 * dp, 28 * dp, text);
+        text.clearShadowLayer();
+        text.setTextAlign(Paint.Align.CENTER);
         if (!playing) {
             return;
         }

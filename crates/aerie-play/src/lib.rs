@@ -86,6 +86,14 @@ mod touch_jni {
     }
 
     #[unsafe(no_mangle)]
+    pub extern "system" fn Java_io_github_juanluci_aerie_TouchControls_nativeFps(
+        _: Env,
+        _: Class,
+    ) -> i32 {
+        touch::fps() as i32
+    }
+
+    #[unsafe(no_mangle)]
     pub extern "system" fn Java_io_github_juanluci_aerie_TouchControls_nativeKey(
         _: Env,
         _: Class,
