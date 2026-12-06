@@ -121,6 +121,8 @@ fn shim(name: &str) -> Option<u64> {
         "glCreateShader" => addr!(create_shader),
         "glAttachShader" => addr!(attach_shader),
         "glDetachShader" => addr!(detach_shader),
+        "glCreateProgram" => addr!(create_program),
+        "glDeleteProgram" => addr!(delete_program),
         "glLinkProgram" => addr!(link_program),
         "glGetString" => addr!(get_string),
         "glGetIntegerv" => addr!(get_integerv),
@@ -1376,6 +1378,19 @@ extern "C" fn attach_shader(prog: u32, shader: u32) {
         .entry(prog)
         .or_default()
         .push(shader);
+}
+
+/// Program ids are reused once deleted: a new program starts with nothing
+/// attached (the no-op fragment shader of an old one included).
+extern "C" fn create_program() -> u32 {
+    let prog = real!("glCreateProgram": fn() -> u32)();
+    PROGRAMS.lock().unwrap().attached.remove(&prog);
+    prog
+}
+
+extern "C" fn delete_program(prog: u32) {
+    real!("glDeleteProgram": fn(u32))(prog);
+    PROGRAMS.lock().unwrap().attached.remove(&prog);
 }
 
 extern "C" fn detach_shader(prog: u32, shader: u32) {
