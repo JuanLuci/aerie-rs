@@ -161,7 +161,10 @@ extern "C" fn bridge(hsig: c_int, info: *mut h::siginfo_t, uc: *mut c_void) {
         return;
     }
     let flags = FLAGS[d as usize].load(Ordering::Relaxed) as c_int;
-    if std::env::var_os("AERIE_TRACE").is_some() || std::env::var_os("AERIE_SIGNALS").is_some() {
+    // A fault (SIGILL, SIGBUS, SIGSEGV) is always described: if the client's
+    // handler does not take it, the process ends and this is the only trace.
+    let fault = matches!(d, 4 | 10 | 11);
+    if fault || std::env::var_os("AERIE_TRACE").is_some() || std::env::var_os("AERIE_SIGNALS").is_some() {
         let huc = unsafe { &*(uc as *const h::ucontext_t) };
         let mc = &huc.uc_mcontext;
         eprintln!(
