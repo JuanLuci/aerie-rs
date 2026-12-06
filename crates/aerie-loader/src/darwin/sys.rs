@@ -283,10 +283,37 @@ extern "C" fn dlsym(handle: u64, name: *const c_char) -> u64 {
         let _ = REAL_SWAP.set(a);
         return swap_and_shoot as *const () as u64;
     }
+    // Logged: on a phone a started text input raises the on-screen
+    // keyboard, so when the client starts and stops it matters.
+    if n == "SDL_StartTextInput" && a != 0 {
+        let _ = REAL_START_TEXT.set(a);
+        return start_text as *const () as u64;
+    }
+    if n == "SDL_StopTextInput" && a != 0 {
+        let _ = REAL_STOP_TEXT.set(a);
+        return stop_text as *const () as u64;
+    }
     if let Some(w) = super::input::hook(&n, a) {
         return w;
     }
     a
+}
+
+static REAL_START_TEXT: OnceLock<u64> = OnceLock::new();
+static REAL_STOP_TEXT: OnceLock<u64> = OnceLock::new();
+
+extern "C" fn start_text(window: *mut c_void) -> bool {
+    eprintln!("aerie-loader: SDL_StartTextInput");
+    let f: extern "C" fn(*mut c_void) -> bool =
+        unsafe { std::mem::transmute(*REAL_START_TEXT.get().unwrap() as usize) };
+    f(window)
+}
+
+extern "C" fn stop_text(window: *mut c_void) -> bool {
+    eprintln!("aerie-loader: SDL_StopTextInput");
+    let f: extern "C" fn(*mut c_void) -> bool =
+        unsafe { std::mem::transmute(*REAL_STOP_TEXT.get().unwrap() as usize) };
+    f(window)
 }
 
 /// `crypto_sign_ed25519_verify_detached` forced to report a valid signature
