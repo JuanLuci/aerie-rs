@@ -5,6 +5,7 @@
 
 use std::ffi::{CStr, CString, c_char, c_int, c_void};
 use std::sync::{Mutex, OnceLock, RwLock};
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use libc as h;
 
@@ -304,13 +305,47 @@ static REAL_STOP_TEXT: OnceLock<u64> = OnceLock::new();
 
 extern "C" fn start_text(window: *mut c_void) -> bool {
     eprintln!("aerie-loader: SDL_StartTextInput");
+    // The client starts text input as soon as its main menu is up and
+    // keeps it on there, as on a desktop; on a phone that raises the
+    // on-screen keyboard over the menu. Until the client first stops text
+    // input (on its way into a world) it is started without the keyboard;
+    // after that each start, such as opening the chat, shows it.
+    let quiet = cfg!(target_os = "android") && !TEXT_STOPPED.load(Ordering::Relaxed);
+    if quiet {
+        sdl_set_hint(c"SDL_ENABLE_SCREEN_KEYBOARD", Some(c"0"));
+    }
     let f: extern "C" fn(*mut c_void) -> bool =
         unsafe { std::mem::transmute(*REAL_START_TEXT.get().unwrap() as usize) };
-    f(window)
+    let r = f(window);
+    if quiet {
+        sdl_set_hint(c"SDL_ENABLE_SCREEN_KEYBOARD", None);
+    }
+    r
+}
+
+static TEXT_STOPPED: AtomicBool = AtomicBool::new(false);
+
+/// `SDL_SetHint` from the SDL the app loaded (None clears the hint).
+fn sdl_set_hint(name: &std::ffi::CStr, value: Option<&std::ffi::CStr>) {
+    static SET: OnceLock<u64> = OnceLock::new();
+    let f = *SET.get_or_init(|| unsafe {
+        let lib = h::dlopen(c"libSDL3.so".as_ptr(), h::RTLD_NOW | h::RTLD_NOLOAD);
+        if lib.is_null() {
+            return 0;
+        }
+        h::dlsym(lib, c"SDL_SetHint".as_ptr()) as u64
+    });
+    if f == 0 {
+        return;
+    }
+    let f: extern "C" fn(*const std::ffi::c_char, *const std::ffi::c_char) -> bool =
+        unsafe { std::mem::transmute(f as usize) };
+    f(name.as_ptr(), value.map_or(std::ptr::null(), |v| v.as_ptr()));
 }
 
 extern "C" fn stop_text(window: *mut c_void) -> bool {
     eprintln!("aerie-loader: SDL_StopTextInput");
+    TEXT_STOPPED.store(true, Ordering::Relaxed);
     let f: extern "C" fn(*mut c_void) -> bool =
         unsafe { std::mem::transmute(*REAL_STOP_TEXT.get().unwrap() as usize) };
     f(window)
