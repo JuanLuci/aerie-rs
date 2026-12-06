@@ -73,7 +73,7 @@ public class TouchControls extends View {
         new Button("Atacar", 0, 1, 0, false, 1f, -216, 1f, -76, 42),
         new Button("Usar", 0, 3, 0, false, 1f, -96, 1f, -226, 40),
         new Button("Agachar", SC_LCTRL, 0, 0, false, 1f, -208, 1f, -196, 34),
-        new Button("F", SC_F, 0, 0, false, 1f, -316, 1f, -66, 30),
+        new Button("F", SC_F, 0, 0, false, 1f, -322, 1f, -150, 30),
         new Button("Correr", SC_LSHIFT, 0, 0, true, 0f, 70, 1f, -270, 32),
         new Button("II", SC_ESC, 0, 0, false, 0f, 44, 0f, 40, 26),
         new Button("Mapa", SC_M, 0, 0, false, 1f, -230, 0f, 40, 26),
@@ -87,6 +87,7 @@ public class TouchControls extends View {
     private final SparseArray<Object> fingers = new SparseArray<>();
     private static final Object STICK = new Object();
     private static final Object LOOK_TARGET = new Object();
+    private static final Object HOTBAR = new Object();
     private final SparseArray<float[]> last = new SparseArray<>();
 
     private final float dp;
@@ -172,6 +173,11 @@ public class TouchControls extends View {
         text.clearShadowLayer();
         text.setTextAlign(Paint.Align.CENTER);
         if (!playing) {
+            fill.setColor(Color.argb(70, 20, 20, 30));
+            canvas.drawCircle(keyboardX(), keyboardY(), 22 * dp, fill);
+            canvas.drawCircle(keyboardX(), keyboardY(), 22 * dp, ring);
+            text.setTextSize(11 * dp);
+            canvas.drawText("Abc", keyboardX(), keyboardY() + 4 * dp, text);
             return;
         }
         text.setTextSize(13 * dp);
@@ -191,6 +197,10 @@ public class TouchControls extends View {
     @Override
     public boolean onTouchEvent(MotionEvent e) {
         if (!playing && fingers.size() == 0) {
+            if (e.getActionMasked() == MotionEvent.ACTION_DOWN && onKeyboardButton(e.getX(), e.getY())) {
+                toggleKeyboard();
+                return true;
+            }
             return false;
         }
         int action = e.getActionMasked();
@@ -219,8 +229,58 @@ public class TouchControls extends View {
         return true;
     }
 
+    /** The client's hotbar: nine slots centred at the bottom, in its 1080p layout. */
+    private int hotbarSlot(float x, float y) {
+        float s = getHeight() / 1080f;
+        float slot = 78f * s;
+        if (y < getHeight() - 125 * s || y > getHeight() - 35 * s) {
+            return 0;
+        }
+        float first = getWidth() / 2f - 4.5f * slot;
+        int i = (int) Math.floor((x - first) / slot);
+        return i >= 0 && i < 9 ? i + 1 : 0;
+    }
+
+    private boolean onKeyboardButton(float x, float y) {
+        float ex = x - keyboardX(), ey = y - keyboardY();
+        float r = 30 * dp;
+        return ex * ex + ey * ey <= r * r;
+    }
+
+    private float keyboardX() {
+        return 34 * dp;
+    }
+
+    private float keyboardY() {
+        return getHeight() - 34 * dp;
+    }
+
+    /** Raises or lowers the on-screen keyboard, for a text field in a menu. */
+    private void toggleKeyboard() {
+        if (org.libsdl.app.SDLActivity.isScreenKeyboardShown()) {
+            android.view.inputmethod.InputMethodManager imm =
+                    (android.view.inputmethod.InputMethodManager) getContext().getSystemService(
+                            Context.INPUT_METHOD_SERVICE);
+            if (imm != null) {
+                imm.hideSoftInputFromWindow(getWindowToken(), 0);
+            }
+        } else {
+            org.libsdl.app.SDLActivity.showTextInput(0, 0, 0, 1, 1);
+        }
+    }
+
     private void down(int id, float x, float y) {
         if (!playing) {
+            return;
+        }
+        int slot = hotbarSlot(x, y);
+        if (slot != 0) {
+            // Held for a few frames: the client reads keys from its keyboard state each frame,
+            // and a press and release in one frame is never seen.
+            final int sc = 30 + slot - 1;
+            nativeKey(sc, true);
+            handler.postDelayed(() -> nativeKey(sc, false), 80);
+            fingers.put(id, HOTBAR);
             return;
         }
         for (Button b : buttons) {
