@@ -172,8 +172,30 @@ H
     cp -L "$WORK/prefix/lib/librnnoise.so" "$OUT/librnnoise.so"
 }
 
+# Android's linker finds a library by its plain file name: versioned
+# sonames and NEEDED entries (libvorbis.so.0.4.9) would never resolve in the
+# APK. Cut each to lib<name>.so in place (NUL padding keeps the layout).
+android_sonames() {
+    grep -q ANDROID "$TOOLCHAIN" || return 0
+    python3 - "$OUT"/lib*.so <<'PY'
+import re, sys
+for path in sys.argv[1:]:
+    data = bytearray(open(path, "rb").read())
+    pat = re.compile(rb"(lib[A-Za-z0-9_+-]+\.so)((?:\.[0-9]+)+)\x00")
+    n = 0
+    for m in list(pat.finditer(data)):
+        a, b = m.start(2), m.end(2)
+        data[a:b] = b"\x00" * (b - a)
+        n += 1
+    if n:
+        open(path, "wb").write(data)
+        print(f"{path}: {n} versioned names cut")
+PY
+}
+
 all=(sdl3 wuffs zlib libpng openal ogg vorbis opus sodium rnnoise)
 for lib in "${@:-${all[@]}}"; do
     echo "building $lib"
     "$lib"
 done
+android_sonames
