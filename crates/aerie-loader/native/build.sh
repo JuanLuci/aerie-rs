@@ -112,7 +112,11 @@ libpng() {
 openal() {
     fetch https://github.com/kcat/openal-soft/releases/download/1.24.3/openal-soft-1.24.3.tar.bz2 openal-soft-1.24.3.tar.bz2
     unpack openal-soft-1.24.3.tar.bz2 openal-soft-1.24.3
-    cmake_lib openal "$SRC/openal-soft-1.24.3" -DALSOFT_UTILS=OFF -DALSOFT_EXAMPLES=OFF \
+    # On Android it logs with __android_log_print but does not link liblog
+    # itself, and the device's linker refuses a library with that symbol open.
+    local log=()
+    grep -q ANDROID "$TOOLCHAIN" && log=(-DCMAKE_SHARED_LINKER_FLAGS=-llog)
+    cmake_lib openal "$SRC/openal-soft-1.24.3" "${log[@]}" -DALSOFT_UTILS=OFF -DALSOFT_EXAMPLES=OFF \
         -DALSOFT_TESTS=OFF -DALSOFT_INSTALL_CONFIG=OFF -DALSOFT_INSTALL_HRTF_DATA=OFF \
         -DALSOFT_INSTALL_AMBDEC_PRESETS=OFF -DALSOFT_EMBED_HRTF_DATA=ON
     cp -L "$WORK/prefix/lib/libopenal.so" "$OUT/libopenal.so"
