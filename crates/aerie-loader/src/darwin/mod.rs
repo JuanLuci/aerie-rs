@@ -154,8 +154,6 @@ const SAME: &[&str] = &[
     "sync",
     "flock",
     "fsync",
-    "msync",
-    "madvise",
     "munmap",
     "mprotect",
     "mkstemps",

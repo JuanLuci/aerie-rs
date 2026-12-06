@@ -398,8 +398,43 @@ extern "C" fn fclonefileat(_fd: c_int, _b: c_int, _t: *const c_char, _fl: u32) -
     -1
 }
 
+/// The Darwin advice as the host's, `None` when the host should not be
+/// told (its nearest advice would destroy contents Darwin keeps).
+fn host_advice(advice: c_int) -> Option<c_int> {
+    match advice {
+        // NORMAL, RANDOM, SEQUENTIAL, WILLNEED: the same numbers.
+        0..=3 => Some(advice),
+        // FREE, FREE_REUSABLE: the contents may go, as Linux's MADV_FREE.
+        5 | 7 => Some(h::MADV_FREE),
+        // DONTNEED keeps the contents on Darwin (Linux's zeroes them);
+        // FREE_REUSE (8, Linux's MADV_FREE!), CAN_REUSE, ZERO_WIRED, PAGEOUT:
+        // nothing to do here.
+        _ => None,
+    }
+}
+
+/// `madvise` with Darwin's advice numbers (the .NET GC's decommit and reuse
+/// of its heap).
+extern "C" fn madvise(addr: *mut c_void, len: usize, advice: c_int) -> c_int {
+    match host_advice(advice) {
+        Some(a) => ret(unsafe { h::madvise(addr, len, a) }),
+        None => 0,
+    }
+}
+
+/// `msync` with Darwin's flags (MS_SYNC is 0x10 there, 4 here).
+extern "C" fn msync(addr: *mut c_void, len: usize, flags: c_int) -> c_int {
+    let mut f = flags & (h::MS_ASYNC | h::MS_INVALIDATE);
+    if flags & 0x10 != 0 {
+        f |= h::MS_SYNC;
+    }
+    ret(unsafe { h::msync(addr, len, f) })
+}
+
 pub fn resolve(name: &str) -> Option<u64> {
     match super::host_name(name) {
+        "madvise" => crate::addr!(madvise),
+        "msync" => crate::addr!(msync),
         "clonefile" => crate::addr!(clonefile),
         "clonefileat" => crate::addr!(clonefileat),
         "fclonefileat" => crate::addr!(fclonefileat),
@@ -420,6 +455,14 @@ pub fn resolve(name: &str) -> Option<u64> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn darwin_advice_never_frees_what_darwin_keeps() {
+        assert_eq!(host_advice(3), Some(h::MADV_WILLNEED));
+        assert_eq!(host_advice(5), Some(h::MADV_FREE));
+        assert_eq!(host_advice(4), None); // DONTNEED
+        assert_eq!(host_advice(8), None); // FREE_REUSE
+    }
 
     #[test]
     fn layouts_match_darwin() {
