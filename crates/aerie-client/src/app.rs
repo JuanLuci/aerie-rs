@@ -2324,6 +2324,7 @@ impl App {
                         .find(|p| Pack::open(p).is_ok())
                         .unwrap_or_else(|| setup::assets_file(&self.data));
                     self.menu.apply(Setup::Status("Getting the official client ready...".into()));
+                    self.menu.official = Some("Getting the official client ready...".into());
                     self.official_rx = Some(crate::official::start(self.data.clone(), assets));
                 }
             }
@@ -2378,6 +2379,7 @@ impl App {
             match self.host.as_ref() {
                 Some(h) if h.ready() => {
                     self.official_waiting = false;
+                    self.menu.official = None;
                     let args = crate::official::args_file(&self.data);
                     if let Err(why) = platform::start_official(&args) {
                         self.menu.error = Some(format!("The official client could not start: {why}"));
@@ -2385,7 +2387,10 @@ impl App {
                 }
                 Some(_) => {}
                 // The world stopped (watch_host says why).
-                None => self.official_waiting = false,
+                None => {
+                    self.official_waiting = false;
+                    self.menu.official = None;
+                }
             }
         }
         let Some(rx) = self.official_rx.as_ref() else { return };
@@ -2394,6 +2399,10 @@ impl App {
             match e {
                 Setup::Ready => done = Some(Ok(())),
                 Setup::Failed(why) => done = Some(Err(why)),
+                Setup::Status(t) => {
+                    self.menu.official = Some(t.clone());
+                    self.menu.apply(Setup::Status(t));
+                }
                 e => self.menu.apply(e),
             }
         }
@@ -2402,6 +2411,7 @@ impl App {
         // Back to the home, whatever the worker showed.
         self.menu.apply(Setup::Ready);
         if let Err(why) = r {
+            self.menu.official = None;
             self.menu.error = Some(format!("The official client could not start: {why}"));
             return;
         }
@@ -2418,12 +2428,15 @@ impl App {
             match crate::host::Host::start(&self.data, &assets) {
                 Ok(h) => self.host = Some(h),
                 Err(e) => {
+                    self.menu.official = None;
                     self.menu.error = Some(format!("Could not start the world: {e:#}"));
                     return;
                 }
             }
         }
         self.official_waiting = true;
+        // The world takes a while on a phone; say so, or the tap seems lost.
+        self.menu.official = Some("Starting the world on this device...".into());
     }
 
     /// The hosted world: joined once it takes connections; its end, if it

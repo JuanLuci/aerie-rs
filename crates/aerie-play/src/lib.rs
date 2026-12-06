@@ -17,6 +17,9 @@ pub extern "C" fn SDL_main(argc: i32, argv: *const *const std::ffi::c_char) -> i
     let all: Vec<String> = (1..argc.max(1) as usize)
         .map(|i| unsafe { CStr::from_ptr(*argv.add(i)) }.to_string_lossy().into_owned())
         .collect();
+    // Landscape only: without the hint SDL lets a resizable window turn the
+    // activity to portrait, whatever the manifest says.
+    unsafe { std::env::set_var("SDL_ORIENTATIONS", "LandscapeLeft LandscapeRight") };
     let mut rest = Vec::new();
     for a in all {
         if let Some(kv) = a.strip_prefix("--env=") {

@@ -24,8 +24,41 @@ public class GameActivity extends SDLActivity {
         return new String[] { "c++_shared", "SDL3", "aerie_play" };
     }
 
+    /** Android/media/<package>: readable from any file manager, no permission needed. */
+    private File publicDir() {
+        File[] dirs = getExternalMediaDirs();
+        if (dirs == null || dirs.length == 0 || dirs[0] == null) {
+            return null;
+        }
+        dirs[0].mkdirs();
+        return dirs[0].isDirectory() ? dirs[0] : null;
+    }
+
+    /** This process's logcat (SDL's and Java's errors, a crash's last words) to official-logcat.txt. */
+    private static boolean logcatStarted;
+
+    private void keepLogcat() {
+        if (logcatStarted) {
+            return;
+        }
+        logcatStarted = true;
+        File dir = publicDir();
+        if (dir == null) {
+            return;
+        }
+        try {
+            new ProcessBuilder("logcat", "-v", "time", "--pid=" + android.os.Process.myPid())
+                    .redirectErrorStream(true)
+                    .redirectOutput(new File(dir, "official-logcat.txt"))
+                    .start();
+        } catch (Exception e) {
+            android.util.Log.e("aerie", "official client: no logcat file (" + e + ")");
+        }
+    }
+
     @Override
     protected String[] getArguments() {
+        keepLogcat();
         String path = getIntent().getStringExtra(EXTRA_ARGS);
         ArrayList<String> args = new ArrayList<>();
         if (path == null) {
@@ -35,7 +68,12 @@ public class GameActivity extends SDLActivity {
         try (BufferedReader r = new BufferedReader(
                 new InputStreamReader(new FileInputStream(file), StandardCharsets.UTF_8))) {
             String line;
+            File media = publicDir();
             while ((line = r.readLine()) != null) {
+                if (line.startsWith("--log=") && media != null) {
+                    // Where a file manager reaches it, no adb needed.
+                    line = "--log=" + new File(media, "official.log").getPath();
+                }
                 if (!line.isEmpty()) {
                     args.add(line);
                 }

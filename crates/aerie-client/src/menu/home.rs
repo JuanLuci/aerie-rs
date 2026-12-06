@@ -308,14 +308,15 @@ impl Menu {
             }
             Dest::Official => Card {
                 kick: "Official client (beta)".into(),
-                facts: error.unwrap_or_else(|| {
-                    (
+                facts: error.unwrap_or_else(|| match &self.official {
+                    Some(s) => (s.clone(), hex(t.ink)),
+                    None => (
                         "Hytale's own client, run on this device. The first start downloads its macOS build (about 2 GB).".into(),
                         hex(t.ink2),
-                    )
+                    ),
                 }),
-                join: "Play",
-                ready: true,
+                join: if self.official.is_some() { "Starting" } else { "Play" },
+                ready: self.official.is_none(),
                 hit: Hit::Official,
             },
         }

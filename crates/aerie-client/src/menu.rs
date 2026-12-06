@@ -123,6 +123,8 @@ pub struct Menu {
     pub ask_buttons: bool,
     /// The world hosted on this device is starting: what it is doing.
     pub hosting: Option<String>,
+    /// What the official client's start is doing, while it is not running yet.
+    pub official: Option<String>,
     /// Where Join goes on the home.
     pub dest: Dest,
     /// The server joined last and when (from the app's folder).
@@ -157,6 +159,7 @@ impl Menu {
             notice: None,
             ask_buttons: false,
             hosting: None,
+            official: None,
             dest: Dest::Server,
             last: None,
             dark: false,
