@@ -220,7 +220,7 @@ fn script() -> &'static [Ev] {
 /// the real `SDL_GetWindowID`. Cached once known, but a zero result (the
 /// window not captured yet, or the lookup not ready) is not cached, so a
 /// later event resolves it.
-fn window_id() -> u32 {
+pub(crate) fn window_id() -> u32 {
     static ID: AtomicU64 = AtomicU64::new(0);
     let cached = ID.load(Ordering::Relaxed) as u32;
     if cached != 0 {
@@ -267,7 +267,7 @@ fn sdl_handle() -> *mut libc::c_void {
 }
 
 /// A native SDL function by name, looked up on the `libSDL3.so` handle.
-fn sdl_sym(name: &str) -> Option<u64> {
+pub(crate) fn sdl_sym(name: &str) -> Option<u64> {
     let h = sdl_handle();
     if h.is_null() {
         return None;

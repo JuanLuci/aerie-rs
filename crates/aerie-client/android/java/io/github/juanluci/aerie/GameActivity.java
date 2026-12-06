@@ -9,7 +9,9 @@ import java.util.ArrayList;
 
 import android.os.Build;
 import android.os.Bundle;
+import android.view.KeyEvent;
 import android.view.View;
+import android.view.ViewGroup;
 import android.view.WindowInsets;
 import android.view.WindowInsetsController;
 import android.view.WindowManager;
@@ -39,6 +41,27 @@ public class GameActivity extends SDLActivity {
         }
         super.onCreate(savedInstanceState);
         immersive();
+        if (mLayout != null) {
+            mLayout.addView(new TouchControls(this), new ViewGroup.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
+        }
+    }
+
+    /** Back (the button or the edge swipe) is the desktop's Esc: pause, close a menu. */
+    @Override
+    public boolean dispatchKeyEvent(KeyEvent event) {
+        if (event.getKeyCode() == KeyEvent.KEYCODE_BACK) {
+            if (event.getRepeatCount() == 0 && event.getAction() != KeyEvent.ACTION_MULTIPLE) {
+                try {
+                    TouchControls.nativeKey(TouchControls.SC_ESC,
+                            event.getAction() == KeyEvent.ACTION_DOWN);
+                } catch (UnsatisfiedLinkError e) {
+                    return super.dispatchKeyEvent(event);
+                }
+            }
+            return true;
+        }
+        return super.dispatchKeyEvent(event);
     }
 
     @Override

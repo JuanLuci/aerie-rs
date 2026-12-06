@@ -22,6 +22,7 @@ pub mod sec;
 pub mod signal;
 pub mod sys;
 pub mod time;
+pub mod touch;
 pub mod tls;
 pub mod tlv;
 pub mod va;

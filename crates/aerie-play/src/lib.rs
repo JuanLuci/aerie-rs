@@ -65,3 +65,62 @@ fn redirect(file: &str) {
         libc::close(fd);
     }
 }
+
+// The touch controls (TouchControls.java): each change goes to the loader,
+// which turns it into the client's keyboard and mouse input.
+
+#[cfg(target_os = "android")]
+mod touch_jni {
+    use aerie_loader::darwin::touch;
+    use std::ffi::c_void;
+
+    type Env = *mut c_void;
+    type Class = *mut c_void;
+
+    #[unsafe(no_mangle)]
+    pub extern "system" fn Java_io_github_juanluci_aerie_TouchControls_nativePlaying(
+        _: Env,
+        _: Class,
+    ) -> u8 {
+        touch::playing() as u8
+    }
+
+    #[unsafe(no_mangle)]
+    pub extern "system" fn Java_io_github_juanluci_aerie_TouchControls_nativeKey(
+        _: Env,
+        _: Class,
+        scancode: i32,
+        down: u8,
+    ) {
+        touch::key(scancode as u32, down != 0);
+    }
+
+    #[unsafe(no_mangle)]
+    pub extern "system" fn Java_io_github_juanluci_aerie_TouchControls_nativeButton(
+        _: Env,
+        _: Class,
+        button: i32,
+        down: u8,
+    ) {
+        touch::button(button as u8, down != 0);
+    }
+
+    #[unsafe(no_mangle)]
+    pub extern "system" fn Java_io_github_juanluci_aerie_TouchControls_nativeLook(
+        _: Env,
+        _: Class,
+        dx: f32,
+        dy: f32,
+    ) {
+        touch::look(dx, dy);
+    }
+
+    #[unsafe(no_mangle)]
+    pub extern "system" fn Java_io_github_juanluci_aerie_TouchControls_nativeWheel(
+        _: Env,
+        _: Class,
+        dy: f32,
+    ) {
+        touch::wheel(dy);
+    }
+}
