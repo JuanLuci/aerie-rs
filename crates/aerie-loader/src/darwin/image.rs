@@ -32,16 +32,40 @@ fn dlopen_global(names: &[&str]) -> bool {
 /// systems this is LLVM's libc++, whose names (`std::__1`) are the ones
 /// macOS uses.
 fn cxx_ready() -> bool {
-    static READY: OnceLock<bool> = OnceLock::new();
-    *READY.get_or_init(|| {
-        // Android's libc++_shared.so carries the ABI library inside it.
-        let abi = dlopen_global(&["libc++abi.so.1", "libc++abi.so"]) || cfg!(target_os = "android");
-        let cxx = dlopen_global(&["libc++.so.1", "libc++.so", "libc++_shared.so"]);
-        if !(abi && cxx) {
+    !cxx_handles().is_empty()
+}
+
+/// Handles of the host's C++ libraries. On Android `dlsym(RTLD_DEFAULT)`
+/// does not see a library the app opened, so names are looked up in these.
+pub(crate) fn cxx_handles() -> &'static [usize] {
+    static H: OnceLock<Vec<usize>> = OnceLock::new();
+    H.get_or_init(|| {
+        let mut h = Vec::new();
+        for n in ["libc++abi.so.1", "libc++abi.so", "libc++.so.1", "libc++.so", "libc++_shared.so"] {
+            let c = CString::new(n).unwrap();
+            let p = unsafe { libc::dlopen(c.as_ptr(), libc::RTLD_NOW | libc::RTLD_GLOBAL) };
+            if !p.is_null() {
+                h.push(p as usize);
+            }
+        }
+        if h.is_empty() {
             eprintln!("aerie-loader: no host libc++; C++ imports stay unanswered");
         }
-        cxx
+        h
     })
+}
+
+/// `name` (host spelling) from the host's C++ libraries, else the default scope.
+pub(crate) fn cxx_lookup(name: &str) -> Option<u64> {
+    let c = CString::new(name).ok()?;
+    for &h in cxx_handles() {
+        let a = unsafe { libc::dlsym(h as *mut c_void, c.as_ptr()) };
+        if !a.is_null() {
+            return Some(a as u64);
+        }
+    }
+    let a = unsafe { libc::dlsym(libc::RTLD_DEFAULT, c.as_ptr()) };
+    (!a.is_null()).then_some(a as u64)
 }
 
 /// The host's OpenGL entry points: `$AERIE_GL_LIB`, else the GL dispatch
@@ -110,9 +134,7 @@ fn cxx_symbol(name: &str) -> Option<u64> {
         return None;
     }
     // One leading underscore is Mach-O's; the rest is the C++ name.
-    let c = CString::new(&name[1..]).ok()?;
-    let a = unsafe { libc::dlsym(libc::RTLD_DEFAULT, c.as_ptr()) };
-    (!a.is_null()).then_some(a as u64)
+    cxx_lookup(&name[1..])
 }
 
 /// The answer to import `name` from library `lib` (its short name).

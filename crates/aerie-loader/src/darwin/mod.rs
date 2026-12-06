@@ -268,7 +268,7 @@ fn host_unwind(name: &str) -> Option<u64> {
             libc::dlopen(lib, libc::RTLD_NOW | libc::RTLD_GLOBAL);
         }
     });
-    host_symbol(name)
+    host_symbol(name).or_else(|| image::cxx_lookup(name))
 }
 
 /// `name` from the native `libSDL3.so`, loaded once (global, so its symbols

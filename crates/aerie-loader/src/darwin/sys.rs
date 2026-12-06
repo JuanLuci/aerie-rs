@@ -190,6 +190,13 @@ extern "C" fn dlopen(path: *const c_char, mode: c_int) -> u64 {
     if !handle.is_null() {
         return handle as u64;
     }
+    let why = unsafe { h::dlerror() };
+    if !why.is_null() && host.starts_with("lib") {
+        eprintln!(
+            "aerie-loader: native {host} did not load: {}",
+            unsafe { CStr::from_ptr(why) }.to_string_lossy()
+        );
+    }
     // No native build: the bundled Mach-O itself, loaded here (once).
     if p.ends_with(".dylib") && std::path::Path::new(&p).is_file() {
         if let Some(i) = IMAGES
