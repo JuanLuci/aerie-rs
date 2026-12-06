@@ -134,7 +134,15 @@ fn cxx_symbol(name: &str) -> Option<u64> {
         return None;
     }
     // One leading underscore is Mach-O's; the rest is the C++ name.
-    cxx_lookup(&name[1..])
+    cxx_lookup(&name[1..]).or_else(|| cxx_lookup(&ndk_name(&name[1..])?))
+}
+
+/// Android's libc++ is LLVM's with `std::__ndk1` as its inline namespace
+/// where macOS has `std::__1`; the mangled name differs only there (one
+/// component either way, so substitutions stay valid). `None` when the
+/// name has no `std::__1`.
+fn ndk_name(name: &str) -> Option<String> {
+    name.contains("St3__1").then(|| name.replace("St3__1", "St6__ndk1"))
 }
 
 /// The answer to import `name` from library `lib` (its short name).
@@ -255,4 +263,16 @@ pub fn open_library(path: &str) -> Option<u64> {
         f(0, 0, 0, 0);
     }
     Some(lib.header)
+}
+
+#[cfg(test)]
+mod ndk_tests {
+    #[test]
+    fn std_1_becomes_ndk1() {
+        assert_eq!(
+            super::ndk_name("_ZNSt3__115recursive_mutexC1Ev").as_deref(),
+            Some("_ZNSt6__ndk115recursive_mutexC1Ev")
+        );
+        assert_eq!(super::ndk_name("_Znwm"), None);
+    }
 }
