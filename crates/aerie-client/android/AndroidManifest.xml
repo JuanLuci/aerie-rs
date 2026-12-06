@@ -19,7 +19,8 @@
         android:hasCode="true"
         android:isGame="true"
         android:appCategory="game"
-        android:extractNativeLibs="true">
+        android:extractNativeLibs="true"
+        android:allowNativeHeapPointerTagging="false">
         <!-- The window survives rotation and the like: the surface is lost and made again by the app. -->
         <activity
             android:name=".AerieActivity"
