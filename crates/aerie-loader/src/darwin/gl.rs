@@ -120,6 +120,7 @@ fn shim(name: &str) -> Option<u64> {
     match name {
         "glCreateShader" => addr!(create_shader),
         "glAttachShader" => addr!(attach_shader),
+        "glDetachShader" => addr!(detach_shader),
         "glLinkProgram" => addr!(link_program),
         "glGetString" => addr!(get_string),
         "glGetIntegerv" => addr!(get_integerv),
@@ -1377,6 +1378,13 @@ extern "C" fn attach_shader(prog: u32, shader: u32) {
         .push(shader);
 }
 
+extern "C" fn detach_shader(prog: u32, shader: u32) {
+    real!("glDetachShader": fn(u32, u32))(prog, shader);
+    if let Some(list) = PROGRAMS.lock().unwrap().attached.get_mut(&prog) {
+        list.retain(|&s| s != shader);
+    }
+}
+
 extern "C" fn shader_source(shader: u32, count: i32, strings: *const *const c_char, lens: *const i32) {
     let mut src = String::new();
     for k in 0..count.max(0) as usize {
@@ -1511,6 +1519,11 @@ extern "C" fn link_program(prog: u32) {
             );
             real!("glCompileShader": fn(u32))(fs);
             real!("glAttachShader": fn(u32, u32))(prog, fs);
+            // Kept as attached, so a relink of this program finds it.
+            let mut p = PROGRAMS.lock().unwrap();
+            p.stage.insert(fs, 0x8B30);
+            p.attached.entry(prog).or_default().push(fs);
+            drop(p);
             once("attached a no-op fragment shader to a vertex-only program");
         }
     }
