@@ -261,10 +261,8 @@ extern "C" fn dlsym(handle: u64, name: *const c_char) -> u64 {
     {
         return sig_verify_ok as *const () as u64;
     }
-    if n == "SDL_GL_SwapWindow"
-        && a != 0
-        && (std::env::var_os("AERIE_SHOT").is_some() || std::env::var_os("AERIE_INPUT").is_some())
-    {
+    // Always hooked: the frame-time log is the one measure of a device run.
+    if n == "SDL_GL_SwapWindow" && a != 0 {
         let _ = REAL_SWAP.set(a);
         return swap_and_shoot as *const () as u64;
     }
@@ -310,9 +308,11 @@ extern "C" fn swap_and_shoot(window: *mut c_void) -> bool {
     // Back FBO 0 with a pbuffer on this (the render/present) thread, since
     // eglMakeCurrent is per-thread; doing it where the context was created
     // leaves the drawing thread surfaceless and every read-back black.
-    if super::gl::es() {
+    // Dev runs only: on a device FBO 0 is the window's surface.
+    if super::gl::es() && !cfg!(target_os = "android") {
         super::gl::back_default_fbo();
     }
+    frame_times();
     static FRAME: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     let f = FRAME.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     if super::gl::es() {
@@ -328,6 +328,36 @@ extern "C" fn swap_and_shoot(window: *mut c_void) -> bool {
     let real: extern "C" fn(*mut c_void) -> bool =
         unsafe { std::mem::transmute(*REAL_SWAP.get().unwrap() as usize) };
     real(window)
+}
+
+/// Every 5 s: frames per second, and the mean and worst time between two
+/// presented frames, to the loader's log.
+fn frame_times() {
+    use std::time::Instant;
+    struct Win {
+        start: Instant,
+        last: Instant,
+        frames: u32,
+        worst: f64,
+    }
+    static WIN: Mutex<Option<Win>> = Mutex::new(None);
+    let now = Instant::now();
+    let mut g = WIN.lock().unwrap();
+    let w = g.get_or_insert(Win { start: now, last: now, frames: 0, worst: 0.0 });
+    let dt = now.duration_since(w.last).as_secs_f64() * 1000.0;
+    w.last = now;
+    w.frames += 1;
+    w.worst = w.worst.max(dt);
+    let span = now.duration_since(w.start).as_secs_f64();
+    if span >= 5.0 {
+        eprintln!(
+            "aerie-loader: fps {:.1}, frame mean {:.1} ms, worst {:.1} ms",
+            w.frames as f64 / span,
+            span * 1000.0 / w.frames as f64,
+            w.worst
+        );
+        *w = Win { start: now, last: now, frames: 0, worst: 0.0 };
+    }
 }
 
 fn shoot(frame: u64) {
