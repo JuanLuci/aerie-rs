@@ -6,7 +6,6 @@
 //! image's template (its `__thread_data` and `__thread_bss`) and each
 //! thread gets its own copy of the template the first time it asks.
 
-use std::cell::Cell;
 use std::ffi::c_void;
 use std::sync::{OnceLock, RwLock};
 
@@ -29,18 +28,18 @@ static TEMPLATES: RwLock<Vec<Template>> = RwLock::new(Vec::new());
 struct Blocks {
     blocks: Vec<*mut u8>,
     exits: Vec<(extern "C" fn(*mut u8), *mut u8)>,
+    errno: i32,
 }
 
-// The thread's `Blocks` is reached through a plain pointer: a Rust
-// thread-local with a destructor becomes unreachable while threads end,
-// and that is exactly when the client's destructors still use their
-// variables. Cleanup runs from a host thread-specific key instead; if a
-// later destructor asks again, a fresh state is made and the host runs
+// The thread's `Blocks` lives only in a host thread-specific key, never in
+// a Rust thread-local: on Android those are pthread keys too, made before
+// ours, so their destructors run first and a destructor of the client's
+// would find a fresh, empty state. Its own copy of the runtime's `Thread`
+// would then stay linked in the GC's thread list after the block is
+// freed. While the client's destructors run the key points at the state
+// again, so they see their own variables; if a later destructor asks
+// again after the state is gone, a fresh one is made and the host runs
 // the key's cleanup once more.
-thread_local! {
-    static STATE: Cell<*mut Blocks> = const { Cell::new(std::ptr::null_mut()) };
-}
-
 static KEY: OnceLock<libc::pthread_key_t> = OnceLock::new();
 
 fn key() -> libc::pthread_key_t {
@@ -52,21 +51,24 @@ fn key() -> libc::pthread_key_t {
 }
 
 fn state() -> *mut Blocks {
-    STATE.with(|s| {
-        if s.get().is_null() {
-            let b = Box::into_raw(Box::new(Blocks {
-                blocks: Vec::new(),
-                exits: Vec::new(),
-            }));
-            s.set(b);
-            unsafe { libc::pthread_setspecific(key(), b as *const c_void) };
-        }
-        s.get()
-    })
+    let k = key();
+    let p = unsafe { libc::pthread_getspecific(k) } as *mut Blocks;
+    if !p.is_null() {
+        return p;
+    }
+    let b = Box::into_raw(Box::new(Blocks {
+        blocks: Vec::new(),
+        exits: Vec::new(),
+        errno: 0,
+    }));
+    unsafe { libc::pthread_setspecific(k, b as *const c_void) };
+    b
 }
 
 extern "C" fn cleanup(p: *mut c_void) {
     let b = p as *mut Blocks;
+    let k = key();
+    unsafe { libc::pthread_setspecific(k, p) };
     // Destructors may register more destructors and use their variables,
     // so the state stays in place until none are left.
     loop {
@@ -76,11 +78,7 @@ extern "C" fn cleanup(p: *mut c_void) {
             None => break,
         }
     }
-    STATE.with(|s| {
-        if s.get() == b {
-            s.set(std::ptr::null_mut());
-        }
-    });
+    unsafe { libc::pthread_setspecific(k, std::ptr::null()) };
     let b = unsafe { Box::from_raw(b) };
     let t = TEMPLATES.read().unwrap();
     for (k, p) in b.blocks.iter().enumerate() {
@@ -89,6 +87,12 @@ extern "C" fn cleanup(p: *mut c_void) {
             unsafe { drop(Vec::from_raw_parts(*p, size, size)) };
         }
     }
+}
+
+/// The client's errno in this thread: kept with its thread-local variables,
+/// so it stays usable for as long as they do while the thread ends.
+pub fn errno() -> *mut i32 {
+    unsafe { &mut (*state()).errno }
 }
 
 /// Prepares image `img` (mapped as `m`, fixups applied): records its

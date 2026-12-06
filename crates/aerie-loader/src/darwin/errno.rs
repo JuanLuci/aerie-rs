@@ -3,7 +3,6 @@
 //! when the host's errno has been set since, moves it over translated (so a
 //! value the client stores itself is kept until a host call fails again).
 
-use std::cell::UnsafeCell;
 
 use libc as h;
 
@@ -86,13 +85,10 @@ pub fn host() -> *mut i32 {
     }
 }
 
-thread_local! {
-    static DARWIN: UnsafeCell<i32> = const { UnsafeCell::new(0) };
-}
 
 /// Sets the client's errno directly (from a shim that fails on its own).
 pub fn set(e: i32) {
-    DARWIN.with(|d| unsafe { *d.get() = e });
+    unsafe { *super::tlv::errno() = e };
     unsafe { *host() = 0 };
 }
 
@@ -107,7 +103,7 @@ pub fn sync() {
     unsafe {
         let e = *host();
         if e != 0 {
-            DARWIN.with(|d| *d.get() = to_darwin(e));
+            *super::tlv::errno() = to_darwin(e);
             *host() = 0;
         }
     }
@@ -116,9 +112,9 @@ pub fn sync() {
 extern "C" fn error() -> *mut i32 {
     sync();
     if std::env::var_os("AERIE_TRACE").is_some() {
-        DARWIN.with(|d| eprintln!("  errno = {}", unsafe { *d.get() }));
+        eprintln!("  errno = {}", unsafe { *super::tlv::errno() });
     }
-    DARWIN.with(|d| d.get())
+    super::tlv::errno()
 }
 
 pub fn resolve(name: &str) -> Option<u64> {
