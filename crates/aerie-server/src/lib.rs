@@ -34,6 +34,7 @@ mod join;
 mod light;
 mod living;
 mod login;
+mod mapmarkers;
 mod markers;
 mod messages;
 mod meta;

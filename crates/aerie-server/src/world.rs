@@ -54,6 +54,7 @@ pub mod id {
     pub const ENTITY_UPDATES: u32 = 161;
     pub const PLAY_ANIMATION: u32 = 162;
     pub const UPDATE_SLEEP_STATE: u32 = 157;
+    pub const UPDATE_WORLD_MAP: u32 = 241;
     pub const DISMOUNT_NPC: u32 = 294;
     pub const UPDATE_BLOCK_DAMAGE: u32 = 144;
     pub const DROP_CREATIVE_ITEM: u32 = 172;
@@ -240,6 +241,8 @@ struct Entry {
     somnolence: crate::sleep::Somnolence,
     /// The sleep state it was last sent.
     sleep_sent: proto::UpdateSleepState,
+    /// The markers its world map was sent (spec 39).
+    map: crate::mapmarkers::Tracker,
 }
 
 /// A block placement a client reports in an interaction chain (spec 15).
@@ -2377,6 +2380,7 @@ impl Hub {
                     mount: None,
                     somnolence: Default::default(),
                     sleep_sent: Default::default(),
+                    map: Default::default(),
                 },
             );
             id
@@ -6436,8 +6440,8 @@ impl Hub {
             match hit {
                 Some((crate::pages::Active::Warps, data)) => self.tp.page_event(self, id, &data),
                 Some((crate::pages::Active::Respawn, data)) => self.respawn_page_event(id, &data),
-                Some((crate::pages::Active::Bed { at, replaces }, data)) => {
-                    self.bed_page_event(id, at, replaces, &data)
+                Some((crate::pages::Active::Bed { at, page }, data)) => {
+                    self.bed_page_event(id, at, page, &data)
                 }
                 _ => {}
             }
@@ -9423,6 +9427,7 @@ impl Hub {
             hub.items_step(g, ground, dt, out);
             hub.send_player_updates(g, ground, out);
             hub.playerlist_step(g, dt, out);
+            hub.map_step(g, dt, out);
             g.in_tick = false;
             g.tick += 1;
             if g.tick % 150 == 0 {

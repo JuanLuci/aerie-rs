@@ -374,17 +374,38 @@ A player using a bed:
   the player's name; `#ConfirmButton` sends `{"@RespawnPointName":
   "#NameInput.Value"}` and `#CancelButton` `{"Action": "Cancel"}`, both
   locking the interface. Otherwise, when the player has
-  `MaxRespawnPointsPerPlayer` (3) points already, a page to pick the one
-  to give up. Otherwise `Pages/NameRespawnPointPage.ui`: the name box
+  `MaxRespawnPointsPerPlayer` (3) points already (all far from this bed),
+  the page that picks the one to give up
+  (`Pages/SelectOverrideRespawnPointPage.ui`, then a `Clear` of
+  `#RespawnPointList`): per point, in the player's order, the same button
+  as above but not disabled (name, distance, icon angle), each with an
+  activating binding on `#RespawnPointList[i]` that sends `{"Index": "i"}`
+  (the index as text) without locking; the name box holds the default
+  name; then the same confirm and cancel bindings. Otherwise
+  `Pages/NameRespawnPointPage.ui`: the name box
   (the point's name if this bed is already one of the player's, else the
   default name) and the same bindings on `#SetButton` and `#CancelButton`.
-  A page opened by a `Use` can be dismissed or closed by interacting.
+  A page opened by a `Use` can be dismissed or closed by interacting,
+  and so can every update of it.
+
+On the page that picks a point, an `Index` (other than −1) is kept as the
+pick and answered with two page updates: first a `Set` of
+`#RespawnPointList[i].Style` for every row to the reference
+`{"$Document": "Pages/OverrideRespawnPointButton.ui", "@Value":
+"DefaultRespawnButtonStyle"}`, then the picked row's to
+`SelectedRespawnButtonStyle`; then an empty update. A name sent before any
+pick shows `#Error` with `server.customUI.needToSelectRespawnPoint`
+(before the name itself is checked). An index that is not text drops the
+event; a pick past the list is kept, and the name then sets nothing (the
+official server fails on it). The rows are the player's points as they
+were when the page opened.
 
 A name sent back is trimmed; empty, it shows `#Error` with
 `server.customUI.needToSetName`; longer than 32,
 `server.customUI.respawnNameTooLong` with `maxLength`. Then, unless
 another player claimed the bed meanwhile (told as above, page closed),
-the replaced points are dropped (their beds lose their owner), the bed
+the replaced points (the nearby ones, or the one picked) are dropped
+(their beds lose their owner), the bed
 becomes the player's, and the point is kept: the bed's block, where to
 come back (the bed's hitbox for its rotation: the middle of the box
 across, its height above the block, so a bedroll of height 0.15 puts the
@@ -396,6 +417,22 @@ closes (a `SetPage` for no page). Points are kept per player and per
 world. A claimed bed that is removed takes its point from its owner when
 the owner is in the world. Breaking a bed (its `Primary` interaction
 checks first) fails for anyone but its owner.
+
+**Respawn markers.** While the world's map configuration shows homes (it
+does by default), the world map of a player shows a marker per respawn
+point: id the point's name followed by its index in the player's list
+(`Home0`), the name as raw text, the image `Home.png`, at the bed's block
+(its integer coordinates) with a zero orientation, default icon size, no
+components, menu items or compass image, shown whatever the distance.
+Markers are checked on the world map's tick: one new or changed (name,
+image, size, compass image, components, a turn over 0.05) goes out in an
+`UpdateWorldMap` (241, on the world map stream) with only `addedMarkers`;
+one that only moved goes out when it moved more than 5 blocks, or more
+than 0.1 on the check every 10 s that sends small moves; markers sent and
+no longer shown are listed in `removedMarkers`. Since the id holds the
+index, dropping a point renames the markers after it (the old ids are
+removed, the new ones added). The map is cleared (`ClearWorldMap`) when
+the player joins, so the markers go out again after it.
 
 ### Sleeping
 
@@ -510,10 +547,13 @@ player who still carries a broken item is told
   reads fluids, `fluid_cell`). `damage::Breath` keeps what a player
   breathes; the oxygen regeneration reads it as its `Suffocating`
   condition.
-- `world/beds.rs` and `respawn.rs`: beds as respawn points, their pages,
-  where a respawn goes; the points are kept in the player's data file
+- `world/beds.rs` and `respawn.rs`: beds as respawn points, their pages
+  (`pages::BedPage` says which one is open, and keeps the pick), the map
+  step that sends the respawn markers, where a respawn goes; the points are kept in the player's data file
   (`respawn` lines), claimed beds with their column's block state in the chunk store
   (`bed` entries, spec 49); a respawn reads the beds' columns in first.
+- `mapmarkers.rs`: the respawn markers and the per-player tracker of
+  what the map was sent (`Tracker::update` returns the `UpdateWorldMap`).
 - `sleep.rs` and `world/sleep.rs`: mount points, the sleep settings, the
   players' sleep states and the world's night. The physics table's `MP`
   lines carry each block's mount points and the gathering table's `SL`
@@ -532,9 +572,11 @@ player who still carries a broken item is told
 - Creatures' breathing (their roles say what they breathe); a creature
   far below the void takes a hit that kills rather than dying without one.
 - The notifications of sleep to the players not in bed (a message and a
-  looping sound when someone tries to sleep), seats, the page that picks
-  which point to give up once a player has three far apart, the respawn
-  markers on the map.
+  looping sound when someone tries to sleep), seats.
+- The other markers of the world map (the world's spawn, other players,
+  deaths, personal and shared markers, points of interest) and its map
+  images: only respawn markers are sent. The map configuration's
+  `DisplayHome` is not read (always on).
 - A creature's death interaction; the items it picked up (dropped on
   death with `PickupDropOnDeath`); the role's rule on who may hurt it; the
   combat settings that turn damage off.
@@ -669,6 +711,12 @@ yaw 0; after the bed was removed, the world's spawn without any message.
 The first test's respawn on the bed itself: (−7999.5, 121.15000000596046,
 8000.975000023842) on both. Left: whether an oxygen tick falls between a
 respawn and the next check.
+
+Giving up a respawn point (`tools/diff/respawn-pick.txt`, compared with
+`tools/diff/respawn-pick.py`): written from the official server's code and
+not run against it yet. Three far beds claimed, a fourth used (the picking
+page), a name before any pick (the error), a pick (the style updates), the
+name (the point given up), the map's markers throughout.
 
 Sleeping (`tools/diff/sleep.txt`, compared with `tools/diff/sleep.py`):
 written from the official server's code and not run against it yet. It
