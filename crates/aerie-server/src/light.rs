@@ -13,8 +13,15 @@
 //! Sections the official server never lit stay as the wire's single
 //! zero byte. A section is lit when a block changed in it, or when the
 //! column's height changed across it (`Lit`).
+//!
+//! Fluids give light too (lava): a cell gives the brighter of its block's
+//! and its fluid's light, channel by channel (spec 38). A fluid change
+//! does not light its own section again: the official server asks for
+//! the light of another place (`Lit::fluid_section_changed`), so a lit
+//! section keeps the fluids it was lit with until a block changes in it
+//! (`Lit::fluid_changed` remembers them).
 
-use std::collections::{BTreeSet, VecDeque};
+use std::collections::{BTreeSet, HashMap, VecDeque};
 
 pub const SIZE: usize = 32;
 const VOLUME: usize = SIZE * SIZE * SIZE;
@@ -38,6 +45,15 @@ pub trait Source {
     fn opacity(&self, block: i32) -> u8;
     /// Red, green and blue a block gives off.
     fn emission(&self, block: i32) -> [u8; 3];
+    /// Red, green and blue a fluid gives off.
+    fn fluid_emission(&self, _fluid: i32) -> [u8; 3] {
+        [0; 3]
+    }
+    /// The fluid of each cell of a section (index `y << 10 | z << 5 |
+    /// x`) as its light was last worked out with; `None`: no fluid.
+    fn fluids(&self, _cx: i32, _cy: i32, _cz: i32) -> Option<Vec<i32>> {
+        None
+    }
 }
 
 /// A world without light: every section is sent as unlit.
@@ -57,22 +73,63 @@ impl Source for Dark {
 
 /// The sections whose light was calculated.
 #[derive(Default, Debug)]
-pub struct Lit(BTreeSet<(i32, i32, i32)>);
+pub struct Lit {
+    sections: BTreeSet<(i32, i32, i32)>,
+    /// Lit sections whose fluids changed since: the fluid each changed
+    /// cell had when the light was worked out (cell → fluid).
+    stale: HashMap<(i32, i32, i32), HashMap<u16, i32>>,
+}
 
 impl Lit {
     pub fn contains(&self, cx: i32, cy: i32, cz: i32) -> bool {
-        self.0.contains(&(cx, cy, cz))
+        self.sections.contains(&(cx, cy, cz))
     }
 
-    /// A section whose light is worked out from its blocks.
+    /// A section whose light is worked out from its blocks and fluids.
     pub fn mark(&mut self, cx: i32, cy: i32, cz: i32) {
-        self.0.insert((cx, cy, cz));
+        self.sections.insert((cx, cy, cz));
+        self.stale.remove(&(cx, cy, cz));
     }
 
     /// Columns that left memory (spec 49): marked again when they come
     /// back.
     pub fn forget_columns(&mut self, cols: &std::collections::HashSet<(i32, i32)>) {
-        self.0.retain(|&(x, _, z)| !cols.contains(&(x, z)));
+        self.sections.retain(|&(x, _, z)| !cols.contains(&(x, z)));
+        self.stale.retain(|&(x, _, z), _| !cols.contains(&(x, z)));
+    }
+
+    /// A cell's fluid changed from `old` (cell index `y << 10 | z << 5 |
+    /// x` of section `sec`). A lit section keeps the light it had: the
+    /// first fluid each cell had since is remembered for it.
+    pub fn fluid_changed(&mut self, sec: (i32, i32, i32), cell: u16, old: i32) {
+        if self.sections.contains(&sec) {
+            self.stale
+                .entry(sec)
+                .or_default()
+                .entry(cell)
+                .or_insert(old);
+        }
+    }
+
+    /// The fluids a lit section's light was worked out with, where they
+    /// differ from the fluids now (cell → fluid).
+    pub fn stale_fluids(&self, sec: (i32, i32, i32)) -> Option<&HashMap<u16, i32>> {
+        self.stale.get(&sec)
+    }
+
+    /// The fluids of section `(cx, cy, cz)` changed in a tick. The
+    /// official server (0.7.7) then asks for the light of the column at
+    /// `(cx, cy)` (the section's y taken as the column's z), sections
+    /// `cz - 1` to `cz + 1`, and of the columns around it (their global
+    /// light, not sent). `loaded` says whether that column is in memory;
+    /// sections outside the column are left out.
+    pub fn fluid_section_changed(&mut self, (cx, cy, cz): (i32, i32, i32), loaded: bool) {
+        if !loaded {
+            return;
+        }
+        for s in (cz - 1).max(0)..(cz + 2).min(COLUMN_SECTIONS) {
+            self.mark(cx, s, cy);
+        }
     }
 
     /// A block changed at `(x, y, z)`; the column's highest opaque block
@@ -92,19 +149,27 @@ impl Lit {
         let empty_column = old_top == i32::MIN || new_top == i32::MIN;
         let from = if empty_column { 0 } else { from.max(0) };
         for s in from..to.min(COLUMN_SECTIONS) {
-            self.0.insert((cx, s, cz));
+            self.mark(cx, s, cz);
         }
     }
 }
 
 /// `SetChunk.local_light` of a section: its blocks (index `y << 10 | z
-/// << 5 | x`), the heightmap of its column (index `z * 32 + x`, the y of
-/// the highest opaque block, `i32::MIN` for none) and its y.
-pub fn section_light(blocks: &[i32], heights: &[i32], cy: i32, src: &dyn Source) -> Vec<u8> {
-    let values = if blocks.iter().all(|&b| b == 0) {
+/// << 5 | x`), its fluids (same index; `None`: no fluid), the heightmap
+/// of its column (index `z * 32 + x`, the y of the highest opaque block,
+/// `i32::MIN` for none) and its y.
+pub fn section_light(
+    blocks: &[i32],
+    fluids: Option<&[i32]>,
+    heights: &[i32],
+    cy: i32,
+    src: &dyn Source,
+) -> Vec<u8> {
+    let fluids = fluids.filter(|f| f.iter().any(|&f| f != 0));
+    let values = if fluids.is_none() && blocks.iter().all(|&b| b == 0) {
         flood_empty(heights, cy)
     } else {
-        flood_blocks(blocks, heights, cy, src)
+        flood_blocks(blocks, fluids, heights, cy, src)
     };
     encode(&values)
 }
@@ -154,14 +219,32 @@ fn flood_empty(heights: &[i32], cy: i32) -> Vec<u16> {
     out
 }
 
-fn flood_blocks(blocks: &[i32], heights: &[i32], cy: i32, src: &dyn Source) -> Vec<u16> {
+fn flood_blocks(
+    blocks: &[i32],
+    fluids: Option<&[i32]>,
+    heights: &[i32],
+    cy: i32,
+    src: &dyn Source,
+) -> Vec<u16> {
     let floor = i64::from(cy) * 32;
     let mut out = vec![0u16; VOLUME];
     let mut queue = VecDeque::new();
+    // Fluid ids are few: their light looked up once each.
+    let mut fluid_light: HashMap<i32, [u8; 3]> = HashMap::new();
     for (i, v) in out.iter_mut().enumerate() {
         let (x, y, z) = (i & 31, i >> 10, (i >> 5) & 31);
         let sky = u16::from(floor + y as i64 >= i64::from(heights[z << 5 | x])) * 15;
-        let [r, g, b] = src.emission(blocks[i]);
+        let mut light = src.emission(blocks[i]);
+        // The brighter of the block's and the fluid's, channel by channel.
+        if let Some(f) = fluids.map(|f| f[i]).filter(|&f| f != 0) {
+            let l = *fluid_light
+                .entry(f)
+                .or_insert_with(|| src.fluid_emission(f));
+            for c in 0..3 {
+                light[c] = light[c].max(l[c]);
+            }
+        }
+        let [r, g, b] = light;
         *v = sky << 12 | u16::from(b & 15) << 8 | u16::from(g & 15) << 4 | u16::from(r & 15);
         if *v != 0 {
             queue.push_back(i);
@@ -299,7 +382,12 @@ mod tests {
         fn emission(&self, b: i32) -> [u8; 3] {
             if b == 3 { [11, 10, 9] } else { [0; 3] }
         }
+        fn fluid_emission(&self, f: i32) -> [u8; 3] {
+            if f == LAVA { [15, 6, 0] } else { [0; 3] }
+        }
     }
+
+    const LAVA: i32 = 5;
 
     fn idx(x: usize, y: usize, z: usize) -> usize {
         y << 10 | z << 5 | x
@@ -339,7 +427,7 @@ mod tests {
             }
         }
         let heights = vec![10; 1024];
-        let v = decode(&section_light(&blocks, &heights, 0, &Test)).unwrap();
+        let v = decode(&section_light(&blocks, None, &heights, 0, &Test)).unwrap();
         assert_eq!(v[idx(5, 10, 5)] >> 12, 15);
         assert_eq!(v[idx(5, 9, 5)] >> 12, 0);
         assert_eq!(v[idx(5, 20, 5)] >> 12, 15);
@@ -351,7 +439,7 @@ mod tests {
         blocks[idx(10, 10, 10)] = 3;
         blocks[idx(12, 10, 10)] = 1;
         let heights = vec![i32::MAX; 1024];
-        let v = decode(&section_light(&blocks, &heights, 0, &Test)).unwrap();
+        let v = decode(&section_light(&blocks, None, &heights, 0, &Test)).unwrap();
         assert_eq!(v[idx(10, 10, 10)] & 0xfff, 9 << 8 | 10 << 4 | 11);
         assert_eq!(v[idx(11, 10, 10)] & 15, 10);
         // The stone takes light but gives none on.
@@ -367,7 +455,7 @@ mod tests {
         blocks[idx(10, 10, 10)] = 3;
         blocks[idx(11, 10, 10)] = 2;
         let heights = vec![i32::MAX; 1024];
-        let v = decode(&section_light(&blocks, &heights, 0, &Test)).unwrap();
+        let v = decode(&section_light(&blocks, None, &heights, 0, &Test)).unwrap();
         // Into the leaf: 11 - 1 - 1; out of it: 9 - 2.
         assert_eq!(v[idx(11, 10, 10)] & 15, 9);
         assert_eq!(v[idx(12, 10, 10)] & 15, 7);
@@ -381,13 +469,98 @@ mod tests {
                 heights[z << 5 | x] = 1000;
             }
         }
-        let v = decode(&section_light(&vec![0; VOLUME], &heights, 0, &Test)).unwrap();
+        let v = decode(&section_light(&vec![0; VOLUME], None, &heights, 0, &Test)).unwrap();
         assert_eq!(v[idx(0, 7, 0)] >> 12, 15);
         assert_eq!(v[idx(15, 7, 31)] >> 12, 15);
         assert_eq!(v[idx(16, 7, 0)] >> 12, 14);
         assert_eq!(v[idx(16, 0, 0)] >> 12, 14);
         assert_eq!(v[idx(29, 7, 0)] >> 12, 1);
         assert_eq!(v[idx(30, 7, 0)] >> 12, 0);
+    }
+
+    #[test]
+    fn a_fluid_lights_its_cell_and_spreads() {
+        // An all-air section with lava in it is flooded like one with
+        // blocks (no sky: the column's top is far above).
+        let blocks = vec![0; VOLUME];
+        let mut fluids = vec![0; VOLUME];
+        fluids[idx(10, 10, 10)] = LAVA;
+        let heights = vec![i32::MAX; 1024];
+        let v = decode(&section_light(&blocks, Some(&fluids), &heights, 0, &Test)).unwrap();
+        assert_eq!(v[idx(10, 10, 10)], 6 << 4 | 15);
+        assert_eq!(v[idx(11, 10, 10)], 5 << 4 | 14);
+        assert_eq!(v[idx(10, 13, 10)], 3 << 4 | 12);
+        assert_eq!(v[idx(10, 10, 25)] & 15, 0);
+        // Water (no light) leaves the section as it was.
+        let mut water = vec![0; VOLUME];
+        water[idx(10, 10, 10)] = 1;
+        assert_eq!(
+            section_light(&blocks, Some(&water), &heights, 0, &Test),
+            section_light(&blocks, None, &heights, 0, &Test)
+        );
+    }
+
+    #[test]
+    fn a_cell_gives_the_brighter_of_its_block_and_fluid() {
+        // A torch (11, 10, 9) with lava (15, 6, 0) in its cell.
+        let mut blocks = vec![0; VOLUME];
+        blocks[idx(10, 10, 10)] = 3;
+        let mut fluids = vec![0; VOLUME];
+        fluids[idx(10, 10, 10)] = LAVA;
+        let heights = vec![i32::MAX; 1024];
+        let v = decode(&section_light(&blocks, Some(&fluids), &heights, 0, &Test)).unwrap();
+        assert_eq!(v[idx(10, 10, 10)], 9 << 8 | 10 << 4 | 15);
+        // Lava in stone: the stone takes it, gives none on.
+        let mut blocks = vec![0; VOLUME];
+        blocks[idx(10, 10, 10)] = 1;
+        let v = decode(&section_light(&blocks, Some(&fluids), &heights, 0, &Test)).unwrap();
+        assert_eq!(v[idx(10, 10, 10)] & 15, 15);
+        assert_eq!(v[idx(11, 10, 10)], 0);
+    }
+
+    #[test]
+    fn a_lit_section_remembers_the_fluids_it_was_lit_with() {
+        let mut l = Lit::default();
+        let sec = (3, 6, 253);
+        // Not lit: nothing to remember.
+        l.fluid_changed(sec, 7, 0);
+        assert!(l.stale_fluids(sec).is_none());
+        l.mark(3, 6, 253);
+        l.fluid_changed(sec, 7, 0);
+        l.fluid_changed(sec, 7, LAVA);
+        l.fluid_changed(sec, 8, LAVA);
+        let s = l.stale_fluids(sec).unwrap();
+        assert_eq!((s[&7], s[&8]), (0, LAVA));
+        // Lit again (a block changed): the fluids now count.
+        l.changed((3 * 32, 6 * 32 + 1, 253 * 32), 300, 300);
+        assert!(l.stale_fluids(sec).is_none());
+        l.fluid_changed(sec, 7, LAVA);
+        l.forget_columns(&std::collections::HashSet::from([(3, 253)]));
+        assert!(l.stale_fluids(sec).is_none());
+        assert!(!l.contains(3, 6, 253));
+    }
+
+    #[test]
+    fn a_fluid_change_lights_the_mixed_up_place() {
+        // Fluids changed in section (5, 6, 3): the column (5, 6), sections
+        // 2 to 4.
+        let mut l = Lit::default();
+        l.fluid_section_changed((5, 6, 3), true);
+        let got: Vec<(i32, i32, i32)> = l.sections.iter().copied().collect();
+        assert_eq!(got, [(5, 2, 6), (5, 3, 6), (5, 4, 6)]);
+        // Section 0: sections 0 and 1 (no section -1).
+        let mut l = Lit::default();
+        l.fluid_section_changed((5, 2, 0), true);
+        let got: Vec<(i32, i32, i32)> = l.sections.iter().copied().collect();
+        assert_eq!(got, [(5, 0, 2), (5, 1, 2)]);
+        // Far from z 0 the column has no such sections: nothing is lit,
+        // not even the section itself.
+        let mut l = Lit::default();
+        l.fluid_section_changed((262, 6, 253), true);
+        assert!(l.sections.is_empty());
+        // A column not in memory is left alone.
+        l.fluid_section_changed((5, 6, 3), false);
+        assert!(l.sections.is_empty());
     }
 
     #[test]
@@ -409,7 +582,8 @@ mod tests {
     }
 
     /// The light of every section a capture of the official server holds
-    /// must be what `section_light` makes of its blocks and heights.
+    /// must be what `section_light` makes of its blocks, fluids and
+    /// heights.
     /// `AERIE_LIGHT_CAPTURE=DIR cargo test -p aerie-server official_light
     /// -- --ignored --nocapture` (a probe capture).
     #[test]
@@ -423,7 +597,7 @@ mod tests {
         };
         let dir = std::path::Path::new(&dir);
         let index = std::fs::read_to_string(dir.join("index.tsv")).unwrap();
-        struct Reg(Vec<(u8, [u8; 3])>);
+        struct Reg(Vec<(u8, [u8; 3])>, HashMap<i32, [u8; 3]>);
         impl Source for Reg {
             fn lit(&self, _: i32, _: i32, _: i32) -> bool {
                 true
@@ -434,17 +608,22 @@ mod tests {
             fn emission(&self, b: i32) -> [u8; 3] {
                 self.0.get(b as usize).map_or([0; 3], |r| r.1)
             }
+            fn fluid_emission(&self, f: i32) -> [u8; 3] {
+                self.1.get(&f).copied().unwrap_or([0; 3])
+            }
         }
-        let mut reg = Reg(vec![(TRANSPARENT, [0; 3]); 1]);
+        let mut reg = Reg(vec![(TRANSPARENT, [0; 3]); 1], HashMap::new());
         let mut heights: HashMap<(i32, i32), Vec<i32>> = HashMap::new();
         let mut chunks: HashMap<(i32, i32, i32), (Vec<u8>, Vec<u8>)> = HashMap::new();
+        // Each section's fluids as its `SetFluids` carried them.
+        let mut fluids: HashMap<(i32, i32, i32), Vec<i32>> = HashMap::new();
         for line in index.lines() {
             let mut f = line.split('\t');
             let (Some(seq), Some(id), Some(name)) = (f.next(), f.next(), f.next()) else {
                 continue;
             };
             let id: u32 = id.parse().unwrap();
-            if ![40, 131, 138].contains(&id) {
+            if ![40, 83, 131, 136, 138].contains(&id) {
                 continue;
             }
             let path = dir.join(format!("{:0>4}-{id}-{name}.bin", seq));
@@ -463,6 +642,29 @@ mod tests {
                             .map_or([0; 3], |l| [l.red as u8, l.green as u8, l.blue as u8]);
                         reg.0[i] = (b.opacity.0 as u8, l);
                     }
+                }
+                83 => {
+                    let (m, _) = proto::UpdateFluids::decode(&bytes, 0).unwrap();
+                    for (i, f) in m.fluids.into_iter().flatten() {
+                        let l = f
+                            .light
+                            .as_ref()
+                            .map_or([0; 3], |l| [l.red as u8, l.green as u8, l.blue as u8]);
+                        reg.1.insert(i, l);
+                    }
+                }
+                136 => {
+                    let (f, _) = proto::SetFluids::decode(&bytes, 0).unwrap();
+                    let data: Vec<u8> = f
+                        .data
+                        .unwrap_or_default()
+                        .iter()
+                        .map(|&b| b as u8)
+                        .collect();
+                    match crate::chunk::fluid_cells(&data) {
+                        Some((ids, _)) => fluids.insert((f.x, f.y, f.z), ids),
+                        None => fluids.remove(&(f.x, f.y, f.z)),
+                    };
                 }
                 138 => {
                     let (c, _) = proto::SetColumn::decode(&bytes, 0).unwrap();
@@ -501,7 +703,8 @@ mod tests {
                 skipped += 1;
                 continue;
             };
-            let mine = section_light(&blocks, h, *y, &reg);
+            let f = fluids.get(&(*x, *y, *z)).map(Vec::as_slice);
+            let mine = section_light(&blocks, f, h, *y, &reg);
             if &mine == light {
                 same += 1;
             } else {

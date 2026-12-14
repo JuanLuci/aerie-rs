@@ -126,6 +126,29 @@ impl State {
         }
     }
 
+    /// A section's fluid ids now (`None`: no fluid anywhere in it).
+    fn ids(&self, ground: &Ground, sec: Pos) -> Option<Vec<i32>> {
+        let v = crate::chunk::VOLUME;
+        // Reading one cell decodes (and keeps) the generated section.
+        let base = self.base_at(ground, sec, 0);
+        let generated = self.base.borrow().get(&sec).is_some_and(Option::is_some);
+        let diff = self.diff.get(&sec).filter(|d| !d.is_empty());
+        if !generated && diff.is_none() {
+            return None;
+        }
+        let mut ids = vec![0i32; v];
+        if generated {
+            ids[0] = base.0;
+            for (i, id) in ids.iter_mut().enumerate().skip(1) {
+                *id = self.base_at(ground, sec, i).0;
+            }
+        }
+        for (&i, &(f, _)) in diff.into_iter().flatten() {
+            ids[i as usize] = f;
+        }
+        ids.iter().any(|&f| f != 0).then_some(ids)
+    }
+
     /// A cell's fluid now.
     pub(super) fn at(&self, ground: &Ground, x: i32, y: i32, z: i32) -> (i32, u8) {
         let (sec, i) = section_of(x, y, z);
@@ -187,6 +210,21 @@ impl State {
     }
 }
 
+/// Sets a cell's fluid, queued for clients; whether it changed. A lit
+/// section keeps the light of the fluid it had (spec 38).
+fn set_fluid(g: &mut Inner, ground: &Ground, p: Pos, id: i32, level: u8) -> bool {
+    let old = g.fluid.at(ground, p.0, p.1, p.2).0;
+    let tick = g.tick;
+    if !g.fluid.set(ground, tick, p, id, level) {
+        return false;
+    }
+    if normal(id, level).0 != old {
+        let (sec, i) = section_of(p.0, p.1, p.2);
+        g.lit.fluid_changed(sec, i as u16, old);
+    }
+    true
+}
+
 /// The live world as the fluid rules see it.
 struct Live<'a> {
     hub: &'a Hub,
@@ -236,8 +274,7 @@ impl Cells for Live<'_> {
         if !self.readable(x, y, z) {
             return false;
         }
-        let tick = self.g.tick;
-        self.g.fluid.set(self.ground, tick, (x, y, z), id, level)
+        set_fluid(self.g, self.ground, (x, y, z), id, level)
     }
     fn mark(&mut self, x: i32, y: i32, z: i32) {
         if self.readable(x, y, z) {
@@ -396,6 +433,10 @@ impl Hub {
             if list.is_empty() {
                 continue;
             }
+            // The official server asks for light at a place made of the
+            // section's x, y and z mixed up (spec 38).
+            let column = loaded(g, ground, sec.0, sec.1);
+            g.lit.fluid_section_changed(sec, column);
             let who: Vec<i32> = g
                 .players
                 .iter()
@@ -490,6 +531,23 @@ impl Hub {
         let g = self.inner.lock().unwrap();
         g.fluid.diff.get(&(cx, cy, cz)).filter(|d| !d.is_empty())?;
         Some(Self::fluid_section(&g, &ground, (cx, cy, cz)))
+    }
+
+    /// A section's fluids as its light was last worked out with (spec
+    /// 38): the fluids now, with the cells changed since put back.
+    pub(super) fn light_fluids(&self, sec: Pos) -> Option<Vec<i32>> {
+        let ground = self.ground.lock().unwrap();
+        let g = self.inner.lock().unwrap();
+        let stale = g.lit.stale_fluids(sec);
+        let mut ids = match g.fluid.ids(&ground, sec) {
+            Some(ids) => ids,
+            None if stale.is_some() => vec![0; crate::chunk::VOLUME],
+            None => return None,
+        };
+        for (&i, &f) in stale.into_iter().flatten() {
+            ids[i as usize] = f;
+        }
+        Some(ids)
     }
 
     /// A column some player now has: the cells its settling left marked
@@ -595,10 +653,9 @@ impl Hub {
                     _ => None,
                 };
                 self.world_step(|_, g, ground, _| {
-                    let tick = g.tick;
                     let put = |g: &mut Inner, p: Pos| {
                         if (0..crate::support::WORLD_HEIGHT).contains(&p.1) {
-                            g.fluid.set(ground, tick, p, f, level as u8);
+                            set_fluid(g, ground, p, f, level as u8);
                             Hub::mark(g, p.0, p.1, p.2);
                         }
                     };
@@ -747,6 +804,50 @@ fn first_cell(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A lit section keeps the light of the fluids it was lit with: a
+    /// fluid change does not light it again, a block change does (spec
+    /// 38).
+    #[test]
+    fn a_lit_section_keeps_the_fluids_it_was_lit_with() {
+        use crate::light::Source;
+        const LAVA: i32 = 2;
+        let lava = crate::fluids::Kind {
+            key: "Lava_Source".into(),
+            max_level: 1,
+            light: [15, 6, 0],
+            ..Default::default()
+        };
+        let book = crate::fluids::Book::of_kinds(vec![None, None, Some(lava)]);
+        let h = Hub::new(HashMap::from([("rock_stone".to_owned(), 7)])).with_fluids(Arc::new(book));
+        assert_eq!(h.fluid_emission(LAVA), [15, 6, 0]);
+        let (sec, cell) = section_of(5, 101, 5);
+        // No fluid yet: the light sees none.
+        h.set_block(5, 100, 5, 7).unwrap();
+        assert!(h.lit(sec.0, sec.1, sec.2));
+        assert_eq!(h.fluids(sec.0, sec.1, sec.2), None);
+        {
+            let ground = h.ground.lock().unwrap();
+            let mut g = h.inner.lock().unwrap();
+            assert!(set_fluid(&mut g, &ground, (5, 101, 5), LAVA, 1));
+            assert_eq!(g.fluid.at(&ground, 5, 101, 5), (LAVA, 1));
+        }
+        // The lava is there, but the section's light is as it was.
+        let f = h.fluids(sec.0, sec.1, sec.2).unwrap();
+        assert!(f.iter().all(|&f| f == 0));
+        // A block changes in the section: its light has the lava.
+        h.set_block(6, 100, 5, 7).unwrap();
+        let f = h.fluids(sec.0, sec.1, sec.2).unwrap();
+        assert_eq!(f[cell as usize], LAVA);
+        assert_eq!(f.iter().filter(|&&f| f != 0).count(), 1);
+        // A section never lit remembers nothing: it is sent unlit anyway.
+        {
+            let ground = h.ground.lock().unwrap();
+            let mut g = h.inner.lock().unwrap();
+            assert!(set_fluid(&mut g, &ground, (5, 300, 5), LAVA, 1));
+            assert!(g.lit.stale_fluids(section_of(5, 300, 5).0).is_none());
+        }
+    }
 
     #[test]
     fn the_ray_finds_the_block_below_the_feet() {

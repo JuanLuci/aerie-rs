@@ -53,8 +53,11 @@ server).
 - **uncompared — `Finite` and `Fire` fluids** tick by the rules of spec
   45; the probe `tools/diff/fluids-finite-fire.txt` has not been run on
   the official server yet.
-- **missing — fluid light.** Lava gives no light (spec 38), and a fluid
-  change does not recalculate the section's light.
+- **uncompared — fluid light** (spec 38): lava's light, and which
+  sections a fluid change lights (the official server's mixed-up column,
+  a lit section keeping its old fluids' light), are written from reading;
+  the probe `tools/diff/fluids-light.txt` has not been run on the
+  official server yet.
 - **missing — plants and blocks that need a fluid.** Support rules that
   require a fluid (spec 10) never hold.
 - **timing — order inside a tick.** Where two fluids meet, the order of a

@@ -1,0 +1,49 @@
+# Light from fluids (specs 38 and 45), as a probe script. Two places,
+# each a one-cell stone basin at y 200 (in the air) with a lava source in
+# it, put there after the stone:
+#   A  8400 201 8100  the lava's section (262, 6, 253) was lit by the
+#      stone; the lava does not light it again, so its light has no lava
+#      yet (a block changed in it later puts the lava in);
+#   B  8400 201 176   the lava's section is (262, 6, 5); the official
+#      server lights the column at x 262, z 6 (the section's y), sections
+#      4 to 6, after a fluid change there: those come lit, though no
+#      block changed in them.
+# The light is only sent when a player gets the section, so each look is
+# a fresh probe. On the official server and on Aerie (same seed, fresh
+# world):
+#
+#   aerie-server probe --upstream <server> --capture B1 --name Prober --script tools/diff/fluids-light.txt
+#   aerie-server probe --upstream <server> --capture L1 --name Looker --steps "goto 8400.5 203 8100.5; sleep 10; goto 8400.5 203 176.5; sleep 10"
+#   aerie-server probe --upstream <server> --capture B2 --name Prober --script tools/diff/fluids-light-relight.txt
+#   aerie-server probe --upstream <server> --capture L2 --name Looker --steps "goto 8400.5 203 8100.5; sleep 10"
+#
+# then diff the two servers' outputs of
+#
+#   python3 tools/diff/light.py L1 8400,201,8100 6      # A: no lava light yet
+#   python3 tools/diff/light.py L1 8400,201,176 6       # B's own section: none either
+#   python3 tools/diff/light.py L1 --sections | grep -E '^262 [4-6] 6 '   # B: lit by the lava
+#   python3 tools/diff/light.py L2 8400,201,8100 6      # A after a block: the lava's light
+goto 8400.5 203 176.5
+sleep 25
+cmd /block set 8400 200 176 Rock_Stone
+cmd /block set 8399 201 176 Rock_Stone
+cmd /block set 8401 201 176 Rock_Stone
+cmd /block set 8400 201 175 Rock_Stone
+cmd /block set 8400 201 177 Rock_Stone
+sleep 2
+look 0 -1.5
+cmd /fluid set Lava_Source 1 --offset 8400 201 176
+sleep 5
+state b
+goto 8400.5 203 8100.5
+sleep 25
+cmd /block set 8400 200 8100 Rock_Stone
+cmd /block set 8399 201 8100 Rock_Stone
+cmd /block set 8401 201 8100 Rock_Stone
+cmd /block set 8400 201 8099 Rock_Stone
+cmd /block set 8400 201 8101 Rock_Stone
+sleep 2
+look 0 -1.5
+cmd /fluid set Lava_Source 1 --offset 8400 201 8100
+sleep 5
+state a

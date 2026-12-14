@@ -215,6 +215,8 @@ says nothing. Not looking at a block:
   cells left marked.
 - `tools/diff/fluids.py` lists the fluid changes of a probe capture
   around a point, or with `--final` the last fluid of every changed cell.
+- A fluid's light (lava) and how a fluid change lights sections are spec
+  38.
 - The fire table (each fire fluid's configs with the blocks they match)
   is worked out with the asset cache (`fire` in the extras). A fire's
   burn chance uses its own random numbers, so which turn a block burns on
@@ -222,7 +224,7 @@ says nothing. Not looking at a block:
 
 ## Not done yet
 
-- Buckets and fluid items (`PlaceFluid`, `RefillContainer`), fluid light, support rules that need a fluid, and the
+- Buckets and fluid items (`PlaceFluid`, `RefillContainer`), support rules that need a fluid, and the
   random tick that turns grass under a fluid into dirt
   (`docs/differences.md`, "Fluids").
 

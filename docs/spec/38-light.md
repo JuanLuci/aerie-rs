@@ -59,6 +59,18 @@ outside the column's loaded range are not lit (a column has 10 sections).
 The neighbouring columns are asked to redo their global light, which is
 not sent, so they keep what they had.
 
+A fluid change does not light the section it is in. At the end of a tick,
+for each section `(x, y, z)` whose fluids changed, the official server
+asks for the light of the column at `(x, y)`, sections `z - 1` to `z + 1`
+(and the global light of the eight columns around it): its call passes
+the section's y where the column's z goes and the section's z where the
+section's y goes. Sections that do not exist there (outside 0 to 9, or a
+column not loaded) are skipped, so far from z 0 a fluid change lights
+nothing at all; near it, the place it lights is lit as for a block change.
+A lit section keeps the light of the fluids it had when it was lit (lava
+poured into it gives no light) until a block change in it, or a fluid
+change that lands on it this way, lights it again.
+
 The work is done in the background right away. A section is sent with
 light when a player joins or a chunk streams in later, so what a client
 sees is the light as of the last change, however many changes made it.
@@ -77,8 +89,10 @@ border; the border is a visible edge in the data).
 1. Every cell at or above the column's height (y of the highest opaque
    block; opaque is any opacity but transparent) gets sky 15, including
    the top block itself. A column with no opaque block is all sky.
-2. Every cell gets the colour of its block's light, if it has one (the
-   registry's `light`: colour channels 0 to 15; fluids also have one).
+2. Every cell gets the colour of its block's light and of its fluid's
+   light (the registries' `light`: colour channels 0 to 15), the brighter
+   of the two channel by channel when it has both. The fluid's level does
+   not matter.
 3. All cells that now have any light spread it: a cell that is not a
    solid block and has a channel of 2 or more gives each of its six
    neighbours inside the section that channel minus one, minus one more
@@ -87,10 +101,11 @@ border; the border is a visible edge in the data).
    value is higher than the one already there. Each channel spreads on
    its own. A solid block receives light but gives none on.
 
-An all-air section takes a shortcut that gives the same kind of result in
-two dimensions: the columns above the ground are full sky on all 32
-layers; the other columns get 15 minus the number of steps (sideways, in
-the section) to the nearest full column, down to 1, again on all layers.
+An all-air section with no fluid in it takes a shortcut that gives the
+same kind of result in two dimensions: the columns above the ground are
+full sky on all 32 layers; the other columns get 15 minus the number of
+steps (sideways, in the section) to the nearest full column, down to 1,
+again on all layers.
 
 Opacity values: solid 0, semitransparent 1, cutout 2, transparent 3.
 
@@ -115,25 +130,38 @@ spawn rules and plant growth), and the direction of the sunlight:
 - `light.rs`: the light of a section (`section_light`), the wire tree
   (`encode`, `decode`), and `Lit`, the set of sections with light, filled
   from the block change path of `world.rs` with the heights before and
-  after the change. `join.rs` sends the light of a lit section with its
-  `SetChunk`; every other section carries the zero byte.
+  after the change, and from the fluid changes of a tick
+  (`world/fluid.rs`, the column worked out as the official server does).
+  `join.rs` sends the light of a lit section with its `SetChunk`; every
+  other section carries the zero byte.
+- The light is worked out when the section is sent, from its blocks and
+  fluids then. For the fluids, `Lit` remembers the fluid each cell had
+  when the section was last lit, for the cells changed since, and the
+  light is worked out with those (`Hub::light_fluids`).
+- `fluids.rs` keeps each fluid's light colour from the registry.
 - `support.rs` keeps each block's opacity and light colour from the
   registry.
 - `worldtime.rs`: `sunlight_factor` and `sun_direction`.
 - `tools/diff/light.py` prints the light of the cells around an origin
   or one line per section, to diff two captures.
 - A test (`official_light`, ignored) re-computes the light of every lit
-  section of a capture from the capture's own blocks, heights and
-  registry, and compares the bytes.
+  section of a capture from the capture's own blocks, fluids, heights and
+  registries, and compares the bytes.
 
 ## Not done yet
 
-- Fluids: Aerie has none, and a fluid's own light (lava) is part of the
-  official light. In a capture of the official world, 135 of 144 lit
-  sections matched byte for byte; the other 9 are all lava caves.
+- Fluid light is written from reading the official server; the probe
+  `tools/diff/fluids-light.txt` (with `fluids-light-relight.txt`) has not
+  been run on it yet. Before fluids gave light, 135 of 144 lit sections of
+  a capture of the official world matched byte for byte, the other 9 all
+  lava caves; `official_light` now reads the capture's fluids too, and was
+  not run again.
 - Terrain from the world generator is never lit in either server, but
   the official generator does leave some sections lit (generated cave
-  fluids); Aerie's generator has no such thing.
+  fluids); Aerie's generator has no such thing. Generated fluids that
+  flow once their column loads light the mixed-up column of a fluid
+  change (above) in both servers, which may be what those are; not
+  checked.
 - Whether a section is "loaded" is taken as always (all 10 sections of
   every column exist).
 - The light of a section when a whole-section update goes out (1024 or
@@ -141,8 +169,7 @@ spawn rules and plant growth), and the direction of the sunlight:
   far its background work got); Aerie keeps sending the empty form there.
 - Global light (what spawning rules read) is not made; it is the local
   light spread across section borders.
-- Block changes by `/fill`-style commands, fluid changes and loading a
-  saved world do not light sections (Aerie saves no world).
+- Block changes by `/fill`-style commands do not light sections.
 - The sun direction is not compared with the official server (nothing on
   the wire shows it); the sunlight factor neither. Both are written from
   reading.

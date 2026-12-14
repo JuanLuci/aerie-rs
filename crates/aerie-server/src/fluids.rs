@@ -128,6 +128,9 @@ pub struct Kind {
     pub collisions: Vec<(i32, Collision)>,
     /// A fire's flammability settings, in the order they are tried.
     pub burns: Vec<Burn>,
+    /// Red, green and blue it gives off (`Light`, from the registry the
+    /// server sends; none: 0).
+    pub light: [u8; 3],
 }
 
 impl Default for Kind {
@@ -142,6 +145,7 @@ impl Default for Kind {
             spread: None,
             collisions: Vec::new(),
             burns: Vec::new(),
+            light: [0; 3],
         }
     }
 }
@@ -262,6 +266,9 @@ impl Book {
                                 b.kinds[u] = Some(Kind {
                                     key: k,
                                     max_level: f.max_fluid_level.clamp(0, 15) as u8,
+                                    light: f.light.as_ref().map_or([0; 3], |l| {
+                                        [l.red as u8, l.green as u8, l.blue as u8]
+                                    }),
                                     ..Kind::default()
                                 });
                             }
@@ -275,7 +282,9 @@ impl Book {
         let mut kinds = b.kinds.clone();
         for kind in kinds.iter_mut().flatten() {
             if defs.contains_key(&kind.key) {
+                let light = kind.light;
                 *kind = resolve(&kind.key, defs, kind.max_level, &fluid_id, &blocks, &sounds);
+                kind.light = light;
             }
         }
         b.kinds = kinds;
@@ -314,6 +323,26 @@ impl Book {
             });
         }
         b
+    }
+
+    /// A book of these kinds only (by id), for tests elsewhere.
+    #[cfg(test)]
+    pub(crate) fn of_kinds(kinds: Vec<Option<Kind>>) -> Book {
+        let by_key = kinds
+            .iter()
+            .enumerate()
+            .filter_map(|(i, k)| Some((k.as_ref()?.key.to_lowercase(), i as i32)))
+            .collect();
+        Book {
+            kinds,
+            by_key,
+            ..Book::default()
+        }
+    }
+
+    /// Red, green and blue a fluid gives off (spec 38).
+    pub fn light(&self, id: i32) -> [u8; 3] {
+        self.kind(id).map_or([0; 3], |k| k.light)
     }
 
     pub fn kind(&self, id: i32) -> Option<&Kind> {
@@ -526,6 +555,7 @@ fn resolve(
         spread: t("SpreadFluid").and_then(Value::as_str).and_then(fluid_id),
         collisions,
         burns: Vec::new(),
+        light: [0; 3],
     }
 }
 
