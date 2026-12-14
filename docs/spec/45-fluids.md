@@ -15,12 +15,13 @@ set). What the flow uses:
 | field | meaning | default |
 |---|---|---|
 | `MaxFluidLevel` | levels of the fluid | 8 |
-| `Ticker.Type` | `Default` flows as below; `Finite` and `Fire` are other kinds | `Default` |
+| `Ticker.Type` | `Default` flows as below; `Finite` and `Fire` have their own rules (below) | `Default` |
 | `Ticker.FlowRate` | seconds between two looks at a cell | 0.5 |
 | `Ticker.CanDemote` | dries up a level when nothing feeds it | true |
 | `Ticker.SupportedBy` | the fluid that feeds it | none |
 | `Ticker.SpreadFluid` | the fluid it spreads as | itself |
 | `Ticker.Collisions` | by the fluid flowed into: `BlockToPlace`, `SoundEvent`, `PlaceFluid` (false) | none |
+| `Ticker.Flammability` | (`Fire`) what burns, below | none |
 
 With the game's assets: `Water_Source` and `Lava_Source` have one level,
 never dry up and spread as `Water` and `Lava` (eight levels, fed by their
@@ -97,6 +98,68 @@ one. Into each such side, unless a face between stops fluid:
 A source on flat ground therefore makes a diamond of seven rings, levels
 7 down to 1.
 
+## Finite fluids
+
+A `Finite` fluid (`Water_Finite`) has no sources: its levels only move.
+It never dries up, and is not looked at in a solid block either (it goes,
+as above). On its turn:
+
+1. **Falling.** When the cell below is empty or holds the same fluid, and
+   its block is not solid: the top of the column is found (up from this
+   cell while the cell is full and the one above holds the same fluid);
+   as many levels as the cell below has room for, at most the top cell's,
+   move from the top cell to the cell below; both are marked with the
+   3×3×3 around. When the top cell changed, it is looked at again next
+   turn.
+2. Otherwise, **sideways**: level 1 sleeps. One of 16 side orders is
+   picked by a hash of the cell (`4032035379` in place of the turn hash's
+   constant) plus the tick, modulo 16 (made at start-up: `new
+   Random(51966)`, `Collections.shuffle` of the four sides then of the
+   four diagonals, sixteen times in turn on the same two lists). The four
+   sides first, then the four diagonals: the nearest drop within one cell
+   is looked for along each (as the default rule, stopping at a solid
+   block or another fluid); when some have one, only those, and the
+   diagonals are skipped. Each in order, while the fluid still has more
+   than one level to give: a neighbour that is empty, or holds the same
+   fluid two or more levels lower, and is not solid gets one level (an
+   empty one level 1) and is marked with its 3×3×3. A diagonal is passed
+   only when the two cells beside it are not both solid, and never across
+   a section's edge (the official server looks up the beside cell's
+   section with its block coordinates). A neighbour not loaded makes it
+   wait at once.
+3. The levels given are taken from the top of the column. When that
+   takes more than the top cell holds, the cells down the column are
+   emptied, but the cell where the count runs out keeps all its levels
+   (and then the fluid waits instead of being looked at next turn), as
+   on the official server.
+
+A finite fluid poured on flat ground therefore ends in a small patch of
+level 1 cells, its levels all kept.
+
+## Fire
+
+`Fire` is a fluid too: it sits in a block's cell and is not removed in
+a solid block. Its `Flammability` is a list of configs, each with
+`TagPattern` (a tag pattern's key, or one written in place, matched
+against a block's tags), `Priority` (higher first; equal ones in file
+order; a child's configs follow its parent's), `BurnLevel` (1),
+`BurnChance` (0.1), `ResultingBlock` (`Empty`), `ResultingState` and
+`SoundEvent`. A block is flammable by the first config that matches it.
+On its turn:
+
+1. below its full level, it grows a level;
+2. each neighbour (below, above, north, south, west, east) with no fluid
+   and a flammable block catches: it gets the spread fluid at level 1,
+   marked (only that cell). A neighbour beside it not loaded makes it
+   wait;
+3. when its own block is not flammable, it goes and sleeps;
+4. when it is at the config's burn level or above and a random number
+   (0 to 1) is below its burn chance, it burns: the block becomes the
+   resulting block (keeping its rotation) and then takes the resulting
+   state (both only when one is set; a state with no block only changes
+   the state), the 3×3×3 is marked, the sound plays, the fire goes and
+   sleeps. Otherwise it is looked at again next turn.
+
 ## New terrain
 
 Before a newly made column is first used its fluids settle:
@@ -152,11 +215,14 @@ says nothing. Not looking at a block:
   cells left marked.
 - `tools/diff/fluids.py` lists the fluid changes of a probe capture
   around a point, or with `--final` the last fluid of every changed cell.
+- The fire table (each fire fluid's configs with the blocks they match)
+  is worked out with the asset cache (`fire` in the extras). A fire's
+  burn chance uses its own random numbers, so which turn a block burns on
+  differs from the official server's.
 
 ## Not done yet
 
-- Buckets and fluid items (`PlaceFluid`, `RefillContainer`), `Finite` and
-  `Fire` fluids, fluid light, support rules that need a fluid, and the
+- Buckets and fluid items (`PlaceFluid`, `RefillContainer`), fluid light, support rules that need a fluid, and the
   random tick that turns grass under a fluid into dirt
   (`docs/differences.md`, "Fluids").
 
@@ -193,3 +259,8 @@ sleep 30
 The fluids of every section both servers sent (`SetFluids` and the
 changes after it) agree but for 9 cells in 4 of 1198 sections at the
 edge of view.
+
+The `Finite` and `Fire` rules are not compared yet. The probe for them
+is `tools/diff/fluids-finite-fire.txt` (the command is in its header):
+finite water poured on flat ground, into a one-cell pit and off a ledge,
+and fire set on a row of planks and on stone.

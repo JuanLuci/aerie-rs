@@ -192,8 +192,9 @@ struct Live<'a> {
     hub: &'a Hub,
     g: &'a mut Inner,
     ground: &'a Ground,
-    /// Blocks fluid collisions put, set once the step is over.
-    blocks: Vec<(Pos, i32)>,
+    /// Blocks fluid collisions and fire put (with the rotation kept), set
+    /// once the step is over.
+    blocks: Vec<(Pos, i32, i32)>,
     sounds: Vec<(i32, [f64; 3])>,
     /// Whether each column looked at in this step is loaded.
     columns: RefCell<HashMap<(i32, i32), bool>>,
@@ -244,10 +245,29 @@ impl Cells for Live<'_> {
         }
     }
     fn set_block(&mut self, x: i32, y: i32, z: i32, id: i32) {
-        self.blocks.push(((x, y, z), id));
+        self.blocks.push(((x, y, z), id, 0));
     }
     fn sound(&mut self, index: i32, x: i32, y: i32, z: i32) {
         self.sounds.push((index, [x as f64, y as f64, z as f64]));
+    }
+    fn chance(&mut self) -> f32 {
+        rand::random::<f32>()
+    }
+    fn burn(&mut self, x: i32, y: i32, z: i32, block: Option<i32>, state: Option<&str>) {
+        let Some((old, rot, _)) = self.block(x, y, z) else {
+            return;
+        };
+        if let Some(b) = block
+            && (state.is_none() || b != 0)
+        {
+            self.blocks.push(((x, y, z), b, rot));
+        }
+        // The burnt state of the block that was there.
+        if let Some(s) = state
+            && let Some(b) = self.hub.state_block(self.hub.base_id(old), s)
+        {
+            self.blocks.push(((x, y, z), b, rot));
+        }
     }
 }
 
@@ -317,9 +337,11 @@ impl Hub {
                 continue;
             }
             let wait = crate::fluids::turn_in(kind, tick, x, y, z);
-            let solid = live
-                .block(x, y, z)
-                .is_some_and(|b| book.is_fully_solid(b.0));
+            // Fire stays in a solid block.
+            let solid = kind.ticker != crate::fluids::Ticker::Fire
+                && live
+                    .block(x, y, z)
+                    .is_some_and(|b| book.is_fully_solid(b.0));
             // Not its turn: kept for it (a cube in it goes at once).
             if wait != 0 && !solid {
                 live.g
@@ -351,8 +373,8 @@ impl Hub {
         let Live {
             g, blocks, sounds, ..
         } = live;
-        for (at, b) in blocks {
-            self.change(g, ground, at, b, 0, super::How::default(), out);
+        for (at, b, rot) in blocks {
+            self.change(g, ground, at, b, rot, super::How::default(), out);
         }
         for (s, at) in sounds {
             self.sound_near(g, s, at, out);

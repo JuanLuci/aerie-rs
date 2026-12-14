@@ -9,11 +9,16 @@
 //! cell waits for its turn (its flow rate, staggered by a hash of its
 //! position), then is processed once and sleeps until marked again.
 //!
+//! Two other kinds tick their own way: `Finite` fluids keep their volume
+//! (a cell gives levels to its neighbours and below, and loses as many),
+//! `Fire` lights the flammable blocks around it and burns the one it is in.
+//!
 //! This module holds the rules and the step; where the cells live is the
 //! [`Cells`] the caller gives: the live world (`world.rs`) or one column
 //! being made (the settling pass of new terrain, [`settle_column`]).
 
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeSet, HashMap, HashSet};
+use std::sync::OnceLock;
 
 use aerie_protocol::proto;
 use aerie_protocol::wire::Wire;
@@ -29,6 +34,23 @@ const NO_PATH: i32 = i32::MAX;
 const NO_CHUNK: i32 = i32::MAX - 1;
 /// The four horizontal neighbours, in the order they are tried.
 const SIDES: [(i32, i32); 4] = [(-1, 0), (1, 0), (0, -1), (0, 1)];
+/// The four diagonal neighbours, before a finite fluid's shuffles.
+const DIAGONALS: [(i32, i32); 4] = [(-1, -1), (1, 1), (1, -1), (-1, 1)];
+/// How far a finite fluid looks for a drop (one cell).
+const FINITE_DROP: i32 = 2;
+/// The constant of a cell's turn hash.
+const TURN_KEY: i64 = 4030921250;
+/// The constant of a finite cell's side order hash.
+const FINITE_KEY: i64 = 4032035379;
+/// The six neighbours fire lights, in order.
+const FIRE_SIDES: [(i32, i32, i32); 6] = [
+    (0, -1, 0),
+    (0, 1, 0),
+    (0, 0, -1),
+    (0, 0, 1),
+    (-1, 0, 0),
+    (1, 0, 0),
+];
 /// The settling pass of new terrain runs this many rounds at most.
 const SETTLE_ROUNDS: u64 = 100;
 
@@ -56,13 +78,35 @@ pub struct Collision {
     pub place_fluid: bool,
 }
 
-/// How a fluid ticks.
+/// How a fluid ticks (`Ticker.Type`).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum Ticker {
+    /// Flows from a source and dries up without one.
     #[default]
     Default,
-    /// Fluids that keep their volume and fire: not ticked by Aerie yet.
+    /// Keeps its volume: levels move, none are made or lost.
+    Finite,
+    /// Lights flammable blocks around and burns its own.
+    Fire,
+    /// A type the server does not know: not ticked.
     Other,
+}
+
+/// What a fire fluid does to a block it burns (a `Flammability` setting).
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Burn {
+    /// The fire's level from which it can burn the block (`BurnLevel`).
+    pub level: u8,
+    /// The chance, at each turn from that level (`BurnChance`).
+    pub chance: f32,
+    /// The block put there (`ResultingBlock`, `Empty` by default).
+    pub block: Option<i32>,
+    /// The state of the burnt block put there (`ResultingState`).
+    pub state: Option<String>,
+    /// The sound played (`SoundEvent`).
+    pub sound: Option<i32>,
+    /// The blocks the setting matches (its `TagPattern`).
+    pub blocks: HashSet<i32>,
 }
 
 /// One fluid's rules (`Server/Item/Block/Fluids`, following `Parent`).
@@ -82,6 +126,8 @@ pub struct Kind {
     pub spread: Option<i32>,
     /// By the fluid flowed into.
     pub collisions: Vec<(i32, Collision)>,
+    /// A fire's flammability settings, in the order they are tried.
+    pub burns: Vec<Burn>,
 }
 
 impl Default for Kind {
@@ -95,6 +141,7 @@ impl Default for Kind {
             supported_by: None,
             spread: None,
             collisions: Vec::new(),
+            burns: Vec::new(),
         }
     }
 }
@@ -103,6 +150,11 @@ impl Kind {
     /// Ticks between two looks at a cell.
     pub fn rate_ticks(&self) -> i64 {
         ((self.flow_rate * TPS).round() as i64).max(1)
+    }
+
+    /// The flammability setting that burns a block (none: not flammable).
+    pub fn burn(&self, block: i32) -> Option<&Burn> {
+        self.burns.iter().find(|b| b.blocks.contains(&block))
     }
 
     fn collision(&self, other: i32) -> Option<&Collision> {
@@ -142,11 +194,14 @@ const UPDATE_BLOCK_TYPES: u32 = 40;
 const UPDATE_BLOCK_HITBOXES: u32 = 41;
 const UPDATE_SOUND_EVENTS: u32 = 65;
 const UPDATE_FLUIDS: u32 = 83;
+/// The extras table of what fire burns (aerie-assets `fluids::fire_table`).
+pub const FIRE_TABLE: &str = "fire";
 
 impl Book {
-    /// The rules from the registries the server sends and the fluid
-    /// definitions (key → JSON) of the assets.
-    pub fn new(registries: &[(u32, Vec<u8>)], defs: &HashMap<String, Value>) -> Self {
+    /// The rules from the registries the server sends, the fluid
+    /// definitions (key → JSON) of the assets and what fire burns
+    /// ([`FIRE_TABLE`]).
+    pub fn new(registries: &[(u32, Vec<u8>)], defs: &HashMap<String, Value>, fire: &str) -> Self {
         let mut b = Book::default();
         let mut sounds: HashMap<String, i32> = HashMap::new();
         let mut blocks: HashMap<String, i32> = HashMap::new();
@@ -224,6 +279,40 @@ impl Book {
             }
         }
         b.kinds = kinds;
+        // `C fluid burnLevel burnChance block|- state|- sound|- block…`
+        for line in fire.lines() {
+            let mut w = line.split_whitespace();
+            if w.next() != Some("C") {
+                continue;
+            }
+            let (Some(f), Some(level), Some(chance), Some(block), Some(state), Some(sound)) =
+                (w.next(), w.next(), w.next(), w.next(), w.next(), w.next())
+            else {
+                continue;
+            };
+            let Some(kind) = fluid_id(f)
+                .and_then(|i| usize::try_from(i).ok())
+                .and_then(|i| b.kinds.get_mut(i)?.as_mut())
+            else {
+                continue;
+            };
+            let dash = |s: &str| (s != "-").then(|| s.to_owned());
+            let block_id = |k: &str| {
+                if k == "Empty" {
+                    Some(0)
+                } else {
+                    blocks.get(k).copied()
+                }
+            };
+            kind.burns.push(Burn {
+                level: level.parse::<i64>().unwrap_or(1).clamp(0, 255) as u8,
+                chance: chance.parse().unwrap_or(0.1),
+                block: dash(block).and_then(|k| block_id(&k)),
+                state: dash(state),
+                sound: dash(sound).and_then(|k| sounds.get(&k).copied()),
+                blocks: w.filter_map(|k| blocks.get(k).copied()).collect(),
+            });
+        }
         b
     }
 
@@ -398,6 +487,8 @@ fn resolve(
     let t = |f: &'static str| inherited(key, defs, move |d| d.get("Ticker")?.get(f));
     let ticker = match t("Type").and_then(Value::as_str) {
         None | Some("Default") => Ticker::Default,
+        Some("Finite") => Ticker::Finite,
+        Some("Fire") => Ticker::Fire,
         Some(_) => Ticker::Other,
     };
     let mut collisions = Vec::new();
@@ -434,6 +525,7 @@ fn resolve(
         supported_by: t("SupportedBy").and_then(Value::as_str).and_then(fluid_id),
         spread: t("SpreadFluid").and_then(Value::as_str).and_then(fluid_id),
         collisions,
+        burns: Vec::new(),
     }
 }
 
@@ -482,16 +574,35 @@ pub trait Cells {
     fn set_block(&mut self, x: i32, y: i32, z: i32, id: i32);
     /// Plays a sound at a block.
     fn sound(&mut self, _index: i32, _x: i32, _y: i32, _z: i32) {}
+    /// A number in 0..1 for a fire's burn chance.
+    fn chance(&mut self) -> f32 {
+        0.0
+    }
+    /// A fire burns the block of a cell: `block` goes in (keeping the old
+    /// one's rotation), unless only a state is given with `Empty`; then
+    /// the old block's `state` (when it has one).
+    fn burn(&mut self, x: i32, y: i32, z: i32, block: Option<i32>, state: Option<&str>) {
+        if let Some(b) = block
+            && (state.is_none() || b != 0)
+        {
+            self.set_block(x, y, z, b);
+        }
+    }
 }
 
 /// The stagger of a cell's looks: the official server's position hash.
 pub fn cell_hash(x: i32, y: i32, z: i32) -> i64 {
+    position_hash(x, y, z, TURN_KEY)
+}
+
+/// The official server's hash of a position mixed with a constant.
+fn position_hash(x: i32, y: i32, z: i32, key: i64) -> i64 {
     fn h(v: i64) -> i64 {
         let v = ((v as u64 >> 30) as i64 ^ v).wrapping_mul(-4658895280553007687);
         let v = ((v as u64 >> 27) as i64 ^ v).wrapping_mul(-7723592293110705685);
         (v as u64 >> 31) as i64 ^ v
     }
-    let (l1, l2, l3, l4) = (x as i64, y as i64, z as i64, 4030921250i64);
+    let (l1, l2, l3, l4) = (x as i64, y as i64, z as i64, key);
     let a = ((h(l1) as u64 >> 30) as i64 ^ l1).wrapping_mul(-4658895280553007687);
     let a = ((h(l2) as u64 >> 27) as i64 ^ a).wrapping_mul(-7723592293110705685);
     let a = ((h(l3) as u64 >> 30) as i64 ^ a).wrapping_mul(-6389720478792763523);
@@ -527,11 +638,12 @@ pub fn tick(book: &Book, c: &mut dyn Cells, tick: u64, x: i32, y: i32, z: i32) -
     let Some(kind) = book.kind(id) else {
         return Strategy::Ignored;
     };
-    if kind.ticker != Ticker::Default {
+    if kind.ticker == Ticker::Other {
         return Strategy::Ignored;
     }
     let block = c.block(x, y, z).map_or(0, |b| b.0);
-    if book.is_fully_solid(block) {
+    // Fire stays in a solid block (it burns it).
+    if kind.ticker != Ticker::Fire && book.is_fully_solid(block) {
         c.set_fluid(x, y, z, 0, 0);
         mark_around(c, x, y, z);
         return Strategy::Sleep;
@@ -540,7 +652,7 @@ pub fn tick(book: &Book, c: &mut dyn Cells, tick: u64, x: i32, y: i32, z: i32) -
     if turn != 0 {
         return Strategy::Continue;
     }
-    process(book, c, x, y, z)
+    process(book, c, tick, x, y, z)
 }
 
 enum Alive {
@@ -549,14 +661,22 @@ enum Alive {
     Wait,
 }
 
-/// Processes a fluid cell now: it spreads, or dries up a level.
-pub fn process(book: &Book, c: &mut dyn Cells, x: i32, y: i32, z: i32) -> Strategy {
+/// Processes a fluid cell now: it spreads, or dries up a level. `tick`
+/// orders a finite fluid's sides.
+pub fn process(book: &Book, c: &mut dyn Cells, tick: u64, x: i32, y: i32, z: i32) -> Strategy {
     let Some((id, level)) = c.fluid(x, y, z) else {
         return Strategy::Wait;
     };
     let Some(kind) = book.kind(id) else {
         return Strategy::Ignored;
     };
+    // Finite fluids and fire never dry up.
+    match kind.ticker {
+        Ticker::Finite => return finite(book, c, kind, id, level, tick, x, y, z),
+        Ticker::Fire => return fire(c, kind, id, level, x, y, z),
+        Ticker::Other => return Strategy::Ignored,
+        Ticker::Default => {}
+    }
     match alive(book, c, kind, id, level, x, y, z) {
         Alive::Fed => spread(book, c, kind, id, level, x, y, z),
         Alive::Demote => {
@@ -645,7 +765,7 @@ fn spread(
         if level == 1 && kind.max_level != 1 {
             return Strategy::Sleep;
         }
-        let offsets = spread_offsets(book, c, kind, id, x, y, z);
+        let offsets = spread_offsets(book, c, kind, id, x, y, z, &SIDES, MAX_DROP);
         if offsets == NO_CHUNK {
             return Strategy::Wait;
         }
@@ -724,8 +844,10 @@ fn collide(book: &Book, c: &mut dyn Cells, cfg: &Collision, x: i32, y: i32, z: i
     !cfg.place_fluid
 }
 
-/// Which sides a fluid spreads to: those with the nearest drop within
-/// reach (bits in [`SIDES`] order), 0 when none has one, or [`NO_CHUNK`].
+/// Which of `sides` a fluid spreads to: those with the nearest drop
+/// closer than `reach` (bits in `sides` order), 0 when none has one, or
+/// [`NO_CHUNK`].
+#[allow(clippy::too_many_arguments)]
 fn spread_offsets(
     book: &Book,
     c: &mut dyn Cells,
@@ -734,11 +856,13 @@ fn spread_offsets(
     x: i32,
     y: i32,
     z: i32,
+    sides: &[(i32, i32); 4],
+    reach: i32,
 ) -> i32 {
     let mut shortest = NO_PATH;
     let mut offsets = 0;
-    for (i, (ox, oz)) in SIDES.into_iter().enumerate() {
-        let d = distance_to_drop(book, c, kind, id, x, y, z, ox, oz);
+    for (i, &(ox, oz)) in sides.iter().enumerate() {
+        let d = distance_to_drop(book, c, kind, id, x, y, z, ox, oz, reach);
         if d == NO_CHUNK {
             return NO_CHUNK;
         }
@@ -764,13 +888,14 @@ fn distance_to_drop(
     z: i32,
     ox: i32,
     oz: i32,
+    reach: i32,
 ) -> i32 {
     let support = kind.supported_by;
     // The official walk reads the row below from the starting column's
     // section when the row below is in another section and the walk has
     // left the starting chunk: the cell at the same place within it.
     let below_elsewhere = (y - 1).div_euclid(32) != y.div_euclid(32);
-    for i in 1..MAX_DROP {
+    for i in 1..reach {
         let (bx, bz) = (x + ox * i, z + oz * i);
         let moved = bx.div_euclid(32) != x.div_euclid(32) || bz.div_euclid(32) != z.div_euclid(32);
         let (ux, uz) = if below_elsewhere && moved {
@@ -798,6 +923,267 @@ fn distance_to_drop(
         }
     }
     NO_PATH
+}
+
+// ---------------------------------------------------------------------
+// Finite fluids
+
+/// A finite fluid's side orders: 16 pairs (sides, then diagonals), each
+/// shuffled from the one before with `java.util.Random(51966)` as the
+/// official server shuffles them when it starts. The last pair leaves
+/// [`SIDES`] in its first order, so the other fluids keep theirs.
+fn finite_orders() -> &'static [[[(i32, i32); 4]; 2]; 16] {
+    static ORDERS: OnceLock<[[[(i32, i32); 4]; 2]; 16]> = OnceLock::new();
+    ORDERS.get_or_init(|| {
+        let mut rng = crate::spawning::JavaRandom::new(51966);
+        let mut lists = [SIDES, DIAGONALS];
+        let mut out = [[[(0, 0); 4]; 2]; 16];
+        for pair in &mut out {
+            for (k, list) in lists.iter_mut().enumerate() {
+                // `Collections.shuffle` on a short list.
+                for i in (2..=4).rev() {
+                    let j = rng.next_int(i as i32) as usize;
+                    list.swap(i - 1, j);
+                }
+                pair[k] = *list;
+            }
+        }
+        out
+    })
+}
+
+/// The highest cell of a finite fluid's column above (x, y, z): up while
+/// the cell is full and the one above holds the same fluid.
+fn top_of(c: &dyn Cells, kind: &Kind, id: i32, x: i32, y: i32, z: i32) -> i32 {
+    let mut top = y;
+    loop {
+        match (c.fluid(x, top, z), c.fluid(x, top + 1, z)) {
+            (Some((_, l)), Some((above, _))) if l == kind.max_level && above == id => top += 1,
+            _ => return top,
+        }
+    }
+}
+
+/// A finite fluid's turn: it falls into the cell below as far as that
+/// has room (taking the levels from the top of its column), or else gives
+/// a level to each neighbour lower than itself by two or more (sides
+/// first, then diagonals), and loses as many from the top of its column.
+#[allow(clippy::too_many_arguments)]
+fn finite(
+    book: &Book,
+    c: &mut dyn Cells,
+    kind: &Kind,
+    id: i32,
+    level: u8,
+    tick: u64,
+    x: i32,
+    y: i32,
+    z: i32,
+) -> Strategy {
+    let (Some((below, below_level)), Some((below_block, _, _))) =
+        (c.fluid(x, y - 1, z), c.block(x, y - 1, z))
+    else {
+        return Strategy::Wait;
+    };
+    if (below == id || below == 0) && !book.is_solid(below_block) {
+        let top = top_of(c, kind, id, x, y, z);
+        let top_level = c.fluid(x, top, z).map_or(0, |f| f.1) as i32;
+        let moved = top_level.min(kind.max_level as i32 - below_level as i32);
+        if moved > 0 {
+            let filled = if below == 0 {
+                moved
+            } else {
+                below_level as i32 + moved
+            };
+            c.set_fluid(x, y - 1, z, id, filled as u8);
+            mark_around(c, x, y - 1, z);
+            let changed = c.set_fluid(x, top, z, id, (top_level - moved) as u8);
+            mark_around(c, x, top, z);
+            if changed {
+                return Strategy::Continue;
+            }
+        }
+    }
+    finite_sideways(book, c, kind, id, level, tick, x, y, z)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn finite_sideways(
+    book: &Book,
+    c: &mut dyn Cells,
+    kind: &Kind,
+    id: i32,
+    level: u8,
+    tick: u64,
+    x: i32,
+    y: i32,
+    z: i32,
+) -> Strategy {
+    if level == 1 {
+        return Strategy::Sleep;
+    }
+    let pick = position_hash(x, y, z, FINITE_KEY)
+        .wrapping_add(tick as i64)
+        .rem_euclid(16) as usize;
+    let mut left = level as i32;
+    for sides in &finite_orders()[pick] {
+        // A side not loaded reads as a bit mask too ([`NO_CHUNK`]: every
+        // side but the first), as on the official server.
+        let offsets = spread_offsets(book, c, kind, id, x, y, z, sides, FINITE_DROP);
+        let downhill = offsets != 0;
+        for (i, &(ox, oz)) in sides.iter().enumerate() {
+            if left == 1 {
+                break;
+            }
+            if downhill && offsets & (1 << i) == 0 {
+                continue;
+            }
+            match finite_to(book, c, id, level, x, y, z, ox, oz) {
+                Some(true) => left -= 1,
+                Some(false) => return Strategy::Wait,
+                None => {}
+            }
+        }
+        if downhill {
+            break;
+        }
+    }
+    if left == level as i32 {
+        return Strategy::Sleep;
+    }
+    if drain_top(c, kind, id, x, y, z, level as i32 - left) {
+        Strategy::Continue
+    } else {
+        Strategy::Wait
+    }
+}
+
+/// One level to the neighbour at (ox, oz): `Some(true)` given,
+/// `Some(false)` its column is not loaded, `None` not given.
+#[allow(clippy::too_many_arguments)]
+fn finite_to(
+    book: &Book,
+    c: &mut dyn Cells,
+    id: i32,
+    level: u8,
+    x: i32,
+    y: i32,
+    z: i32,
+    ox: i32,
+    oz: i32,
+) -> Option<bool> {
+    if ox != 0 && oz != 0 {
+        // A diagonal passes unless both cells beside it are solid. The
+        // official server finds a beside cell of another section by its
+        // block coordinates taken as a section's, which finds none: a
+        // diagonal past a section's edge never passes.
+        let section = |bx: i32, bz: i32| (bx.div_euclid(32), bz.div_euclid(32));
+        if section(x + ox, z) != section(x, z) || section(x, z + oz) != section(x, z) {
+            return None;
+        }
+        let a = c.block(x + ox, y, z).map_or(0, |b| b.0);
+        let b = c.block(x, y, z + oz).map_or(0, |b| b.0);
+        if a != 0 && b != 0 && book.is_solid(a) && book.is_solid(b) {
+            return None;
+        }
+    }
+    let (bx, bz) = (x + ox, z + oz);
+    let (Some((other, other_level)), Some((block, _, _))) =
+        (c.fluid(bx, y, bz), c.block(bx, y, bz))
+    else {
+        return Some(false);
+    };
+    if book.is_solid(block) {
+        return None;
+    }
+    if other == 0 || other == id && (other_level as i32) < level as i32 - 1 {
+        let to = if other == id { other_level + 1 } else { 1 };
+        if c.set_fluid(bx, y, bz, id, to) {
+            mark_around(c, bx, y, bz);
+            return Some(true);
+        }
+    }
+    None
+}
+
+/// Takes `levels` from the top of a finite fluid's column; false when a
+/// cell could not be changed (or read).
+fn drain_top(c: &mut dyn Cells, kind: &Kind, id: i32, x: i32, y: i32, z: i32, levels: i32) -> bool {
+    let top = top_of(c, kind, id, x, y, z);
+    let Some((_, top_level)) = c.fluid(x, top, z) else {
+        return false;
+    };
+    let top_level = top_level as i32;
+    if top_level >= levels {
+        mark_around(c, x, top, z);
+        return c.set_fluid(x, top, z, id, (top_level - levels) as u8);
+    }
+    // More than the top cell holds: down the column. A cell left with
+    // levels keeps them all (as on the official server).
+    let (mut at, mut levels, mut changed) = (top, levels, true);
+    while levels > 0 {
+        let Some((_, l)) = c.fluid(x, at, z) else {
+            return false;
+        };
+        let taken = (l as i32).min(levels);
+        if taken == l as i32 {
+            changed &= c.set_fluid(x, at, z, 0, 0);
+        } else {
+            changed &= c.set_fluid(x, at, z, id, l);
+            mark_around(c, x, at, z);
+        }
+        levels -= taken;
+        at -= 1;
+    }
+    changed
+}
+
+// ---------------------------------------------------------------------
+// Fire
+
+/// A fire's turn: it grows a level (to its full level), lights every
+/// flammable empty cell beside, above and below it (at level 1, marked),
+/// then goes when its own block is not flammable, or may burn it.
+#[allow(clippy::too_many_arguments)]
+fn fire(c: &mut dyn Cells, kind: &Kind, id: i32, level: u8, x: i32, y: i32, z: i32) -> Strategy {
+    let spread = kind.spread.unwrap_or(id);
+    let here = c.block(x, y, z).map_or(0, |b| b.0);
+    let mut level = level;
+    if level < kind.max_level {
+        level += 1;
+        c.set_fluid(x, y, z, id, level);
+    }
+    for (ox, oy, oz) in FIRE_SIDES {
+        let (bx, by, bz) = (x + ox, y + oy, z + oz);
+        match (c.fluid(bx, by, bz), c.block(bx, by, bz)) {
+            (Some((0, _)), Some((b, _, _))) => {
+                if kind.burn(b).is_some() {
+                    c.set_fluid(bx, by, bz, spread, 1);
+                    c.mark(bx, by, bz);
+                }
+            }
+            (Some(_), Some(_)) => {}
+            // Above the top or below the bottom of the world: nothing.
+            _ if oy != 0 => {}
+            _ => return Strategy::Wait,
+        }
+    }
+    let Some(burn) = kind.burn(here) else {
+        c.set_fluid(x, y, z, 0, 0);
+        return Strategy::Sleep;
+    };
+    if level < burn.level || c.chance() >= burn.chance {
+        return Strategy::Continue;
+    }
+    if burn.block.is_some() || burn.state.is_some() {
+        c.burn(x, y, z, burn.block, burn.state.as_deref());
+        mark_around(c, x, y, z);
+    }
+    if let Some(s) = burn.sound {
+        c.sound(s, x, y, z);
+    }
+    c.set_fluid(x, y, z, 0, 0);
+    Strategy::Sleep
 }
 
 // ---------------------------------------------------------------------
@@ -923,7 +1309,7 @@ pub fn settle_column(
                 if col.fluids[cy].0[i] == 0 {
                     continue;
                 }
-                match process(book, &mut col, x, y, z) {
+                match process(book, &mut col, round, x, y, z) {
                     Strategy::Continue => {
                         col.marks[cy].insert(i);
                     }
@@ -1003,6 +1389,10 @@ mod tests {
     const WATER: i32 = 2;
     const LAVA_SOURCE: i32 = 3;
     const LAVA: i32 = 4;
+    const WATER_FINITE: i32 = 5;
+    const FIRE: i32 = 6;
+    const WOOD: i32 = 4;
+    const ASH: i32 = 5;
 
     /// Water and lava as the game's assets define them; stone, a thin
     /// fence along x and cobble.
@@ -1048,6 +1438,27 @@ mod tests {
             supported_by: Some(LAVA_SOURCE),
             ..lava_source.clone()
         };
+        let water_finite = Kind {
+            key: "Water_Finite".into(),
+            ticker: Ticker::Finite,
+            ..water.clone()
+        };
+        // Wood burns from level 2 into ash; leaves at once into nothing.
+        let fire = Kind {
+            key: "Fire".into(),
+            max_level: 4,
+            ticker: Ticker::Fire,
+            flow_rate: 1.0,
+            burns: vec![Burn {
+                level: 2,
+                chance: 1.0,
+                block: Some(ASH),
+                state: None,
+                sound: Some(7),
+                blocks: [WOOD].into(),
+            }],
+            ..Kind::default()
+        };
         let mut b = Book {
             kinds: vec![
                 None,
@@ -1055,6 +1466,8 @@ mod tests {
                 Some(water),
                 Some(lava_source),
                 Some(lava),
+                Some(water_finite),
+                Some(fire),
             ],
             ..Book::default()
         };
@@ -1078,6 +1491,8 @@ mod tests {
                 hitbox: 5,
                 soft: false,
             },
+            cube,
+            cube,
             cube,
         ];
         b.boxes.insert(5, vec![[0.0, 0.0, 0.0, 1.0, 1.0, 0.2]]);
@@ -1266,7 +1681,139 @@ mod tests {
         let b = book();
         let mut w = W::floor();
         w.set_fluid(-19, 1, 5, WATER_SOURCE, 1);
-        assert_eq!(process(&b, &mut w, -19, 1, 5), Strategy::Wait);
+        assert_eq!(process(&b, &mut w, 0, -19, 1, 5), Strategy::Wait);
+    }
+
+    #[test]
+    fn finite_side_orders_match_the_official_shuffles() {
+        let o = finite_orders();
+        // Worked out on a Java VM: `Collections.shuffle` of the two lists
+        // in turn, sixteen times, with `new Random(51966)`.
+        assert_eq!(o[0][0], [(0, -1), (0, 1), (-1, 0), (1, 0)]);
+        assert_eq!(o[0][1], [(1, 1), (1, -1), (-1, 1), (-1, -1)]);
+        assert_eq!(o[6][0], [(1, 0), (0, 1), (0, -1), (-1, 0)]);
+        assert_eq!(o[9][1], [(-1, 1), (1, -1), (1, 1), (-1, -1)]);
+        // The last shuffles leave both lists as they started.
+        assert_eq!(o[15][0], SIDES);
+        assert_eq!(o[15][1], DIAGONALS);
+    }
+
+    fn volume(w: &W, id: i32) -> u32 {
+        w.fluids
+            .values()
+            .filter(|f| f.0 == id)
+            .map(|f| f.1 as u32)
+            .sum()
+    }
+
+    #[test]
+    fn a_finite_fluid_on_flat_ground_keeps_its_volume() {
+        let b = book();
+        let mut w = W::floor();
+        w.set_fluid(8, 1, 8, WATER_FINITE, 8);
+        w.mark(8, 1, 8);
+        w.run(&b, 0, 2000);
+        assert_eq!(volume(&w, WATER_FINITE), 8);
+        // A level to each side and three diagonals; one left in the middle.
+        assert_eq!(w.fluids.len(), 8, "{:?}", w.fluids);
+        assert!(w.fluids.values().all(|f| *f == (WATER_FINITE, 1)));
+        for (dx, dz) in SIDES {
+            assert_eq!(w.at(8 + dx, 1, 8 + dz), (WATER_FINITE, 1));
+        }
+        assert!(w.marks.is_empty());
+    }
+
+    #[test]
+    fn a_finite_fluid_falls_whole_into_the_cell_below() {
+        let b = book();
+        let mut w = W::floor();
+        w.set_fluid(8, 3, 8, WATER_FINITE, 5);
+        w.mark(8, 3, 8);
+        // Its first turn moves all five levels down one cell.
+        let t = (0..15u64)
+            .find(|t| cell_hash(8, 3, 8).wrapping_add(*t as i64) % 15 == 0)
+            .unwrap();
+        assert_eq!(tick(&b, &mut w, t, 8, 3, 8), Strategy::Continue);
+        assert_eq!(w.at(8, 3, 8), (0, 0));
+        assert_eq!(w.at(8, 2, 8), (WATER_FINITE, 5));
+        w.run(&b, t + 1, 3000);
+        assert_eq!(volume(&w, WATER_FINITE), 5);
+        assert_eq!(w.at(8, 2, 8), (0, 0));
+        assert!(w.fluids.keys().all(|p| p.1 == 1));
+    }
+
+    #[test]
+    fn a_finite_fluid_fills_a_hole_from_the_top_of_its_column() {
+        let b = book();
+        let mut w = W::floor();
+        // A one-cell pit at (8, 1, 8), walled in on its sides, under a
+        // column of two full cells.
+        for x in 7..=9 {
+            for z in 7..=9 {
+                if (x, z) != (8, 8) {
+                    w.blocks.insert((x, 1, z), STONE);
+                }
+            }
+        }
+        w.set_fluid(8, 2, 8, WATER_FINITE, 8);
+        w.set_fluid(8, 3, 8, WATER_FINITE, 8);
+        w.mark(8, 2, 8);
+        let t = (0..15u64)
+            .find(|t| cell_hash(8, 2, 8).wrapping_add(*t as i64) % 15 == 0)
+            .unwrap();
+        // The pit is filled from the column's top, not from the cell above it.
+        assert_eq!(tick(&b, &mut w, t, 8, 2, 8), Strategy::Continue);
+        assert_eq!(w.at(8, 1, 8), (WATER_FINITE, 8));
+        assert_eq!(w.at(8, 2, 8), (WATER_FINITE, 8));
+        assert_eq!(w.at(8, 3, 8), (0, 0));
+        w.run(&b, t + 1, 3000);
+        assert_eq!(volume(&w, WATER_FINITE), 16);
+        assert_eq!(w.at(8, 1, 8), (WATER_FINITE, 8));
+    }
+
+    #[test]
+    fn fire_lights_flammable_blocks_and_burns_its_own() {
+        let b = book();
+        let mut w = W::floor();
+        // A row of wood with fire in its west end; stone does not burn.
+        for x in 4..=6 {
+            w.blocks.insert((x, 1, 8), WOOD);
+        }
+        w.set_fluid(4, 1, 8, FIRE, 1);
+        w.mark(4, 1, 8);
+        w.run(&b, 0, 4000);
+        // Every wood block burnt to ash, with a sound each; no fire left.
+        for x in 4..=6 {
+            assert_eq!(w.blocks.get(&(x, 1, 8)), Some(&ASH), "{x}");
+        }
+        assert_eq!(w.sounds.iter().filter(|s| s.0 == 7).count(), 3);
+        assert!(w.fluids.is_empty(), "{:?}", w.fluids);
+        assert_eq!(w.blocks.get(&(4, 0, 8)), Some(&STONE));
+    }
+
+    #[test]
+    fn fire_grows_a_level_a_turn_until_it_can_burn() {
+        let b = book();
+        let mut w = W::floor();
+        w.blocks.insert((8, 1, 8), WOOD);
+        w.set_fluid(8, 1, 8, FIRE, 1);
+        // In a solid block it is not put out; on its turn it grows to 2,
+        // then burns (its chance is 1).
+        let rate = b.kind(FIRE).unwrap().rate_ticks();
+        let t = (0..rate as u64)
+            .find(|t| cell_hash(8, 1, 8).wrapping_add(*t as i64) % rate == 0)
+            .unwrap();
+        if t > 0 {
+            assert_eq!(tick(&b, &mut w, t - 1, 8, 1, 8), Strategy::Continue);
+            assert_eq!(w.at(8, 1, 8), (FIRE, 1));
+        }
+        assert_eq!(tick(&b, &mut w, t, 8, 1, 8), Strategy::Sleep);
+        assert_eq!(w.blocks.get(&(8, 1, 8)), Some(&ASH));
+        assert_eq!(w.at(8, 1, 8), (0, 0));
+        // Fire on a block that does not burn goes out on its turn.
+        w.set_fluid(8, 1, 8, FIRE, 3);
+        assert_eq!(process(&b, &mut w, t, 8, 1, 8), Strategy::Sleep);
+        assert_eq!(w.at(8, 1, 8), (0, 0));
     }
 
     #[test]

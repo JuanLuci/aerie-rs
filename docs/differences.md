@@ -46,8 +46,13 @@ server).
 - **missing — buckets and fluid items.** `PlaceFluid` (the `Fluid_*`
   items, a filled bucket) and `RefillContainer` (an empty bucket, mugs,
   watering cans) are not run: fluids are placed with `/fluid` only.
-- **missing — `Finite` and `Fire` fluids** (`Water_Finite`, `Fire`) do not
-  tick.
+- **random — fire burning.** A `Fire` fluid burns its block on a random
+  turn (its `BurnChance`), drawn from Aerie's own random numbers: the turn
+  a block burns, and so how far a fire spreads first, differs between the
+  servers (and between runs of either).
+- **uncompared — `Finite` and `Fire` fluids** tick by the rules of spec
+  45; the probe `tools/diff/fluids-finite-fire.txt` has not been run on
+  the official server yet.
 - **missing — fluid light.** Lava gives no light (spec 38), and a fluid
   change does not recalculate the section's light.
 - **missing — plants and blocks that need a fluid.** Support rules that

@@ -1,0 +1,76 @@
+# Finite and Fire fluids (spec 45), as a probe script. Everything is
+# built on stone at y 200, z 8100 (in the air, so the terrain below does
+# not matter), the player standing over the first place looking down:
+#   8300  finite water, 8 levels, poured on a 3x3 floor;
+#   8310  a one-cell pit walled in on its sides, under two full cells of
+#         finite water (the pit fills from the top of the column);
+#   8320  4 levels of finite water on a single block, 5 above the floor
+#         (it spreads off the ledge and falls);
+#   8330  fire at level 1 in the west end of a row of three oak trunks;
+#   8340  fire at level 1 in a stone block (it goes on its first turn).
+# Run it on the official server and on Aerie (same seed, fresh world):
+#
+#   aerie-server probe --upstream <server> --capture C --name Prober --script tools/diff/fluids-finite-fire.txt
+#
+# then, for each place X, diff the two runs' outputs of
+#
+#   python3 tools/diff/fluids.py C X,200,8100 6 --final
+#   python3 tools/diff/cells.py C X,200,8100 6
+#
+# The fluids should end the same; fire burns on random turns (its burn
+# chance), so the turns its blocks burn on differ, the blocks left should
+# not (a burn chance below 1 can leave a trunk unburnt for a while: sleep
+# longer before comparing if one is).
+goto 8300.5 202 8100.5
+sleep 25
+cmd /block set 8299 200 8099 Rock_Stone
+cmd /block set 8299 200 8100 Rock_Stone
+cmd /block set 8299 200 8101 Rock_Stone
+cmd /block set 8300 200 8099 Rock_Stone
+cmd /block set 8300 200 8100 Rock_Stone
+cmd /block set 8300 200 8101 Rock_Stone
+cmd /block set 8301 200 8099 Rock_Stone
+cmd /block set 8301 200 8100 Rock_Stone
+cmd /block set 8301 200 8101 Rock_Stone
+cmd /block set 8310 200 8100 Rock_Stone
+cmd /block set 8309 201 8099 Rock_Stone
+cmd /block set 8309 201 8100 Rock_Stone
+cmd /block set 8309 201 8101 Rock_Stone
+cmd /block set 8310 201 8099 Rock_Stone
+cmd /block set 8310 201 8101 Rock_Stone
+cmd /block set 8311 201 8099 Rock_Stone
+cmd /block set 8311 201 8100 Rock_Stone
+cmd /block set 8311 201 8101 Rock_Stone
+cmd /block set 8319 200 8099 Rock_Stone
+cmd /block set 8319 200 8100 Rock_Stone
+cmd /block set 8319 200 8101 Rock_Stone
+cmd /block set 8320 200 8099 Rock_Stone
+cmd /block set 8320 200 8100 Rock_Stone
+cmd /block set 8320 200 8101 Rock_Stone
+cmd /block set 8321 200 8099 Rock_Stone
+cmd /block set 8321 200 8100 Rock_Stone
+cmd /block set 8321 200 8101 Rock_Stone
+cmd /block set 8320 205 8100 Rock_Stone
+cmd /block set 8330 200 8100 Rock_Stone
+cmd /block set 8330 201 8100 Wood_Oak_Trunk
+cmd /block set 8331 200 8100 Rock_Stone
+cmd /block set 8331 201 8100 Wood_Oak_Trunk
+cmd /block set 8332 200 8100 Rock_Stone
+cmd /block set 8332 201 8100 Wood_Oak_Trunk
+cmd /block set 8340 200 8100 Rock_Stone
+sleep 2
+look 0 -1.5
+cmd /fluid set Water_Finite 8 --offset 8300 201 8100
+sleep 10
+state flat
+cmd /fluid set Water_Finite 8 --offset 8310 202 8100
+cmd /fluid set Water_Finite 8 --offset 8310 203 8100
+sleep 10
+state pit
+cmd /fluid set Water_Finite 4 --offset 8320 206 8100
+sleep 10
+state ledge
+cmd /fluid set Fire 1 --offset 8330 201 8100
+cmd /fluid set Fire 1 --offset 8340 200 8100
+sleep 60
+state fire

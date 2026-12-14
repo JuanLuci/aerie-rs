@@ -218,3 +218,144 @@ pub fn pin_tags(ctx: &Ctx, captured: &[u8]) -> Result<()> {
     tags::learn(ctx, &obs);
     Ok(())
 }
+
+/// What fire fluids burn (spec 45), as text lines for the start-up cache:
+/// for each fluid whose `Ticker` is of the `Fire` type, its flammability
+/// settings, highest `Priority` first (equal priorities in the order
+/// written), one line each:
+///
+/// `C fluid burnLevel burnChance resultingBlock|- resultingState|- sound|- block…`
+///
+/// A child's `Flammability` comes after its parent's. The blocks are those
+/// whose tags match the setting's `TagPattern` (a key of
+/// `Server/TagPatterns` or written inline); a block is burnt by the first
+/// setting that lists it. Defaults: `BurnLevel` 1, `BurnChance` 0.1,
+/// `ResultingBlock` `Empty`.
+pub fn fire_table(ctx: &Ctx) -> Result<String> {
+    use std::collections::BTreeSet;
+    let store = ctx.store(PATH)?;
+    let word = |s: &str| !s.is_empty() && !s.contains(char::is_whitespace);
+    let mut fluids: Vec<&String> = store.own.keys().filter(|k| word(k)).collect();
+    fluids.sort();
+    // Each fire fluid's settings, in the order they are tried.
+    let mut fires: Vec<(&String, Vec<Value>)> = Vec::new();
+    for f in fluids {
+        let mut chain = vec![f.clone()];
+        while chain.len() < 32 {
+            match store.parents.get(chain.last().unwrap()) {
+                Some(p) if !chain.contains(p) => chain.push(p.clone()),
+                _ => break,
+            }
+        }
+        let ticker = |k: &String| store.own.get(k).and_then(|d| d.get("Ticker"));
+        let kind = chain
+            .iter()
+            .find_map(|k| ticker(k)?.get("Type")?.as_str().map(str::to_owned));
+        if kind.as_deref() != Some("Fire") {
+            continue;
+        }
+        let mut configs: Vec<Value> = chain
+            .iter()
+            .rev()
+            .filter_map(|k| ticker(k)?.get("Flammability")?.as_array().cloned())
+            .flatten()
+            .collect();
+        // A stable sort: equal priorities keep their order.
+        configs.sort_by_key(|c| {
+            std::cmp::Reverse(c.get("Priority").and_then(Value::as_f64).unwrap_or(0.0) as i64)
+        });
+        fires.push((f, configs));
+    }
+    if fires.is_empty() {
+        return Ok(String::new());
+    }
+    let blocks = ctx.store(super::blocks::PATH)?;
+    let items = ctx.store(super::blocks::ITEMS)?;
+    let patterns = ctx.store(super::tag_patterns::PATH).ok();
+    let mut keys: Vec<&String> = blocks
+        .own
+        .keys()
+        .filter(|k| word(k) && *k != "Empty" && *k != "Unknown")
+        .collect();
+    keys.sort();
+    let tagged: Vec<(&String, BTreeSet<String>)> = keys
+        .into_iter()
+        .map(|k| {
+            let tags = super::blocks::tag_names(&blocks, &items, k);
+            (k, tags.into_iter().collect())
+        })
+        .collect();
+    let mut out = String::new();
+    for (f, configs) in fires {
+        for c in configs {
+            let pattern = match c.get("TagPattern") {
+                Some(Value::String(k)) => patterns.as_ref().and_then(|p| p.own.get(k).cloned()),
+                Some(v @ Value::Object(_)) => Some(v.clone()),
+                _ => None,
+            };
+            let name = |key: &str, default: Option<&str>| match c.get(key) {
+                Some(Value::String(s)) => Some(s.clone()),
+                None => default.map(str::to_owned),
+                _ => None,
+            };
+            let block = name("ResultingBlock", Some("Empty"));
+            let state = name("ResultingState", None);
+            let sound = name("SoundEvent", None);
+            if [&block, &state, &sound]
+                .iter()
+                .any(|n| n.as_deref().is_some_and(|n| !word(n)))
+            {
+                continue;
+            }
+            let level = c.get("BurnLevel").and_then(Value::as_f64).unwrap_or(1.0) as i64;
+            let chance = c.get("BurnChance").and_then(Value::as_f64).unwrap_or(0.1);
+            let list: Vec<&str> = pattern
+                .as_ref()
+                .map(|p| {
+                    tagged
+                        .iter()
+                        .filter(|(_, tags)| super::living::pattern_matches(p, tags))
+                        .map(|(k, _)| k.as_str())
+                        .collect()
+                })
+                .unwrap_or_default();
+            let or_dash = |n: &Option<String>| n.clone().unwrap_or_else(|| "-".into());
+            out += &format!(
+                "C {f} {level} {chance} {} {} {}",
+                or_dash(&block),
+                or_dash(&state),
+                or_dash(&sound)
+            );
+            for k in list {
+                out.push(' ');
+                out += k;
+            }
+            out.push('\n');
+        }
+    }
+    Ok(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// With the game's assets at hand (`AERIE_ASSETS`), `Fire` has
+    /// settings that burn some blocks.
+    #[test]
+    fn fire_burns_some_blocks() {
+        let Some(zip) = std::env::var_os("AERIE_ASSETS") else {
+            return;
+        };
+        let ctx = Ctx::new(crate::pack::Pack::open(std::path::Path::new(&zip)).unwrap());
+        let t = fire_table(&ctx).unwrap();
+        if std::env::var_os("AERIE_PRINT").is_some() {
+            println!("{t}");
+        }
+        assert!(
+            t.lines()
+                .any(|l| l.starts_with("C Fire ") && l.split(' ').count() > 7)
+        );
+        assert!(!t.lines().any(|l| l.starts_with("C Water ")));
+    }
+}

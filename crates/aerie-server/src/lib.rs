@@ -401,7 +401,12 @@ pub async fn run(args: Vec<String>, stop: impl std::future::Future<Output = ()>)
             }
             None => Default::default(),
         };
-        let mut b = fluids::Book::new(&registries, &defs);
+        let fire = extras
+            .iter()
+            .find(|(n, _)| n == fluids::FIRE_TABLE)
+            .map(|(_, b)| String::from_utf8_lossy(b).into_owned())
+            .unwrap_or_default();
+        let mut b = fluids::Book::new(&registries, &defs, &fire);
         if defs.is_empty() {
             b = fluids::Book::default();
         }
@@ -950,6 +955,11 @@ fn build_registries(assets: Option<String>, capture: Option<&[(u32, Vec<u8>)]>) 
         match registries::builder_tools::table(&ctx) {
             Ok(t) => extras.push(("tools".to_string(), t.into_bytes())),
             Err(e) => warn!("tools table not built: {e}"),
+        }
+        // What fire fluids burn (spec 45).
+        match registries::fluids::fire_table(&ctx) {
+            Ok(t) => extras.push((fluids::FIRE_TABLE.to_string(), t.into_bytes())),
+            Err(e) => warn!("fire table not built: {e}"),
         }
         // Random block ticks and farming (spec 50).
         match registries::living::table(&ctx) {

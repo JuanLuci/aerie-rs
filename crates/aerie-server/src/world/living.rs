@@ -173,7 +173,7 @@ impl Hub {
     }
 
     /// The default state's block of a block.
-    fn base_id(&self, id: i32) -> i32 {
+    pub(super) fn base_id(&self, id: i32) -> i32 {
         self.rules
             .base(id)
             .and_then(|b| self.blocks.get(&b.key.to_lowercase()).copied())
@@ -181,7 +181,7 @@ impl Hub {
     }
 
     /// The block of one of `base`'s states.
-    fn state_block(&self, base: i32, state: &str) -> Option<i32> {
+    pub(super) fn state_block(&self, base: i32, state: &str) -> Option<i32> {
         if state == "default" {
             return Some(base);
         }
