@@ -28,6 +28,8 @@ import org.libsdl.app.SDLActivity;
 public class GameActivity extends SDLActivity {
     static final String EXTRA_ARGS = "io.github.juanluci.aerie.ARGS";
 
+    private TouchControls controls;
+
     @Override
     protected void onCreate(Bundle savedInstanceState) {
         // Draw under the camera cutout too: in landscape the default mode keeps the window off
@@ -42,7 +44,8 @@ public class GameActivity extends SDLActivity {
         super.onCreate(savedInstanceState);
         immersive();
         if (mLayout != null) {
-            mLayout.addView(new TouchControls(this), new ViewGroup.LayoutParams(
+            controls = new TouchControls(this);
+            mLayout.addView(controls, new ViewGroup.LayoutParams(
                     ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
         }
     }
@@ -51,6 +54,9 @@ public class GameActivity extends SDLActivity {
     @Override
     public boolean dispatchKeyEvent(KeyEvent event) {
         if (event.getKeyCode() == KeyEvent.KEYCODE_BACK) {
+            if (controls != null && event.getAction() == KeyEvent.ACTION_DOWN && controls.onBack()) {
+                return true;
+            }
             if (event.getRepeatCount() == 0 && event.getAction() != KeyEvent.ACTION_MULTIPLE) {
                 try {
                     TouchControls.nativeKey(TouchControls.SC_ESC,
