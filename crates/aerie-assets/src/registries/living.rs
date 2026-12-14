@@ -175,7 +175,7 @@ pub fn table(ctx: &Ctx) -> Result<String> {
 
 /// Whether a tag pattern (`Equals`, `And`, `Or`, `Not`) holds for a set
 /// of tag names.
-fn pattern_matches(p: &Value, tags: &BTreeSet<String>) -> bool {
+pub(crate) fn pattern_matches(p: &Value, tags: &BTreeSet<String>) -> bool {
     let all = || {
         p.get("Patterns")
             .and_then(Value::as_array)
