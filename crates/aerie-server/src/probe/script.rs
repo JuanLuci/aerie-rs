@@ -66,6 +66,9 @@ pub enum Step {
     /// The secondary interaction of what the probe holds (a guard), held
     /// for some seconds.
     Block(f32),
+    /// Casts the core ability in the bench's first (2: Ability2) or
+    /// fourth (3: Ability3) slot, as a client casts it.
+    Cast(i32),
     /// The primary interaction of what the probe holds, held for some
     /// seconds (a bow's draw, a spear's throw), aimed at the nearest
     /// creature (or player) when one is named, else along the look. A
@@ -196,6 +199,10 @@ pub fn parse_line(text: &str) -> Result<Option<Step>> {
             },
         },
         "block" => Step::Block(nums(&w, 1, "block SECS")?[0]),
+        "cast" => match nums::<i32>(&w, 1, "cast 2|3")?[0] {
+            n @ (2 | 3) => Step::Cast(n),
+            n => bail!("cast 2|3, not `{n}`"),
+        },
         "shoot" => {
             let secs = nums(&w, 1, "shoot SECS [creature|player] [unpredicted]")?[0];
             let mut aim = None;
@@ -536,6 +543,7 @@ impl Run {
                 }
                 Step::Attack { players } => self.attack(*players).await?,
                 Step::Block(secs) => self.block(*secs).await?,
+                Step::Cast(n) => self.cast(*n).await?,
                 Step::Shoot { secs, aim, predict } => self.shoot(*secs, *aim, *predict).await?,
                 Step::Act(section, kind) => self.send(packet(
                     id::INVENTORY_ACTION,
@@ -719,6 +727,23 @@ impl Run {
         };
         probe
             .hold_secondary(&book, secs, chain_id, |m| {
+                self.send(packet(id::INTERACTION_CHAINS, &m)?)
+            })
+            .await
+    }
+
+    /// Casts the core ability in the bench's slot for Ability2 (its first)
+    /// or Ability3 (its fourth), run as a client runs it.
+    async fn cast(&self, n: i32) -> Result<()> {
+        use super::client;
+        let (book, mut probe, chain_id) = {
+            let mut s = self.state.lock().unwrap();
+            let chain_id = s.next_chain;
+            s.next_chain += 1;
+            (client::book(&s)?, client::Probe::new(&mut s)?, chain_id)
+        };
+        probe
+            .cast(&book, n, chain_id, |m| {
                 self.send(packet(id::INTERACTION_CHAINS, &m)?)
             })
             .await
@@ -1012,5 +1037,7 @@ mod tests {
         assert!(matches!(&s[17].step, Step::Wait(Wait::Chat(Some(t)), _) if t == "Hello"));
         assert!(parse("jump").is_err());
         assert!(parse("goto 1 2").is_err());
+        assert!(matches!(parse("cast 3").unwrap()[0].step, Step::Cast(3)));
+        assert!(parse("cast 1").is_err());
     }
 }

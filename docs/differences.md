@@ -153,8 +153,12 @@ unloads after arriving are the same on both servers.
   states (first click, apply force) or by the cooldowns (trigger, reset,
   condition, increment; a unit test covers trigger and condition), but no
   probe step makes a client send those states, so they were not compared.
-- **missing — ability cooldowns.** A trigger cooldown step that asks for
-  its ability's cooldown uses its own (abilities are not run).
+- **missing — ability casts, in part.** Casts from the ability bench
+  run, and a trigger cooldown step that asks for its ability's cooldown
+  takes it (keyed by the cast root), but a support rune's cooldown and
+  cost modifiers are not applied and the ability's cost (mana) is
+  neither checked nor spent. Not yet compared with the official server
+  (`tools/diff/ability-cooldown.txt`).
 - **missing — apply force for creatures.** The push, and the ground and
   collision checks a creature's own step makes, are not run: the step
   ends by its run time.
