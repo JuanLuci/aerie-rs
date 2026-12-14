@@ -285,8 +285,9 @@ pub enum Kind {
         held: i32,
     },
     /// A push the client applies to itself; the client tells how it
-    /// ended (timer, ground, collision), which picks the branch.
-    ApplyForce(Vec<i32>),
+    /// ended (timer, ground, collision), which picks the branch. For a
+    /// creature the server runs the push itself.
+    ApplyForce(Vec<i32>, Box<crate::push::Push>),
     /// Takes a charge of a cooldown (`true`) or resets it (`false`).
     SetCooldown {
         cooldown: Option<p::InteractionCooldown>,
@@ -845,7 +846,10 @@ impl Book {
             },
             I::ApplyForceInteraction(s) => {
                 let or = |x: i32| if x == NONE { s.next } else { x };
-                Kind::ApplyForce(vec![s.next, or(s.ground_next), or(s.collision_next)])
+                Kind::ApplyForce(
+                    vec![s.next, or(s.ground_next), or(s.collision_next)],
+                    Box::new(crate::push::Push::new(s)),
+                )
             }
             I::TriggerCooldownInteraction(s) => Kind::SetCooldown {
                 cooldown: s.cooldown.clone(),
@@ -1239,7 +1243,7 @@ impl Book {
                 b.resolve(end);
             }
             Kind::FirstClick { click, held } => self.plain(i, *click, *held, b, depth),
-            Kind::ApplyForce(list) => self.each(i, list, b, depth),
+            Kind::ApplyForce(list, _) => self.each(i, list, b, depth),
             Kind::Other { branches, .. } => match branches {
                 Branches::Plain => self.plain(i, x.next, x.failed, b, depth),
                 Branches::Charged(keyed, failed) => {
@@ -1548,6 +1552,21 @@ pub trait Host {
     fn durability_at(&self, section: i32, slot: i32) -> Option<f64> {
         let _ = (section, slot);
         None
+    }
+    /// Where the entity's head looks: pitch and yaw (radians).
+    fn head(&self) -> (f32, f32) {
+        (0.0, 0.0)
+    }
+    /// An apply force step run for an entity without a client pushes it:
+    /// the velocity replaces (`set`) or adds to its own, with the step's
+    /// velocity configuration.
+    fn push(&mut self, velocity: [f64; 3], set: bool, config: Option<&p::VelocityConfig>) {
+        let _ = (velocity, set, config);
+    }
+    /// How many entities other than this one are within `radius` blocks.
+    fn others_near(&self, radius: f64) -> usize {
+        let _ = radius;
+        0
     }
 }
 
@@ -3647,20 +3666,31 @@ impl Manager {
                     set(chain, St::FINISHED);
                 }
             }
-            Kind::ApplyForce(_) => {
+            Kind::ApplyForce(_, push) => {
+                // A creature has no client: the server pushes it and makes
+                // the client's checks (spec 18).
+                let own = !chain.requires_client && client.is_none();
+                if own && push.pushing(first, time) {
+                    push.apply(host);
+                    return set(chain, St::NOT_FINISHED);
+                }
                 // Not finished on its first run; then the way the client
                 // says the push ended picks the branch.
                 if first {
                     return set(chain, St::NOT_FINISHED);
                 }
-                let label = match client.as_ref().map(|c| c.apply_force_state) {
-                    Some(p::ApplyForceState::TIMER) => 0,
-                    Some(p::ApplyForceState::GROUND) => 1,
-                    Some(p::ApplyForceState::COLLISION) => 2,
-                    // Without a client the step ends by its run time, on
-                    // the timer's branch (right after it).
-                    None if !chain.requires_client => return,
-                    _ => return set(chain, St::NOT_FINISHED),
+                let label = if own {
+                    match push.check(host, time, x.run_time) {
+                        Some(l) => l,
+                        None => return set(chain, St::NOT_FINISHED),
+                    }
+                } else {
+                    match client.as_ref().map(|c| c.apply_force_state) {
+                        Some(p::ApplyForceState::TIMER) => 0,
+                        Some(p::ApplyForceState::GROUND) => 1,
+                        Some(p::ApplyForceState::COLLISION) => 2,
+                        _ => return set(chain, St::NOT_FINISHED),
+                    }
                 };
                 set(chain, St::FINISHED);
                 if let Some(l) = labels.get(label) {
@@ -5036,5 +5066,291 @@ mod tests {
         assert_eq!(w, vec![1, 2]);
         sample(&mut w, 0);
         assert_eq!(w.len(), 2);
+    }
+}
+
+#[cfg(test)]
+mod push_tests {
+    use super::*;
+    use crate::push::Push;
+
+    /// A creature (no client) that records its pushes and the branch
+    /// markers its chain reached.
+    #[derive(Default)]
+    struct Body {
+        tick: u32,
+        on_ground: bool,
+        others: usize,
+        look: (f32, f32),
+        pushes: Vec<(u32, [f64; 3], bool)>,
+        marks: Vec<(u32, String)>,
+    }
+
+    impl Host for Body {
+        fn creative(&self) -> bool {
+            false
+        }
+        fn active_slot(&self, _section: i32) -> i32 {
+            0
+        }
+        fn item_at(&self, _section: i32, _slot: i32) -> Option<String> {
+            None
+        }
+        fn movement(&self) -> p::MovementStates {
+            p::MovementStates {
+                on_ground: self.on_ground,
+                ..Default::default()
+            }
+        }
+        fn block(&self, _pos: Pos) -> Option<i32> {
+            Some(0)
+        }
+        fn cell(&self, _pos: Pos) -> Option<(i32, p::BlockRotation)> {
+            None
+        }
+        fn base_of(&self, pos: Pos) -> Pos {
+            pos
+        }
+        fn in_reach(&self, _held: Option<&str>, _pos: Pos) -> bool {
+            false
+        }
+        fn place(&mut self, _r: &PlaceRequest) -> Option<bool> {
+            None
+        }
+        fn break_block(
+            &mut self,
+            _pos: Pos,
+            _ctx: &Ctx,
+            _harvest: bool,
+            _soft_only: bool,
+            _tool: Option<&str>,
+            _match_tool: bool,
+        ) -> bool {
+            false
+        }
+        fn door(&mut self, _pos: Pos, _horizontal: bool) -> bool {
+            false
+        }
+        fn damage_entity(&mut self, damage: &serde_json::Value, _ctx: &Ctx) -> usize {
+            let name = damage["mark"].as_str().unwrap_or_default().to_owned();
+            self.marks.push((self.tick, name));
+            1
+        }
+        fn cancel(&mut self, _chain: i32, _fork: Option<p::ForkedChainId>) {}
+        fn set_active_slot(&mut self, _section: i32, _slot: i32) {}
+        fn change_hotbar_slot(&mut self, _slot: i32) {}
+        fn modify_inventory(&mut self, _m: &p::ModifyInventoryInteraction, _ctx: &mut Ctx) -> bool {
+            false
+        }
+        fn change_stats(&mut self, _s: &[(i32, f32)], _percent: bool, _b: p::ChangeStatBehaviour) {}
+        fn apply_effect(&mut self, _on: Option<i32>, _effect: i32, _duration: Option<f32>) {}
+        fn has_effect(&self, _on: Option<i32>, _effect: i32) -> bool {
+            false
+        }
+        fn clear_effect(&mut self, _on: Option<i32>, _effect: i32) {}
+        fn stat(&self, _index: i32) -> Option<(f32, f32, f32)> {
+            None
+        }
+        fn move_item(&mut self, _m: &Move) {}
+        fn play(&mut self, _p: p::PlayInteractionFor, _view_distance: f64, _owner_too: bool) {}
+        fn network_id(&self) -> i32 {
+            1
+        }
+        fn head(&self) -> (f32, f32) {
+            self.look
+        }
+        fn push(&mut self, velocity: [f64; 3], set: bool, _config: Option<&p::VelocityConfig>) {
+            self.pushes.push((self.tick, velocity, set));
+        }
+        fn others_near(&self, _radius: f64) -> usize {
+            self.others
+        }
+    }
+
+    fn step(kind: Kind, run_time: f32, mark: Option<&str>) -> Option<Inter> {
+        Some(Inter {
+            ty: "Simple".into(),
+            kind,
+            wait: W::NONE,
+            run_time,
+            item_change: p::InteractionItemChangeBehavior::IGNORE,
+            skip_on_click: Vec::new(),
+            view_distance: 96.0,
+            rules: None,
+            tags: Vec::new(),
+            next: NONE,
+            failed: NONE,
+            use_latest: false,
+            damage: mark.map(|m| serde_json::json!({ "mark": m })),
+            wield: None,
+            remote: Some(false),
+            launch: None,
+            remove_user: None,
+            farm: None,
+        })
+    }
+
+    /// A leap: an apply force step (compiled as the official server
+    /// compiles it: its three branches, each with a jump to the end), each
+    /// branch a marker.
+    fn leap_book(push: Push, run_time: f32) -> Book {
+        let marker = |m| {
+            step(
+                Kind::Other {
+                    branches: Branches::Plain,
+                    block: false,
+                },
+                0.0,
+                Some(m),
+            )
+        };
+        let mut force = step(
+            Kind::ApplyForce(vec![1, 2, 3], Box::new(push)),
+            run_time,
+            None,
+        )
+        .unwrap();
+        force.ty = "ApplyForce".into();
+        force.wait = W::CLIENT;
+        let run = |inter: i32| Op::Run {
+            inter,
+            labels: Vec::new(),
+        };
+        Book {
+            inters: vec![
+                Some(force),
+                marker("next"),
+                marker("ground"),
+                marker("collision"),
+            ],
+            roots: vec![Some(Root {
+                id: "Leap".into(),
+                ops: vec![
+                    Op::Run {
+                        inter: 0,
+                        labels: vec![1, 3, 5],
+                    },
+                    run(1),
+                    Op::Jump(7),
+                    run(2),
+                    Op::Jump(7),
+                    run(3),
+                    Op::Jump(7),
+                ],
+                cooldown: None,
+                settings: Vec::new(),
+                rules: Rules::default(),
+                tags: Vec::new(),
+                needs_remote: false,
+            })],
+            ..Default::default()
+        }
+    }
+
+    fn run(book: &Book, body: &mut Body, ticks: u32, mut each: impl FnMut(&mut Body)) {
+        let mut m = Manager::default();
+        let data = p::InteractionChainData {
+            entity_id: -1,
+            target_slot: NONE,
+            ..Default::default()
+        };
+        let ctx = Ctx {
+            role: Some("Leaper".into()),
+            ..Default::default()
+        };
+        m.start_local(IT::PRIMARY, ctx, 0, data);
+        for t in 0..ticks {
+            body.tick = t;
+            each(body);
+            m.tick(book, body, 1.0 / 30.0);
+        }
+        assert!(!m.has_chains());
+    }
+
+    fn leap() -> Push {
+        Push {
+            forces: vec![p::AppliedForce {
+                direction: [0.0, 0.0, -1.0],
+                adjust_vertical: false,
+                force: 12.0,
+            }],
+            set: true,
+            wait_ground: true,
+            ground_delay: 0.1,
+            ..Default::default()
+        }
+    }
+
+    /// The creature is pushed once, along its head's yaw, then the step
+    /// waits for the ground (not before its delay) and takes the ground
+    /// branch.
+    #[test]
+    fn a_creatures_leap_pushes_it_then_lands_on_the_ground_branch() {
+        let book = leap_book(leap(), 2.0);
+        let mut body = Body {
+            look: (0.0, std::f32::consts::PI),
+            on_ground: true,
+            ..Default::default()
+        };
+        // In the air from the tick after the push until tick 6.
+        run(&book, &mut body, 30, |b| {
+            b.on_ground = !(1..6).contains(&b.tick)
+        });
+        assert_eq!(body.pushes.len(), 1);
+        let (t, v, set) = body.pushes[0];
+        assert_eq!(t, 0);
+        assert!(set);
+        assert!((v[2] - 12.0).abs() < 1e-5 && v[0].abs() < 1e-5, "{v:?}");
+        assert_eq!(body.marks, vec![(6, "ground".to_owned())]);
+    }
+
+    /// On the ground the whole time: the ground counts once its delay
+    /// has passed.
+    #[test]
+    fn the_ground_counts_after_its_delay() {
+        let book = leap_book(leap(), 2.0);
+        let mut body = Body {
+            on_ground: true,
+            ..Default::default()
+        };
+        run(&book, &mut body, 30, |_| {});
+        let (t, mark) = &body.marks[0];
+        assert_eq!(mark, "ground");
+        // 0.1 s after the first run, at 30 ticks a second.
+        assert!((3..=4).contains(t), "{t}");
+    }
+
+    /// Another entity close by ends it on the collision branch; with
+    /// neither, its run time ends it on the timer's branch.
+    #[test]
+    fn collision_and_timer_branches() {
+        let mut push = leap();
+        push.wait_ground = false;
+        push.wait_collision = true;
+        let book = leap_book(push, 0.5);
+        let mut body = Body::default();
+        run(&book, &mut body, 30, |b| {
+            b.others = usize::from(b.tick >= 5)
+        });
+        assert_eq!(body.marks, vec![(5, "collision".to_owned())]);
+        let mut body = Body::default();
+        run(&book, &mut body, 30, |_| {});
+        let (t, mark) = &body.marks[0];
+        assert_eq!(mark, "next");
+        assert!((15..=16).contains(t), "{t}");
+    }
+
+    /// A push with a duration is applied each tick until it is over.
+    #[test]
+    fn a_push_with_a_duration_is_applied_each_tick() {
+        let mut push = leap();
+        push.duration = 0.2;
+        push.wait_ground = false;
+        let book = leap_book(push, 0.3);
+        let mut body = Body::default();
+        run(&book, &mut body, 30, |_| {});
+        let ticks: Vec<u32> = body.pushes.iter().map(|p| p.0).collect();
+        assert!((6..=7).contains(&ticks.len()), "{ticks:?}");
+        assert_eq!(ticks[..3], [0, 1, 2]);
     }
 }

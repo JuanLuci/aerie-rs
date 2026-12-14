@@ -383,15 +383,7 @@ impl Hub {
                 sends.push((id, pk));
             }
             if let Some(ai) = g.npcs.get_mut(&id).and_then(|c| c.ai.as_mut()) {
-                let linear = proto::VelocityThresholdStyle::from_name("Linear");
-                let r = p.config.as_ref().map(|c| crate::walk::Resistance {
-                    ground: c.ground_resistance,
-                    ground_max: c.ground_resistance_max,
-                    air: c.air_resistance,
-                    air_max: c.air_resistance_max,
-                    threshold: c.threshold,
-                    squared: Some(c.style) != linear,
-                });
+                let r = p.config.as_ref().map(crate::walk::Resistance::of);
                 if p.set {
                     ai.walk.set_velocity(p.velocity, r);
                 } else {

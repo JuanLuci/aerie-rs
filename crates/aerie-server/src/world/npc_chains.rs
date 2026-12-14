@@ -227,8 +227,13 @@ impl crate::chains::Host for NpcHost<'_> {
             .then(|| c.equipment.1.clone())
     }
 
+    /// The movement states its body has now (on the ground, in a fluid,
+    /// climbing…).
     fn movement(&self) -> proto::MovementStates {
-        proto::MovementStates::default()
+        self.npc()
+            .and_then(|c| c.ai.as_ref())
+            .map(|a| super::npcs::movement_states(&a.states))
+            .unwrap_or_default()
     }
 
     fn block(&self, (x, y, z): Pos) -> Option<i32> {
@@ -384,6 +389,41 @@ impl crate::chains::Host for NpcHost<'_> {
 
     fn remove_entity(&mut self, id: i32) -> bool {
         self.hub.remove_shot(self.g, id)
+    }
+    fn head(&self) -> (f32, f32) {
+        self.npc()
+            .map_or((0.0, 0.0), |c| (c.look.pitch, c.look.yaw))
+    }
+
+    /// The push goes to its body's applied velocities, as a knockback's
+    /// does (scaled by its role's knockback scale).
+    fn push(&mut self, velocity: [f64; 3], set: bool, config: Option<&proto::VelocityConfig>) {
+        let Some(ai) = self.g.npcs.get_mut(&self.nid).and_then(|c| c.ai.as_mut()) else {
+            return;
+        };
+        let r = config.map(crate::walk::Resistance::of);
+        if set {
+            ai.walk.set_velocity(velocity, r);
+        } else {
+            ai.walk.add_velocity(velocity, r);
+        }
+    }
+
+    /// Every entity clients can be sent (players, creatures, items,
+    /// falling blocks, projectiles) within `radius` of its position.
+    fn others_near(&self, radius: f64) -> usize {
+        let Some(at) = self.npc().map(|c| c.position) else {
+            return 0;
+        };
+        self.hub
+            .subjects(self.g)
+            .iter()
+            .filter(|s| s.id != self.nid)
+            .filter(|s| {
+                let d = [s.at[0] - at[0], s.at[1] - at[1], s.at[2] - at[2]];
+                d[0] * d[0] + d[1] * d[1] + d[2] * d[2] < radius * radius
+            })
+            .count()
     }
 }
 

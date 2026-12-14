@@ -847,7 +847,7 @@ fn slot_index(slot: &str) -> i32 {
     }
 }
 
-fn movement_states(s: &crate::walk::States) -> proto::MovementStates {
+pub(super) fn movement_states(s: &crate::walk::States) -> proto::MovementStates {
     proto::MovementStates {
         idle: s.idle,
         horizontal_idle: s.horizontal_idle,
