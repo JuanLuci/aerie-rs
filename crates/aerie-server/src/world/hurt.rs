@@ -763,7 +763,7 @@ impl Hub {
     /// Whether a creature refuses an entity's hit: a member of its own
     /// flock, or one of the groups its role takes no damage from (unless
     /// the attacker is a creature whose attack hurts friends too).
-    fn spares(&self, g: &Inner, target: i32, attacker: i32, friendly: bool) -> bool {
+    pub(super) fn spares(&self, g: &Inner, target: i32, attacker: i32, friendly: bool) -> bool {
         let Some(c) = g.npcs.get(&target) else {
             return false;
         };
@@ -1172,12 +1172,12 @@ fn voice_config() -> Packet {
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use super::*;
     use crate::world::id;
     use aerie_protocol::wire::Wire;
 
-    const TABLE: &str = concat!(
+    pub(in crate::world) const TABLE: &str = concat!(
         "S 0 Unknown 0 0 0 0 0 0\n",
         "S 1 Health 100 0 100 1 1 0\n",
         "C Command {\"BypassResistances\":true,\"DeathMessageKey\":\"server.general.deathCause.command\"}\n",
@@ -1186,7 +1186,7 @@ mod tests {
         "L Configured 50 10\n",
     );
 
-    fn hub() -> (Hub, i32, tokio::sync::mpsc::UnboundedReceiver<Packet>) {
+    pub(in crate::world) fn hub() -> (Hub, i32, tokio::sync::mpsc::UnboundedReceiver<Packet>) {
         let hub = Hub::default().with_stats(crate::stats::Types::parse(TABLE));
         let (a, rx) = hub.join("Ana", uuid::Uuid::from_u128(1));
         hub.set_creative(a, false);
@@ -1252,7 +1252,7 @@ mod tests {
     }
 
     /// A creature that does nothing by itself, standing `at`.
-    fn creature(at: [f64; 3]) -> crate::npc::Npc {
+    pub(in crate::world) fn creature(at: [f64; 3]) -> crate::npc::Npc {
         let types = crate::stats::Types::parse(TABLE);
         let sets = ["Hurt", "Death"]
             .iter()

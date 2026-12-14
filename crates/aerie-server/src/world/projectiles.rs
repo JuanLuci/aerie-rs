@@ -286,7 +286,7 @@ impl Hub {
                 *t -= crate::items::DT as f64;
                 if *t <= 0.0 {
                     let s = g.shots.remove(&nid).expect("a projectile");
-                    self.older_death(g, &s, out);
+                    self.older_death(g, ground, nid, &s, out);
                     continue;
                 }
             }
@@ -481,8 +481,22 @@ impl Hub {
 
     /// The older kind's end: its death particles and sound, unless it hit
     /// something and shows them only on a miss.
-    fn older_death(&self, g: &mut Inner, s: &Shot, out: &mut Outgoing) {
+    /// An older projectile's death (its dead timer ran out): its
+    /// explosion, if it has one (from its shooter, or itself once the
+    /// shooter is gone), then its death particles and sound, unless it hit
+    /// something and keeps those for a miss.
+    fn older_death(&self, g: &mut Inner, ground: &Ground, nid: i32, s: &Shot, out: &mut Outgoing) {
         let o = &s.kind.older;
+        if let Some(x) = &o.explosion {
+            let shooter = g.players.contains_key(&s.shooter) || g.npcs.contains_key(&s.shooter);
+            let blast = super::explosions::Blast {
+                at: s.flight.pos,
+                source: crate::damage::Source::Entity(if shooter { s.shooter } else { nid }),
+                ignore: Some(nid),
+                friendly: false,
+            };
+            self.explode(g, ground, &blast, x, out);
+        }
         if !s.have_hit || o.death_effects_on_hit {
             self.older_effect(g, &o.death_particles, o.death_sound, s.flight.pos, out);
         }

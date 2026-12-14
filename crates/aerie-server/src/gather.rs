@@ -510,6 +510,50 @@ impl Table {
         }
     }
 
+    /// A block's gathering, if it has one.
+    pub fn block(&self, key: &str) -> Option<&Block> {
+        self.blocks.get(key)
+    }
+
+    /// What an explosion does to `key` (spec 44): its item tool's spec
+    /// for the block's gather type (the bare hand's without an item tool),
+    /// none below the block's quality; with a spec of some power, that
+    /// power times `scale` and the breaking drops; else a soft block takes
+    /// 1 (whatever the scale) and gives its soft drops; anything else takes
+    /// nothing.
+    pub fn explosion_hit(&self, key: &str, tool: Option<&[Spec]>, scale: f32, deco: bool) -> Hit {
+        let Some(b) = self.blocks.get(key) else {
+            return Hit::Nothing;
+        };
+        let spec = b.gather.as_ref().and_then(|gather| {
+            let s = match tool {
+                None => self.unarmed.get(gather)?,
+                Some(specs) => specs.iter().find(|s| &s.gather == gather)?,
+            };
+            (s.quality >= b.quality).then(|| s.clone())
+        });
+        let power = spec.as_ref().map_or(0.0, |s| s.power);
+        let (damage, mut item, mut list, quantity) = if power != 0.0 {
+            (power * scale, b.item.clone(), b.list.clone(), b.quantity)
+        } else if b.soft {
+            (1.0, b.soft_item.clone(), b.soft_list.clone(), 1)
+        } else {
+            return Hit::Nothing;
+        };
+        if b.use_default_drop && deco {
+            item = None;
+            list = None;
+        }
+        Hit::Damage {
+            damage,
+            item,
+            list,
+            quantity,
+            spec,
+            tool: None,
+        }
+    }
+
     /// What a hit on `key` with `held` does (spec 12); `deco`: the block was
     /// placed as decoration (its default drop then); `broken`: the held
     /// stack is worn out (a tool then hits with the penalty).
@@ -701,6 +745,48 @@ mod tests {
             t.hit("Wood_Oak_Trunk", None, true, false),
             Hit::Damage { item: None, .. }
         ));
+    }
+
+    #[test]
+    fn explosions_hit_with_their_item_tool() {
+        let t = Table::parse(T);
+        // No item tool: the bare hand's spec, times the scale.
+        assert!(matches!(
+            t.explosion_hit("Wood_Oak_Trunk", None, 0.5, false),
+            Hit::Damage { damage, ref item, .. } if damage == 0.025 && item.as_deref() == Some("Wood_Oak_Trunk")
+        ));
+        let rocks = [Spec {
+            gather: "Rocks".into(),
+            power: 2.0,
+            quality: 0,
+            ..Spec::default()
+        }];
+        assert!(matches!(
+            t.explosion_hit("Rock_Stone", Some(&rocks), 0.25, false),
+            Hit::Damage { damage, .. } if damage == 0.5
+        ));
+        // An item tool without a spec for the block: nothing.
+        assert_eq!(
+            t.explosion_hit("Wood_Oak_Trunk", Some(&rocks), 1.0, false),
+            Hit::Nothing
+        );
+        // A soft block takes 1 at any distance.
+        assert!(matches!(
+            t.explosion_hit("Plant_Grass", Some(&rocks), 0.1, false),
+            Hit::Damage { damage, ref list, .. } if damage == 1.0 && list.as_deref() == Some("Grass_Drops")
+        ));
+        // A spec below the block's quality does not count.
+        let weak = [Spec {
+            quality: -1,
+            ..rocks[0].clone()
+        }];
+        let mut q = Table::parse(T);
+        q.blocks.get_mut("Rock_Stone").unwrap().quality = 0;
+        assert_eq!(
+            q.explosion_hit("Rock_Stone", Some(&weak), 1.0, false),
+            Hit::Nothing
+        );
+        assert_eq!(t.explosion_hit("Nope", None, 1.0, false), Hit::Nothing);
     }
 
     #[test]

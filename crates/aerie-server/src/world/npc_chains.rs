@@ -385,6 +385,11 @@ impl crate::chains::Host for NpcHost<'_> {
     fn remove_entity(&mut self, id: i32) -> bool {
         self.hub.remove_shot(self.g, id)
     }
+
+    fn explode(&mut self, x: &crate::explosion::Explosion, ctx: &Ctx) {
+        self.hub
+            .explode_step(self.g, self.ground, self.nid, x, ctx, self.out);
+    }
 }
 
 impl Hub {
