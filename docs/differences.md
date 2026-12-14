@@ -155,9 +155,13 @@ unloads after arriving are the same on both servers.
   probe step makes a client send those states, so they were not compared.
 - **missing — ability cooldowns.** A trigger cooldown step that asks for
   its ability's cooldown uses its own (abilities are not run).
-- **missing — apply force for creatures.** The push, and the ground and
-  collision checks a creature's own step makes, are not run: the step
-  ends by its run time.
+- **uncompared — apply force for creatures.** A creature's own step
+  pushes it and makes the ground and collision checks (#238), but it was
+  not run against the official server. The push goes to the body at
+  once, in the chains stage (the official server queues a velocity
+  instruction that the creatures' velocity system takes later in the
+  tick), and the collision check counts the entities clients can be sent
+  (the official server: every entity with a network id).
 
 ## Creatures (#24, #27)
 

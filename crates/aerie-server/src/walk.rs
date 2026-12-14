@@ -570,6 +570,19 @@ impl Resistance {
         squared: false,
     };
 
+    /// A velocity configuration's resistances.
+    pub fn of(c: &aerie_protocol::proto::VelocityConfig) -> Resistance {
+        use aerie_protocol::proto::VelocityThresholdStyle;
+        Resistance {
+            ground: c.ground_resistance,
+            ground_max: c.ground_resistance_max,
+            air: c.air_resistance,
+            air_max: c.air_resistance_max,
+            threshold: c.threshold,
+            squared: Some(c.style) != VelocityThresholdStyle::from_name("Linear"),
+        }
+    }
+
     fn at(&self, v: [f64; 3], ground: bool) -> f32 {
         let (min, max) = if ground {
             (self.ground, self.ground_max)

@@ -356,6 +356,29 @@ failed) and, after its own logic, jumps to label 0 when it failed.
   not finished whatever its run time; afterwards the client's state says
   how the push ended: by its timer (label 0), on the ground (label 1),
   against an entity (label 2), or still waiting (not finished).
+  An entity without a client (a creature) has the server do the client's
+  part in the same tick, before the server's own step:
+  - **The push**, on the first run and then each tick while the time is
+    below the step's duration (when above 0). Each force's direction is
+    turned about x by the head's pitch when it adjusts to it (the pitch
+    kept within the vertical clamp), multiplied by its size, then turned
+    about y by the head's yaw. The first force replaces the body's
+    velocity when the step sets it (`ChangeVelocityType` `Set`, the
+    default), the rest add to it, each with the step's velocity
+    configuration; the body takes them as it takes a knockback (its
+    role's knockback scale; an added one without a configuration is also
+    scaled across, spec 39). The step is not finished while it pushes.
+  - **The checks**, on the other runs, in this order: the ground (time at
+    least the ground check delay, 0.1 s by default; the step waits for the
+    ground, the default; the body is on the ground, in a fluid or
+    climbing) to label 1; a collision (time at least the collision check
+    delay; the step waits for collisions; another entity of those clients
+    can be sent within 1.5 blocks of the body) to label 2; the timer (a
+    run time above 0 that has passed, or no run time and nothing to wait
+    for) to label 0. Otherwise it waits (a step that waits for the ground
+    with no run time waits until the ground, or the chain's end).
+  The raycast settings and `UseTargetBlockForDirection` are the client's
+  own; the server does not use them.
 - **Trigger cooldown**, **reset cooldown** (instant): the cooldown is the
   one the step names, else the one the chain's first root names (with
   its time, when above 0, its charge times and its interrupt flag), else
@@ -444,9 +467,6 @@ its type says instead of following the client.
 - Chaining's "unexpected index" check (the official server only logs it).
 - A trigger cooldown step that takes an ability's cooldown (abilities
   are not run): it uses the step's own cooldown.
-- Apply force for an entity without a client (a creature): the push
-  itself, and the ground and collision checks, are not run; such a step
-  ends by its run time on the timer's branch.
 - Each type listed under "Types the server does not run yet".
 
 ## Checked against the official server
