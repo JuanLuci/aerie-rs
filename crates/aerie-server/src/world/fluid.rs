@@ -136,7 +136,7 @@ impl State {
     }
 
     /// Sets a cell's fluid, queued for clients; whether it changed.
-    fn set(&mut self, ground: &Ground, tick: u64, (x, y, z): Pos, id: i32, level: u8) -> bool {
+    pub(super) fn set(&mut self, ground: &Ground, tick: u64, (x, y, z): Pos, id: i32, level: u8) -> bool {
         let v = normal(id, level);
         if self.at(ground, x, y, z) == v {
             return false;
@@ -500,6 +500,44 @@ impl Hub {
         }
     }
 
+    /// `PlaceFluid` (spec 45): fluid `key`, full, at `at`; in front of the
+    /// face looked at when that block is solid. False for an unknown fluid
+    /// or a cell out of the world.
+    pub(super) fn place_fluid(
+        &self,
+        g: &mut Inner,
+        ground: &Ground,
+        at: Pos,
+        face: proto::BlockFace,
+        key: &str,
+    ) -> bool {
+        const DIRS: [[i32; 3]; 6] = [
+            [0, 1, 0],
+            [0, -1, 0],
+            [0, 0, -1],
+            [0, 0, 1],
+            [1, 0, 0],
+            [-1, 0, 0],
+        ];
+        let book = self.fluid_book.clone();
+        let Some(f) = book.id(key) else { return false };
+        let level = book.kind(f).map_or(0, |k| k.max_level);
+        let mut p = at;
+        if book.is_solid(self.cell_at(g, ground, at).0) {
+            let Some(d) = usize::try_from(face.0 - 1).ok().and_then(|i| DIRS.get(i)) else {
+                return false;
+            };
+            p = (at.0 + d[0], at.1 + d[1], at.2 + d[2]);
+        }
+        if !(0..crate::support::WORLD_HEIGHT).contains(&p.1) {
+            return false;
+        }
+        let tick = g.tick;
+        g.fluid.set(ground, tick, p, f, level);
+        Hub::mark(g, p.0, p.1, p.2);
+        true
+    }
+
     /// `/fluid set|get|setradius` (the official form: the block looked at,
     /// moved by `--offset`).
     pub(super) fn fluid_command(&self, pid: i32, args: &[&str]) {
@@ -682,7 +720,7 @@ impl Hub {
 
 /// The first cell along a ray (within `reach`) that `hit` accepts, cell
 /// by cell.
-fn first_cell(
+pub(super) fn first_cell(
     from: [f64; 3],
     dir: [f64; 3],
     reach: f64,

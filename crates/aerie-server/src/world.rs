@@ -8321,6 +8321,97 @@ impl ChainHost<'_> {
     }
 }
 
+impl ChainHost<'_> {
+    /// `RefillContainer` (spec 45): the first fluid cell along the look,
+    /// within the held item's reach, fills the held container; a solid
+    /// block in the way, or no fluid one of its states takes, fails.
+    fn refill(&mut self, states: &[crate::chains::Refill], ctx: &mut crate::chains::Ctx) -> bool {
+        let hub = self.hub;
+        let book = hub.fluid_book.clone();
+        let Some(e) = self.player() else { return false };
+        let (Some(p), Some(l)) = (e.position.as_ref(), e.look.as_ref()) else {
+            return false;
+        };
+        let from = [p.x, p.y + hub.eye_height, p.z];
+        let dir = crate::trig::direction(l.pitch, l.yaw);
+        let reach = hub.book.use_distance(ctx.held.as_deref(), e.creative) as f64;
+        let wanted = |f: i32| {
+            book.kind(f)
+                .and_then(|k| states.iter().find(|s| s.fluids.iter().any(|n| *n == k.key)))
+        };
+        let (g, ground) = (&*self.g, self.ground);
+        let solid = |p: Pos| book.is_solid(hub.cell_at(g, ground, p).0);
+        let hit = fluid::first_cell(from, dir, reach, |x, y, z| {
+            solid((x, y, z)) || wanted(g.fluid.at(ground, x, y, z).0).is_some()
+        });
+        let Some(at) = hit.filter(|&p| !solid(p)) else {
+            return false;
+        };
+        let Some(state) = wanted(self.g.fluid.at(self.ground, at.0, at.1, at.2).0).cloned() else {
+            return false;
+        };
+        // The held container's item for that state.
+        let Some(e) = self.g.players.get_mut(&self.pid) else {
+            return false;
+        };
+        let Some(h) = e
+            .inv
+            .get(ctx.section, ctx.slot)
+            .filter(|h| ctx.held.as_deref() == Some(h.item.as_str()))
+        else {
+            return false;
+        };
+        let base = h
+            .item
+            .strip_prefix('*')
+            .and_then(|i| i.split("_State_").next())
+            .unwrap_or(&h.item)
+            .to_owned();
+        let Some(filled) = [
+            format!("*{base}_State_{}", state.state),
+            format!("*{base}_State_Definitions_{}", state.state),
+        ]
+        .into_iter()
+        .find(|k| hub.book.known(k))
+        else {
+            return false;
+        };
+        let before = e.inv.clone();
+        if filled == h.item {
+            // Topping up the same container: only its durability rises.
+            if state.durability <= h.durability {
+                return false;
+            }
+            e.inv.set(ctx.section, ctx.slot, Some(h.worn(state.durability - h.durability)));
+        } else {
+            let mut st = hub.book.stack(&filled, 1);
+            if state.durability > 0.0 {
+                st.durability = state.durability.min(st.max.max(state.durability));
+            }
+            if h.n == 1 {
+                e.inv.set(ctx.section, ctx.slot, Some(st));
+                ctx.held = Some(filled.clone());
+            } else {
+                e.inv.set(ctx.section, ctx.slot, Some(h.with_n(h.n - 1)));
+                let left = e.inv.add(&st, hub.book.max_stack(&filled));
+                if left > 0 {
+                    self.out.throws.push((self.pid, st.with_n(left)));
+                }
+            }
+        }
+        let changed = e.inv.changed_since(&before);
+        e.inv_dirty.extend(changed);
+        if let Some(t) = &state.transform {
+            let id = book.id(t).unwrap_or(0);
+            let level = book.kind(id).map_or(0, |k| k.max_level);
+            let tick = self.g.tick;
+            self.g.fluid.set(self.ground, tick, at, id, level);
+            Hub::mark(self.g, at.0, at.1, at.2);
+        }
+        true
+    }
+}
+
 impl crate::chains::Host for ChainHost<'_> {
     fn creative(&self) -> bool {
         self.player().is_some_and(|e| e.creative)
@@ -8543,6 +8634,42 @@ impl crate::chains::Host for ChainHost<'_> {
         match farm {
             Farm::Fertilize => self.hub.fertilize(self.g, self.ground, at),
             Farm::Water(secs) => self.hub.water(self.g, self.ground, at, *secs),
+        }
+    }
+
+    fn fluid(
+        &mut self,
+        step: &crate::chains::FluidStep,
+        ctx: &mut crate::chains::Ctx,
+        face: proto::BlockFace,
+    ) -> bool {
+        use crate::chains::FluidStep;
+        match step {
+            FluidStep::Place { fluid, remove_item } => {
+                let Some(at) = ctx.target_block else {
+                    return false;
+                };
+                if !self.hub.place_fluid(self.g, self.ground, at, face, fluid) {
+                    return false;
+                }
+                // Used up: a stack of one, outside creative.
+                let creative = self.player().is_some_and(|e| e.creative);
+                if *remove_item
+                    && !creative
+                    && let Some(e) = self.g.players.get_mut(&self.pid)
+                    && let Some(h) = e.inv.get(ctx.section, ctx.slot)
+                    && h.n == 1
+                    && ctx.held.as_deref() == Some(h.item.as_str())
+                {
+                    let before = e.inv.clone();
+                    e.inv.set(ctx.section, ctx.slot, None);
+                    ctx.held = None;
+                    let changed = e.inv.changed_since(&before);
+                    e.inv_dirty.extend(changed);
+                }
+                true
+            }
+            FluidStep::Refill(states) => self.refill(states, ctx),
         }
     }
 

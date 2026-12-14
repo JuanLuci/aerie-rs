@@ -133,11 +133,6 @@ unloads after arriving are the same on both servers.
 
 ## Blocks that change when used (#9, spec 22)
 
-- **missing — crops do not grow.** A harvested berry bush (or any crop)
-  goes back to its bare state and stays so: farming stages, their
-  durations, growth modifiers and the regrowth after a harvest are not
-  run. Only a first stage that sets an interaction state is followed after
-  a harvest (block and prefab stages are not).
 - **missing — the change state step's "update block state" setting** is
   not read (it only matters for blocks with block entities).
 - **timing — a crop's state after a harvest.** The official server

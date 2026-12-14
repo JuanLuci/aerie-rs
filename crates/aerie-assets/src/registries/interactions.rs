@@ -1590,6 +1590,9 @@ pub fn server_table(ctx: &Ctx) -> Result<String> {
         "IgnoreYaw",
         "IgnoreRoll",
         "Lifetime",
+        "FluidToPlace",
+        "RemoveItemInHand",
+        "States",
     ];
     let store = ctx.store(PATH)?;
     let order = ctx.order(PATH, BUILTIN)?;

@@ -406,6 +406,31 @@ pub struct Inter {
     pub remove_user: Option<bool>,
     /// What a farming step does to its target block (spec 50).
     pub farm: Option<Farm>,
+    /// A step that places or takes up a fluid (spec 45).
+    pub fluid: Option<FluidStep>,
+}
+
+/// A step that places or takes up a fluid (spec 45).
+#[derive(Clone, Debug, PartialEq)]
+pub enum FluidStep {
+    /// `PlaceFluid`: the fluid, full, at the target block, or in front of
+    /// the face looked at when the block is solid. A held stack of one is
+    /// used up when `remove_item` (not in creative).
+    Place { fluid: String, remove_item: bool },
+    /// `RefillContainer`: the first fluid cell along the look fills the
+    /// held container (its item state for that fluid).
+    Refill(Vec<Refill>),
+}
+
+/// One state a container takes when refilled.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Refill {
+    pub state: String,
+    pub fluids: Vec<String>,
+    /// What the fluid cell becomes (`Empty` takes it up).
+    pub transform: Option<String>,
+    /// The container's durability once filled (negative: unchanged).
+    pub durability: f64,
 }
 
 /// A step that tends blocks (spec 50).
@@ -960,6 +985,45 @@ impl Book {
             )),
             _ => None,
         };
+        let fluid = match ty.as_str() {
+            "PlaceFluid" => extra
+                .get("FluidToPlace")
+                .and_then(|v| v.as_str())
+                .map(|f| FluidStep::Place {
+                    fluid: f.to_owned(),
+                    remove_item: extra
+                        .get("RemoveItemInHand")
+                        .and_then(|v| v.as_bool())
+                        .unwrap_or(true),
+                }),
+            "RefillContainer" => extra.get("States").and_then(|v| v.as_object()).map(|m| {
+                FluidStep::Refill(
+                    m.iter()
+                        .map(|(state, v)| Refill {
+                            state: state.clone(),
+                            fluids: v
+                                .get("AllowedFluids")
+                                .and_then(|a| a.as_array())
+                                .map(|a| {
+                                    a.iter()
+                                        .filter_map(|f| f.as_str().map(str::to_owned))
+                                        .collect()
+                                })
+                                .unwrap_or_default(),
+                            transform: v
+                                .get("TransformFluid")
+                                .and_then(|t| t.as_str())
+                                .map(str::to_owned),
+                            durability: v
+                                .get("Durability")
+                                .and_then(|d| d.as_f64())
+                                .unwrap_or(-1.0),
+                        })
+                        .collect(),
+                )
+            }),
+            _ => None,
+        };
         let remove_user = match x {
             I::RemoveEntityInteraction(s) => Some(s.entity_target != p::InteractionTarget::TARGET),
             _ => None,
@@ -1049,6 +1113,7 @@ impl Book {
             launch,
             remove_user,
             farm,
+            fluid,
         }
     }
 
@@ -1552,6 +1617,12 @@ pub trait Host {
     /// it does nothing there.
     fn farm(&mut self, farm: &Farm, ctx: &Ctx) -> bool {
         let _ = (farm, ctx);
+        true
+    }
+    /// A fluid step: false when it fails. `face` is the face the client
+    /// aimed at.
+    fn fluid(&mut self, step: &FluidStep, ctx: &mut Ctx, face: p::BlockFace) -> bool {
+        let _ = (step, ctx, face);
         true
     }
     /// The durability of the stack in a slot.
@@ -4516,6 +4587,12 @@ impl Manager {
                 {
                     chain.entries[e].server.lock().unwrap().state = St::FAILED;
                 }
+                if let Some(f) = &x.fluid {
+                    let face = client.as_ref().map_or(p::BlockFace(0), |c| c.block_face);
+                    if !host.fluid(f, &mut chain.ctx, face) {
+                        chain.entries[e].server.lock().unwrap().state = St::FAILED;
+                    }
+                }
                 if !host.other(&x.ty, &chain.ctx) {
                     chain.entries[e].server.lock().unwrap().state = St::FAILED;
                 }
@@ -4541,6 +4618,12 @@ impl Manager {
                     chain.entries[e].server.lock().unwrap().state = St::FAILED;
                 }
             }
+        }
+        if first
+            && let Some(f) = &x.fluid
+            && !host.fluid(f, &mut chain.ctx, p::BlockFace(0))
+        {
+            chain.entries[e].server.lock().unwrap().state = St::FAILED;
         }
         if first && !host.other(&x.ty, &chain.ctx) {
             chain.entries[e].server.lock().unwrap().state = St::FAILED;
@@ -4763,6 +4846,7 @@ mod tests {
             launch: None,
             remove_user: None,
             farm: None,
+            fluid: None,
         })
     }
 
