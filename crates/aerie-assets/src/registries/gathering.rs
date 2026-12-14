@@ -315,6 +315,45 @@ pub fn table(ctx: &Ctx) -> Result<String> {
             or_dash(w.str_at("BlockBreakingBypassTag")),
         );
     }
+    // How each gameplay configuration lets players sleep (spec 39), the
+    // built-in one (`*`) included: `SL name wakeUpHour from to success
+    // fail notification notificationLoop cooldown loopEnabled` (`from` and
+    // `to` are `-` when any hour will do; the rest are sound indices).
+    let mut names = super::world_config::names(ctx).unwrap_or_default();
+    names.push(super::world_config::BUILTIN.to_owned());
+    for name in names {
+        let g = super::world_config::config_named(ctx, &name)?;
+        let s = g
+            .get("World")
+            .and_then(|w| w.get("Sleep"))
+            .unwrap_or(&Value::Null);
+        let range = s
+            .get("AllowedSleepHoursRange")
+            .and_then(Value::as_array)
+            .filter(|r| r.len() == 2)
+            .and_then(|r| Some((r[0].as_f64()?, r[1].as_f64()?)));
+        let (from, to) = match range {
+            Some((a, b)) => (a.to_string(), b.to_string()),
+            None => ("-".to_owned(), "-".to_owned()),
+        };
+        let sounds = s.get("Sounds").unwrap_or(&Value::Null);
+        let named = |key: &str, default: &str| -> Result<i32> {
+            sound(
+                ctx,
+                Some(sounds.str_at(key).unwrap_or_else(|| default.to_owned())),
+            )
+        };
+        out += &format!(
+            "SL {name} {} {from} {to} {} {} {} {} {} {}\n",
+            s.f32_or("WakeUpHour", 5.5),
+            named("Success", "SFX_Sleep_Success")?,
+            named("Fail", "SFX_Sleep_Fail")?,
+            named("Notification", "SFX_Sleep_Notification")?,
+            named("NotificationLoop", "SFX_Sleep_Notification_Loop")?,
+            sounds.i32_or("NotificationCooldownSeconds", 30),
+            u8::from(sounds.bool_or("NotificationLoopEnabled", true)),
+        );
+    }
     if let Ok(gameplay) = ctx.store(GAMEPLAY) {
         let d = gameplay.resolved("Default", "GameplayConfig");
         if let Some(p) = d

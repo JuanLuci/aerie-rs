@@ -330,6 +330,32 @@ pub fn table(ctx: &Ctx) -> Result<String> {
             Some("ORTHOGONAL_INVERSE") | Some("OrthogonalInverse") => out += &format!("CF {k} 2\n"),
             _ => {}
         }
+        // Where a player sits or lies on the block (spec 39): `MP key
+        // seat|bed x y z yaw ...`, the offsets from the block's centre and
+        // the yaw in degrees of each point; seats win over beds.
+        let points = |name: &str| -> Option<String> {
+            let list = a.get(name)?.as_array()?;
+            let mut s = String::new();
+            for p in list {
+                let o = p.obj("Offset");
+                let at = |c: &str| o.map_or(0.0, |o| o.f64_or(c, 0.0));
+                s += &format!(
+                    " {} {} {} {}",
+                    at("X"),
+                    at("Y"),
+                    at("Z"),
+                    p.f32_or("Yaw", 0.0)
+                );
+            }
+            Some(s)
+        };
+        if !k.contains(char::is_whitespace) {
+            if let Some(s) = points("Seats") {
+                out += &format!("MP {k} seat{s}\n");
+            } else if let Some(s) = points("Beds") {
+                out += &format!("MP {k} bed{s}\n");
+            }
+        }
         // What a falling block does when it lands: `F key impact
         // dropItems collision` (impact: 0 Place, 1 Break, 2 Explode;
         // collision: the hitbox collision config's index, -1 for none).

@@ -407,6 +407,8 @@ impl Hub {
                 cause: d.cause.clone(),
             });
         }
+        // The dead get off the block they were on (spec 39).
+        self.dismount(g, pid);
         // A player's kill of a player is told to the killer.
         if matches!(d.cause.as_str(), "Physical" | "Projectile")
             && let Source::Entity(a) = d.source

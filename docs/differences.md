@@ -325,8 +325,10 @@ front of the probe after 0.9–1.2 s on both.
   the clocks' phase. Seen on both, not always in the same run.
 - **timing — the first oxygen tick under water** came 1.5 s later on
   Aerie in one run (the checks' phase); each later step lines up.
-- **missing — sleeping**: using one's own bed lies the player down on the
-  official server (sleep state, mount, animation); Aerie does nothing.
+- **missing — sleep notifications**: when someone tries to sleep, the
+  official server tells the players not in bed (a message, every 30 s at
+  most, and a looping sound); Aerie does not. Sleeping itself (spec 39) is
+  not checked against the official server yet (`tools/diff/sleep.txt`).
 - **missing — the page that picks which respawn point to give up** once a
   player has three far apart (more than 500 blocks), and respawn markers
   on the world map.

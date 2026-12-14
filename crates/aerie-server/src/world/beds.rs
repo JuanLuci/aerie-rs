@@ -15,16 +15,28 @@ use crate::respawn::{self, Point};
 const BED_PAGE: &str = "aerie.respawn_point";
 
 impl Hub {
-    /// A player used a bed (`Bed` interaction): its own bed (sleeping is
-    /// not done yet), another's (it is told so), or a free one (the page
-    /// that names it: replacing the player's points near it, or a new
-    /// one). Packets go to `to`.
-    pub(super) fn use_bed(&self, g: &mut Inner, pid: i32, at: Pos, to: &mut Vec<(i32, Packet)>) {
+    /// A player used a bed (`Bed` interaction): its own bed (it lies down
+    /// to sleep, `world/sleep.rs`), another's (it is told so), or a free
+    /// one (the page that names it: replacing the player's points near it,
+    /// or a new one). `hit`: the part of the bed it used. Packets go to
+    /// `to`.
+    pub(super) fn use_bed(
+        &self,
+        g: &mut Inner,
+        ground: &Ground,
+        pid: i32,
+        at: Pos,
+        hit: Pos,
+        to: &mut Vec<(i32, Packet)>,
+    ) {
         let Some(e) = g.players.get(&pid) else {
             return;
         };
         match g.beds.get(&at) {
-            Some(owner) if *owner == e.uuid => return,
+            Some(owner) if *owner == e.uuid => {
+                self.sleep_in_bed(g, ground, pid, at, hit, to);
+                return;
+            }
             Some(_) => {
                 if let Ok(p) = Msg::key("server.customUI.respawnPointClaimed").packet() {
                     to.push((pid, p));

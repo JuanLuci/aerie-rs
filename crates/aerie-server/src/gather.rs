@@ -253,6 +253,8 @@ pub struct WorldRules {
     pub breaking: bool,
     pub gathering: bool,
     pub placement: bool,
+    /// Its sleep settings (spec 39).
+    pub sleep: crate::sleep::Rules,
 }
 
 impl Default for WorldRules {
@@ -261,6 +263,7 @@ impl Default for WorldRules {
             breaking: true,
             gathering: true,
             placement: true,
+            sleep: crate::sleep::Rules::default(),
         }
     }
 }
@@ -417,14 +420,15 @@ impl Table {
                     );
                 }
                 ["W", name, breaking, gathering, placement, _] => {
-                    t.worlds.insert(
-                        name.to_ascii_lowercase(),
-                        WorldRules {
-                            breaking: breaking == "1",
-                            gathering: gathering == "1",
-                            placement: placement == "1",
-                        },
-                    );
+                    let w = t.worlds.entry(name.to_ascii_lowercase()).or_default();
+                    w.breaking = breaking == "1";
+                    w.gathering = gathering == "1";
+                    w.placement = placement == "1";
+                }
+                ["SL", name, ref rest @ ..] => {
+                    if let Some(r) = crate::sleep::Rules::parse(rest) {
+                        t.worlds.entry(name.to_ascii_lowercase()).or_default().sleep = r;
+                    }
                 }
                 ["X", "tool", v] => t.broken_tool_penalty = v.parse().unwrap_or(0.0),
                 ["X", "armor", v] => t.broken_armor_penalty = v.parse().unwrap_or(0.0),
@@ -467,11 +471,13 @@ impl Table {
         t
     }
 
-    /// The building rules of the named gameplay configuration (any letter
-    /// case); all allowed when there is none of that name.
+    /// The building and sleep rules of the named gameplay configuration
+    /// (any letter case); with none of that name, the built-in one's
+    /// (`*`), else all allowed.
     pub fn rules_for(&self, name: &str) -> WorldRules {
         self.worlds
             .get(&name.to_ascii_lowercase())
+            .or_else(|| self.worlds.get("*"))
             .cloned()
             .unwrap_or_default()
     }
@@ -738,6 +744,18 @@ mod tests {
         assert!(!t.rules_for("Part").gathering);
         // A name that is no configuration allows everything.
         assert_eq!(t.rules_for("Nothing"), WorldRules::default());
+        // Sleep settings, and the built-in configuration's for a name that
+        // is no asset.
+        let t = Table::parse(
+            "W Default 1 1 1 -\nSL Default 6 19.5 5.5 3 4 5 6 30 1\nSL * 5.5 - - 7 8 9 10 30 1\n",
+        );
+        let s = t.rules_for("Default").sleep;
+        assert_eq!(
+            (s.wake_up_hour, s.hours, s.success),
+            (6.0, Some((19.5, 5.5)), 3)
+        );
+        let s = t.rules_for("Nothing").sleep;
+        assert_eq!((s.hours, s.success, s.fail), (None, 7, 8));
     }
 
     #[test]

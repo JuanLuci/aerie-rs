@@ -1,0 +1,49 @@
+# Sleeping in one's own bed (spec 39), as a probe script: a bed set on
+# stone and claimed as a respawn point (the page answered with `Home`); used
+# again at noon (in bed, with the message saying when sleeping is allowed,
+# then off it with the dismount key); at midnight (the player lies down,
+# nods off and sleeps, the night skips to the morning and it gets up); once
+# more at midnight, then off the bed by walking. Replace X Z with a column of
+# your own area (the same on both servers), then compare the runs with
+# sleep.py.
+#
+#   aerie-server probe --upstream <server> --capture C --name Prober --script S
+#   python3 tools/diff/sleep.py C
+#
+# `send 219:` is a CustomPageEvent (acknowledge, then the page's data with
+# the name `Home`), `send 294:` a DismountNPC.
+sleep 3
+cmd /block set X 120 Z Rock_Stone
+cmd /block set X 121 Z Furniture_Crude_Bed
+goto X.5 123 Z.5
+sleep 2
+use X 121 Z up
+wait packet 218
+send 219:0000
+send 219:01011c7b22405265737061776e506f696e744e616d65223a22486f6d65227d
+wait chat
+sleep 1
+state claimed
+cmd /time set noon
+use X 121 Z up
+wait chat
+sleep 1
+state noon
+send 294:00000000
+sleep 1
+state noon-off
+cmd /time set midnight
+use X 121 Z up
+sleep 2
+state nodding
+sleep 2.5
+state asleep
+sleep 4
+state morning
+cmd /time
+cmd /time set midnight
+use X 121 Z up
+sleep 1
+goto X.5 123 Z.5
+sleep 1
+state walked-off

@@ -230,6 +230,8 @@ pub struct Block {
     /// block): the interaction state it goes back to, and the sound of
     /// that stage.
     pub regrow: Option<(String, i32)>,
+    /// Where players sit or lie on it (spec 39).
+    pub mounts: Option<crate::sleep::Mounts>,
 }
 
 impl Block {
@@ -575,6 +577,13 @@ impl Rules {
                                 shapes,
                             });
                         }
+                    }
+                }
+                "MP" => {
+                    if let Some((key, m)) = crate::sleep::Mounts::parse(rest)
+                        && let Some(b) = by_key.get(&key).and_then(|&i| r.blocks[i].as_mut())
+                    {
+                        b.mounts = Some(m);
                     }
                 }
                 "CF" => {
