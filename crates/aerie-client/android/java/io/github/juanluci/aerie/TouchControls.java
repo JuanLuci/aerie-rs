@@ -23,7 +23,7 @@ import android.widget.Toast;
  * Left: a floating stick (W A S D) and sprint. Right: jump, attack (held), use, crouch and
  * interact. Top: pause, map, chat and inventory. Anywhere else, dragging turns the view.
  *
- * Holding "Editar" opens the layout editor: drag a control to move it, pinch (a second finger
+ * Holding "Editar" (top left, by the frame counter) opens the layout editor: drag a control to move it, pinch (a second finger
  * anywhere) or the size buttons to resize it, and set how opaque the controls are. The layout is
  * kept in SharedPreferences, as fractions of the screen so it survives a change of resolution.
  */
@@ -110,7 +110,7 @@ public class TouchControls extends View {
     }
 
     private final Button stick = new Button("stick", "", STICK, 0, 0, 0, false, 0f, 150, 1f, -130, 64);
-    private final Button editButton = new Button("edit", "Editar", EDIT, 0, 0, 0, false, 0f, 44, 0f, 104, 22);
+    private final Button editButton = new Button("edit", "Editar", EDIT, 0, 0, 0, false, 0f, 160, 0f, 40, 22);
 
     private final Button[] buttons = {
         Button.key("jump", "Pular", SC_SPACE, false, 1f, -96, 1f, -100, 50),
