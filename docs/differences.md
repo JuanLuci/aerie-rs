@@ -273,8 +273,11 @@ front of the probe after 0.9–1.2 s on both.
   never noticed the probe); in one, official lobbers threw 6 bombs after
   the ring was complete. The ring boxes may have been lower on the
   official server (the line from eye to eye passes near their tops).
-- **missing — explosions** (spec 44): a lobber's bomb does not hurt on
-  Aerie, so the probe lives through what kills it on the official server.
+- **uncompared — explosions** (spec 44): a lobber's bomb now hurts,
+  pushes and breaks blocks on Aerie, but no run has compared it with the
+  official server yet (`tools/diff/explosion.txt`). Blocks that react to
+  explosions, items as targets and the official order of the rays are
+  still missing.
 
 ## Combat and damage (#26)
 
@@ -304,8 +307,8 @@ front of the probe after 0.9–1.2 s on both.
   tick later than on the official server (with the next player update).
 - **missing — projectiles in fluids** (water impulse loss and drag,
   floating), piercing, spectral and ground-following projectiles,
-  directional hit boxes, impact modifiers, the older kind's explosions,
-  and a config's projectile-spawn root (spec 44).
+  directional hit boxes, impact modifiers, and a config's
+  projectile-spawn root (spec 44).
 - **missing — ballistic aiming** of ranged creatures whose attack aims
   (see Creatures). A skeleton scout's arrows spawn 2.47 blocks in front of
   it at the same height on both servers and kill the probe in 8 hits.

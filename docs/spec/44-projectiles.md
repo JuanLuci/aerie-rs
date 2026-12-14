@@ -137,8 +137,56 @@ removes the arrow.
   seconds (10 by default).
 - **Bounce**: the bounce particles and sound, when at least √0.5 blocks
   from the last bounce.
-- When its time is up: the death particles and sound (only after a miss
-  unless `DeathEffectsOnHit`), then it is removed.
+- When its time is up: its explosion, if the asset has an
+  `ExplosionConfig` (below); then the death particles and sound (only
+  after a miss unless `DeathEffectsOnHit`), and it is removed.
+
+## Explosions
+
+An *explode* step (the lobber's bomb runs one from its hit, miss and
+bounce roots) and an older projectile with an `ExplosionConfig` set off
+an explosion. The step is server-only: clients see a plain step.
+
+- **Where and from whom.** The step goes off at the chain's hit location,
+  else where its entity stands. Run for a projectile, the damage is the
+  shooter's (a projectile source) and the projectile is never a target;
+  else it is the environment's (death message
+  `server.general.deathCause.explosion`). An older projectile's goes off
+  where it is, from its shooter (itself when it has none), leaving itself
+  out.
+- **Config** (defaults): hurts entities and blocks and sets off explosive
+  blocks (yes, yes, yes), block radius 3 with falloff 1, block drop
+  chance 1, entity radius 5, entity damage 50 of cause *Environment*
+  with falloff 1, a knockback, an item tool, particles and a sound.
+- **Nothing** happens when it hurts neither blocks nor entities.
+- **Centre** is the middle of the cell it goes off in. Rays go from there
+  to every cell of a ball (cells whose centres lie within the radius plus
+  0.41) of the block radius, or of the entity radius when entities are
+  hurt and that is larger.
+- **Each ray** stops at the first block in its way: never air or the
+  empty block; any other when blocks are hurt; else one that reacts to
+  explosions, has no gathering settings or is not soft. Before it walks,
+  a roll against the drop chance decides whether a block it breaks drops
+  its items.
+  - Reaching its cell freely, it reaches the entities (within the entity
+    radius of the centre) whose boxes the line from the cell's centre to
+    the centre touches.
+  - Stopped by a block not met before, it reaches the entities on the
+    line from that block's centre. If the world forbids breaking, the
+    block is left alone from then on. A ray no longer than the block
+    radius damages it with the explosion's item tool (the bare hand's
+    spec for the block's gather type when it has none) times
+    `1 − (d / radius)^falloff`, `d` the distance between the centres; a
+    soft block takes 1. A block that took nothing, or any block when
+    blocks are not hurt, is left alone from then on. Breaking it is
+    silent and shows no particles.
+- **Entities reached** each take `damage · (1 − d / radius)^falloff`, `d`
+  their distance from where it went off (not from the centre), and its
+  knockback from there (applied even when the damage did nothing). The
+  knockback's yaw is the height of the direction from the explosion to
+  the entity: the official code passes that where it takes a yaw.
+- **Last**, its particles go to players within 75 blocks (each turned by
+  its rotation offset) and its sound plays there.
 
 ## What clients see
 
@@ -164,7 +212,10 @@ step and the launch projectile step call the chain host's launch, the
 remove entity step its removal, and a client chain naming a projectile
 runs that projectile's root (`chains.rs`). The older assets and the model
 boxes come from a start-up table (`projectile_server` in the assets
-crate).
+crate). Explosions: `explosion.rs` (the config, the ball, the ray and
+falloff rules) and `world/explosions.rs` (the rays in the world, block and
+entity damage, effects); an explode step's config comes with the
+interaction table, an older projectile's with its asset.
 
 ## Not done yet
 
@@ -173,7 +224,11 @@ crate).
 - Piercing, spectral and ground-following projectiles, directional hit
   boxes, impact modifiers (elemental conversion), hit exclusions.
 - Moving out of a solid block, rolling.
-- The older kind's explosions.
+- Explosions: blocks that react to them (set off explosive blocks,
+  turn into another state), items as targets, a hit on a block's side
+  setting the explode step's position, fragile blocks, and the order of
+  the rays (the official server walks them in a hash set's order, Aerie
+  in the ball's).
 - Creature aim: ranged creatures arc their shots (spec 51) but do not
   lead a moving target.
 - The projectile-spawn root of a config.

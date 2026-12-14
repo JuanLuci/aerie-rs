@@ -20,6 +20,7 @@ mod chests;
 mod columns;
 mod diagram;
 mod environment;
+mod explosions;
 mod fluid;
 mod hit;
 mod hurt;
@@ -1239,10 +1240,27 @@ impl Hub {
         &self,
         g: &mut Inner,
         ground: &Ground,
+        pos: Pos,
+        drops: Option<(Option<String>, Option<String>, i32)>,
+        by_physics: bool,
+        area: bool,
+        out: &mut Outgoing,
+    ) {
+        self.break_quietly(g, ground, pos, drops, by_physics, area, false, out);
+    }
+
+    /// [`Hub::break_with`]; `quiet`: without the break sound and particle
+    /// (an explosion's breaks).
+    #[allow(clippy::too_many_arguments)]
+    fn break_quietly(
+        &self,
+        g: &mut Inner,
+        ground: &Ground,
         (x, y, z): Pos,
         drops: Option<(Option<String>, Option<String>, i32)>,
         by_physics: bool,
         area: bool,
+        quiet: bool,
         out: &mut Outgoing,
     ) {
         use crate::support::World;
@@ -1253,7 +1271,8 @@ impl Hub {
         }
         .block(x, y, z);
         let center = self.block_center(block, rot, (x, y, z));
-        if let Some(b) = self.rules.block(block)
+        if !quiet
+            && let Some(b) = self.rules.block(block)
             && b.break_sound > 0
         {
             self.sound_at(g, b.break_sound, center, true, out);
@@ -1261,7 +1280,7 @@ impl Hub {
         let how = How {
             physics: area,
             by_physics,
-            ..Default::default()
+            quiet,
         };
         if self.change(g, ground, (x, y, z), 0, 0, how, out).is_some() && area {
             self.mark_area(g, x, y, z, block, rot);
@@ -8804,6 +8823,11 @@ impl crate::chains::Host for ChainHost<'_> {
 
     fn remove_entity(&mut self, id: i32) -> bool {
         self.hub.remove_shot(self.g, id)
+    }
+
+    fn explode(&mut self, x: &crate::explosion::Explosion, ctx: &crate::chains::Ctx) {
+        self.hub
+            .explode_step(self.g, self.ground, self.pid, x, ctx, self.out);
     }
 
     fn proxy_root(&self, copy: uuid::Uuid, ty: proto::InteractionType) -> Option<(i32, i32)> {

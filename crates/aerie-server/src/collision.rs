@@ -1099,7 +1099,12 @@ const RAY_EPS: f64 = 1.0e-15;
 
 /// Steps a point through the unit grid along `d` for `max` (in lengths of
 /// `d`'s units); `f` gets each cell and the point's offset in it on entry.
-fn ray_walk(s: [f64; 3], d: [f64; 3], max: f64, f: &mut dyn FnMut([i64; 3], [f64; 3]) -> bool) {
+pub(crate) fn ray_walk(
+    s: [f64; 3],
+    d: [f64; 3],
+    max: f64,
+    f: &mut dyn FnMut([i64; 3], [f64; 3]) -> bool,
+) {
     let max = max / (d[0] * d[0] + d[1] * d[1] + d[2] * d[2]).sqrt();
     let mut b = s.map(|v| v.floor() as i64);
     let mut p = [0, 1, 2].map(|a| s[a] - b[a] as f64);

@@ -1,0 +1,29 @@
+# Explosions (spec 44), as a probe script: a goblin lobber throws its bombs
+# at the probe, in adventure mode, until the probe is hurt a few times.
+# Replace X Y Z with a spot of your own area on the ground (the same on both
+# servers; spec 51 used seed 1796049298795, flat plains near x 5650,
+# z -5004) and W with Z + 10: the lobber is made where the probe stands,
+# then the probe walks 10 blocks +z. Compare the runs with damage.py (the
+# probe's damage, knockback and death), cells.py (blocks the bombs broke
+# around the origin) and state.py (health at each label).
+#
+#   aerie-server probe --upstream <server> --capture C --name Prober --script tools/diff/explosion.txt
+#   python3 tools/diff/damage.py C
+#   python3 tools/diff/cells.py C X,Y,Z 16
+#   python3 tools/diff/state.py C_OFFICIAL C_AERIE --label first
+#
+# The bombs' arcs are random on both servers (spec 51): compare amounts
+# against the distance each bomb went off from the probe, not one by one.
+cmd /gamemode adventure
+goto X.5 Y Z.5
+sleep 3
+state before
+cmd /npc spawn Goblin_Lobber
+sleep 1
+goto X.5 Y W.5
+sleep 4
+state first
+sleep 4
+state second
+sleep 6
+state last

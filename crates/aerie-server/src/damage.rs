@@ -267,6 +267,9 @@ pub enum Source {
     Command { sender: String, command: String },
     /// An entity (its network id).
     Entity(i32),
+    /// Something in the world with a death message of its own (the key):
+    /// an explosion nobody set off.
+    Environment(String),
 }
 
 /// One hit.
@@ -321,6 +324,7 @@ impl Damage {
                 Some(n) => Msg::key("server.general.killedByEntity").msg("damageSource", n),
                 None => Msg::key("server.general.deathCause.unknown"),
             },
+            Source::Environment(key) => Msg::key(key),
             Source::None => match book.cause(&self.cause).death_message {
                 Some(k) => Msg::key(&k),
                 None => Msg::key("server.general.deathCause.unknown"),

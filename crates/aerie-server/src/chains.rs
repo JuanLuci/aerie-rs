@@ -403,6 +403,8 @@ pub struct Inter {
     pub remove_user: Option<bool>,
     /// What a farming step does to its target block (spec 50).
     pub farm: Option<Farm>,
+    /// The explosion an explode step sets off (spec 44).
+    pub explode: Option<std::sync::Arc<crate::explosion::Explosion>>,
 }
 
 /// A step that tends blocks (spec 50).
@@ -1002,6 +1004,12 @@ impl Book {
                 _ => None,
             },
         };
+        // An explode step's explosion (the server runs it alone).
+        let explode = (ty == "Explode").then(|| {
+            std::sync::Arc::new(crate::explosion::Explosion::parse(
+                extra.get("Explosion").unwrap_or(&serde_json::Value::Null),
+            ))
+        });
         Inter {
             ty,
             kind,
@@ -1045,6 +1053,7 @@ impl Book {
             launch,
             remove_user,
             farm,
+            explode,
         }
     }
 
@@ -1537,6 +1546,12 @@ pub trait Host {
     fn proxy_root(&self, copy: uuid::Uuid, ty: IT) -> Option<(i32, i32)> {
         let _ = (copy, ty);
         None
+    }
+    /// An explode step sets off its explosion (spec 44): at the chain's
+    /// hit location, else where its entity (the projectile it runs for,
+    /// else its own) stands.
+    fn explode(&mut self, explosion: &crate::explosion::Explosion, ctx: &Ctx) {
+        let _ = (explosion, ctx);
     }
     /// A farming step on the chain's target block (spec 50); false when
     /// it does nothing there.
@@ -3963,6 +3978,12 @@ impl Manager {
                         host.launch(l, &chain.ctx, client.as_ref());
                     }
                 }
+                if first
+                    && !self.act_as_client
+                    && let Some(b) = &x.explode
+                {
+                    host.explode(b, &chain.ctx);
+                }
                 self.follow(book, host, chain, e, x, labels, first, time, client)
             }
         }
@@ -4647,6 +4668,7 @@ mod tests {
             launch: None,
             remove_user: None,
             farm: None,
+            explode: None,
         })
     }
 

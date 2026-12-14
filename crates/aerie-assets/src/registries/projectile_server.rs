@@ -14,7 +14,8 @@
 //!   `death_effects_on_hit`), the sound event indexes (`hit_sound`,
 //!   `miss_sound`, `bounce_sound`, `death_sound`) and the particles as
 //!   written (`hit_particles`, `miss_particles`, `bounce_particles`,
-//!   `death_particles`), and whether it explodes (`explodes`).
+//!   `death_particles`), and its explosion (`explosion`, see
+//!   [`explosion`]; null when it has none).
 //!
 //! The models themselves (`models`) are packed as `u32 len, key, u32 len,
 //! packet` repeated, as the NPC models are.
@@ -112,9 +113,53 @@ fn older(ctx: &Ctx, a: &Value) -> Result<(Value, Option<String>)> {
         "miss_particles": particles("MissParticles"),
         "bounce_particles": particles("BounceParticles"),
         "death_particles": particles("DeathParticles"),
-        "explodes": a.get("ExplosionConfig").is_some(),
+        "explosion": match a.obj("ExplosionConfig") {
+            Some(e) => explosion(ctx, e)?,
+            None => Value::Null,
+        },
     });
     Ok((j, model.map(|m| m.0)))
+}
+
+/// An `ExplosionConfig` (an older projectile's, an `Explode` step's) as
+/// the server runs it (spec 44): every value with its default
+/// (`damage_entities`, `damage_blocks`, `detonate`, `block_radius`,
+/// `block_falloff`, `drop_chance`, `entity_radius`, `entity_damage`,
+/// `cause`, `entity_falloff`), the sound as an event index (`sound`), the
+/// knockback and the particles as written (`knockback`, `particles`), and
+/// the item tool's specs (`tool`: `[{gather, power, quality}]` in order,
+/// null without an item tool).
+pub fn explosion(ctx: &Ctx, v: &Value) -> Result<Value> {
+    let tool = v.obj("ItemTool").map(|t| {
+        t.get("Specs")
+            .and_then(Value::as_array)
+            .into_iter()
+            .flatten()
+            .filter_map(|s| {
+                Some(json!({
+                    "gather": s.str_at("GatherType")?,
+                    "power": s.f64_or("Power", 0.0),
+                    "quality": s.i32_or("Quality", 0),
+                }))
+            })
+            .collect::<Vec<_>>()
+    });
+    Ok(json!({
+        "damage_entities": v.bool_or("DamageEntities", true),
+        "damage_blocks": v.bool_or("DamageBlocks", true),
+        "detonate": v.bool_or("DetonateExplosiveBlocks", true),
+        "block_radius": v.i32_or("BlockDamageRadius", 3),
+        "block_falloff": v.f64_or("BlockDamageFalloff", 1.0),
+        "drop_chance": v.f64_or("BlockDropChance", 1.0),
+        "entity_radius": v.f64_or("EntityDamageRadius", 5.0),
+        "entity_damage": v.f64_or("EntityDamage", 50.0),
+        "cause": v.str_at("EntityDamageCause").unwrap_or_else(|| "Environment".into()),
+        "entity_falloff": v.f64_or("EntityDamageFalloff", 1.0),
+        "knockback": v.get("Knockback").cloned().unwrap_or(Value::Null),
+        "particles": v.get("Particles").cloned().unwrap_or(Value::Null),
+        "sound": sound_events::index(ctx, v.str_at("SoundEventId").as_deref())?,
+        "tool": tool,
+    }))
 }
 
 /// The table and the models it names.

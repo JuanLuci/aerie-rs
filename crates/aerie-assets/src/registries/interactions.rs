@@ -1627,6 +1627,15 @@ pub fn server_table(ctx: &Ctx) -> Result<String> {
         {
             fields.insert("WaitForAnimationToFinish".to_owned(), w.clone());
         }
+        // An explode step's explosion (spec 44), as the server runs it.
+        if ty == "Explode"
+            && let Some(c) = a.obj("Config")
+        {
+            fields.insert(
+                "Explosion".to_owned(),
+                super::projectile_server::explosion(ctx, c)?,
+            );
+        }
         // A select step's block root (clients are not told of it).
         if a.get("HitBlock").is_some() {
             let r = Refs {

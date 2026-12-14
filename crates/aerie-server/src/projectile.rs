@@ -719,6 +719,8 @@ pub struct Older {
     pub miss_particles: Option<Value>,
     pub bounce_particles: Option<Value>,
     pub death_particles: Option<Value>,
+    /// What it sets off when it dies (its `ExplosionConfig`).
+    pub explosion: Option<std::sync::Arc<crate::explosion::Explosion>>,
 }
 
 /// A projectile kind as launches use it.
@@ -964,6 +966,10 @@ pub fn older_kind(key: &str, v: &Value) -> Kind {
             miss_particles: fx("miss_particles"),
             bounce_particles: fx("bounce_particles"),
             death_particles: fx("death_particles"),
+            explosion: v
+                .get("explosion")
+                .filter(|e| e.is_object())
+                .map(|e| std::sync::Arc::new(crate::explosion::Explosion::parse(e))),
         },
     }
 }

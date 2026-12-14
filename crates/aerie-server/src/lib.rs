@@ -20,6 +20,7 @@ mod connected;
 mod crafting;
 mod damage;
 mod effects;
+mod explosion;
 mod falling;
 mod fetch;
 mod find;
