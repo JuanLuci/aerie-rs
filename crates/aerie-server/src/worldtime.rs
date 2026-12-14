@@ -121,6 +121,12 @@ impl WorldTime {
         (self.secs, self.nanos)
     }
 
+    /// Sets the game time (epoch seconds and nanoseconds).
+    pub fn set_instant(&mut self, secs: i64, nanos: i64) {
+        self.secs = secs;
+        self.nanos = nanos;
+    }
+
     pub fn dilation(&self) -> f32 {
         self.dilation
     }

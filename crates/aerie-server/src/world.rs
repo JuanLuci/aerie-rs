@@ -29,6 +29,7 @@ mod npc_chains;
 mod npcs;
 mod persist;
 mod projectiles;
+mod sleep;
 mod spawns;
 mod tier;
 mod time;
@@ -52,6 +53,8 @@ pub mod id {
     pub const PLAY_INTERACTION_FOR: u32 = 292;
     pub const ENTITY_UPDATES: u32 = 161;
     pub const PLAY_ANIMATION: u32 = 162;
+    pub const UPDATE_SLEEP_STATE: u32 = 157;
+    pub const DISMOUNT_NPC: u32 = 294;
     pub const UPDATE_BLOCK_DAMAGE: u32 = 144;
     pub const DROP_CREATIVE_ITEM: u32 = 172;
     pub const DROP_ITEM_STACK: u32 = 174;
@@ -231,6 +234,12 @@ struct Entry {
     life: crate::damage::Life,
     /// The beds it claimed (spec 39).
     respawn_points: Vec<crate::respawn::Point>,
+    /// The block it sits or lies on (spec 39).
+    mount: Option<crate::sleep::Mount>,
+    /// Whether it sleeps (spec 39).
+    somnolence: crate::sleep::Somnolence,
+    /// The sleep state it was last sent.
+    sleep_sent: proto::UpdateSleepState,
 }
 
 /// A block placement a client reports in an interaction chain (spec 15).
@@ -585,6 +594,13 @@ struct Inner {
     markers: Vec<(i32, bool)>,
     /// Players that lost the invulnerable marker, for this tick's updates.
     marker_gone: Vec<i32>,
+    /// Players that got off a block, for this tick's updates (spec 39).
+    unmounted: Vec<i32>,
+    /// The world asleep (spec 39).
+    slumber: Option<crate::sleep::Slumber>,
+    /// Time since the world last looked whether everyone sleeps, and since
+    /// the players were last sent their sleep states.
+    sleep_timers: (f32, f32),
     /// Processing bench blocks (spec 16), by main cell.
     processing: BTreeMap<Pos, crate::processing::State>,
     /// What blocks that hold items hold (spec 21).
@@ -2358,6 +2374,9 @@ impl Hub {
                     life: Default::default(),
                     respawn_points: data.respawn_points.clone(),
                     inv_dirty: Default::default(),
+                    mount: None,
+                    somnolence: Default::default(),
+                    sleep_sent: Default::default(),
                 },
             );
             id
@@ -5665,10 +5684,20 @@ impl Hub {
             }
         }
         let held = e.acks.waiting();
+        // On a block (spec 39): a move in the first moments is ignored,
+        // after that it gets the player off.
+        let moves = m.absolute_position.is_some()
+            || m.relative_position
+                .as_ref()
+                .is_some_and(|d| (d.x, d.y, d.z) != (0, 0, 0));
+        let stays = moves && self.mounted_move(&mut g, id) == Some(false);
+        let Some(e) = g.players.get_mut(&id) else {
+            return Ok(());
+        };
         // What a fall needs, in the order the server takes it (spec 39).
         let y_before = e.position.as_ref().map(|p| p.y);
         // Absolute, or a delta in 1/10000 of a block.
-        if held {
+        if held || stays {
         } else if let Some(p) = m.absolute_position {
             e.position = Some(p);
         } else if let (Some(d), Some(p)) = (&m.relative_position, e.position.as_mut())
@@ -5947,6 +5976,10 @@ impl Hub {
                 }
                 _ => {}
             }
+        }
+        // On a block (spec 39).
+        if let Some(m) = &o.mount {
+            v.updates.get_or_insert_with(Vec::new).push(m.update());
         }
         v.network_id = id;
         Some(v)
@@ -7032,6 +7065,8 @@ impl crate::teleport::Host for Hub {
             z: to.pos[2],
         };
         let mut g = self.inner.lock().unwrap();
+        // A teleport gets the player off the block it is on (spec 39).
+        self.dismount(&mut g, id);
         let Some(e) = g.players.get_mut(&id) else {
             return;
         };
@@ -8554,7 +8589,11 @@ impl crate::chains::Host for ChainHost<'_> {
         // owner may break a claimed one.
         if let Some(at) = ctx.target_block {
             match ty {
-                "Bed" => self.hub.use_bed(self.g, self.pid, at, &mut self.out.to),
+                "Bed" => {
+                    let hit = ctx.target_raw.unwrap_or(at);
+                    self.hub
+                        .use_bed(self.g, self.ground, self.pid, at, hit, &mut self.out.to)
+                }
                 "CanBreakRespawnPoint" => return self.hub.may_break_bed(self.g, self.pid, at),
                 _ => {}
             }
@@ -9076,6 +9115,10 @@ impl Hub {
         if id != old && g.beds.contains_key(&(x, y, z)) {
             self.bed_gone(g, (x, y, z));
         }
+        // Whoever sat or lay on it gets off.
+        if id != old {
+            self.mount_block_gone(g, (x, y, z));
+        }
         // A container replaced by anything but one of its own states
         // drops what it held (spec 21).
         if g.containers.contains_key(&(x, y, z)) {
@@ -9340,6 +9383,7 @@ impl Hub {
         let dt = dt * self.time_scale();
         self.world_step(|hub, g, ground, out| {
             hub.time_step(g, dt, out);
+            hub.sleep_step(g, dt, out);
             hub.weather_step(g, ground, dt, out);
             hub.worn_armor_step(g);
             hub.send_player_updates(g, ground, out);
@@ -10215,6 +10259,7 @@ impl Hub {
         let stat_updates = std::mem::take(&mut g.stat_updates);
         let only_for = std::mem::take(&mut g.only_for);
         let marker_gone = std::mem::take(&mut g.marker_gone);
+        let unmounted = std::mem::take(&mut g.unmounted);
         let moves = std::mem::take(&mut g.moves);
         // Who is in view, from where everything was a tick ago (spec 33).
         let subjects = self.subjects(g);
@@ -10380,6 +10425,17 @@ impl Hub {
                     proto::EntityUpdate {
                         network_id: *pid,
                         removed: Some(vec![proto::ComponentUpdateType::INVULNERABLE]),
+                        updates: None,
+                    },
+                );
+            }
+            // Off a block (spec 39).
+            for pid in &unmounted {
+                keep(
+                    &mut mine,
+                    proto::EntityUpdate {
+                        network_id: *pid,
+                        removed: Some(vec![proto::ComponentUpdateType::MOUNTED]),
                         updates: None,
                     },
                 );

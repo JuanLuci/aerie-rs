@@ -53,6 +53,7 @@ mod projectile;
 mod proxy;
 mod respawn;
 mod sense;
+mod sleep;
 mod spawning;
 mod stats;
 mod streaming;

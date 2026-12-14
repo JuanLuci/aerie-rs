@@ -97,6 +97,15 @@ impl Hub {
         }
     }
 
+    /// Sets the game time and tells everyone in the world at once (a night
+    /// slept through, spec 39).
+    pub(super) fn time_jump(&self, g: &Inner, out: &mut Outgoing, at: (i64, i64)) {
+        self.time.lock().unwrap().set_instant(at.0, at.1);
+        if let Some(p) = time_packet(at) {
+            self.time_to_all(g, out, p);
+        }
+    }
+
     /// What a player joining now is told of the clock: the encoded time
     /// settings, the game time and the tick's dilation.
     pub fn clock_for_join(&self) -> (Vec<u8>, (i64, i64), f32) {

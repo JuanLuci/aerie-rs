@@ -358,7 +358,7 @@ Beds (block types whose `Use` interaction is the `Bed` type; their block
 entity carries a respawn-block part with an owner) are respawn points.
 A player using a bed:
 
-- its own bed: it lies down (sleeping is its own system);
+- its own bed: it lies down to sleep (Sleeping, below);
 - another player's: it is told `server.customUI.respawnPointClaimed`;
 - a bed nobody owns: a page opens. When the player has points closer
   than the gameplay configuration's `RadiusLimitRespawnPoint` (500) to the
@@ -396,6 +396,60 @@ closes (a `SetPage` for no page). Points are kept per player and per
 world. A claimed bed that is removed takes its point from its owner when
 the owner is in the world. Breaking a bed (its `Primary` interaction
 checks first) fails for anyone but its owner.
+
+### Sleeping
+
+Lying down. Using one's own bed (the `Bed` interaction) puts the player on
+one of the bed's mount points. A block type lists them as `Seats`, else
+`Beds` (seats win; neither: `server.interactions.didNotMount` with
+`state` `UNKNOWN_BLOCKMOUNT_TYPE`); each point is an `Offset` from the
+block's centre (x + 0.5, y + 0.5, z + 0.5) and a `Yaw` in degrees, the
+offset turned with the block's rotation (roll, then pitch, then yaw). The
+free point nearest the centre of the block part the player used is taken
+(none free: `NO_MOUNT_POINT_FOUND`; already on a block: `ALREADY_MOUNTED`).
+The player is put there, facing the block's rotation (pitch, yaw, roll in
+radians) with half a turn and the point's yaw added to the yaw, and
+everyone who sees it, itself included, gets a `MountedUpdate`: no entity,
+offset 0, controller `BlockMount`, the block mount (type `Bed` or `Seat`,
+the point's position and the facing as floats, the block's id). A player
+coming into view later gets it with the rest of its entity.
+
+Then it nods off (its sleep state; real time). Getting into a bed also
+checks that the world can sleep: when the clock is paused,
+`server.interactions.sleep.gameTimePaused`; outside the configuration's
+allowed hours (`World.Sleep.AllowedSleepHoursRange`, from and to, which may
+wrap round midnight; none: any hour),
+`server.interactions.sleep.sleepAtTheseHours` (`timeValue` the start as
+`HH:mm`, `until` the game time left as
+`server.interactions.sleep.durationHours` with `hours` and `mins` on two
+digits, or `durationMins` under an hour) in `#F2D729`, with the fail sound
+(`World.Sleep.Sounds.Fail`, `SFX_Sleep_Fail`). The player stays in bed
+either way.
+
+Each player is sent `UpdateSleepState` every 0.25 s when it differs from
+the last one it was sent: awake, or nodding off while the world cannot
+sleep, no sleep on screen; nodding off, the screen fades to gray after
+1.2 s, with the night's clock when the world sleeps, and (once it is
+ready, below, and the world has more than one player) how many are ready
+and the ids of the awake ones (none listed past five); asleep, gray, the
+sleep screen and the clock.
+
+The night. Every 0.3 s, when the world can sleep, is awake and every player
+in it is ready (nodding off for more than 3.2 s, or asleep), the world
+falls asleep from now until the wake-up hour (`World.Sleep.WakeUpHour`,
+5.5: that hour and its whole minutes the same day, else the next), over
+`ceil(max(3, whole hours / 6))` real seconds; every player is asleep and
+hears the success sound (`SFX_Sleep_Success`). Each tick adds to the
+night's progress (up to its length); once it is over or any player is
+awake, the world wakes: the game time becomes the start plus the elapsed
+share of the night (worked out in single precision) and goes to everyone,
+and the sleepers are awake and off their beds.
+
+Getting up: the dismount key (`DismountNPC`), a move (a position in a
+`ClientMovement`; one in the first 0.6 s on the block is ignored), a
+teleport, death, or the block changing. Everyone who sees the player gets
+the `Mounted` component removed and an empty `Movement` animation (the
+player too); off a bed it is awake.
 
 ### Respawn
 
@@ -460,6 +514,11 @@ player who still carries a broken item is told
   where a respawn goes; the points are kept in the player's data file
   (`respawn` lines), claimed beds with their column's block state in the chunk store
   (`bed` entries, spec 49); a respawn reads the beds' columns in first.
+- `sleep.rs` and `world/sleep.rs`: mount points, the sleep settings, the
+  players' sleep states and the world's night. The physics table's `MP`
+  lines carry each block's mount points and the gathering table's `SL`
+  lines each gameplay configuration's sleep settings (`*` the built-in
+  one), both from aerie-assets.
 
 ## Not done yet
 
@@ -472,8 +531,10 @@ player who still carries a broken item is told
   invisibly, on the official server, not here.
 - Creatures' breathing (their roles say what they breathe); a creature
   far below the void takes a hit that kills rather than dying without one.
-- Sleeping in one's own bed, the page that picks which point to give up
-  once a player has three far apart, the respawn markers on the map.
+- The notifications of sleep to the players not in bed (a message and a
+  looping sound when someone tries to sleep), seats, the page that picks
+  which point to give up once a player has three far apart, the respawn
+  markers on the map.
 - A creature's death interaction; the items it picked up (dropped on
   death with `PickupDropOnDeath`); the role's rule on who may hurt it; the
   combat settings that turn damage off.
@@ -606,6 +667,11 @@ replacing page's commands, the respawn beside the covered bed at the
 first place around it (x −0.5, z −0.5 from the block's corner), facing
 yaw 0; after the bed was removed, the world's spawn without any message.
 The first test's respawn on the bed itself: (−7999.5, 121.15000000596046,
-8000.975000023842) on both. Left: using one's own bed (the official
-server lies the player down: sleep state, mount and animation), and
-whether an oxygen tick falls between a respawn and the next check.
+8000.975000023842) on both. Left: whether an oxygen tick falls between a
+respawn and the next check.
+
+Sleeping (`tools/diff/sleep.txt`, compared with `tools/diff/sleep.py`):
+written from the official server's code and not run against it yet. It
+claims a bed, uses it at noon (the hours message, then off with the
+dismount key), at midnight (nodding off, the night, the morning) and once
+more, getting off by walking.
