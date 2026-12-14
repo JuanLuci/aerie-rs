@@ -10584,6 +10584,14 @@ impl crate::light::Source for Hub {
     fn emission(&self, block: i32) -> [u8; 3] {
         self.rules.block(block).map_or([0; 3], |b| b.light)
     }
+
+    fn fluid_emission(&self, fluid: i32) -> [u8; 3] {
+        self.fluid_book.light(fluid)
+    }
+
+    fn fluids(&self, cx: i32, cy: i32, cz: i32) -> Option<Vec<i32>> {
+        self.light_fluids((cx, cy, cz))
+    }
 }
 
 impl Hub {

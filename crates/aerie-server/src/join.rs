@@ -807,7 +807,8 @@ fn encode_column(
         // One zero byte, unless a block changed in or above the section
         // (spec 37).
         let local_light = if light.lit(cx, cy, cz) {
-            crate::light::section_light(&section.blocks, &heightmap, cy, light)
+            let fluids = light.fluids(cx, cy, cz);
+            crate::light::section_light(&section.blocks, fluids.as_deref(), &heightmap, cy, light)
         } else {
             vec![0]
         };
@@ -997,10 +998,17 @@ impl Terrain<'_> {
             kept => {
                 let section = self.section(cx, cy, cz, &changes);
                 // One zero byte, unless a block changed in or above the
-                // section (spec 37).
+                // section (spec 38); its fluids give light too.
                 let local_light = if lit {
                     let heightmap = self.heightmap(cx, cz, extras.as_deref());
-                    crate::light::section_light(&section.blocks, &heightmap, cy, self.light)
+                    let fluids = self.light.fluids(cx, cy, cz);
+                    crate::light::section_light(
+                        &section.blocks,
+                        fluids.as_deref(),
+                        &heightmap,
+                        cy,
+                        self.light,
+                    )
                 } else {
                     vec![0]
                 };

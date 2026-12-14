@@ -1,0 +1,8 @@
+# The second step of tools/diff/fluids-light.txt (read it for how to
+# run both): a block changes in the section of place A, so its light is
+# worked out again, with the lava in it.
+goto 8400.5 203 8100.5
+sleep 10
+cmd /block set 8405 201 8100 Rock_Stone
+sleep 3
+state relit
