@@ -1,0 +1,88 @@
+# Giving up a respawn point (spec 39), as a probe script: three beds 600
+# blocks apart claimed as `One`, `Two` and `Three` (the naming page each
+# time), then a fourth bed 600 blocks further used: the page that picks
+# the point to give up. On it: a name before any pick (the error), a pick
+# of the second row (the style updates), then the name `Four` (`Two` is
+# given up). The world map's respawn markers are listed throughout.
+# Compare the runs with respawn-pick.py.
+#
+#   aerie-server probe --upstream <server> --capture C --name Prober --script S
+#   python3 tools/diff/respawn-pick.py C
+#
+# The beds stand at y 251 on stone, high above any terrain, at x 0, 600,
+# 1200 and 1800 (z 0). `send 219:` is a CustomPageEvent: `0000` the
+# acknowledgement of a page packet (every page and every update, and the
+# SetPage that closes an open page, needs one before data counts), the
+# others the page's data (`{"@RespawnPointName":"One"}`, ...,
+# `{"Index":"1"}`).
+sleep 3
+look 0 0
+cmd /tp 0 253 0
+sleep 3
+cmd /block set 0 250 0 Rock_Stone
+cmd /block set 0 251 0 Furniture_Crude_Bed
+goto 0.5 253 0.5
+sleep 2
+use 0 251 0 up
+wait packet 218
+send 219:0000
+send 219:01011b7b22405265737061776e506f696e744e616d65223a224f6e65227d
+wait chat
+send 219:0000
+sleep 2
+state one
+cmd /tp 600 253 0
+sleep 3
+cmd /block set 600 250 0 Rock_Stone
+cmd /block set 600 251 0 Furniture_Crude_Bed
+goto 600.5 253 0.5
+sleep 2
+use 600 251 0 up
+wait packet 218
+send 219:0000
+send 219:01011b7b22405265737061776e506f696e744e616d65223a2254776f227d
+wait chat
+send 219:0000
+sleep 2
+cmd /tp 1200 253 0
+sleep 3
+cmd /block set 1200 250 0 Rock_Stone
+cmd /block set 1200 251 0 Furniture_Crude_Bed
+goto 1200.5 253 0.5
+sleep 2
+use 1200 251 0 up
+wait packet 218
+send 219:0000
+send 219:01011d7b22405265737061776e506f696e744e616d65223a225468726565227d
+wait chat
+send 219:0000
+sleep 2
+state three
+cmd /tp 1800 253 0
+sleep 3
+cmd /block set 1800 250 0 Rock_Stone
+cmd /block set 1800 251 0 Furniture_Crude_Bed
+goto 1800.5 253 0.5
+sleep 2
+use 1800 251 0 up
+wait packet 218
+send 219:0000
+sleep 1
+state pick-page
+# A name before any pick: the error.
+send 219:01011c7b22405265737061776e506f696e744e616d65223a22466f7572227d
+wait packet 218
+send 219:0000
+sleep 1
+# The second row: the style update, then an empty one.
+send 219:01010d7b22496e646578223a2231227d
+sleep 1
+send 219:0000
+send 219:0000
+sleep 1
+# The name: `Two` is given up.
+send 219:01011c7b22405265737061776e506f696e744e616d65223a22466f7572227d
+wait chat
+send 219:0000
+sleep 3
+state four

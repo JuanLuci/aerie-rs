@@ -329,9 +329,13 @@ front of the probe after 0.9–1.2 s on both.
   official server tells the players not in bed (a message, every 30 s at
   most, and a looping sound); Aerie does not. Sleeping itself (spec 39) is
   not checked against the official server yet (`tools/diff/sleep.txt`).
-- **missing — the page that picks which respawn point to give up** once a
-  player has three far apart (more than 500 blocks), and respawn markers
-  on the world map.
+- **missing — the world map's other markers**: only respawn markers are
+  sent; the world's spawn, other players, deaths, personal and shared
+  markers and points of interest are not. Picking which respawn point to
+  give up and the respawn markers are not checked against the official
+  server yet (`tools/diff/respawn-pick.txt`).
+- **order — a map update's markers** come in the player's points' order on
+  Aerie; the official server lists them from a hash set.
 - **missing — creatures' breathing** (their roles say what they breathe);
   a creature below −32 takes a killing hit instead of dying without one.
 - **value — the bed pages' key** is Aerie's own, like the death screen's

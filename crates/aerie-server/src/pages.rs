@@ -105,7 +105,7 @@ impl Page {
 }
 
 /// Which page a player has open: what an event from the client means.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Active {
     /// `/help`: the client's events are not answered yet.
     Help,
@@ -113,9 +113,21 @@ pub enum Active {
     Warps,
     /// The death screen (spec 39).
     Respawn,
-    /// Naming a bed as a respawn point (spec 39); `replaces`: the player's
-    /// points near it go when this one is set.
-    Bed { at: (i32, i32, i32), replaces: bool },
+    /// Naming a bed as a respawn point (spec 39).
+    Bed { at: (i32, i32, i32), page: BedPage },
+}
+
+/// Which of the bed pages is open (spec 39).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum BedPage {
+    /// A new point, or a new name for one of the player's own beds.
+    Name,
+    /// The player's points near the bed go when this one is set.
+    Nearby,
+    /// The player has all its points, far apart: it picks the one to give
+    /// up. `points`: their beds, as the page lists them; `picked`: the
+    /// index the player last picked (-1: none yet).
+    Pick { points: Vec<[i32; 3]>, picked: i32 },
 }
 
 /// What the client sent about a page.
@@ -158,6 +170,11 @@ impl Pages {
         self.active = Some(a);
     }
 
+    /// The open page, to keep what the player chose on it.
+    pub fn active_mut(&mut self) -> Option<&mut Active> {
+        self.active.as_mut()
+    }
+
     /// The open page is changed in place.
     pub fn update(&mut self) {
         self.waiting += 1;
@@ -184,7 +201,7 @@ impl Pages {
                 self.waiting = self.waiting.saturating_sub(1);
                 None
             }
-            Event::Data(d) if self.waiting == 0 => Some((self.active?, d)),
+            Event::Data(d) if self.waiting == 0 => Some((self.active.clone()?, d)),
             Event::Data(_) => None,
         }
     }
