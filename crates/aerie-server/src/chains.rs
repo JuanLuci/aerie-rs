@@ -291,6 +291,8 @@ pub enum Kind {
     SetCooldown {
         cooldown: Option<p::InteractionCooldown>,
         trigger: bool,
+        /// Trigger only: the cast ability's cooldown, keyed by its cast root.
+        ability: bool,
     },
     /// Fails while the named cooldown runs.
     CooldownCondition(String),
@@ -431,6 +433,15 @@ pub struct Root {
     pub needs_remote: bool,
 }
 
+/// A core ability (an item's `Ability`, spec 18): the root its cast runs,
+/// its cooldown, and the weapon families it needs (none: any weapon).
+#[derive(Clone, Debug, Default)]
+pub struct CastAbility {
+    pub cast: i32,
+    pub cooldown: f32,
+    pub weapon_tags: Vec<i32>,
+}
+
 /// An item's roots per interaction type and its interaction variables.
 #[derive(Default)]
 pub struct ItemRoots {
@@ -444,6 +455,10 @@ pub struct Book {
     pub roots: Vec<Option<Root>>,
     pub unarmed: Vec<(IT, i32)>,
     pub items: HashMap<String, ItemRoots>,
+    /// Items with a core ability: what casting it from the bench runs.
+    pub abilities: HashMap<String, CastAbility>,
+    /// Weapons (items with a weapon config), with their expanded tags.
+    pub weapons: HashMap<String, Vec<i32>>,
     /// Block id → its roots per interaction type.
     pub blocks: HashMap<i32, Vec<(IT, i32)>>,
 }
@@ -567,6 +582,24 @@ impl Book {
         if let Some(b) = items {
             let (m, _) = p::UpdateItems::decode(b, 0)?;
             for (k, it) in m.items.into_iter().flatten() {
+                if let Some(a) = it
+                    .ability
+                    .as_ref()
+                    .filter(|a| a.slot == p::AbilitySlot::CORE)
+                {
+                    let weapon_tags = a.weapon_tag_indexes.clone().unwrap_or_default();
+                    let (cast, cooldown) = (a.cast, a.cooldown);
+                    let a = CastAbility {
+                        cast,
+                        cooldown,
+                        weapon_tags,
+                    };
+                    book.abilities.insert(k.clone(), a);
+                }
+                if it.weapon.is_some() {
+                    let tags = it.tag_indexes.clone().unwrap_or_default();
+                    book.weapons.insert(k.clone(), tags);
+                }
                 let r = ItemRoots {
                     roots: it.interactions.clone().unwrap_or_default(),
                     vars: it
@@ -850,10 +883,12 @@ impl Book {
             I::TriggerCooldownInteraction(s) => Kind::SetCooldown {
                 cooldown: s.cooldown.clone(),
                 trigger: true,
+                ability: s.use_ability_cooldown,
             },
             I::ResetCooldownInteraction(s) => Kind::SetCooldown {
                 cooldown: s.cooldown.clone(),
                 trigger: false,
+                ability: false,
             },
             I::CooldownConditionInteraction(s) => Kind::CooldownCondition(s.cooldown_id.clone()),
             I::IncrementCooldownInteraction(s) => Kind::IncrementCooldown {
@@ -1280,6 +1315,24 @@ impl Book {
     }
 
     /// The root an item (or an empty hand) gives an interaction type.
+    /// Whether a core ability can be cast with this held item: it must be
+    /// a weapon of one of the ability's families (any, when none).
+    pub fn can_cast(&self, ability: &str, weapon: Option<&str>) -> bool {
+        let Some(a) = self.abilities.get(ability) else {
+            return false;
+        };
+        let Some(tags) = weapon.and_then(|w| self.weapons.get(w)) else {
+            return false;
+        };
+        a.weapon_tags.is_empty() || a.weapon_tags.iter().any(|t| tags.contains(t))
+    }
+
+    /// The root an ability item's cast runs.
+    pub fn cast_root(&self, ability: Option<&str>) -> Option<i32> {
+        let a = self.abilities.get(ability?)?;
+        self.root(a.cast).map(|_| a.cast)
+    }
+
     pub fn held_root(&self, item: Option<&str>, ty: IT) -> Option<i32> {
         let list = match item {
             Some(k) => &self.items.get(k)?.roots,
@@ -2674,12 +2727,24 @@ impl Manager {
             return cancel(host);
         }
         let ty = packet.interaction_type;
-        let (section, slot) = match ty {
+        let (mut section, mut slot) = match ty {
             IT::EQUIPPED => (-3, packet.equip_slot),
             IT::HELD_OFFHAND => (-5, host.active_slot(-5)),
             _ => (-1, host.active_slot(-1)),
         };
-        let held = host.item_at(section, slot);
+        let mut held = host.item_at(section, slot);
+        // Ability2 and Ability3 cast the core ability in the bench's first
+        // or fourth slot, when it suits the held weapon; holding anything
+        // (or such an ability) makes the bench the context.
+        if matches!(ty, IT::ABILITY2 | IT::ABILITY3) {
+            let at = if ty == IT::ABILITY2 { 0 } else { 3 };
+            let ability = host
+                .item_at(crate::inventory::ABILITIES, at)
+                .filter(|a| book.can_cast(a, held.as_deref()));
+            if ability.is_some() || held.is_some() {
+                (section, slot, held) = (crate::inventory::ABILITIES, at, ability);
+            }
+        }
         // A chain for a projectile the client predicted runs that
         // projectile's root, for it.
         let proxy = if data.proxy_id.is_nil() {
@@ -2693,10 +2758,13 @@ impl Manager {
                 }
             }
         };
-        let Some(root_index) = proxy
-            .map(|p| p.1)
-            .or_else(|| book.held_root(held.as_deref(), ty))
-        else {
+        let Some(root_index) = proxy.map(|p| p.1).or_else(|| {
+            if section == crate::inventory::ABILITIES {
+                book.cast_root(held.as_deref())
+            } else {
+                book.held_root(held.as_deref(), ty)
+            }
+        }) else {
             tracing::debug!("chain {index}: no root for {held:?} in slot {section}/{slot}");
             return cancel(host);
         };
@@ -3667,9 +3735,18 @@ impl Manager {
                     chain.counter = *l as usize;
                 }
             }
-            Kind::SetCooldown { cooldown, trigger } => {
+            Kind::SetCooldown {
+                cooldown,
+                trigger,
+                ability,
+            } => {
                 if first {
-                    self.set_cooldown(book, chain, cooldown.as_ref(), *trigger);
+                    // The ability cast from the bench, when the step asks.
+                    let cast = (*ability && chain.ctx.section == crate::inventory::ABILITIES)
+                        .then(|| chain.ctx.original.as_deref())
+                        .flatten()
+                        .and_then(|k| book.abilities.get(k));
+                    self.set_cooldown(book, chain, cooldown.as_ref(), *trigger, cast);
                     tail(chain);
                 }
             }
@@ -4324,8 +4401,20 @@ impl Manager {
         chain: &Chain,
         given: Option<&p::InteractionCooldown>,
         trigger: bool,
+        cast: Option<&CastAbility>,
     ) {
         let mut id = given.and_then(|c| c.cooldown_id.clone());
+        let mut given_time = given.map_or(0.0, |g| g.cooldown);
+        // An ability's cooldown is keyed by its cast root and takes its
+        // time (support runes' cooldown modifier is not applied).
+        if let Some(a) = cast {
+            if let Some(r) = book.root(a.cast) {
+                id = Some(r.id.clone());
+            }
+            if a.cooldown > 0.0 {
+                given_time = a.cooldown;
+            }
+        }
         let (mut time, mut charges, mut interrupt) = (0.35f32, vec![0.0f32], false);
         if id.is_none() {
             let root = book.root(chain.initial_root);
@@ -4349,10 +4438,10 @@ impl Manager {
             charges = c.charges.clone();
             interrupt = c.interrupt;
         }
+        if given_time > 0.0 {
+            time = given_time;
+        }
         if let Some(g) = given {
-            if g.cooldown > 0.0 {
-                time = g.cooldown;
-            }
             if let Some(t) = g.charge_times.as_ref().filter(|t| !t.is_empty()) {
                 charges = t.clone();
             }
@@ -4798,6 +4887,7 @@ mod tests {
                     Kind::SetCooldown {
                         cooldown: None,
                         trigger: true,
+                        ability: false,
                     },
                     0.0,
                 ),
@@ -4856,6 +4946,90 @@ mod tests {
         }
         start(&mut m, 1, &mut host, 2);
         assert_eq!(host.hits.len(), 1, "over: no failed branch");
+    }
+
+    /// A trigger cooldown step that asks for its ability's cooldown, in a
+    /// cast from the ability bench, keys the cooldown by the ability's
+    /// cast root and takes the ability's time over its own; anywhere else
+    /// it keeps its own.
+    #[test]
+    fn an_ability_cast_triggers_the_abilitys_cooldown() {
+        let step = p::InteractionCooldown {
+            cooldown_id: Some("Step".into()),
+            cooldown: 0.5,
+            ..Default::default()
+        };
+        let mut book = Book {
+            inters: vec![inter(
+                Kind::SetCooldown {
+                    cooldown: Some(step),
+                    trigger: true,
+                    ability: true,
+                },
+                0.0,
+            )],
+            roots: vec![root(
+                "Rune_Cast",
+                vec![Op::Run {
+                    inter: 0,
+                    labels: Vec::new(),
+                }],
+            )],
+            ..Default::default()
+        };
+        book.abilities.insert(
+            "Rune".into(),
+            CastAbility {
+                cast: 0,
+                cooldown: 2.0,
+                weapon_tags: vec![7],
+            },
+        );
+        book.weapons.insert("Staff".into(), vec![3, 7]);
+        book.weapons.insert("Sword".into(), vec![4]);
+        assert!(book.can_cast("Rune", Some("Staff")));
+        assert!(!book.can_cast("Rune", Some("Sword")), "another family");
+        assert!(!book.can_cast("Rune", Some("Stick")), "not a weapon");
+        assert!(!book.can_cast("Rune", None));
+        assert_eq!(book.cast_root(Some("Rune")), Some(0));
+        assert_eq!(book.cast_root(Some("Staff")), None);
+        let mut host = Creature {
+            bodies: Vec::new(),
+            hits: Vec::new(),
+            tick: 0,
+        };
+        let data = || p::InteractionChainData {
+            entity_id: -1,
+            target_slot: NONE,
+            ..Default::default()
+        };
+        let cast = |section: i32, host: &mut Creature| {
+            let mut m = Manager::default();
+            let ctx = Ctx {
+                section,
+                slot: 0,
+                original: Some("Rune".into()),
+                held: Some("Rune".into()),
+                ..Default::default()
+            };
+            m.start_local(IT::ABILITY2, ctx, 0, data());
+            m.tick(&book, host, 1.0 / 30.0);
+            m
+        };
+        let m = cast(crate::inventory::ABILITIES, &mut host);
+        assert!(!m.cooldowns.contains_key("Step"));
+        let c = m
+            .cooldowns
+            .get("Rune_Cast")
+            .expect("keyed by the cast root");
+        assert!(c.running());
+        assert_eq!(c.max, 2.0);
+        // Not cast from the bench: the step's own cooldown.
+        let m = cast(-1, &mut host);
+        // (The root's own cooldown, armed when the chain starts, keeps
+        // its default time.)
+        assert_eq!(m.cooldowns.get("Rune_Cast").map(|c| c.max), Some(0.35));
+        assert_eq!(m.cooldowns.get("Step").map(|c| c.max), Some(0.5));
     }
 
     #[test]

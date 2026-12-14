@@ -16,6 +16,8 @@ use crate::hitzone::{Aabb, Body, Cell, Pose, Scene};
 
 const PRIMARY: i32 = 0;
 const SECONDARY: i32 = 1;
+const ABILITY2: i32 = proto::InteractionType::ABILITY2.0;
+const ABILITY3: i32 = proto::InteractionType::ABILITY3.0;
 /// The eye height of the default player model, when the probe's own model
 /// was not seen.
 const EYE: f32 = 1.6;
@@ -92,6 +94,8 @@ pub struct Probe {
     pub creative: bool,
     pub slot: i32,
     pub held: Option<String>,
+    /// The ability bench (section −11): slot → item.
+    pub bench: HashMap<i32, String>,
     pub entities: Vec<(i32, Seen)>,
     pub cells: HashMap<Pos, i32>,
     /// Its stats: value, minimum, maximum.
@@ -164,6 +168,11 @@ impl Probe {
             creative: s.game_mode == Some(1),
             slot: s.active.get(&-1).copied().unwrap_or(0),
             held: s.held().map(|i| i.id.clone()),
+            bench: s
+                .sections
+                .get(&-11)
+                .map(|b| b.slots.iter().map(|(k, i)| (*k, i.id.clone())).collect())
+                .unwrap_or_default(),
             entities: s.entities.iter().map(|(i, e)| (*i, e.clone())).collect(),
             cells,
             stats: s
@@ -226,6 +235,20 @@ impl Probe {
         self.run(book, SECONDARY, secs, chain_id, send).await
     }
 
+    /// Casts the core ability in the bench's first (`n` 2: Ability2) or
+    /// fourth (3: Ability3) slot when it suits the held weapon, as a
+    /// client casts it.
+    pub async fn cast(
+        &mut self,
+        book: &chains::Book,
+        n: i32,
+        chain_id: i32,
+        send: impl FnMut(proto::SyncInteractionChains) -> Result<()>,
+    ) -> Result<()> {
+        let ty = if n == 2 { ABILITY2 } else { ABILITY3 };
+        self.run(book, ty, 0.0, chain_id, send).await
+    }
+
     /// A chain of an interaction type run as a client runs it, the button
     /// held `hold` seconds.
     async fn run(
@@ -237,20 +260,42 @@ impl Probe {
         mut send: impl FnMut(proto::SyncInteractionChains) -> Result<()>,
     ) -> Result<()> {
         let ty = proto::InteractionType(ty);
-        let root = book
-            .held_root(self.held.as_deref(), ty)
-            .or_else(|| book.held_root(None, ty))
-            .context("nothing to run for that interaction type")?;
+        let (ctx, root) = if ty.0 == ABILITY2 || ty.0 == ABILITY3 {
+            // Cast from the bench (spec 18): its first or fourth slot.
+            let at = if ty.0 == ABILITY2 { 0 } else { 3 };
+            let ability = self
+                .bench
+                .get(&at)
+                .filter(|a| book.can_cast(a, self.held.as_deref()))
+                .cloned();
+            let root = book
+                .cast_root(ability.as_deref())
+                .context("no core ability in that bench slot that suits what is held")?;
+            let ctx = Ctx {
+                section: crate::inventory::ABILITIES,
+                slot: at,
+                original: ability.clone(),
+                held: ability,
+                ..Default::default()
+            };
+            (ctx, root)
+        } else {
+            let root = book
+                .held_root(self.held.as_deref(), ty)
+                .or_else(|| book.held_root(None, ty))
+                .context("nothing to run for that interaction type")?;
+            let ctx = Ctx {
+                section: -1,
+                slot: self.slot,
+                original: self.held.clone(),
+                held: self.held.clone(),
+                ..Default::default()
+            };
+            (ctx, root)
+        };
         let mut m = chains::Manager::default();
         m.act_as_client = true;
         m.holding = hold > 0.0;
-        let ctx = Ctx {
-            section: -1,
-            slot: self.slot,
-            original: self.held.clone(),
-            held: self.held.clone(),
-            ..Default::default()
-        };
         let data = proto::InteractionChainData {
             entity_id: -1,
             target_slot: i32::MIN,
@@ -479,6 +524,9 @@ impl Host for Probe {
         if section == -1 { self.slot } else { -1 }
     }
     fn item_at(&self, section: i32, slot: i32) -> Option<String> {
+        if section == crate::inventory::ABILITIES {
+            return self.bench.get(&slot).cloned();
+        }
         (section == -1 && slot == self.slot)
             .then(|| self.held.clone())
             .flatten()

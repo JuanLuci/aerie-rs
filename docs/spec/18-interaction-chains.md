@@ -83,8 +83,16 @@ consumes the packet unless noted:
    timeout) and be reachable. Otherwise the context is made for the
    interaction type: armor slot for equipped, utility for off hand, the
    tools item when one is in use, the active hotbar item otherwise.
+   Ability2 and Ability3 (no tools item in use) look at the ability
+   bench (section −11) first: its first slot for Ability2, its fourth
+   for Ability3. The core ability there counts when the held hotbar item
+   is a weapon of one of its weapon families (any weapon, when it names
+   none; the item's expanded tags). When it counts, or the hotbar holds
+   anything, the context is that bench slot, holding that ability (or
+   nothing).
 4. The root for the type: from the entity's own interactions, else from
-   what the context holds (empty hand: unarmed set). None: cancel.
+   what the context holds (empty hand: unarmed set; the bench: the
+   ability's cast root, none without an ability). None: cancel.
 5. A root with no operations: cancel. A root the world's gameplay
    settings do not allow: cancel.
 6. Rules against running chains (below): blocked → the packet waits.
@@ -366,6 +374,10 @@ failed) and, after its own logic, jumps to label 0 when it failed.
   at most the new count), then: trigger takes a charge (when one is left,
   resetting the recharge timer when it interrupts recharging) and starts
   the time over; reset starts the time over and refills every charge.
+  A trigger step that asks for its ability's cooldown
+  (`UseAbilityCooldown`), in a chain cast from the bench, names the
+  ability's cast root as the cooldown and takes the ability's cooldown
+  (above 0) as the step's own time; anywhere else it keeps its own.
 - **Cooldown condition** (instant): fails while the named cooldown runs
   (time left, or no charge left); passes when it does not exist.
 - **Increment cooldown** (instant): on the named cooldown (else the
@@ -442,8 +454,10 @@ its type says instead of following the client.
 - Tags are the ones the registry packets carry (roots: with their
   inherited tags).
 - Chaining's "unexpected index" check (the official server only logs it).
-- A trigger cooldown step that takes an ability's cooldown (abilities
-  are not run): it uses the step's own cooldown.
+- A support rune's `Cooldown` and `Cost` modifiers on an ability (casts
+  keep no snapshot of their modifiers).
+- An ability's cost: steps with `UseAbilityCost` neither check nor spend
+  it.
 - Apply force for an entity without a client (a creature): the push
   itself, and the ground and collision checks, are not run; such a step
   ends by its run time on the timer's branch.
